@@ -1,6 +1,6 @@
 # Linux FFI and mount-helper handoff probe
 
-Task [#9](https://github.com/vinimdocarmo/bfuser-sha256-archive/issues/9), following [the GNU/Linux backend decision](https://github.com/vinimdocarmo/bfuser-sha256-archive/issues/4). Target Blood `0.0.23` (`#2104e071`). The probe package is on throwaway branch `task/linux-ffi-probe` under [`probes/linux-ffi`](https://github.com/vinimdocarmo/bfuser-sha256-archive/tree/8f16b7a9dad634731ddb91ba0e8a3b9e9c53c39ae4a5de3a7b7172aeef663996/probes/linux-ffi); a separate consumer lives under `probes/linux-ffi-consumer` on that branch.
+Task [#9](https://github.com/vinimdocarmo/bfuser-sha256-archive/issues/9), following [the GNU/Linux backend decision](https://github.com/vinimdocarmo/bfuser-sha256-archive/issues/4). Target Blood `0.0.23` (`#2104e071`). The probe package is on throwaway branch `task/linux-ffi-probe` under [`probes/linux-ffi`](https://github.com/vinimdocarmo/bfuser/tree/656ef24ffbbec589dfa7a52d76a1d0aca294d909/probes/linux-ffi); a separate consumer lives under `probes/linux-ffi-consumer` on that branch.
 
 ## Result
 
@@ -18,17 +18,17 @@ The combined helper test spawned `/usr/bin/fusermount3 -o fsname=bfuser-ffi-prob
 
 The dependency declares `ffi: Ffi { symbols: [...], linux: Link { c_sources: ["probe.c"], c_flags: [...] } }`. The consumer adds it with `allow_ffi: true` and `caps: []`, and root-provides the exported `probe.Linux` and `probe.Wrapper` services. Blood compiled and linked the C source from the fetched package on both architectures without a local checkout.
 
-## GitHub fetch blocker in the real repository
+## GitHub fetch blocker and repository migration
 
-The `vinimdocarmo/bfuser` repository uses Git's SHA-256 object format (64-character object IDs). Blood v0.0.23's package fetcher accepts only 40-character lowercase hex commit IDs (`pkg_commit_sha_ok` checks exactly 40 characters in `compiler/drive_core/workspace/lock.blood`), and `pkg_git_parse_ls_remote` rejects 64-character remote IDs. Consequently, `blood pkg lock` and `blood pkg add` fail on a real `bfuser` Git dependency with:
+During the probe, the canonical `vinimdocarmo/bfuser` repository used Git's SHA-256 object format (64-character object IDs). Blood v0.0.23's package fetcher accepts only 40-character lowercase hex commit IDs (`pkg_commit_sha_ok` checks exactly 40 characters in `compiler/drive_core/workspace/lock.blood`), and `pkg_git_parse_ls_remote` rejects 64-character remote IDs. Consequently, `blood pkg lock` and `blood pkg add` failed on a real `bfuser` Git dependency with:
 
 ```text
-pkg: Git revision '<64-hex-sha>' not found in https://github.com/vinimdocarmo/bfuser-sha256-archive.git
+pkg: Git revision '<64-hex-sha>' not found in https://github.com/vinimdocarmo/bfuser.git
 ```
 
-The same happens with a branch selector because remote object IDs still fail the 40-character check. This is independent of FFI and needs a distribution decision before `bfuser` can satisfy "fetch and lock from GitHub on Blood v0.0.23": a SHA-1 repository/mirror, changing the repository object format, or moving the supported Blood version are the apparent options.
+The same happened with a branch selector because remote object IDs still fail the 40-character check. To isolate the FFI question, the identical probe package was pushed to a temporary private SHA-1 fixture repository at commit `8c3fa43f84e6be6a1f0d5a183694cb9e7b0b3832` (path `probes/linux-ffi`). A fresh consumer fetched and locked it, built the C wrapper, and ran all three checks successfully.
 
-To isolate the FFI question, the identical probe package was pushed to a temporary private SHA-1 fixture repository, [`vinimdocarmo/bfuser-ffi-probe`](https://github.com/vinimdocarmo/bfuser-sha256-archive-ffi-probe), commit `8c3fa43f84e6be6a1f0d5a183694cb9e7b0b3832` (path `probes/linux-ffi`). A fresh consumer fetched and locked it, built the C wrapper, and ran all three checks successfully:
+By decision [#10](https://github.com/vinimdocarmo/bfuser-sha256-archive/issues/10), the canonical `vinimdocarmo/bfuser` repository was then recreated with SHA-1 object format and this probe was carried onto its `task/linux-ffi-probe` branch at commit `656ef24ffbbec589dfa7a52d76a1d0aca294d909`. A fresh consumer fetched and locked that canonical repository and ran the same checks successfully; the temporary fixture repository was deleted.
 
 ```text
 direct_mount=true ioctl=true helper=true
