@@ -1,0 +1,34 @@
+namespace probe
+
+test "direct mount and umount tmpfs" {
+    provide { Linux } {
+        mount_tmpfs_probe()?;
+        unmount_probe()?;
+        ()
+    }
+}
+
+test "direct and wrapper ioctl return the same errnos" {
+    provide { Linux, Wrapper } {
+        let direct = direct_ioctl_errnos()?;
+        let wrapped = wrapper_ioctl_errnos()?;
+        dbg(direct[0])
+        dbg(direct[1])
+        dbg(direct[2])
+        assert direct == wrapped
+        ()
+    }
+}
+
+test "C wrapper spawns fusermount3 and receives the /dev/fuse descriptor" {
+    provide { Linux, Wrapper } {
+        let handoff = helper_mount_probe()?;
+        dbg(handoff.fuse_fd)
+        dbg(handoff.helper_status)
+        assert handoff.helper_status == 0
+        assert handoff.fuse_fd >= 0
+        unmount_probe()?;
+        close_raw_fd(handoff.fuse_fd)?;
+        ()
+    }
+}

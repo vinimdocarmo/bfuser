@@ -1,0 +1,26 @@
+Package {
+    name: "probe"
+    src: "."
+    caps: []
+    test_caps: []
+    ffi: Ffi {
+        symbols: [
+            "mount",
+            "umount2",
+            "ioctl",
+            "mkdir",
+            "open",
+            "close",
+            "socketpair",
+            "probe_*",
+        ]
+        linux: Link {
+            c_sources: ["probe.c"]
+            c_flags: ["-std=c11", "-D_GNU_SOURCE", "-Wall", "-Wextra"]
+        }
+    }
+    batches: [
+        Batch { name: "probe", include: ["*.blood"], exclude: ["*_tests.blood"] }
+        Batch { name: "tests", marks: [.Test, .Leaf], include: ["*_tests.blood"] }
+    ]
+}

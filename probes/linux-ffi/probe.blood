@@ -1,0 +1,201 @@
+namespace probe
+
+/// A single `u32` arg passed by pointer through the variadic `ioctl`.
+@derive(Copy)
+@repr(C)
+struct U32Arg {
+    value: u32,
+}
+
+/// The `struct fuse_backing_map` argument used by passthrough ioctls.
+@derive(Copy)
+@repr(C)
+struct BackingMap {
+    fd: u32,
+    flags: u32,
+    padding: u64,
+}
+
+/// Two raw descriptors filled by `socketpair(2)`.
+@derive(Copy)
+@repr(C)
+struct FdPair {
+    first: i32,
+    second: i32,
+}
+
+/// Direct named C imports, with no C wrapper. Callers root-provide this service.
+pub shareable extern service Linux {
+    priv fn mount(
+        source: Option<std.ffi.CStr>,
+        target: std.ffi.CStr,
+        fstype: std.ffi.CStr,
+        flags: std.ffi.CULong,
+        data: Option<std.ffi.CStr>,
+    ) -> i32 fails { std.os.Errno } = "mount";
+    priv fn umount2(target: std.ffi.CStr, flags: i32) -> i32 fails { std.os.Errno } = "umount2";
+    priv fn mkdir(path: std.ffi.CStr, mode: u32) -> i32 fails { std.os.Errno } = "mkdir";
+    priv fn open(path: std.ffi.CStr, flags: i32, mode: u32) -> i32 fails { std.os.Errno } = "open";
+    priv fn close(fd: i32) -> i32 fails { std.os.Errno } = "close";
+    priv fn socketpair(domain: i32, kind: i32, protocol: i32, mut pair: FdPair) -> i32 fails { std.os.Errno } = "socketpair";
+    priv fn ioctl_clone(fd: i32, request: u64, ...mut arg: U32Arg) -> i32 fails { std.os.Errno } = "ioctl";
+    priv fn ioctl_backing_open(fd: i32, request: u64, ...mut arg: BackingMap) -> i32 fails { std.os.Errno } = "ioctl";
+    priv fn ioctl_backing_close(fd: i32, request: u64, ...mut arg: U32Arg) -> i32 fails { std.os.Errno } = "ioctl";
+}
+
+/// Narrow C wrapper for the interactions that direct imports cannot express.
+pub shareable extern service Wrapper {
+    priv fn ioctl_clone(fd: i32) -> i32 fails { std.os.Errno } = "probe_ioctl_clone";
+    priv fn ioctl_backing_open(fd: i32) -> i32 fails { std.os.Errno } = "probe_ioctl_backing_open";
+    priv fn ioctl_backing_close(fd: i32) -> i32 fails { std.os.Errno } = "probe_ioctl_backing_close";
+    priv fn spawn_helper(
+        helper: std.ffi.CStr,
+        options: std.ffi.CStr,
+        mountpoint: std.ffi.CStr,
+        child_sock: i32,
+    ) -> i32 fails { std.os.Errno } = "probe_spawn_helper";
+    priv fn recv_fd(sock: i32) -> i32 fails { std.os.Errno } = "probe_recv_fd";
+    priv fn wait_helper(pid: i32) -> i32 fails { std.os.Errno } = "probe_wait_helper";
+}
+
+const PROBE_MOUNTPOINT: std.ffi.CStr = c"/tmp/bfuser-ffi-probe-mnt"
+const FUSE_DEV_IOC_CLONE: u64 = 0x8004E500
+const FUSE_DEV_IOC_BACKING_OPEN: u64 = 0x4010E501
+const FUSE_DEV_IOC_BACKING_CLOSE: u64 = 0x4004E502
+
+/// The descriptor returned by the mount helper and the helper's exit status.
+@derive(Copy)
+pub struct HelperHandoff {
+    pub fuse_fd: i32,
+    pub helper_status: i32,
+}
+
+fn ensure_mountpoint() -> () needs { Linux } fails { std.os.Errno } {
+    let mk: i32 = try {
+        Linux.mkdir(PROBE_MOUNTPOINT, 0o755)?
+    } catch {
+        std.os.Errno { code } => code,
+    };
+    if mk != 0 && mk != 17 {
+        fail std.os.Errno { code: mk }
+    };
+    ()
+}
+
+/// Direct `mount(2)` of tmpfs at the fixed probe mountpoint.
+pub fn mount_tmpfs_probe() -> () needs { Linux } fails { std.os.Errno } {
+    ensure_mountpoint()?;
+    let _ = Linux.mount(.Some(c"none"), PROBE_MOUNTPOINT, c"tmpfs", std.ffi.CULong.from_u64(0), .None)?;
+    ()
+}
+
+/// Direct `umount2(2)` of the fixed probe mountpoint.
+pub fn unmount_probe() -> () needs { Linux } fails { std.os.Errno } {
+    let _ = Linux.umount2(PROBE_MOUNTPOINT, 0)?;
+    ()
+}
+
+/// Closes one raw descriptor through direct `close(2)`.
+pub fn close_raw_fd(fd: i32) -> () needs { Linux } fails { std.os.Errno } {
+    let _ = Linux.close(fd)?;
+    ()
+}
+
+/// Opens `/dev/fuse` and returns the clone, backing-open, and backing-close errno codes
+/// (0 when the call returns success). Uses direct named imports.
+pub fn direct_ioctl_errnos() -> [i32; 3] needs { Linux } fails { std.os.Errno } {
+    let fd = Linux.open(c"/dev/fuse", 2, 0)?;
+    let clone_arg = U32Arg { value: 0 };
+    let clone_code: i32 = try {
+        let _ = Linux.ioctl_clone(fd, FUSE_DEV_IOC_CLONE, mut clone_arg)?;
+        0
+    } catch {
+        std.os.Errno { code } => code,
+    };
+    let map = BackingMap { fd: fd.to_u32(), flags: 0, padding: 0 };
+    let map_code: i32 = try {
+        let _ = Linux.ioctl_backing_open(fd, FUSE_DEV_IOC_BACKING_OPEN, mut map)?;
+        0
+    } catch {
+        std.os.Errno { code } => code,
+    };
+    let close_arg = U32Arg { value: 0 };
+    let close_code: i32 = try {
+        let _ = Linux.ioctl_backing_close(fd, FUSE_DEV_IOC_BACKING_CLOSE, mut close_arg)?;
+        0
+    } catch {
+        std.os.Errno { code } => code,
+    };
+    let _ = Linux.close(fd)?;
+    [clone_code, map_code, close_code]
+}
+
+/// Same ioctl calls, but through the C wrapper's fixed-argument functions.
+pub fn wrapper_ioctl_errnos() -> [i32; 3] needs { Linux, Wrapper } fails { std.os.Errno } {
+    let fd = Linux.open(c"/dev/fuse", 2, 0)?;
+    let clone_code: i32 = try {
+        let _ = Wrapper.ioctl_clone(fd)?;
+        0
+    } catch {
+        std.os.Errno { code } => code,
+    };
+    let map_code: i32 = try {
+        let _ = Wrapper.ioctl_backing_open(fd)?;
+        0
+    } catch {
+        std.os.Errno { code } => code,
+    };
+    let close_code: i32 = try {
+        let _ = Wrapper.ioctl_backing_close(fd)?;
+        0
+    } catch {
+        std.os.Errno { code } => code,
+    };
+    let _ = Linux.close(fd)?;
+    [clone_code, map_code, close_code]
+}
+
+/// Spawns `fusermount3` with one socket end inherited only by the child, receives
+/// `/dev/fuse` through SCM_RIGHTS, and waits for the helper to exit. The caller
+/// owns the returned descriptor and must unmount then close it.
+pub fn helper_mount_probe() -> HelperHandoff needs { Linux, Wrapper } fails { std.os.Errno } {
+    ensure_mountpoint()?;
+    let pair = FdPair { first: -1, second: -1 };
+    let _ = Linux.socketpair(1, 524289, 0, mut pair)?;
+    let child_sock = pair.first;
+    let receive_sock = pair.second;
+
+    let pid: i32 = 0;
+    let spawn_err: Option<std.os.Errno> = try {
+        pid = Wrapper.spawn_helper(
+            c"/usr/bin/fusermount3",
+            c"fsname=bfuser-ffi-probe",
+            PROBE_MOUNTPOINT,
+            child_sock,
+        )?;
+        Option.None
+    } catch {
+        e => Option.Some(move e),
+    };
+    if spawn_err is .Some(e) {
+        let _ = Linux.close(child_sock) catch { _ => 0 };
+        let _ = Linux.close(receive_sock) catch { _ => 0 };
+        fail e;
+    };
+
+    let _ = Linux.close(child_sock)?;
+    let fuse_fd: i32 = 0;
+    let receive_err: Option<std.os.Errno> = try {
+        fuse_fd = Wrapper.recv_fd(receive_sock)?;
+        Option.None
+    } catch {
+        e => Option.Some(move e),
+    };
+    let _ = Linux.close(receive_sock) catch { _ => 0 };
+    if receive_err is .Some(e) {
+        let _ = Wrapper.wait_helper(pid) catch { _ => 0 };
+        fail e;
+    };
+    let status = Wrapper.wait_helper(pid)?;
+    HelperHandoff { fuse_fd, helper_status: status }
+}
