@@ -1,0 +1,73 @@
+namespace consumer
+
+const PROBE_MOUNTPOINT: str = "/tmp/bfuser-ffi-probe-mnt"
+
+fn check_direct_mount() -> bool needs { std.sys.Fs, probe.Linux } {
+    let mounted: bool = try {
+        probe.mount_tmpfs_probe()?;
+        true
+    } catch {
+        _ => false,
+    };
+    if !mounted { return false };
+    std.sys.write_text("/tmp/bfuser-ffi-probe-mnt/marker", "direct-probe\n") ?? ();
+    let marker: str = std.sys.Fs.read_text("/tmp/bfuser-ffi-probe-mnt/marker") ?? "";
+    let mounts: str = std.sys.Fs.read_text("/proc/self/mounts") ?? "";
+    let unmounted: bool = try {
+        probe.unmount_probe()?;
+        true
+    } catch {
+        _ => false,
+    };
+    unmounted && marker == "direct-probe\n" && mounts.contains(PROBE_MOUNTPOINT)
+}
+
+fn check_ioctls() -> bool needs { probe.Linux, probe.Wrapper } {
+    let direct_opt: Option<[i32; 3]> = try {
+        .Some(probe.direct_ioctl_errnos()?)
+    } catch {
+        _ => .None,
+    };
+    let .Some(direct) = direct_opt else { return false };
+    let wrapped_opt: Option<[i32; 3]> = try {
+        .Some(probe.wrapper_ioctl_errnos()?)
+    } catch {
+        _ => .None,
+    };
+    let .Some(wrapped) = wrapped_opt else { return false };
+    direct == wrapped && direct[0] == 22i32 && direct[1] == 1i32 && direct[2] == 1i32
+}
+
+fn check_helper_mount() -> bool needs { std.sys.Fs, probe.Linux, probe.Wrapper } {
+    let handoff_opt: Option<probe.HelperHandoff> = try {
+        .Some(probe.helper_mount_probe()?)
+    } catch {
+        _ => .None,
+    };
+    let .Some(handoff) = handoff_opt else { return false };
+    let mounts: str = std.sys.Fs.read_text("/proc/self/mounts") ?? "";
+    let mounted: bool = mounts.contains(PROBE_MOUNTPOINT);
+    let unmounted: bool = try {
+        probe.unmount_probe()?;
+        true
+    } catch {
+        _ => false,
+    };
+    let closed: bool = try {
+        probe.close_raw_fd(handoff.fuse_fd)?;
+        true
+    } catch {
+        _ => false,
+    };
+    handoff.helper_status == 0 && mounted && unmounted && closed
+}
+
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    provide { probe.Linux, probe.Wrapper } {
+        let direct: bool = check_direct_mount();
+        let ioctls: bool = check_ioctls();
+        let helper: bool = check_helper_mount();
+        std.sys.Stdio.write_out("direct_mount=$direct ioctl=$ioctls helper=$helper\n")?;
+        if direct && ioctls && helper { 0 } else { 1 }
+    }
+}
