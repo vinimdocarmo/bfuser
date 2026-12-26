@@ -28,7 +28,7 @@ pkg: Git revision '<64-hex-sha>' not found in https://github.com/vinimdocarmo/bf
 
 The same happened with a branch selector because remote object IDs still fail the 40-character check. To isolate the FFI question, the identical probe package was pushed to a temporary private SHA-1 fixture repository at commit `8c3fa43f84e6be6a1f0d5a183694cb9e7b0b3832` (path `probes/linux-ffi`). A fresh consumer fetched and locked it, built the C wrapper, and ran all three checks successfully.
 
-By decision [#10](https://github.com/vinimdocarmo/bfuser-sha256-archive/issues/10), the canonical `vinimdocarmo/bfuser` repository was then recreated with SHA-1 object format and this probe was carried onto its `task/linux-ffi-probe` branch at commit `656ef24ffbbec589dfa7a52d76a1d0aca294d909`. A fresh consumer fetched and locked that canonical repository and ran the same checks successfully; the temporary fixture repository was deleted.
+By decision [#10](https://github.com/vinimdocarmo/bfuser-sha256-archive/issues/10), the canonical `vinimdocarmo/bfuser` repository was then recreated with SHA-1 object format and this probe was carried onto its `task/linux-ffi-probe` branch at commit `656ef24ffbbec589dfa7a52d76a1d0aca294d909`. A fresh consumer fetched and locked that canonical repository and ran the same checks successfully; the temporary fixture repository was archived after the migration.
 
 ```text
 direct_mount=true ioctl=true helper=true
