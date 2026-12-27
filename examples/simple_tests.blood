@@ -129,6 +129,8 @@ test "simple create, write, read, release, and unlink keep file contents and han
         assert created.entry.attr.blksize == 512
         assert created.entry.generation.value == 0
         assert created.entry.entry_ttl.seconds == TTL_SECONDS
+        assert created.entry.attr.mtime.seconds > 0
+        assert created.entry.attr.ctime.seconds > 0
         let handle = handle_value(created.opened)
         assert handle.value != 0
         let .Ordinary(reply_flags) = created.opened.mode() else {
@@ -147,6 +149,8 @@ test "simple create, write, read, release, and unlink keep file contents and han
         let attr = bfuser.filesystem.Filesystem.getattr(req, ino, .None)?
         assert attr.attr.size == 11
         assert attr.attr.blocks == 1
+        assert attr.attr.mtime.seconds > created.entry.attr.mtime.seconds
+        assert attr.attr.ctime.seconds > created.entry.attr.ctime.seconds
 
         let whole = read_bytes(bfuser.filesystem.Filesystem.read(req, file_at(ino, handle, 0), 100, empty_flags, .None)?)
         assert whole == text_bytes("hello world")
@@ -178,6 +182,14 @@ test "simple create, write, read, release, and unlink keep file contents and han
 
         bfuser.filesystem.Filesystem.unlink(req, bfuser.values.INodeNo.ROOT, text_bytes("greeting.txt"))?
         assert (try bfuser.filesystem.Filesystem.lookup(req, bfuser.values.INodeNo.ROOT, text_bytes("greeting.txt"))).err() == .Some(bfuser.errno.Errno.ENOENT)
+        let unlinked = bfuser.filesystem.Filesystem.getattr(req, ino, .None)?
+        assert unlinked.attr.nlink == 0
+        assert unlinked.attr.size == 11
+        let still_open = read_bytes(bfuser.filesystem.Filesystem.read(req, file_at(ino, handle, 0), 100, empty_flags, .None)?)
+        assert still_open == text_bytes("hello world")
+        bfuser.filesystem.Filesystem.release(req, ino, handle, empty_flags, .None, false)?
+        assert (try bfuser.filesystem.Filesystem.getattr(req, ino, .None)).is_ok()
+        bfuser.filesystem.Filesystem.release(req, ino, write_handle, empty_flags, .None, false)?
         assert (try bfuser.filesystem.Filesystem.getattr(req, ino, .None)).err() == .Some(bfuser.errno.Errno.ENOENT)
     }
 }
@@ -279,6 +291,8 @@ test "simple rename moves, replaces, and rejects unsupported flags without chang
         bfuser.filesystem.Filesystem.rename(req, root, text_bytes("c"), root, text_bytes("b"), empty_rename, .None)?
         let replaced = bfuser.filesystem.Filesystem.lookup(req, root, text_bytes("b"))?
         assert replaced.attr.ino == a_ino
+        assert (bfuser.filesystem.Filesystem.getattr(req, b_ino, .None)?).attr.nlink == 0
+        bfuser.filesystem.Filesystem.release(req, b_ino, b_handle, bfuser.flags.OpenFlags { bits: 0 }, .None, false)?
         assert (try bfuser.filesystem.Filesystem.getattr(req, b_ino, .None)).err() == .Some(bfuser.errno.Errno.ENOENT)
 
         let d = bfuser.filesystem.Filesystem.create(req, creation(root, 0o644, 0), text_bytes("d"), flags, false)?
@@ -371,6 +385,14 @@ test "simple permissions, setattr, and direct-io flag keep caller and option eff
         assert timed.attr.atime.seconds == 5
         assert timed.attr.mtime.seconds == 6
         assert timed.attr.ctime.seconds == 7
+
+        let now_set = bfuser.values.SetAttr { atime: .Some(.Now), mtime: .Some(.Now) }
+        let now_once = bfuser.filesystem.Filesystem.setattr(root_request(), ino, .Some(handle), now_set, false)?
+        assert now_once.attr.atime == now_once.attr.mtime
+        assert now_once.attr.atime.seconds > 0
+        assert now_once.attr.ctime == now_once.attr.atime
+        let now_twice = bfuser.filesystem.Filesystem.setattr(root_request(), ino, .Some(handle), now_set, false)?
+        assert now_twice.attr.mtime.seconds > now_once.attr.mtime.seconds
     }
 }
 
