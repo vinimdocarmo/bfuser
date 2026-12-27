@@ -215,9 +215,9 @@ priv fn Reader.take(mut r: Reader, count: u64) -> Vec<u8> fails { RequestError }
     out
 }
 
-priv fn timestamp(seconds: i64, nanoseconds: u32) -> bfuser.values.Timestamp fails { RequestError } {
-    if nanoseconds >= 1_000_000_000 { fail RequestError.InvalidTimestamp }
-    bfuser.values.Timestamp { seconds, nanoseconds: std.time.Nano(nanoseconds) }
+priv fn timestamp(seconds: i64, nanoseconds: u32) -> bfuser.values.Timestamp {
+    let clamped = if nanoseconds > 999_999_999 { 999_999_999 } else { nanoseconds }
+    bfuser.values.Timestamp { seconds, nanoseconds: std.time.Nano(clamped) }
 }
 
 priv fn valid_off_t(value: u64) -> u64 fails { RequestError } {
@@ -528,18 +528,18 @@ priv fn parse_operation(
                 if valid.contains(bfuser.flags.FattrFlags.FATTR_ATIME_NOW) {
                     changes.atime = .Some(.Now)
                 } else {
-                    changes.atime = .Some(.SpecificTime(timestamp(atime_sec, atime_nsec)?))
+                    changes.atime = .Some(.SpecificTime(timestamp(atime_sec, atime_nsec)))
                 }
             }
             if valid.contains(bfuser.flags.FattrFlags.FATTR_MTIME) {
                 if valid.contains(bfuser.flags.FattrFlags.FATTR_MTIME_NOW) {
                     changes.mtime = .Some(.Now)
                 } else {
-                    changes.mtime = .Some(.SpecificTime(timestamp(mtime_sec, mtime_nsec)?))
+                    changes.mtime = .Some(.SpecificTime(timestamp(mtime_sec, mtime_nsec)))
                 }
             }
             if valid.contains(bfuser.flags.FattrFlags.FATTR_CTIME) {
-                changes.ctime = .Some(timestamp(ctime_sec, ctime_nsec)?)
+                changes.ctime = .Some(timestamp(ctime_sec, ctime_nsec))
             }
             let handle: Option<bfuser.values.FileHandle> =
                 if valid.contains(bfuser.flags.FattrFlags.FATTR_FH) {
