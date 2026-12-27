@@ -66,8 +66,8 @@ POSIX_STATUS="$LOG_DIR/posix-suites.txt"
 : > "$METADATA"
 printf 'case\tcommand\toutcome\texit_status\tnotes\n' > "$RESULTS"
 {
-    printf 'suite=pjdfstest status=not-run reason=fixture-incompatible: examples/simple lacks required extended callbacks; see examples/simple/README.md\n'
-    printf 'suite=fuse-xfstests status=not-run reason=fixture-incompatible: examples/simple rejects --idmap/--posix-acl and lacks extended callbacks; see examples/simple/README.md\n'
+    printf 'suite=pjdfstest status=separate-pjdfstest-step reason=see pjdfstest/pjdfstest-metadata.txt and pjdfstest-results.tsv; root-lane outcome excludes it\n'
+    printf 'suite=fuse-xfstests status=not-run reason=pending-separate-binding: examples/simple rejects --idmap/--posix-acl and lacks extended callbacks; see examples/simple/README.md\n'
 } > "$POSIX_STATUS"
 
 CLEANUP_PROBE_DIR=""
@@ -459,10 +459,10 @@ meta workers "1 default plus 2-worker shared and cloned smokes"
 meta descriptor_mode "shared default plus shared 2-worker and cloned 2-worker smokes"
 meta connection_kind "owned foreground and scoped background mounts through bfuser.linux.mount_and_serve and mount_and_serve_background"
 meta backing_mode "FUSE backing for gated passthrough example smokes; simple --data-dir uses persistent snapshots; root live suite includes privileged backing passthrough test"
-meta suite_revisions "bfuser ${repo_revision} root live tests and examples/hello, async_hello, null, simple, ioctl, poll, poll_client, notify_inval_inode, notify_inval_entry, passthrough, passthrough_fork smoke; pinned pjdfstest and fuse-xfstests not run"
-meta filters_and_exclusions "root live tests: --tag live --skip-tag live-unprivileged with --show-output; forty-five verified example smoke and persistence commands; passthrough smokes gated by explicit kernel/device probe and reported not-applicable when absent; pinned POSIX suites excluded separately"
-meta posix_suites_status "not-run-fixture-incompatible"
-meta posix_suites_reason "examples/simple persists a Blood-native snapshot and accepts --suid/--dev but rejects --idmap/--posix-acl and lacks extended callbacks; see examples/simple/README.md"
+meta suite_revisions "bfuser ${repo_revision} root live tests and examples/hello, async_hello, null, simple, ioctl, poll, poll_client, notify_inval_inode, notify_inval_entry, passthrough, passthrough_fork smoke; pinned pjdfstest runs in separate pjdfstest step; fuse-xfstests not run"
+meta filters_and_exclusions "root live tests: --tag live --skip-tag live-unprivileged with --show-output; forty-five verified example smoke and persistence commands; passthrough smokes gated by explicit kernel/device probe and reported not-applicable when absent; pinned pjdfstest in separate step; fuse-xfstests excluded separately"
+meta posix_suites_status "pjdfstest-separate;fuse-xfstests-not-run"
+meta posix_suites_reason "pjdfstest bound in the separate pjdfstest CI step; fuse-xfstests pending --idmap/--posix-acl and extended callbacks"
 meta command "$0 --log-dir $LOG_DIR"
 
 if [ "$PREREQ_OK" -ne 1 ]; then

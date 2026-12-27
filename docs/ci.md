@@ -154,33 +154,51 @@ the job unless user setup, unprivileged, root, config-absent, and config-active
 steps all succeeded. Mock and local validation never edits the host
 `/etc/fuse.conf` or executes the workflow's root configuration step.
 
+The workflow then ensures the pjdfstest build/runtime prerequisites, clones and
+builds only the exact pinned `pjdfstest` checkout with
+`prepare-suites.sh --cache "$RUNNER_TEMP/bfuser-live-suites" --suite pjdfstest`
+(no credentials, and it does not clone or build `fuse-xfstests`), and runs
+`scripts/live/run-live-pjdfstest.sh` as root. For each required variant
+(`sync` and `async-session-thread`) that script builds `examples/simple` once,
+creates a fresh disposable `--data-dir` and mount, launches simple with
+`--suid --dev --auto-unmount` (plus `--async` for session-thread), runs
+`run-pjdfstest.sh` with no exclusions, verifies a real `Result: PASS` with no
+skipped/failed files and matching `Files=`/`ok` counts, unmounts and cleans up
+on success or failure, and records separate `pjdfstest-metadata.txt`,
+`pjdfstest-results.tsv`, per-variant `results-*` logs, and build/server logs.
+Missing prerequisites record both variants as `not-verified` and fail the step;
+actual suite, launcher, cleanup, or build failures record `fail`; skipped output
+never counts as a pass. The summary publishes the pjdfstest metadata/results,
+a separate pjdfstest artifact is uploaded, and the final enforcement step fails
+unless the prerequisite, prepare, and pjdfstest run steps also succeeded.
+
 `scripts/live/run-live-ci-unprivileged.sh` and `scripts/live/run-live-ci.sh`
 write their separate metadata, results, per-command logs, and the shared
 `posix-suites.txt` under the runner temp directory. The workflow publishes all
 of them to the step summary and uploads them as a run artifact, then fails the
-job if the unprivileged, root, or host-suite steps did not succeed. Prerequisite
-detection is fail-closed: a missing `/dev/fuse`, mount permission, capability,
-helper, or native machine records the affected cases as `not-verified` and
-exits non-zero; it never counts a missing prerequisite as a pass. The test
-summaries are parsed so `failed`, `refused`, or `skipped` cases and an empty or
-missing native selection fail or report `not-verified` instead of passing.
+job if the unprivileged, root, host-suite, or pjdfstest steps did not succeed.
+Prerequisite detection is fail-closed: a missing `/dev/fuse`, mount permission,
+capability, helper, or native machine records the affected cases as
+`not-verified` and exits non-zero; it never counts a missing prerequisite as a
+pass. The test summaries are parsed so `failed`, `refused`, or `skipped` cases
+and an empty or missing native selection fail or report `not-verified` instead
+of passing.
 
-The pinned `pjdfstest` and `fuse-xfstests` suites are intentionally not bound to
-this lane. The runnable `examples/simple` persists a Blood-native snapshot
+The pinned `pjdfstest` suite is bound to this lane in its separate required
+step; `fuse-xfstests` remains intentionally unbound pending its fixture
+compatibility. The runnable `examples/simple` persists a Blood-native snapshot
 across mounts for `--data-dir`, maps `--suid` and `--dev` to mount options, and
-supports session-thread `--async` plus shared/cloned workers, but still rejects
-the fixture flags `--idmap` and `--posix-acl` and lacks the extended callbacks
-and setuid/mknod behavior those suites exercise; see
-[`examples/simple/README.md`](../examples/simple/README.md). Their hosted
-workflow status stays separate in `posix-suites.txt` as
-`not-run-fixture-incompatible`, not `pass`. Separately, local arm64 pjdfstest
-sync and session-thread async runs through `examples/simple` pass all 2,732
-assertions each with no exclusions after the preceding hard-link changes and the
-`c9cb216` permission fixes
+supports session-thread `--async` plus shared/cloned workers, but rejects the
+fixture flags `--idmap` and `--posix-acl` and lacks the extended callbacks and
+setuid/mknod behavior those suites exercise; see
+[`examples/simple/README.md`](../examples/simple/README.md). `posix-suites.txt`
+records pjdfstest as `separate-pjdfstest-step` and fuse-xfstests as
+`not-run` / `pending-separate-binding`, not `pass`. Local arm64 pjdfstest sync
+and session-thread async runs through `examples/simple` pass all 2,732 assertions
+each with no exclusions
 ([PJDFS-sync-arm64-20261227-b](parity/evidence/PJDFS-sync-arm64-20261227-b.md),
 [PJDFS-async-arm64-20261227-b](parity/evidence/PJDFS-async-arm64-20261227-b.md));
-that is local arm64 evidence only, not hosted CI, and x86-64 pjdfstest and
-fuse-xfstests remain pending.
+hosted pjdfstest and fuse-xfstests remain pending.
 
 ## Runners and prerequisites
 
@@ -264,12 +282,11 @@ delete, inc_epoch, prune, resend): negotiated 7.45, offered flags
 capabilities `0x5ff33fffffb` on both hosted kernels; these are scoped to those
 tests and kernels, not all-kernel assumptions. Historical failed arm64 run
 [52109430119](https://github.com/vinimdocarmo/bfuser/actions/runs/52109430119)
-remains preserved as a resolved test-race result. The hosted run reported
-pinned pjdfstest and fuse-xfstests separately as `not-run-fixture-incompatible`;
-x86-64 pjdfstest, fuse-xfstests, and the canonical fetched consumer remain
-pending, while the local arm64 pjdfstest pass records above are separate local
-evidence. Full live async coverage, feature-specific live rows, and parity row
-outcomes remain pending. Neither workflow marks a parity row as passing.
+remains preserved as a resolved test-race result. The dedicated pjdfstest
+prepare/run steps await the next hosted live run on both targets; fuse-xfstests
+remains pending and unbound. The canonical fetched consumer was not exercised.
+Full live async coverage, feature-specific live rows, and parity row outcomes
+remain pending. Neither workflow marks a parity row as passing.
 
 The live workflow's run metadata and per-case results are attached to each run
 as artifacts. A hosted live run becomes evidence only after its run record is
