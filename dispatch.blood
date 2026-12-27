@@ -48,15 +48,9 @@ pub fn dispatch_operation(
             let reply: Reply<bfuser.filesystem.DataReply> = outbox.reply(context.id)
             SyncFilesystem.readlink(context, ino, move reply)
         },
-        .SymLink { name, target } => {
+        .SymLink { name, target, owner, security_contexts } => {
             let reply: Reply<bfuser.filesystem.EntryReply> = outbox.reply(context.id)
-            let owner = bfuser.values.Owner {
-                uid: header.uid,
-                gid: header.gid,
-                supplementary_gid: .None,
-            }
-            let labels: Vec<bfuser.filesystem.SecurityContext> = []
-            SyncFilesystem.symlink(context, ino, name, target, owner, labels, move reply)
+            SyncFilesystem.symlink(context, ino, name, target, owner, security_contexts, move reply)
         },
         .MkNod { creation, name, kind, rdev } => {
             let reply: Reply<bfuser.filesystem.EntryReply> = outbox.reply(context.id)

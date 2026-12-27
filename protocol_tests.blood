@@ -1117,12 +1117,14 @@ priv fn groups_extension(groups: [u32]) -> Vec<u8> {
 test "namespace and creation requests preserve raw bytes and owners" {
     let none = bfuser.flags.InitFlags.empty()
     let parsed_symlink = bfuser.protocol.parse_request(frame(6, 1, 10, [0xff, 0, 0x2f, 0xfe, 0]), none)?
-    let .SymLink { name: sym_name, target: sym_target } = parsed_symlink.operation else {
+    let .SymLink { name: sym_name, target: sym_target, owner: sym_owner, security_contexts: sym_contexts } = parsed_symlink.operation else {
         assert false
         return
     }
     assert sym_name == [0xff]
     assert sym_target == [0x2f, 0xfe]
+    assert sym_owner == bfuser.values.Owner { uid: 1000, gid: 1001, supplementary_gid: .None }
+    assert sym_contexts.is_empty()
 
     let mknod = std.bytes.Bytes.new()
     mknod.push_u32_le(0o020600)

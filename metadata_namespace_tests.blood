@@ -1,0 +1,949 @@
+namespace bfuser.session
+
+priv fn mn_id(value: u64) -> bfuser.values.RequestId {
+    bfuser.values.RequestId { value }
+}
+
+priv fn mn_ino(value: u64) -> bfuser.values.INodeNo {
+    bfuser.values.INodeNo { value }
+}
+
+priv fn mn_handle(value: u64) -> bfuser.values.FileHandle {
+    bfuser.values.FileHandle { value }
+}
+
+priv fn mn_owner() -> bfuser.values.Owner {
+    bfuser.values.Owner { uid: 1000, gid: 1001, supplementary_gid: .None }
+}
+
+priv fn mn_supp_owner() -> bfuser.values.Owner {
+    bfuser.values.Owner { uid: 1000, gid: 1001, supplementary_gid: .Some(2000) }
+}
+
+priv fn mn_context(id: u64) -> bfuser.filesystem.RequestContext {
+    bfuser.filesystem.RequestContext {
+        id: mn_id(id),
+        uid: .Some(1000),
+        gid: .Some(1001),
+        pid: 42,
+    }
+}
+
+priv fn mn_attr(ino_value: u64) -> bfuser.values.FileAttr {
+    bfuser.values.FileAttr {
+        ino: mn_ino(ino_value),
+        size: 0x22,
+        blocks: 0x33,
+        atime: bfuser.values.Timestamp { seconds: -2, nanoseconds: 800_000_000 },
+        mtime: bfuser.values.Timestamp { seconds: 1_700_000_000, nanoseconds: 123_456_789 },
+        ctime: bfuser.values.Timestamp { seconds: 33, nanoseconds: 999_999_999 },
+        crtime: bfuser.values.Timestamp.EPOCH,
+        kind: .RegularFile,
+        perm: bfuser.flags.Mode.permissions_of(0o644),
+        nlink: 3,
+        uid: 1000,
+        gid: 1001,
+        rdev: 0x88,
+        blksize: 4096,
+        flags: 0,
+    }
+}
+
+priv fn mn_entry_reply(ino_value: u64, generation: u64) -> bfuser.filesystem.EntryReply {
+    bfuser.filesystem.EntryReply {
+        attr: mn_attr(ino_value),
+        generation: bfuser.values.Generation { value: generation },
+        entry_ttl: bfuser.filesystem.CacheTime { seconds: 7, nanoseconds: std.time.Nano(8) },
+        attr_ttl: bfuser.filesystem.CacheTime { seconds: 9, nanoseconds: std.time.Nano(10) },
+    }
+}
+
+priv fn mn_frame_full(
+    opcode: u32,
+    unique: u64,
+    nodeid: u64,
+    uid: u32,
+    gid: u32,
+    pid: u32,
+    total_extlen: u16,
+    payload: [u8],
+) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(40 + payload.len())
+    out.push_u32_le((40 + payload.len()).to_u32())
+    out.push_u32_le(opcode)
+    out.push_u64_le(unique)
+    out.push_u64_le(nodeid)
+    out.push_u32_le(uid)
+    out.push_u32_le(gid)
+    out.push_u32_le(pid)
+    out.push_u16_le(total_extlen)
+    out.push_u16_le(0)
+    out.push_bytes(payload)
+    out.into_vec()
+}
+
+priv fn mn_frame(opcode: u32, unique: u64, nodeid: u64, payload: [u8]) -> Vec<u8> {
+    mn_frame_full(opcode, unique, nodeid, 1000, 1001, 42, 0, payload)
+}
+
+priv fn mn_extension_frame(
+    opcode: u32,
+    unique: u64,
+    nodeid: u64,
+    arguments: [u8],
+    extension: [u8],
+) -> Vec<u8> {
+    let payload = std.bytes.Bytes.with_capacity(arguments.len() + extension.len())
+    payload.push_bytes(arguments)
+    payload.push_bytes(extension)
+    mn_frame_full(
+        opcode,
+        unique,
+        nodeid,
+        1000,
+        1001,
+        42,
+        (extension.len() / 8).to_u16(),
+        payload.view_of(),
+    )
+}
+
+priv fn mn_security_context_extension(name: [u8], value: [u8]) -> Vec<u8> {
+    let record = std.bytes.Bytes.new()
+    record.push_u32_le(value.len().to_u32())
+    record.push_u32_le(0)
+    record.push_bytes(name)
+    record.push_byte(0)
+    record.push_bytes(value)
+    let aligned = ((record.len() + 7) / 8) * 8
+    for _ in record.len()..aligned { record.push_byte(0) }
+    let extension = std.bytes.Bytes.new()
+    extension.push_u32_le((8 + record.len()).to_u32())
+    extension.push_u32_le(1)
+    extension.push_bytes(record.view_of())
+    extension.into_vec()
+}
+
+priv fn mn_groups_extension(groups: [u32]) -> Vec<u8> {
+    let body = std.bytes.Bytes.new()
+    body.push_u32_le(groups.len().to_u32())
+    for group in groups { body.push_u32_le(group) }
+    let extension = std.bytes.Bytes.new()
+    extension.push_u32_le((8 + body.len()).to_u32())
+    extension.push_u32_le(32)
+    extension.push_bytes(body.view_of())
+    let aligned = ((extension.len() + 7) / 8) * 8
+    for _ in extension.len()..aligned { extension.push_byte(0) }
+    extension.into_vec()
+}
+
+priv fn mn_creation_extension() -> Vec<u8> {
+    let extension = std.bytes.Bytes.new()
+    let contexts = mn_security_context_extension([0x73, 0x65, 0x6c, 0x69, 0x6e, 0x75, 0x78], [0x99, 0x98])
+    let groups = mn_groups_extension([2000, 2001])
+    extension.push_bytes(contexts.view_of())
+    extension.push_bytes(groups.view_of())
+    extension.into_vec()
+}
+
+priv fn mn_dispatch_frame(
+    frame: [u8],
+    negotiated: bfuser.flags.InitFlags,
+    outbox: ReplyOutbox,
+) -> () needs { SyncFilesystem } fails { bfuser.protocol.RequestError } {
+    let request = bfuser.protocol.parse_request(frame, negotiated)?
+    let header = request.header
+    let context = request.context
+    dispatch_operation(header, context, move request.operation, outbox, 4096)
+}
+
+priv layer MetadataAnswers: bfuser.filesystem.Filesystem {
+    fn lookup(
+        req: bfuser.filesystem.RequestContext,
+        parent: bfuser.values.INodeNo,
+        name: [u8],
+    ) -> bfuser.filesystem.EntryReply fails { bfuser.errno.Errno } {
+        assert req == mn_context(101)
+        assert parent == mn_ino(5)
+        assert name == [0xff, 0x66]
+        mn_entry_reply(9, 0x1234)
+    }
+
+    fn getattr(
+        req: bfuser.filesystem.RequestContext,
+        ino: bfuser.values.INodeNo,
+        handle: Option<bfuser.values.FileHandle>,
+    ) -> bfuser.filesystem.AttrReply fails { bfuser.errno.Errno } {
+        assert req == mn_context(102)
+        assert ino == mn_ino(5)
+        assert handle == .Some(mn_handle(33))
+        bfuser.filesystem.AttrReply {
+            attr: mn_attr(9),
+            ttl: bfuser.filesystem.CacheTime { seconds: 11, nanoseconds: std.time.Nano(12) },
+        }
+    }
+
+    fn setattr(
+        req: bfuser.filesystem.RequestContext,
+        ino: bfuser.values.INodeNo,
+        handle: Option<bfuser.values.FileHandle>,
+        changes: bfuser.values.SetAttr,
+        kill_suid_gid: bool,
+    ) -> bfuser.filesystem.AttrReply fails { bfuser.errno.Errno } {
+        assert req == mn_context(103)
+        assert ino == mn_ino(5)
+        assert handle == .Some(mn_handle(44))
+        assert kill_suid_gid
+        assert changes.mode == .Some(bfuser.flags.Mode.permissions_of(0o640))
+        assert changes.uid == .Some(2001)
+        assert changes.gid == .Some(2002)
+        assert changes.size == .Some(4096)
+        assert changes.atime == .Some(.SpecificTime(bfuser.values.Timestamp { seconds: -2, nanoseconds: 800_000_000 }))
+        assert changes.mtime == .Some(.Now)
+        assert changes.ctime == .Some(bfuser.values.Timestamp { seconds: 77, nanoseconds: 99 })
+        bfuser.filesystem.AttrReply {
+            attr: mn_attr(9),
+            ttl: bfuser.filesystem.CacheTime { seconds: 13, nanoseconds: std.time.Nano(14) },
+        }
+    }
+
+    fn statx(
+        req: bfuser.filesystem.RequestContext,
+        ino: bfuser.values.INodeNo,
+        handle: Option<bfuser.values.FileHandle>,
+        mask: bfuser.flags.StatxMask,
+    ) -> bfuser.filesystem.StatxReply fails { bfuser.errno.Errno } {
+        assert req == mn_context(104)
+        assert ino == mn_ino(5)
+        assert handle == .Some(mn_handle(55))
+        assert mask == bfuser.flags.StatxMask.BASIC_STATS.union(bfuser.flags.StatxMask.BTIME)
+        bfuser.filesystem.StatxReply {
+            attr: bfuser.values.StatxAttr {
+                attr: mn_attr(9),
+                btime: .Some(bfuser.values.Timestamp { seconds: 55, nanoseconds: 66 }),
+                attributes: bfuser.flags.StatxAttributes.IMMUTABLE,
+                attributes_mask: bfuser.flags.StatxAttributes.IMMUTABLE,
+            },
+            ttl: bfuser.filesystem.CacheTime { seconds: 15, nanoseconds: std.time.Nano(16) },
+        }
+    }
+
+    fn readlink(
+        req: bfuser.filesystem.RequestContext,
+        ino: bfuser.values.INodeNo,
+    ) -> bfuser.filesystem.DataReply fails { bfuser.errno.Errno } {
+        assert req == mn_context(105)
+        assert ino == mn_ino(5)
+        bfuser.filesystem.DataReply.Bytes([0x2f, 0xfe, 0x00, 0xff])
+    }
+}
+
+priv fn mn_dispatch_metadata(outbox: ReplyOutbox) -> () needs { SyncFilesystem } fails { bfuser.protocol.RequestError } {
+    let lookup = std.bytes.Bytes.new()
+    lookup.push_bytes([0xff, 0x66, 0])
+    mn_dispatch_frame(mn_frame(1, 101, 5, lookup.view_of()), bfuser.flags.InitFlags.empty(), outbox)?
+
+    let getattr = std.bytes.Bytes.new()
+    getattr.push_u32_le(1)
+    getattr.push_u32_le(0)
+    getattr.push_u64_le(33)
+    mn_dispatch_frame(mn_frame(3, 102, 5, getattr.view_of()), bfuser.flags.InitFlags.empty(), outbox)?
+
+    let setattr = std.bytes.Bytes.new()
+    setattr.push_u32_le(1 | 2 | 4 | 8 | 16 | 32 | 64 | 256 | 1024 | 2048)
+    setattr.push_u32_le(0)
+    setattr.push_u64_le(44)
+    setattr.push_u64_le(4096)
+    setattr.push_u64_le(0)
+    let minus_two: i64 = -2
+    setattr.push_u64_le(minus_two.to_u64())
+    setattr.push_u64_le(0)
+    setattr.push_u64_le(77)
+    setattr.push_u32_le(800_000_000)
+    setattr.push_u32_le(0)
+    setattr.push_u32_le(99)
+    setattr.push_u32_le(0o640)
+    setattr.push_u32_le(0)
+    setattr.push_u32_le(2001)
+    setattr.push_u32_le(2002)
+    setattr.push_u32_le(0)
+    mn_dispatch_frame(mn_frame(4, 103, 5, setattr.view_of()), bfuser.flags.InitFlags.empty(), outbox)?
+
+    let statx = std.bytes.Bytes.new()
+    statx.push_u32_le(1)
+    statx.push_u32_le(0)
+    statx.push_u64_le(55)
+    statx.push_u32_le(0)
+    statx.push_u32_le(0x0fff)
+    mn_dispatch_frame(mn_frame(52, 104, 5, statx.view_of()), bfuser.flags.InitFlags.empty(), outbox)?
+
+    mn_dispatch_frame(mn_frame(5, 105, 5, []), bfuser.flags.InitFlags.empty(), outbox)?
+}
+
+priv fn mn_check_metadata(outbox: ReplyOutbox) {
+    let messages = outbox.take()
+    assert messages.len() == 5
+    let .Entry(entry) = messages[0].outcome else {
+        assert false
+        return
+    }
+    assert entry.attr.ino.value == 9
+    assert entry.generation.value == 0x1234
+    assert entry.entry_ttl.seconds == 7 && entry.entry_ttl.nanoseconds == 8
+    assert entry.attr_ttl.seconds == 9 && entry.attr_ttl.nanoseconds == 10
+    let .Attr(attr) = messages[1].outcome else {
+        assert false
+        return
+    }
+    assert attr.attr.ino.value == 9
+    assert attr.ttl.seconds == 11 && attr.ttl.nanoseconds == 12
+    let .Attr(changed) = messages[2].outcome else {
+        assert false
+        return
+    }
+    assert changed.ttl.seconds == 13 && changed.ttl.nanoseconds == 14
+    let .Statx(statx_reply) = messages[3].outcome else {
+        assert false
+        return
+    }
+    assert statx_reply.ttl.seconds == 15 && statx_reply.ttl.nanoseconds == 16
+    assert statx_reply.attr.btime == .Some(bfuser.values.Timestamp { seconds: 55, nanoseconds: 66 })
+    assert statx_reply.attr.mask().bits == 0x0fff
+    let .Data(.Bytes(bytes)) = messages[4].outcome else {
+        assert false
+        return
+    }
+    assert bytes == [0x2f, 0xfe, 0x00, 0xff]
+}
+
+test "metadata callbacks dispatch typed replies with handles, times, statx, and raw targets" {
+    let outbox = ReplyOutbox.new()
+    defer outbox.release()
+    provide { MetadataAnswers, SyncFilesystem.Adapter } {
+        mn_dispatch_metadata(outbox)?
+    }
+    mn_check_metadata(outbox)
+}
+
+test "metadata callbacks match between sync adapter and session-thread adapter" {
+    let control = SessionInterrupt.new_state()
+    defer SessionInterrupt.release_state(move control)
+    let outbox = ReplyOutbox.new()
+    defer outbox.release()
+    provide { MetadataAnswers, SessionInterrupt.Live(control.share()), SyncFilesystem.SessionThread } {
+        mn_dispatch_metadata(outbox)?
+    }
+    mn_check_metadata(outbox)
+}
+
+priv layer IdMapSymLink: bfuser.filesystem.Filesystem {
+    fn symlink(
+        req: bfuser.filesystem.RequestContext,
+        parent: bfuser.values.INodeNo,
+        name: [u8],
+        target: [u8],
+        owner: bfuser.values.Owner,
+        security_contexts: [bfuser.filesystem.SecurityContext],
+    ) -> bfuser.filesystem.EntryReply fails { bfuser.errno.Errno } {
+        assert req == bfuser.filesystem.RequestContext { id: mn_id(106), uid: .None, gid: .None, pid: 42 }
+        assert parent == mn_ino(10)
+        assert name == [0xff]
+        assert target == [0x2f, 0xfe]
+        assert owner == mn_supp_owner()
+        assert security_contexts.len() == 1
+        assert security_contexts[0].name == [0x73, 0x65, 0x6c, 0x69, 0x6e, 0x75, 0x78]
+        assert security_contexts[0].value == [0x99, 0x98]
+        mn_entry_reply(30, 0x3030)
+    }
+}
+
+test "symlink keeps decoded creation owner, supplementary group, and security contexts through dispatch" {
+    let args = std.bytes.Bytes.new()
+    args.push_bytes([0xff, 0])
+    args.push_bytes([0x2f, 0xfe, 0])
+    let extension = mn_creation_extension()
+    let frame = mn_extension_frame(6, 106, 10, args.view_of(), extension.view_of())
+    let parsed = bfuser.protocol.parse_request(frame, bfuser.flags.InitFlags.FUSE_ALLOW_IDMAP)?
+    let .SymLink { name, target, owner, security_contexts } = parsed.operation else {
+        assert false
+        return
+    }
+    assert name == [0xff]
+    assert target == [0x2f, 0xfe]
+    assert owner == mn_supp_owner()
+    assert security_contexts.len() == 1
+    assert security_contexts[0].name == [0x73, 0x65, 0x6c, 0x69, 0x6e, 0x75, 0x78]
+    assert security_contexts[0].value == [0x99, 0x98]
+
+    let outbox = ReplyOutbox.new()
+    defer outbox.release()
+    provide { IdMapSymLink, SyncFilesystem.Adapter } {
+        mn_dispatch_frame(frame, bfuser.flags.InitFlags.FUSE_ALLOW_IDMAP, outbox)?
+    }
+    let messages = outbox.take()
+    assert messages.len() == 1
+    let .Entry(entry) = messages[0].outcome else {
+        assert false
+        return
+    }
+    assert entry.attr.ino.value == 30
+    assert entry.generation.value == 0x3030
+}
+
+priv layer NamespaceAnswers: bfuser.filesystem.Filesystem {
+    fn mknod(
+        req: bfuser.filesystem.RequestContext,
+        creation: bfuser.filesystem.Creation,
+        name: [u8],
+        kind: bfuser.values.FileType,
+        rdev: u32,
+    ) -> bfuser.filesystem.EntryReply fails { bfuser.errno.Errno } {
+        assert req == mn_context(201)
+        assert creation.parent == mn_ino(5)
+        assert creation.mode.bits == 0o600
+        assert creation.umask.bits == 0o022
+        assert creation.owner == mn_supp_owner()
+        assert creation.security_contexts.len() == 1
+        assert creation.security_contexts[0].name == [0x73, 0x65, 0x6c, 0x69, 0x6e, 0x75, 0x78]
+        assert creation.security_contexts[0].value == [0x99, 0x98]
+        assert name == [0x61, 0xff]
+        assert kind == .CharDevice
+        assert rdev == 0x103
+        mn_entry_reply(20, 0x2020)
+    }
+
+    fn mkdir(
+        req: bfuser.filesystem.RequestContext,
+        creation: bfuser.filesystem.Creation,
+        name: [u8],
+    ) -> bfuser.filesystem.EntryReply fails { bfuser.errno.Errno } {
+        assert req == mn_context(202)
+        assert creation.parent == mn_ino(5)
+        assert creation.mode.bits == 0o755
+        assert creation.umask.bits == 0o027
+        assert creation.owner == mn_supp_owner()
+        assert creation.security_contexts.len() == 1
+        assert name == [0x64, 0xff]
+        mn_entry_reply(21, 0x2121)
+    }
+
+    fn symlink(
+        req: bfuser.filesystem.RequestContext,
+        parent: bfuser.values.INodeNo,
+        name: [u8],
+        target: [u8],
+        owner: bfuser.values.Owner,
+        security_contexts: [bfuser.filesystem.SecurityContext],
+    ) -> bfuser.filesystem.EntryReply fails { bfuser.errno.Errno } {
+        assert req == mn_context(203)
+        assert parent == mn_ino(5)
+        assert name == [0x6c, 0xff]
+        assert target == [0x74, 0xfe]
+        assert owner == mn_supp_owner()
+        assert security_contexts.len() == 1
+        assert security_contexts[0].name == [0x73, 0x65, 0x6c, 0x69, 0x6e, 0x75, 0x78]
+        assert security_contexts[0].value == [0x99, 0x98]
+        mn_entry_reply(25, 0x2525)
+    }
+
+    fn unlink(
+        req: bfuser.filesystem.RequestContext,
+        parent: bfuser.values.INodeNo,
+        name: [u8],
+    ) -> () fails { bfuser.errno.Errno } {
+        assert req == mn_context(204)
+        assert parent == mn_ino(5)
+        assert name == [0x61, 0xfe]
+        ()
+    }
+
+    fn rmdir(
+        req: bfuser.filesystem.RequestContext,
+        parent: bfuser.values.INodeNo,
+        name: [u8],
+    ) -> () fails { bfuser.errno.Errno } {
+        assert req == mn_context(205)
+        assert parent == mn_ino(5)
+        assert name == [0x62, 0xff]
+        fail bfuser.errno.Errno.ENOTEMPTY
+    }
+
+    fn rename(
+        req: bfuser.filesystem.RequestContext,
+        parent: bfuser.values.INodeNo,
+        name: [u8],
+        new_parent: bfuser.values.INodeNo,
+        new_name: [u8],
+        flags: bfuser.flags.RenameFlags,
+        owner: Option<bfuser.values.Owner>,
+    ) -> () fails { bfuser.errno.Errno } {
+        assert parent == mn_ino(5)
+        assert name == [0x61, 0xff]
+        assert new_parent == mn_ino(9)
+        assert new_name == [0x62, 0xfe]
+        if flags.bits == 0x80 {
+            assert req == mn_context(210)
+            assert owner.is_none()
+            fail bfuser.errno.Errno.EINVAL
+        }
+        if flags.contains(bfuser.flags.RenameFlags.RENAME_WHITEOUT) {
+            assert req == mn_context(208)
+            assert owner == .Some(mn_supp_owner())
+        } else {
+            assert req == mn_context(206) || req == mn_context(207)
+            assert owner.is_none()
+        }
+        ()
+    }
+
+    fn link(
+        req: bfuser.filesystem.RequestContext,
+        ino: bfuser.values.INodeNo,
+        new_parent: bfuser.values.INodeNo,
+        new_name: [u8],
+    ) -> bfuser.filesystem.EntryReply fails { bfuser.errno.Errno } {
+        assert req == mn_context(211)
+        assert ino == mn_ino(7)
+        assert new_parent == mn_ino(5)
+        assert new_name == [0x6c, 0xff]
+        mn_entry_reply(22, 0x2222)
+    }
+
+    fn create(
+        req: bfuser.filesystem.RequestContext,
+        creation: bfuser.filesystem.Creation,
+        name: [u8],
+        flags: bfuser.flags.OpenFlags,
+        kill_suid_gid: bool,
+    ) -> bfuser.filesystem.CreateReply fails { bfuser.errno.Errno } {
+        assert req == mn_context(212)
+        assert creation.parent == mn_ino(5)
+        assert creation.mode.bits == 0o644
+        assert creation.umask.bits == 0o022
+        assert creation.owner == mn_supp_owner()
+        assert creation.security_contexts.len() == 1
+        assert name == [0x63, 0xff]
+        assert flags.bits == 0x801
+        assert kill_suid_gid
+        let opened = bfuser.filesystem.OpenReply.ordinary(
+            mn_handle(0x44),
+            bfuser.flags.FopenFlags.FOPEN_DIRECT_IO,
+        )?
+        bfuser.filesystem.CreateReply {
+            entry: bfuser.filesystem.EntryReply {
+                attr: mn_attr(23),
+                generation: bfuser.values.Generation { value: 0x2323 },
+                entry_ttl: bfuser.filesystem.CacheTime { seconds: 15, nanoseconds: std.time.Nano(16) },
+                attr_ttl: bfuser.filesystem.CacheTime { seconds: 17, nanoseconds: std.time.Nano(18) },
+            },
+            opened,
+        }
+    }
+
+    fn tmpfile(
+        req: bfuser.filesystem.RequestContext,
+        creation: bfuser.filesystem.Creation,
+        flags: bfuser.flags.OpenFlags,
+        kill_suid_gid: bool,
+    ) -> bfuser.filesystem.CreateReply fails { bfuser.errno.Errno } {
+        assert req == mn_context(213)
+        assert creation.parent == mn_ino(5)
+        assert creation.mode.bits == 0o600
+        assert creation.umask.bits == 0
+        assert creation.owner == mn_supp_owner()
+        assert creation.security_contexts.len() == 1
+        assert flags.bits == 0x802
+        assert kill_suid_gid
+        let opened = bfuser.filesystem.OpenReply.ordinary(
+            mn_handle(0x55),
+            bfuser.flags.FopenFlags.empty(),
+        )?
+        bfuser.filesystem.CreateReply {
+            entry: mn_entry_reply(24, 0x2424),
+            opened,
+        }
+    }
+}
+
+priv fn mn_dispatch_namespace(outbox: ReplyOutbox) -> () needs { SyncFilesystem } fails { bfuser.protocol.RequestError } {
+    let extension = mn_creation_extension()
+    let mknod = std.bytes.Bytes.new()
+    mknod.push_u32_le(0o020600)
+    mknod.push_u32_le(0x103)
+    mknod.push_u32_le(0o022)
+    mknod.push_u32_le(0)
+    mknod.push_bytes([0x61, 0xff, 0])
+    let mknod_frame = mn_extension_frame(8, 201, 5, mknod.view_of(), extension.view_of())
+    mn_dispatch_frame(mknod_frame, bfuser.flags.InitFlags.empty(), outbox)?
+
+    let mkdir = std.bytes.Bytes.new()
+    mkdir.push_u32_le(0o755)
+    mkdir.push_u32_le(0o027)
+    mkdir.push_bytes([0x64, 0xff, 0])
+    let mkdir_frame = mn_extension_frame(9, 202, 5, mkdir.view_of(), extension.view_of())
+    mn_dispatch_frame(mkdir_frame, bfuser.flags.InitFlags.empty(), outbox)?
+
+    let symlink = std.bytes.Bytes.new()
+    symlink.push_bytes([0x6c, 0xff, 0])
+    symlink.push_bytes([0x74, 0xfe, 0])
+    let symlink_frame = mn_extension_frame(6, 203, 5, symlink.view_of(), extension.view_of())
+    mn_dispatch_frame(symlink_frame, bfuser.flags.InitFlags.empty(), outbox)?
+
+    mn_dispatch_frame(mn_frame(10, 204, 5, [0x61, 0xfe, 0]), bfuser.flags.InitFlags.empty(), outbox)?
+    mn_dispatch_frame(mn_frame(11, 205, 5, [0x62, 0xff, 0]), bfuser.flags.InitFlags.empty(), outbox)?
+
+    let rename = std.bytes.Bytes.new()
+    rename.push_u64_le(9)
+    rename.push_bytes([0x61, 0xff, 0])
+    rename.push_bytes([0x62, 0xfe, 0])
+    mn_dispatch_frame(mn_frame(12, 206, 5, rename.view_of()), bfuser.flags.InitFlags.empty(), outbox)?
+
+    let rename2_noreplace = std.bytes.Bytes.new()
+    rename2_noreplace.push_u64_le(9)
+    rename2_noreplace.push_u32_le(1)
+    rename2_noreplace.push_u32_le(0)
+    rename2_noreplace.push_bytes([0x61, 0xff, 0])
+    rename2_noreplace.push_bytes([0x62, 0xfe, 0])
+    let noreplace_frame = mn_extension_frame(45, 207, 5, rename2_noreplace.view_of(), [])
+    mn_dispatch_frame(noreplace_frame, bfuser.flags.InitFlags.empty(), outbox)?
+
+    let rename2_whiteout = std.bytes.Bytes.new()
+    rename2_whiteout.push_u64_le(9)
+    rename2_whiteout.push_u32_le(4)
+    rename2_whiteout.push_u32_le(0)
+    rename2_whiteout.push_bytes([0x61, 0xff, 0])
+    rename2_whiteout.push_bytes([0x62, 0xfe, 0])
+    let whiteout_frame = mn_extension_frame(45, 208, 5, rename2_whiteout.view_of(), extension.view_of())
+    mn_dispatch_frame(whiteout_frame, bfuser.flags.InitFlags.empty(), outbox)?
+
+    let rename2_unknown = std.bytes.Bytes.new()
+    rename2_unknown.push_u64_le(9)
+    rename2_unknown.push_u32_le(0x80)
+    rename2_unknown.push_u32_le(0)
+    rename2_unknown.push_bytes([0x61, 0xff, 0])
+    rename2_unknown.push_bytes([0x62, 0xfe, 0])
+    mn_dispatch_frame(mn_frame(45, 210, 5, rename2_unknown.view_of()), bfuser.flags.InitFlags.empty(), outbox)?
+
+    let link = std.bytes.Bytes.new()
+    link.push_u64_le(7)
+    link.push_bytes([0x6c, 0xff, 0])
+    mn_dispatch_frame(mn_frame(13, 211, 5, link.view_of()), bfuser.flags.InitFlags.empty(), outbox)?
+
+    let create = std.bytes.Bytes.new()
+    create.push_u32_le(0x801)
+    create.push_u32_le(0o644)
+    create.push_u32_le(0o022)
+    create.push_u32_le(1)
+    create.push_bytes([0x63, 0xff, 0])
+    let create_frame = mn_extension_frame(35, 212, 5, create.view_of(), extension.view_of())
+    mn_dispatch_frame(create_frame, bfuser.flags.InitFlags.empty(), outbox)?
+
+    let tmpfile = std.bytes.Bytes.new()
+    tmpfile.push_u32_le(0x802)
+    tmpfile.push_u32_le(0o600)
+    tmpfile.push_u32_le(0)
+    tmpfile.push_u32_le(1)
+    tmpfile.push_bytes([0x2f, 0])
+    let tmpfile_frame = mn_extension_frame(51, 213, 5, tmpfile.view_of(), extension.view_of())
+    mn_dispatch_frame(tmpfile_frame, bfuser.flags.InitFlags.empty(), outbox)?
+}
+
+priv fn mn_check_namespace(outbox: ReplyOutbox) {
+    let messages = outbox.take()
+    assert messages.len() == 12
+    let .Entry(mknod) = messages[0].outcome else {
+        assert false
+        return
+    }
+    assert mknod.attr.ino.value == 20
+    assert mknod.generation.value == 0x2020
+    let .Entry(mkdir) = messages[1].outcome else {
+        assert false
+        return
+    }
+    assert mkdir.attr.ino.value == 21
+    let .Entry(symlink) = messages[2].outcome else {
+        assert false
+        return
+    }
+    assert symlink.attr.ino.value == 25
+    let .Empty = messages[3].outcome else {
+        assert false
+        return
+    }
+    let .Error(rmdir_error) = messages[4].outcome else {
+        assert false
+        return
+    }
+    assert rmdir_error == bfuser.errno.Errno.ENOTEMPTY
+    let .Empty = messages[5].outcome else {
+        assert false
+        return
+    }
+    let .Empty = messages[6].outcome else {
+        assert false
+        return
+    }
+    let .Empty = messages[7].outcome else {
+        assert false
+        return
+    }
+    let .Error(flag_error) = messages[8].outcome else {
+        assert false
+        return
+    }
+    assert flag_error == bfuser.errno.Errno.EINVAL
+    let .Entry(link) = messages[9].outcome else {
+        assert false
+        return
+    }
+    assert link.attr.ino.value == 22
+    let .Create(create) = messages[10].outcome else {
+        assert false
+        return
+    }
+    assert create.entry.attr.ino.value == 23
+    assert create.entry.generation.value == 0x2323
+    assert create.entry.entry_ttl.seconds == 15 && create.entry.entry_ttl.nanoseconds == 16
+    assert create.entry.attr_ttl.seconds == 17 && create.entry.attr_ttl.nanoseconds == 18
+    assert create.opened.handle == mn_handle(0x44)
+    assert create.opened.mode() == bfuser.filesystem.OpenMode.Ordinary(bfuser.flags.FopenFlags.FOPEN_DIRECT_IO)
+    let .Create(tmpfile) = messages[11].outcome else {
+        assert false
+        return
+    }
+    assert tmpfile.entry.attr.ino.value == 24
+    assert tmpfile.opened.handle == mn_handle(0x55)
+    assert tmpfile.opened.mode() == bfuser.filesystem.OpenMode.Ordinary(bfuser.flags.FopenFlags.empty())
+}
+
+test "namespace callbacks dispatch raw bytes, creation fields, rename flags, and create replies" {
+    let outbox = ReplyOutbox.new()
+    defer outbox.release()
+    provide { NamespaceAnswers, SyncFilesystem.Adapter } {
+        mn_dispatch_namespace(outbox)?
+    }
+    mn_check_namespace(outbox)
+}
+
+test "namespace callbacks match between sync adapter and session-thread adapter" {
+    let control = SessionInterrupt.new_state()
+    defer SessionInterrupt.release_state(move control)
+    let outbox = ReplyOutbox.new()
+    defer outbox.release()
+    provide { NamespaceAnswers, SessionInterrupt.Live(control.share()), SyncFilesystem.SessionThread } {
+        mn_dispatch_namespace(outbox)?
+    }
+    mn_check_namespace(outbox)
+}
+
+priv fn mn_default_frames() -> Vec<Vec<u8>> {
+    let frames: Vec<Vec<u8>> = []
+
+    let lookup = std.bytes.Bytes.new()
+    lookup.push_bytes([0x61, 0])
+    frames.push(mn_frame(1, 100, 5, lookup.view_of()))
+
+    let getattr = std.bytes.Bytes.new()
+    getattr.push_u32_le(0)
+    getattr.push_u32_le(0)
+    getattr.push_u64_le(0)
+    frames.push(mn_frame(3, 101, 5, getattr.view_of()))
+
+    let setattr = std.bytes.Bytes.new()
+    for _ in 0..88u64 { setattr.push_byte(0) }
+    frames.push(mn_frame(4, 102, 5, setattr.view_of()))
+
+    let statx = std.bytes.Bytes.new()
+    statx.push_u32_le(0)
+    statx.push_u32_le(0)
+    statx.push_u64_le(0)
+    statx.push_u32_le(0)
+    statx.push_u32_le(0x07ff)
+    frames.push(mn_frame(52, 103, 5, statx.view_of()))
+
+    frames.push(mn_frame(5, 104, 5, []))
+
+    let mknod = std.bytes.Bytes.new()
+    mknod.push_u32_le(0o100644)
+    mknod.push_u32_le(0)
+    mknod.push_u32_le(0)
+    mknod.push_u32_le(0)
+    mknod.push_bytes([0x61, 0])
+    frames.push(mn_frame(8, 105, 5, mknod.view_of()))
+
+    let mkdir = std.bytes.Bytes.new()
+    mkdir.push_u32_le(0o755)
+    mkdir.push_u32_le(0)
+    mkdir.push_bytes([0x64, 0])
+    frames.push(mn_frame(9, 106, 5, mkdir.view_of()))
+
+    let symlink = std.bytes.Bytes.new()
+    symlink.push_bytes([0x61, 0])
+    symlink.push_bytes([0x62, 0])
+    frames.push(mn_frame(6, 107, 5, symlink.view_of()))
+
+    let unlink = std.bytes.Bytes.new()
+    unlink.push_bytes([0x61, 0])
+    frames.push(mn_frame(10, 108, 5, unlink.view_of()))
+
+    let rmdir = std.bytes.Bytes.new()
+    rmdir.push_bytes([0x64, 0])
+    frames.push(mn_frame(11, 109, 5, rmdir.view_of()))
+
+    let rename = std.bytes.Bytes.new()
+    rename.push_u64_le(5)
+    rename.push_bytes([0x61, 0])
+    rename.push_bytes([0x62, 0])
+    frames.push(mn_frame(12, 110, 5, rename.view_of()))
+
+    let link = std.bytes.Bytes.new()
+    link.push_u64_le(7)
+    link.push_bytes([0x63, 0])
+    frames.push(mn_frame(13, 111, 5, link.view_of()))
+
+    let create = std.bytes.Bytes.new()
+    create.push_u32_le(0)
+    create.push_u32_le(0o644)
+    create.push_u32_le(0)
+    create.push_u32_le(0)
+    create.push_bytes([0x66, 0])
+    frames.push(mn_frame(35, 112, 5, create.view_of()))
+
+    let tmpfile = std.bytes.Bytes.new()
+    tmpfile.push_u32_le(0)
+    tmpfile.push_u32_le(0o600)
+    tmpfile.push_u32_le(0)
+    tmpfile.push_u32_le(0)
+    tmpfile.push_bytes([0x2f, 0])
+    frames.push(mn_frame(51, 113, 5, tmpfile.view_of()))
+
+    frames
+}
+
+priv fn mn_default_errors() -> [bfuser.errno.Errno; 14] {
+    [
+        bfuser.errno.Errno.ENOSYS,
+        bfuser.errno.Errno.ENOSYS,
+        bfuser.errno.Errno.ENOSYS,
+        bfuser.errno.Errno.ENOSYS,
+        bfuser.errno.Errno.ENOSYS,
+        bfuser.errno.Errno.ENOSYS,
+        bfuser.errno.Errno.ENOSYS,
+        bfuser.errno.Errno.EPERM,
+        bfuser.errno.Errno.ENOSYS,
+        bfuser.errno.Errno.ENOSYS,
+        bfuser.errno.Errno.ENOSYS,
+        bfuser.errno.Errno.EPERM,
+        bfuser.errno.Errno.ENOSYS,
+        bfuser.errno.Errno.ENOSYS,
+    ]
+}
+
+priv fn mn_assert_default_errors(outbox: ReplyOutbox) {
+    let messages = outbox.take()
+    assert messages.len() == 14
+    let expected = mn_default_errors()
+    for i in 0..14u64 {
+        let .Error(error) = messages[i].outcome else {
+            assert false
+            return
+        }
+        assert error == expected[i]
+    }
+}
+
+test "sync filesystem defaults preserve ENOSYS and EPERM across metadata and namespace arms" {
+    let frames = mn_default_frames()
+    let outbox = ReplyOutbox.new()
+    defer outbox.release()
+    provide { SyncFilesystem.Default } {
+        for i in 0..frames.len() {
+            mn_dispatch_frame(frames[i], bfuser.flags.InitFlags.empty(), outbox)?
+        }
+    }
+    mn_assert_default_errors(outbox)
+}
+
+test "foundation defaults preserve ENOSYS and EPERM directly and through the sync adapter" {
+    let req = mn_context(1)
+    let name: Vec<u8> = [0x61]
+    let target: Vec<u8> = [0x2f, 0x62]
+    let owner = mn_owner()
+    let labels: Vec<bfuser.filesystem.SecurityContext> = []
+    let creation = bfuser.filesystem.Creation {
+        parent: mn_ino(1),
+        mode: bfuser.flags.Mode.permissions_of(0o644),
+        umask: bfuser.flags.Mode.empty(),
+        owner,
+        security_contexts: [],
+    }
+    provide { bfuser.filesystem.Filesystem.Default } {
+        assert (try bfuser.filesystem.Filesystem.lookup(req, mn_ino(1), name)).err() == .Some(bfuser.errno.Errno.ENOSYS)
+        assert (try bfuser.filesystem.Filesystem.getattr(req, mn_ino(1), .None)).err() == .Some(bfuser.errno.Errno.ENOSYS)
+        assert (try bfuser.filesystem.Filesystem.setattr(req, mn_ino(1), .None, bfuser.values.SetAttr.default(), false)).err() == .Some(bfuser.errno.Errno.ENOSYS)
+        assert (try bfuser.filesystem.Filesystem.statx(req, mn_ino(1), .None, bfuser.flags.StatxMask.BASIC_STATS)).err() == .Some(bfuser.errno.Errno.ENOSYS)
+        assert (try bfuser.filesystem.Filesystem.readlink(req, mn_ino(1))).err() == .Some(bfuser.errno.Errno.ENOSYS)
+        assert (try bfuser.filesystem.Filesystem.mknod(req, creation, name, .RegularFile, 0)).err() == .Some(bfuser.errno.Errno.ENOSYS)
+        assert (try bfuser.filesystem.Filesystem.mkdir(req, creation, name)).err() == .Some(bfuser.errno.Errno.ENOSYS)
+        assert (try bfuser.filesystem.Filesystem.symlink(req, mn_ino(1), name, target, owner, labels)).err() == .Some(bfuser.errno.Errno.EPERM)
+        assert (try bfuser.filesystem.Filesystem.unlink(req, mn_ino(1), name)).err() == .Some(bfuser.errno.Errno.ENOSYS)
+        assert (try bfuser.filesystem.Filesystem.rmdir(req, mn_ino(1), name)).err() == .Some(bfuser.errno.Errno.ENOSYS)
+        assert (try bfuser.filesystem.Filesystem.rename(req, mn_ino(1), name, mn_ino(1), name, bfuser.flags.RenameFlags.empty(), .None)).err() == .Some(bfuser.errno.Errno.ENOSYS)
+        assert (try bfuser.filesystem.Filesystem.link(req, mn_ino(2), mn_ino(1), name)).err() == .Some(bfuser.errno.Errno.EPERM)
+        assert (try bfuser.filesystem.Filesystem.create(req, creation, name, bfuser.flags.OpenFlags { bits: 0 }, false)).err() == .Some(bfuser.errno.Errno.ENOSYS)
+        assert (try bfuser.filesystem.Filesystem.tmpfile(req, creation, bfuser.flags.OpenFlags { bits: 0 }, false)).err() == .Some(bfuser.errno.Errno.ENOSYS)
+    }
+
+    let frames = mn_default_frames()
+    let outbox = ReplyOutbox.new()
+    defer outbox.release()
+    provide { bfuser.filesystem.Filesystem.Default, SyncFilesystem.Adapter } {
+        for i in 0..frames.len() {
+            mn_dispatch_frame(frames[i], bfuser.flags.InitFlags.empty(), outbox)?
+        }
+    }
+    mn_assert_default_errors(outbox)
+}
+
+test "lifecycle defaults and no-reply dispatch preserve the session handoff contract" {
+    let config = bfuser.filesystem.KernelConfig.from_init(
+        bfuser.values.Version { major: 7, minor: 47 },
+        bfuser.flags.InitFlags.empty(),
+        0,
+        false,
+        .Owner,
+        4096,
+    )
+    let req = mn_context(1)
+    let node = bfuser.filesystem.Forget { ino: mn_ino(2), lookups: 3 }
+    let nodes: Vec<bfuser.filesystem.Forget> = [node]
+    provide { bfuser.filesystem.Filesystem.Default } {
+        let initialized = try bfuser.filesystem.Filesystem.init(req, mut config)
+        assert initialized.is_ok()
+        bfuser.filesystem.Filesystem.destroy()
+        bfuser.filesystem.Filesystem.forget(req, node)
+        bfuser.filesystem.Filesystem.batch_forget(req, nodes)
+        assert (try bfuser.filesystem.Filesystem.interrupt(req, mn_id(9))).err() == .Some(bfuser.errno.Errno.ENOSYS)
+    }
+
+    let outbox = ReplyOutbox.new()
+    defer outbox.release()
+    provide { SyncFilesystem.Default } {
+        let forget = std.bytes.Bytes.new()
+        forget.push_u64_le(2)
+        mn_dispatch_frame(mn_frame(2, 301, 5, forget.view_of()), bfuser.flags.InitFlags.empty(), outbox)?
+
+        let batch = std.bytes.Bytes.new()
+        batch.push_u32_le(1)
+        batch.push_u32_le(0)
+        batch.push_u64_le(6)
+        batch.push_u64_le(3)
+        mn_dispatch_frame(mn_frame(42, 302, 0, batch.view_of()), bfuser.flags.InitFlags.empty(), outbox)?
+
+        let interrupt = std.bytes.Bytes.new()
+        interrupt.push_u64_le(7)
+        mn_dispatch_frame(mn_frame(36, 303, 0, interrupt.view_of()), bfuser.flags.InitFlags.empty(), outbox)?
+    }
+    assert outbox.pending_count() == 0
+}
