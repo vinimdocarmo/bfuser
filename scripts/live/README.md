@@ -8,6 +8,13 @@ variant): see
 [`PJDFS-sync-arm64-20261227-a`](../../docs/parity/evidence/PJDFS-sync-arm64-20261227-a.md)
 and
 [`PJDFS-async-arm64-20261227-a`](../../docs/parity/evidence/PJDFS-async-arm64-20261227-a.md).
+A local Linux arm64 fuse-xfstests baseline at `06551c1` also recorded bounded
+sync and `--async` failures pending fixture compatibility: both main phases
+timed out, `--idmap`/`--posix-acl` probes are rejected by `examples/simple`, and
+the runner did not reach the idmapped/ACL phases; see
+[`XFSTESTS-sync-arm64-20261227-a`](../../docs/parity/evidence/XFSTESTS-sync-arm64-20261227-a.md)
+and
+[`XFSTESTS-async-arm64-20261227-a`](../../docs/parity/evidence/XFSTESTS-async-arm64-20261227-a.md).
 Those are not parity passes. The separate hosted live CI lane ran the root live
 tests, unprivileged helper case, and supported hello/null/simple smoke and
 persistence commands; its latest x86-64 evidence is recorded in
@@ -15,8 +22,8 @@ persistence commands; its latest x86-64 evidence is recorded in
 and
 [`L-sync-arm64-20261227-c`](../../docs/parity/evidence/L-sync-arm64-20261227-c.md)
 (run 52110121016 at `9a9798c`). The notifier entry-invalidation test printed
-the only ABI diagnostic, scoped to that test and hosted kernels. Pinned POSIX
-suites remain pending.
+the only ABI diagnostic, scoped to that test and hosted kernels. Complete
+pinned POSIX suite baselines remain pending.
 
 Blocked POSIX work remains until the bfuser examples and a mount fixture exist:
 bind one of the compatible fixture commands to the bfuser example filesystem,
@@ -33,7 +40,24 @@ feed the per-case results into the parity matrix owned by #13.
 | `fleetfs/fuse-xfstests` | ref `fleetfs-xfs-v2026.03.20`, commit `2fde5edbff502197ec41d90c4b97dc0d961854f0` | xfstests runner and filters |
 
 `prepare-suites.sh` fetches those exact commits and builds them in an explicit
-cache directory. It does not run suite cases.
+cache directory. It does not run suite cases. Build prerequisites must already
+be installed in the environment (the script does not install packages):
+`git`, `make`, `gcc`/`cc`, `autoconf`, `automake`, `libtool`, `libtool-bin`,
+`pkg-config` with its `pkg.m4` autoconf macro, `xfslibs-dev`, `uuid-dev`,
+`libattr1-dev`, `libacl1-dev`, `libaio-dev`, `libgdbm-dev`, `liburing-dev`,
+`xfsprogs`, `e2fsprogs`, `quota`, `attr`, `uuid-runtime`, `sqlite3`, `fio`,
+`dbench`, and `gawk` for the pinned fuse-xfstests build and test environment.
+On Ubuntu 24.04 arm64 the disposable preparation container installed
+`build-essential autoconf automake bc libtool libtool-bin pkg-config acl attr
+e2fsprogs fio gawk gettext indent libacl1-dev libaio-dev libattr1-dev
+libcap-dev libgdbm-compat-dev libgdbm-dev liburing-dev libuuid1 lvm2 psmisc
+python3 quota sed sqlite3 uuid-dev uuid-runtime xfslibs-dev xfsprogs
+libtirpc-dev dbench keyutils libbtrfsutil-dev libbtrfs-dev`, plus
+`fsgqa`/`fsgqa2` test users. Missing `pkg.m4` leaves `PKG_CHECK_MODULES`
+unexpanded and surfaces as autoconf `AC_DEFINE`/`AC_DEFINE_UNQUOTED`
+possibly-undefined errors; the script now fails with a direct
+missing-prerequisite message instead and cleans a stale incomplete
+fuse-xfstests configure tree before building.
 
 The upstream scripts and their Linux assumptions:
 
@@ -195,8 +219,11 @@ touch a real mount.
   The notifier entry-invalidation test printed the only ABI diagnostic, scoped
   to that test and hosted kernels. Historical failed arm64 run 52109430119 is
   kept in those records as a resolved release-race test result.
-- Re-run pjdfstest after the fixture compatibility fixes, and run pinned xfstests
-  on disposable Linux x86-64 and arm64 environments with `/dev/fuse`. Record
-  kernel, ABI, privilege, mount mode, suite revisions, exclusions, and per-case
-  outcomes in #13's matrix. Bind those suites into CI only after the fixture
-  contract is met; they are not part of `run-live-ci.sh` today.
+- Re-run pjdfstest and xfstests after the fixture compatibility fixes on
+  disposable Linux x86-64 and arm64 environments with `/dev/fuse`. The bounded
+  arm64 xfstests baselines timed out in the slow full-snapshot persistence main
+  phase, hit an OOM kill in `generic/013`, and cannot honor `--idmap` or
+  `--posix-acl`; record kernel, ABI, privilege, mount mode, suite revisions,
+  exclusions, and per-case outcomes in #13's matrix after those blockers are
+  resolved. Bind those suites into CI only after the fixture contract is met;
+  they are not part of `run-live-ci.sh` today.

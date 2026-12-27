@@ -20,9 +20,10 @@ It holds one row for each in-scope public capability from the
 | Blood API reference | Foundation public names follow [PR #16][pr-16] at the time of writing; the foundation is not merged on this branch. Names for later session, mount, notifier, async, and backing entry points are planned names owned by their issues. |
 
 Environment metadata for the recorded and future runs is defined in [Environments and evidence](environments.md).
-The ledger includes local pass records, hosted target pass records, and the two
-pjdfstest baseline failures. Historical failed arm64 run `52109430119` is kept
-as a resolved test-race result, not a pass record.
+The ledger includes local pass records, hosted target pass records, the two
+pjdfstest baseline failures, and the two fuse-xfstests baseline failures.
+Historical failed arm64 run `52109430119` is kept as a resolved test-race
+result, not a pass record.
 
 ## How to read the matrix
 
@@ -124,8 +125,13 @@ smoke, worker, backing, and unprivileged helper results on x86-64 and arm64,
 with ABI diagnostics scoped to their source test. Row outcomes remain pending
 until every required cell is evaluated. The pinned pjdfstest baseline ran all
 205 files at revision `1658f60` and failed 268 assertions in each variant; that
-run preceded the later example fixes and is not a parity pass. Pinned xfstests
-remains pending. See [Environments and evidence](environments.md).
+run preceded the later example fixes and is not a parity pass. The arm64
+fuse-xfstests baselines at revision `06551c1` ([sync](evidence/XFSTESTS-sync-arm64-20261227-a.md),
+[async](evidence/XFSTESTS-async-arm64-20261227-a.md)) both timed out in the main
+auto phase under bounded runs, did not reach the idmapped/ACL phases, and record
+`--idmap`/`--posix-acl` fixture mount rejection; they are baseline failures
+pending compatibility, not passes, and change no matrix cells. Full pinned
+xfstests remains pending. See [Environments and evidence](environments.md).
 
 [E-arm64-20261227-b](evidence/E-arm64-20261227-b.md) adds arm64 live example
 evidence for restricted ioctl, poll wakeup, inode invalidation/store, and entry

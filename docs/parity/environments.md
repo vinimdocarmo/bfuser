@@ -2,9 +2,9 @@
 
 Targets, environment metadata, coverage axes, the upstream test basis, and the
 pending test lanes for the parity matrix. The ledger below records local arm64
-runs, hosted native Linux CI runs, and the two pjdfstest baseline failures. The
-latest hosted mount-free run at revision `9a9798c` passed on both targets; its
-scoped outcome is
+runs, hosted native Linux CI runs, and the pjdfstest and fuse-xfstests baseline
+failures. The latest hosted mount-free run at revision `9a9798c` passed on both
+targets; its scoped outcome is
 recorded in the D lane status below and does not add row-level cell evidence.
 
 ## Target toolchain
@@ -113,6 +113,29 @@ run against this fixture cannot yet meet #14 acceptance; see
 [`examples/simple/README.md`](../../examples/simple/README.md) and the hosted
 live records below.
 
+Local Linux arm64 fuse-xfstests baselines at revision `06551c1` used the
+documented three-phase runner and a `fusermount3`-mode `examples/simple
+--data-dir --auto-unmount` fixture. Both hit their bounded timeouts in the main
+auto phase and are recorded honestly as failures pending fixture compatibility,
+not parity passes: the 30-minute sync run
+([XFSTESTS-sync-arm64-20261227-a](evidence/XFSTESTS-sync-arm64-20261227-a.md))
+reached 66 of 723 included main tests (11 passed, `generic/013` failed after a
+global OOM kill of the fixture process, 53 not run with inline reasons, and
+`generic/075` terminated at timeout after >11 minutes), leaving 657 main tests
+unreached; the 15-minute session-thread async run
+([XFSTESTS-async-arm64-20261227-a](evidence/XFSTESTS-async-arm64-20261227-a.md))
+reached 9 of 723 (4 passed, 4 not run, `generic/013` terminated at timeout),
+leaving 714 unreached. The runner did not reach the idmapped or ACL phases
+before timeout, and cleanup left no per-phase `.notrun`/result tree; supplemental
+direct fixture-contract probes showed `--idmap` and `--posix-acl` are rejected
+with exit 2, so the 7 idmapped and 13 acl tests cannot mount or execute.
+Preparation root cause was missing `pkg-config`/`pkg.m4` leaving
+`PKG_CHECK_MODULES` unexpanded into literal `AC_DEFINE` calls plus a stale
+configure tree; dependencies were installed only in the disposable container
+and `prepare-suites.sh` now checks prerequisites and cleans stale configure
+state. No exclusions or tests were edited or weakened, and no phase or matrix
+cell is marked pass.
+
 The first hosted live run `52107453646` did not record FUSE ABI or negotiated
 capability flags. The latest hosted run `52110121016` printed one observed ABI
 diagnostic from the root notifier entry-invalidation test only: negotiated 7.45,
@@ -183,6 +206,8 @@ run and link it from the changed matrix cells.
 | PJDFS-sync-arm64-20261227-a | PJDFS-sync (pjdfstest baseline) | linux-arm64 | Ubuntu 24.04.5, glibc 2.39, Linux 7.0.14-linuxkit privileged Docker container without host mounts, Blood 0.0.23, root `/dev/fuse`, fusermount3 3.14.0, `examples/simple --data-dir --auto-unmount` | Pinned pjdfstest `d3beed6` synchronous variant, no upstream exclusions: 205 files, 2,732 assertions, 2,464 passed, 268 failed, 0 skipped, 0 not-run | fail (baseline pending compatibility; not a parity pass) | [PJDFS-sync-arm64-20261227-a](evidence/PJDFS-sync-arm64-20261227-a.md) |
 | PJDFS-async-arm64-20261227-a | PJDFS-async (pjdfstest baseline) | linux-arm64 | Ubuntu 24.04.5, glibc 2.39, Linux 7.0.14-linuxkit privileged Docker container without host mounts, Blood 0.0.23, root `/dev/fuse`, fusermount3 3.14.0, `examples/simple --async --data-dir --auto-unmount` | Pinned pjdfstest `d3beed6` session-thread async variant, no upstream exclusions: 205 files, 2,732 assertions, 2,464 passed, 268 failed, 0 skipped, 0 not-run | fail (baseline pending compatibility; not a parity pass) | [PJDFS-async-arm64-20261227-a](evidence/PJDFS-async-arm64-20261227-a.md) |
 | E-arm64-20261227-c | E-arm64 | linux-arm64 | Ubuntu 20.04.6, glibc 2.31, Linux 7.0.14-linuxkit privileged Docker container, Blood 0.0.23, direct `/dev/fuse` and `fusermount3` | Connection-bound background effect example smokes plus targeted live notifier and ioctl regression | pass | [E-arm64-20261227-c](evidence/E-arm64-20261227-c.md) |
+| XFSTESTS-sync-arm64-20261227-a | XFSTESTS-sync (fuse-xfstests baseline) | linux-arm64 | Ubuntu 24.04.5, glibc 2.39, Linux 7.0.14-linuxkit privileged Docker container without host mounts, Blood 0.0.23, root `/dev/fuse`, fusermount3 3.14.0, `examples/simple --data-dir --auto-unmount` | Pinned fuse-xfstests `2fde5ed` synchronous documented runner under 1800 s timeout: main phase reached 66/723 included tests (11 pass, generic/013 OOM failure, 53 not run, generic/075 terminated); idmapped/ACL phases not reached; `--idmap`/`--posix-acl` mount probes fail exit 2 | fail (baseline incomplete pending compatibility; not a parity pass) | [XFSTESTS-sync-arm64-20261227-a](evidence/XFSTESTS-sync-arm64-20261227-a.md) |
+| XFSTESTS-async-arm64-20261227-a | XFSTESTS-async (fuse-xfstests baseline) | linux-arm64 | Ubuntu 24.04.5, glibc 2.39, Linux 7.0.14-linuxkit privileged Docker container without host mounts, Blood 0.0.23, root `/dev/fuse`, fusermount3 3.14.0, `examples/simple --async --data-dir --auto-unmount` | Pinned fuse-xfstests `2fde5ed` session-thread async documented runner under 900 s timeout: main phase reached 9/723 included tests (4 pass, 4 not run, generic/013 terminated); idmapped/ACL phases not reached; `--idmap`/`--posix-acl` mount probes fail exit 2 | fail (baseline incomplete pending compatibility; not a parity pass) | [XFSTESTS-async-arm64-20261227-a](evidence/XFSTESTS-async-arm64-20261227-a.md) |
 
 [reference]: https://github.com/cberner/fuser/tree/b5b0f1d681914755582087bfe8b86bf754ff6509
 [issue-12]: https://github.com/vinimdocarmo/bfuser/issues/12
