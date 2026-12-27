@@ -215,9 +215,9 @@ priv fn Reader.take(mut r: Reader, count: u64) -> Vec<u8> fails { RequestError }
     out
 }
 
-priv fn timestamp(seconds: i64, nanoseconds: u32) -> bfuser.values.Timestamp fails { RequestError } {
-    if nanoseconds >= 1_000_000_000 { fail RequestError.InvalidTimestamp }
-    bfuser.values.Timestamp { seconds, nanoseconds: std.time.Nano(nanoseconds) }
+priv fn timestamp(seconds: i64, nanoseconds: u32) -> bfuser.values.Timestamp {
+    let clamped = if nanoseconds > 999_999_999 { 999_999_999 } else { nanoseconds }
+    bfuser.values.Timestamp { seconds, nanoseconds: std.time.Nano(clamped) }
 }
 
 priv fn valid_off_t(value: u64) -> u64 fails { RequestError } {
@@ -332,7 +332,12 @@ pub enum Operation {
     SetAttr { handle: Option<bfuser.values.FileHandle>, changes: bfuser.values.SetAttr, kill_suid_gid: bool },
     Statx { handle: Option<bfuser.values.FileHandle>, mask: bfuser.flags.StatxMask },
     ReadLink,
-    SymLink { name: Vec<u8>, target: Vec<u8> },
+    SymLink {
+        name: Vec<u8>,
+        target: Vec<u8>,
+        owner: bfuser.values.Owner,
+        security_contexts: Vec<bfuser.filesystem.SecurityContext>,
+    },
     MkNod { creation: bfuser.filesystem.Creation, name: Vec<u8>, kind: bfuser.values.FileType, rdev: u32 },
     MkDir { creation: bfuser.filesystem.Creation, name: Vec<u8> },
     Unlink { name: Vec<u8> },
@@ -523,18 +528,18 @@ priv fn parse_operation(
                 if valid.contains(bfuser.flags.FattrFlags.FATTR_ATIME_NOW) {
                     changes.atime = .Some(.Now)
                 } else {
-                    changes.atime = .Some(.SpecificTime(timestamp(atime_sec, atime_nsec)?))
+                    changes.atime = .Some(.SpecificTime(timestamp(atime_sec, atime_nsec)))
                 }
             }
             if valid.contains(bfuser.flags.FattrFlags.FATTR_MTIME) {
                 if valid.contains(bfuser.flags.FattrFlags.FATTR_MTIME_NOW) {
                     changes.mtime = .Some(.Now)
                 } else {
-                    changes.mtime = .Some(.SpecificTime(timestamp(mtime_sec, mtime_nsec)?))
+                    changes.mtime = .Some(.SpecificTime(timestamp(mtime_sec, mtime_nsec)))
                 }
             }
             if valid.contains(bfuser.flags.FattrFlags.FATTR_CTIME) {
-                changes.ctime = .Some(timestamp(ctime_sec, ctime_nsec)?)
+                changes.ctime = .Some(timestamp(ctime_sec, ctime_nsec))
             }
             let handle: Option<bfuser.values.FileHandle> =
                 if valid.contains(bfuser.flags.FattrFlags.FATTR_FH) {
@@ -552,7 +557,12 @@ priv fn parse_operation(
         6 => {
             let name = r.cstr()?
             let target = r.cstr()?
-            Operation.SymLink { name: move name, target: move target }
+            Operation.SymLink {
+                name: move name,
+                target: move target,
+                owner,
+                security_contexts: move contexts,
+            }
         }
         8 => {
             let mode = r.u32_le()?

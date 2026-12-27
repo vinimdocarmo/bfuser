@@ -68,7 +68,7 @@ pub struct MountOwner {
     priv auto_unmount: Option<AutoUnmountWatcher>,
 }
 
-fn has_nul(value: str) -> bool {
+priv fn has_nul(value: str) -> bool {
     for i in 0..value.len() {
         if value.byte(i) == 0 {
             return true
@@ -77,7 +77,7 @@ fn has_nul(value: str) -> bool {
     false
 }
 
-fn option_present(options: [MountOption], wanted: MountOption) -> bool {
+priv fn option_present(options: [MountOption], wanted: MountOption) -> bool {
     for option in options {
         if option == wanted {
             return true
@@ -85,7 +85,6 @@ fn option_present(options: [MountOption], wanted: MountOption) -> bool {
     }
     false
 }
-
 
 /// Build protocol INIT options with the kernel's real page size for `max_pages`.
 /// The session owns the INIT exchange; the Linux adapter supplies the OS-dependent
@@ -103,7 +102,7 @@ pub fn init_options(config: view Config) -> bfuser.protocol.InitOptions needs { 
     }
 }
 
-fn first_subtype(options: [MountOption]) -> Option<str> {
+priv fn first_subtype(options: [MountOption]) -> Option<str> {
     for option in options {
         if option is .Subtype(value) {
             return .Some(value.clone())
@@ -112,7 +111,7 @@ fn first_subtype(options: [MountOption]) -> Option<str> {
     .None
 }
 
-fn first_fsname(options: [MountOption]) -> Option<str> {
+priv fn first_fsname(options: [MountOption]) -> Option<str> {
     for option in options {
         if option is .FsName(value) {
             return .Some(value.clone())
@@ -121,7 +120,7 @@ fn first_fsname(options: [MountOption]) -> Option<str> {
     .None
 }
 
-fn octal(value: u32) -> str {
+priv fn octal(value: u32) -> str {
     if value == 0 {
         return "0"
     }
@@ -139,11 +138,11 @@ fn octal(value: u32) -> str {
     text.to_str() ?? "0"
 }
 
-fn mapped(error: std.os.Errno) -> bfuser.errno.Errno {
+priv fn mapped(error: std.os.Errno) -> bfuser.errno.Errno {
     bfuser.errno.Errno.from_i32(error.code)
 }
 
-fn close_quiet(fd: i32) needs { Kernel } {
+priv fn close_quiet(fd: i32) needs { Kernel } {
     let closed: bool = try {
         Kernel.close(fd)?
         true
@@ -157,7 +156,7 @@ fn close_quiet(fd: i32) needs { Kernel } {
     ()
 }
 
-fn open_mountpoint(mountpoint: str) -> i32 needs { Kernel } fails { bfuser.errno.Errno } {
+priv fn open_mountpoint(mountpoint: str) -> i32 needs { Kernel } fails { bfuser.errno.Errno } {
     let fd: i32 = try {
         Kernel.open(mountpoint, O_RDONLY | O_CLOEXEC, 0)?
     } catch {
@@ -166,7 +165,7 @@ fn open_mountpoint(mountpoint: str) -> i32 needs { Kernel } fails { bfuser.errno
     fd
 }
 
-fn mountpoint_mode(mountpoint: str) -> u32 needs { Kernel } fails { bfuser.errno.Errno } {
+priv fn mountpoint_mode(mountpoint: str) -> u32 needs { Kernel } fails { bfuser.errno.Errno } {
     let fd = open_mountpoint(mountpoint)?
     let mode: u32 = try {
         Kernel.fstat_mode(fd)?
@@ -180,7 +179,7 @@ fn mountpoint_mode(mountpoint: str) -> u32 needs { Kernel } fails { bfuser.errno
     mode
 }
 
-fn direct_mount_flags(config: view Config) -> u64 fails { bfuser.errno.Errno } {
+priv fn direct_mount_flags(config: view Config) -> u64 fails { bfuser.errno.Errno } {
     let flags: u64 = 0
     // Linux defaults to nodev and nosuid. Explicit Dev or Suid clears the default.
     if !option_present(config.mount_options, .Dev) {
@@ -197,7 +196,7 @@ fn direct_mount_flags(config: view Config) -> u64 fails { bfuser.errno.Errno } {
     flags
 }
 
-fn direct_mount_data(
+priv fn direct_mount_data(
     config: view Config,
     device_fd: i32,
     rootmode: u32,
@@ -288,10 +287,7 @@ pub fn MountOwner.mountpoint(owner: view MountOwner) -> str {
 }
 
 pub fn MountOwner.is_attached(owner: MountOwner) -> bool {
-    match owner.state {
-        .Attached => true,
-        .Detached => false,
-    }
+    owner.state is .Attached
 }
 
 pub fn MountOwner.kind(owner: MountOwner) -> MountKind {
@@ -322,7 +318,7 @@ pub fn MountOwner.try_unmount(
     if !owner.is_attached() {
         return .AlreadyDetached
     }
-    if !connection.is_alive() {
+    if !connection.is_alive()? {
         owner.state = .Detached
         return .ConnectionGone
     }

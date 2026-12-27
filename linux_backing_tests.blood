@@ -1,0 +1,686 @@
+namespace bfuser.linux
+
+@derive(Copy, Eq, Show)
+struct BackingOpenCall {
+    device_fd: i32,
+    backing_fd: i32,
+    flags: u32,
+    padding: u64,
+}
+
+@derive(Copy, Eq, Show)
+struct BackingCloseCall {
+    device_fd: i32,
+    backing_id: u32,
+}
+
+@derive(Copy, Eq, Show)
+enum BackingOpenStep {
+    Return(u32),
+    Fail(i32),
+}
+
+@derive(Copy, Eq, Show)
+enum BackingCloseStep {
+    Succeed,
+    Fail(i32),
+}
+
+struct BackingFakeState {
+    open_calls: Vec<BackingOpenCall> = [],
+    close_calls: Vec<BackingCloseCall> = [],
+    closed_fds: Vec<i32> = [],
+    open_script: Vec<BackingOpenStep> = [],
+    close_script: Vec<BackingCloseStep> = [],
+    open_index: u64 = 0,
+    close_index: u64 = 0,
+}
+
+priv layer Kernel.BackingFake(move state: Shared<Mutex<BackingFakeState>>): Kernel {
+    fn open(path: str, flags: i32, mode: u32) -> i32 fails { std.os.Errno } {
+        let _ = path
+        let _ = flags
+        let _ = mode
+        fail std.os.Errno { code: bfuser.errno.Errno.ENOSYS.code() }
+    }
+
+    fn close(fd: i32) -> () fails { std.os.Errno } {
+        Shared.with_mutex(state, { mut s => s.closed_fds.push(fd) })
+        ()
+    }
+
+    fn read(fd: i32, mut buf: [u8]) -> u64 fails { std.os.Errno } {
+        let _ = fd
+        let _ = buf
+        0
+    }
+
+    fn writev(fd: i32, parts: [[u8]]) -> u64 fails { std.os.Errno } {
+        let _ = fd
+        let _ = parts
+        0
+    }
+
+    fn fstat_mode(fd: i32) -> u32 fails { std.os.Errno } {
+        let _ = fd
+        0
+    }
+
+    fn poll_events(fd: i32, timeout_ms: i32) -> i16 fails { std.os.Errno } {
+        let _ = fd
+        let _ = timeout_ms
+        0
+    }
+
+    fn ioctl_clone(target_fd: i32, source_fd: i32) -> () fails { std.os.Errno } {
+        let _ = target_fd
+        let _ = source_fd
+        ()
+    }
+
+    fn ioctl_backing_open(
+        device_fd: i32,
+        backing_fd: i32,
+        flags: u32,
+        padding: u64,
+    ) -> u32 fails { std.os.Errno } {
+        let outcome: Result<u32, i32> = Shared.with_mutex(state, { mut s => {
+            s.open_calls.push(BackingOpenCall { device_fd, backing_fd, flags, padding })
+            let scripted = s.open_script.get_cloned(s.open_index)
+            let step = match scripted {
+                .Some(value) => value,
+                .None => BackingOpenStep.Return(1),
+            }
+            s.open_index += 1
+            match step {
+                .Return(id) => .Ok(id),
+                .Fail(code) => .Err(code),
+            }
+        } })
+        match outcome {
+            .Ok(id) => id,
+            .Err(code) => fail std.os.Errno { code },
+        }
+    }
+
+    fn ioctl_backing_close(device_fd: i32, backing_id: u32) -> () fails { std.os.Errno } {
+        let code: i32 = Shared.with_mutex(state, { mut s => {
+            s.close_calls.push(BackingCloseCall { device_fd, backing_id })
+            let scripted = s.close_script.get_cloned(s.close_index)
+            let step = match scripted {
+                .Some(value) => value,
+                .None => BackingCloseStep.Succeed,
+            }
+            s.close_index += 1
+            match step {
+                .Succeed => 0,
+                .Fail(code) => code,
+            }
+        } })
+        if code != 0 {
+            fail std.os.Errno { code }
+        }
+        ()
+    }
+
+    fn getuid() -> u32 { 0 }
+    fn getgid() -> u32 { 0 }
+
+    fn page_size() -> u32 fails { std.os.Errno } { 4096 }
+
+    fn mount(
+        source: Option<str>,
+        target: str,
+        fstype: str,
+        flags: u64,
+        data: Option<str>,
+    ) -> () fails { std.os.Errno } {
+        let _ = source
+        let _ = target
+        let _ = fstype
+        let _ = flags
+        let _ = data
+        ()
+    }
+
+    fn umount2(target: str, flags: i32) -> () fails { std.os.Errno } {
+        let _ = target
+        let _ = flags
+        ()
+    }
+}
+
+fn push_open_step(
+    state: view Shared<Mutex<BackingFakeState>>,
+    step: BackingOpenStep,
+) -> () {
+    Shared.with_mutex(state, { mut s => s.open_script.push(step) })
+}
+
+fn push_close_step(
+    state: view Shared<Mutex<BackingFakeState>>,
+    step: BackingCloseStep,
+) -> () {
+    Shared.with_mutex(state, { mut s => s.close_script.push(step) })
+}
+
+fn backing_open_calls(state: view Shared<Mutex<BackingFakeState>>) -> Vec<BackingOpenCall> {
+    Shared.with_mutex(state, { s => s.open_calls.clone() })
+}
+
+fn backing_close_calls(state: view Shared<Mutex<BackingFakeState>>) -> Vec<BackingCloseCall> {
+    Shared.with_mutex(state, { s => s.close_calls.clone() })
+}
+
+fn backing_closed_fds(state: view Shared<Mutex<BackingFakeState>>) -> Vec<i32> {
+    Shared.with_mutex(state, { s => s.closed_fds.clone() })
+}
+
+fn backing_attr() -> bfuser.values.FileAttr {
+    bfuser.values.FileAttr {
+        ino: bfuser.values.INodeNo { value: 0x11 },
+        size: 0x22,
+        blocks: 0x33,
+        atime: bfuser.values.Timestamp { seconds: 0x1234, nanoseconds: 0x5678 },
+        mtime: bfuser.values.Timestamp { seconds: 0x1234, nanoseconds: 0x5678 },
+        ctime: bfuser.values.Timestamp { seconds: 0x1234, nanoseconds: 0x5678 },
+        crtime: bfuser.values.Timestamp.EPOCH,
+        kind: .RegularFile,
+        perm: bfuser.flags.Mode.permissions_of(0o644),
+        nlink: 0x55,
+        uid: 0x66,
+        gid: 0x77,
+        rdev: 0x88,
+        blksize: 0xbb,
+        flags: 0x99,
+    }
+}
+
+fn backing_entry() -> bfuser.filesystem.EntryReply {
+    let ttl = bfuser.filesystem.CacheTime { seconds: 0x1111, nanoseconds: std.time.Nano(0) }
+    bfuser.filesystem.EntryReply {
+        attr: backing_attr(),
+        generation: bfuser.values.Generation { value: 0xaa },
+        entry_ttl: ttl,
+        attr_ttl: ttl,
+    }
+}
+
+fn backing_version(major: u32, minor: u32) -> bfuser.values.Version {
+    bfuser.values.Version { major, minor }
+}
+
+fn managed_create_error(
+    channel: BackingChannel,
+    backing_fd: i32,
+) -> Option<bfuser.errno.Errno> needs { Kernel } {
+    let attempted = try BackingId.create(channel, backing_fd)
+    match move attempted {
+        .Ok(backing) => {
+            backing.close()
+            .None
+        },
+        .Err(error) => .Some(error),
+    }
+}
+
+test "backing ioctl constants and map encoders match the Linux ABI" {
+    assert FUSE_DEV_IOC_BACKING_OPEN == 0x4010_e501
+    assert FUSE_DEV_IOC_BACKING_CLOSE == 0x4004_e502
+    assert FUSE_BACKING_MAP_BYTES == 16
+
+    let open_value = backing_open_ioctl_value(23, 0, 0)
+    assert open_value.load_u32_le(0) == 23
+    assert open_value.load_u32_le(4) == 0
+    assert open_value.load_u64_le(8) == 0
+
+    let full = backing_open_ioctl_value(0x10203, 0x01020304, 0x0102030405060708)
+    assert full.load_u32_le(0) == 0x10203
+    assert full.load_u32_le(4) == 0x01020304
+    assert full.load_u64_le(8) == 0x0102030405060708
+
+    let close_value = backing_close_ioctl_value(0xdeadbeef)
+    assert close_value.load_u32_le(0) == 0xdeadbeef
+    assert close_value.load_u32_le(4) == 0
+}
+
+test "raw backing open and close preserve ioctl arguments and kernel errors" {
+    let state = Shared.new_mutex(BackingFakeState {})
+    defer Shared.release_mutex(move state)
+    push_open_step(state, .Return(0x41))
+    push_open_step(state, .Fail(bfuser.errno.Errno.EPERM.code()))
+    push_open_step(state, .Fail(bfuser.errno.Errno.EINVAL.code()))
+    push_open_step(state, .Fail(bfuser.errno.Errno.EBADF.code()))
+    push_open_step(state, .Fail(bfuser.errno.Errno.ELOOP.code()))
+    push_open_step(state, .Fail(bfuser.errno.Errno.EOPNOTSUPP.code()))
+    push_open_step(state, .Fail(bfuser.errno.Errno.ENOTTY.code()))
+    push_close_step(state, .Succeed)
+    push_close_step(state, .Fail(bfuser.errno.Errno.ENOENT.code()))
+    push_close_step(state, .Fail(bfuser.errno.Errno.EPERM.code()))
+    push_close_step(state, .Fail(bfuser.errno.Errno.EINVAL.code()))
+
+    provide { Kernel.BackingFake(Shared.share(state)) } {
+        let id = BackingId.create_raw(10, 20)?
+        assert id == 0x41
+        let denied = try BackingId.create_raw(10, 21)
+        assert denied.err() == .Some(bfuser.errno.Errno.EPERM)
+        let invalid = try BackingId.create_raw(10, 22)
+        assert invalid.err() == .Some(bfuser.errno.Errno.EINVAL)
+        let bad_fd = try BackingId.create_raw(10, 23)
+        assert bad_fd.err() == .Some(bfuser.errno.Errno.EBADF)
+        let deep = try BackingId.create_raw(10, 24)
+        assert deep.err() == .Some(bfuser.errno.Errno.ELOOP)
+        let unsupported = try BackingId.create_raw(10, 25)
+        assert unsupported.err() == .Some(bfuser.errno.Errno.EOPNOTSUPP)
+        let wrong_ioctl = try BackingId.create_raw(10, 26)
+        assert wrong_ioctl.err() == .Some(bfuser.errno.Errno.ENOTTY)
+
+        BackingId.close_raw(10, id)?
+        let missing = try BackingId.close_raw(10, id)
+        assert missing.err() == .Some(bfuser.errno.Errno.ENOENT)
+        let close_denied = try BackingId.close_raw(10, id)
+        assert close_denied.err() == .Some(bfuser.errno.Errno.EPERM)
+        let close_invalid = try BackingId.close_raw(10, id)
+        assert close_invalid.err() == .Some(bfuser.errno.Errno.EINVAL)
+    }
+
+    let opens = backing_open_calls(state)
+    assert opens.len() == 7
+    for i in 0..opens.len() {
+        assert opens[i].device_fd == 10
+        assert opens[i].backing_fd == (20 + i).to_i32()
+        assert opens[i].flags == 0
+        assert opens[i].padding == 0
+    }
+    let closes = backing_close_calls(state)
+    assert closes.len() == 4
+    for call in closes {
+        assert call.device_fd == 10
+        assert call.backing_id == 0x41
+    }
+}
+
+test "managed backing IDs close through the live channel and skip after it closes" {
+    let live_state = Shared.new_mutex(BackingFakeState {})
+    defer Shared.release_mutex(move live_state)
+    push_open_step(live_state, .Return(9))
+    push_close_step(live_state, .Succeed)
+    provide { Kernel.BackingFake(Shared.share(live_state)) } {
+        let connection = LinuxConnection.from_external_fd_with_limit(10, 128)
+        defer LinuxConnection.close(move connection)
+        let channel = connection.backing_channel()
+        defer BackingChannel.close(move channel)
+        assert channel.is_alive()
+        let backing = BackingId.create(channel, 21)?
+        assert backing.raw() == 9
+        assert backing.wire() == bfuser.filesystem.BackingId { raw: 9 }
+        backing.close()
+    }
+    let live_opens = backing_open_calls(live_state)
+    assert live_opens.len() == 1
+    assert live_opens[0] == BackingOpenCall { device_fd: 10, backing_fd: 21, flags: 0, padding: 0 }
+    let live_closes = backing_close_calls(live_state)
+    assert live_closes.len() == 1
+    assert live_closes[0] == BackingCloseCall { device_fd: 10, backing_id: 9 }
+
+    let dead_state = Shared.new_mutex(BackingFakeState {})
+    defer Shared.release_mutex(move dead_state)
+    push_open_step(dead_state, .Return(11))
+    provide { Kernel.BackingFake(Shared.share(dead_state)) } {
+        let connection = LinuxConnection.from_external_fd_with_limit(12, 128)
+        let channel = connection.backing_channel()
+        let backing = BackingId.create(channel, 22) catch {
+            error => {
+                channel.close()
+                LinuxConnection.close(move connection)
+                fail error
+            },
+        }
+        assert backing.raw() == 11
+        channel.close()
+        connection.close()
+        backing.close()
+    }
+    assert backing_open_calls(dead_state).len() == 1
+    assert backing_close_calls(dead_state).is_empty()
+}
+
+test "managed ID retained across connection close skips the stale descriptor ioctl" {
+    let state = Shared.new_mutex(BackingFakeState {})
+    defer Shared.release_mutex(move state)
+    push_open_step(state, .Return(0x31))
+    provide { Kernel.BackingFake(Shared.share(state)) } {
+        let connection = LinuxConnection.from_external_fd_with_limit(80, 128)
+        let channel = connection.backing_channel()
+        let backing = BackingId.create(channel, 90) catch {
+            error => {
+                channel.close()
+                LinuxConnection.close(move connection)
+                fail error
+            },
+        }
+        channel.close()
+        LinuxConnection.close(move connection)
+        backing.close()
+    }
+    assert backing_close_calls(state).is_empty()
+    let closed = backing_closed_fds(state)
+    assert closed.len() == 1
+    assert closed[0] == 80
+}
+
+test "retained channel keeps the connection descriptor open across close" {
+    let state = Shared.new_mutex(BackingFakeState {})
+    defer Shared.release_mutex(move state)
+    push_open_step(state, .Return(0x41))
+    push_close_step(state, .Succeed)
+    provide { Kernel.BackingFake(Shared.share(state)) } {
+        let connection = LinuxConnection.from_external_fd_with_limit(81, 128)
+        let channel = connection.backing_channel()
+        let backing = BackingId.create(channel, 91) catch {
+            error => {
+                channel.close()
+                LinuxConnection.close(move connection)
+                fail error
+            },
+        }
+        LinuxConnection.close(move connection)
+        assert channel.is_alive()
+        assert channel.raw_fd() == 81
+        assert backing_closed_fds(state).is_empty()
+        backing.close()
+        assert backing_closed_fds(state).is_empty()
+        channel.close()
+        let closed = backing_closed_fds(state)
+        assert closed.len() == 1
+        assert closed[0] == 81
+    }
+    let closes = backing_close_calls(state)
+    assert closes.len() == 1
+    assert closes[0] == BackingCloseCall { device_fd: 81, backing_id: 0x41 }
+}
+
+test "multiple connection channels share one lifetime and delay descriptor close" {
+    let state = Shared.new_mutex(BackingFakeState {})
+    defer Shared.release_mutex(move state)
+    push_open_step(state, .Return(0x51))
+    push_close_step(state, .Succeed)
+    provide { Kernel.BackingFake(Shared.share(state)) } {
+        let connection = LinuxConnection.from_external_fd_with_limit(82, 128)
+        let first = connection.backing_channel()
+        let second = connection.backing_channel()
+        assert first.raw_fd() == 82
+        assert second.raw_fd() == 82
+        let backing = BackingId.create(first, 92) catch {
+            error => {
+                first.close()
+                second.close()
+                LinuxConnection.close(move connection)
+                fail error
+            },
+        }
+        LinuxConnection.close(move connection)
+        assert backing_closed_fds(state).is_empty()
+        first.close()
+        assert backing_closed_fds(state).is_empty()
+        backing.close()
+        assert backing_closed_fds(state).is_empty()
+        second.close()
+        let closed = backing_closed_fds(state)
+        assert closed.len() == 1
+        assert closed[0] == 82
+    }
+    let closes = backing_close_calls(state)
+    assert closes.len() == 1
+    assert closes[0] == BackingCloseCall { device_fd: 82, backing_id: 0x51 }
+}
+
+test "shared channel handles keep managed closes alive until the last handle closes" {
+    let state = Shared.new_mutex(BackingFakeState {})
+    defer Shared.release_mutex(move state)
+    push_open_step(state, .Return(0x91))
+    push_close_step(state, .Succeed)
+    provide { Kernel.BackingFake(Shared.share(state)) } {
+        let channel = BackingChannel.new(70)
+        let shared = channel.share()
+        let first = BackingId.create(channel, 80) catch {
+            error => {
+                shared.close()
+                channel.close()
+                fail error
+            },
+        }
+        channel.close()
+        first.close()
+        let second = BackingId.wrap_raw(shared, 0x92)
+        shared.close()
+        second.close()
+    }
+    let opens = backing_open_calls(state)
+    assert opens.len() == 1
+    assert opens[0] == BackingOpenCall { device_fd: 70, backing_fd: 80, flags: 0, padding: 0 }
+    let closes = backing_close_calls(state)
+    assert closes.len() == 1
+    assert closes[0] == BackingCloseCall { device_fd: 70, backing_id: 0x91 }
+}
+
+test "raw transfer and wrapping preserve close responsibility and ignore close errors" {
+    let state = Shared.new_mutex(BackingFakeState {})
+    defer Shared.release_mutex(move state)
+    push_open_step(state, .Return(0x77))
+    push_close_step(state, .Fail(bfuser.errno.Errno.ENOENT.code()))
+    provide { Kernel.BackingFake(Shared.share(state)) } {
+        let channel = BackingChannel.new(30)
+        defer BackingChannel.close(move channel)
+        let raw = BackingId.create_raw(30, 40)?
+        let managed = BackingId.wrap_raw(channel, raw)
+        assert managed.raw() == raw
+        assert managed.wire() == bfuser.filesystem.BackingId { raw }
+        let released = managed.into_raw()
+        assert released == raw
+        let reopened = BackingId.wrap_raw(channel, released)
+        reopened.close()
+    }
+    assert backing_open_calls(state).len() == 1
+    let closes = backing_close_calls(state)
+    assert closes.len() == 1
+    assert closes[0] == BackingCloseCall { device_fd: 30, backing_id: 0x77 }
+
+    let dead_state = Shared.new_mutex(BackingFakeState {})
+    defer Shared.release_mutex(move dead_state)
+    provide { Kernel.BackingFake(Shared.share(dead_state)) } {
+        let channel = BackingChannel.new(31)
+        let managed = BackingId.wrap_raw(channel, 5)
+        channel.close()
+        managed.close()
+    }
+    assert backing_close_calls(dead_state).is_empty()
+}
+
+test "managed backing creation propagates open errors without sending a close" {
+    let state = Shared.new_mutex(BackingFakeState {})
+    defer Shared.release_mutex(move state)
+    push_open_step(state, .Fail(bfuser.errno.Errno.EPERM.code()))
+    push_open_step(state, .Fail(bfuser.errno.Errno.ELOOP.code()))
+    push_open_step(state, .Return(4))
+    push_close_step(state, .Succeed)
+    provide { Kernel.BackingFake(Shared.share(state)) } {
+        let channel = BackingChannel.new(50)
+        defer BackingChannel.close(move channel)
+        assert managed_create_error(channel, 60) == .Some(bfuser.errno.Errno.EPERM)
+        assert managed_create_error(channel, 61) == .Some(bfuser.errno.Errno.ELOOP)
+        let created = BackingId.create(channel, 62)?
+        assert created.raw() == 4
+        created.close()
+    }
+    let opens = backing_open_calls(state)
+    assert opens.len() == 3
+    assert opens[0] == BackingOpenCall { device_fd: 50, backing_fd: 60, flags: 0, padding: 0 }
+    assert opens[1] == BackingOpenCall { device_fd: 50, backing_fd: 61, flags: 0, padding: 0 }
+    assert opens[2] == BackingOpenCall { device_fd: 50, backing_fd: 62, flags: 0, padding: 0 }
+    let closes = backing_close_calls(state)
+    assert closes.len() == 1
+    assert closes[0] == BackingCloseCall { device_fd: 50, backing_id: 4 }
+}
+
+test "reused backing registration encodes open and create passthrough replies" {
+    let state = Shared.new_mutex(BackingFakeState {})
+    defer Shared.release_mutex(move state)
+    push_open_step(state, .Return(0x55))
+    push_close_step(state, .Succeed)
+    provide { Kernel.BackingFake(Shared.share(state)) } {
+        let channel = BackingChannel.new(20)
+        defer BackingChannel.close(move channel)
+        let backing = BackingId.create(channel, 30)?
+        defer BackingId.close(move backing)
+        let first_handle = bfuser.values.FileHandle { value: 0x101 }
+        let second_handle = bfuser.values.FileHandle { value: 0x202 }
+        let first = backing.open_reply(first_handle, bfuser.flags.FopenFlags.empty())
+        let second = backing.open_reply(
+            second_handle,
+            bfuser.flags.FopenFlags.FOPEN_KEEP_CACHE,
+        )
+        let first_bytes = bfuser.protocol.encode_response(
+            bfuser.values.RequestId { value: 1 },
+            .Open(first),
+        )?.to_bytes()
+        assert first_bytes.len() == 32
+        assert std.bytes.load_u64_le(first_bytes, 16) == 0x101
+        assert std.bytes.load_u32_le(first_bytes, 24) == 0x80
+        assert std.bytes.load_u32_le(first_bytes, 28) == 0x55
+
+        let second_bytes = bfuser.protocol.encode_response(
+            bfuser.values.RequestId { value: 2 },
+            .Open(second),
+        )?.to_bytes()
+        assert second_bytes.len() == 32
+        assert std.bytes.load_u64_le(second_bytes, 16) == 0x202
+        assert std.bytes.load_u32_le(second_bytes, 24) == 0x82
+        assert std.bytes.load_u32_le(second_bytes, 28) == 0x55
+
+        let created = backing.create_reply(
+            move backing_entry(),
+            first_handle,
+            bfuser.flags.FopenFlags.FOPEN_DIRECT_IO,
+        )
+        let create_bytes = bfuser.protocol.encode_response(
+            bfuser.values.RequestId { value: 3 },
+            .Create(created),
+        )?.to_bytes()
+        assert create_bytes.len() == 160
+        assert std.bytes.load_u64_le(create_bytes, 144) == 0x101
+        assert std.bytes.load_u32_le(create_bytes, 152) == 0x81
+        assert std.bytes.load_u32_le(create_bytes, 156) == 0x55
+
+        let invalid = try bfuser.filesystem.OpenReply.ordinary(
+            first_handle,
+            bfuser.flags.FopenFlags.FOPEN_PASSTHROUGH,
+        )
+        assert invalid.err() == .Some(bfuser.errno.Errno.EINVAL)
+    }
+    let closes = backing_close_calls(state)
+    assert closes.len() == 1
+    assert closes[0] == BackingCloseCall { device_fd: 20, backing_id: 0x55 }
+}
+
+test "backing eligibility preserves ABI capability depth and writeback rules" {
+    let passthrough = bfuser.flags.InitFlags.FUSE_PASSTHROUGH
+    let writeback = bfuser.flags.InitFlags.FUSE_WRITEBACK_CACHE
+    let offered = passthrough.union(writeback).union(bfuser.flags.InitFlags.FUSE_INIT_EXT)
+
+    let missing = bfuser.filesystem.KernelConfig.from_init(
+        backing_version(7, 40),
+        offered,
+        0x10000,
+        false,
+        .Owner,
+        4096,
+    )
+    assert BackingEligibility.from_config(missing) == .CapabilityNotNegotiated
+    assert !BackingEligibility.is_eligible(.CapabilityNotNegotiated)
+
+    let depth_zero = bfuser.filesystem.KernelConfig.from_init(
+        backing_version(7, 40),
+        offered,
+        0x10000,
+        false,
+        .Owner,
+        4096,
+    )
+    assert (try depth_zero.add_capabilities(passthrough)).ok() == .Some(())
+    assert BackingEligibility.from_config(depth_zero) == .InvalidStackDepth
+
+    let eligible_one = bfuser.filesystem.KernelConfig.from_init(
+        backing_version(7, 40),
+        offered,
+        0x10000,
+        false,
+        .Owner,
+        4096,
+    )
+    assert eligible_one.set_max_stack_depth(1).ok() == .Some(0)
+    assert (try eligible_one.add_capabilities(passthrough)).ok() == .Some(())
+    let one = BackingEligibility.from_config(eligible_one)
+    assert one == .Eligible
+    assert one.is_eligible()
+
+    let eligible_two = bfuser.filesystem.KernelConfig.from_init(
+        backing_version(7, 47),
+        offered,
+        0x10000,
+        false,
+        .Owner,
+        4096,
+    )
+    assert eligible_two.set_max_stack_depth(2).ok() == .Some(0)
+    assert (try eligible_two.add_capabilities(passthrough)).ok() == .Some(())
+    assert BackingEligibility.from_config(eligible_two) == .Eligible
+
+    let too_deep = bfuser.filesystem.KernelConfig.from_init(
+        backing_version(7, 47),
+        offered,
+        0x10000,
+        false,
+        .Owner,
+        4096,
+    )
+    assert (try too_deep.add_capabilities(passthrough)).ok() == .Some(())
+    too_deep.max_stack_depth = 3
+    assert BackingEligibility.from_config(too_deep) == .InvalidStackDepth
+
+    let writeback_conflict = bfuser.filesystem.KernelConfig.from_init(
+        backing_version(7, 40),
+        offered,
+        0x10000,
+        false,
+        .Owner,
+        4096,
+    )
+    assert writeback_conflict.set_max_stack_depth(2).ok() == .Some(0)
+    assert (try writeback_conflict.add_capabilities(passthrough.union(writeback))).ok() == .Some(())
+    assert BackingEligibility.from_config(writeback_conflict) == .WritebackCacheConflict
+
+    let old_abi = bfuser.filesystem.KernelConfig.from_init(
+        backing_version(7, 39),
+        offered,
+        0x10000,
+        false,
+        .Owner,
+        4096,
+    )
+    assert old_abi.set_max_stack_depth(2).ok() == .Some(0)
+    assert (try old_abi.add_capabilities(passthrough)).ok() == .Some(())
+    assert BackingEligibility.from_config(old_abi) == .UnsupportedAbi
+
+    let newer_kernel = bfuser.filesystem.KernelConfig.from_init(
+        backing_version(8, 0),
+        offered,
+        0x10000,
+        false,
+        .Owner,
+        4096,
+    )
+    assert newer_kernel.set_max_stack_depth(1).ok() == .Some(0)
+    assert (try newer_kernel.add_capabilities(passthrough)).ok() == .Some(())
+    assert BackingEligibility.from_config(newer_kernel) == .Eligible
+}

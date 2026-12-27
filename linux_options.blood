@@ -33,7 +33,7 @@ pub fn acl_mount_option(acl: SessionAcl) -> Option<str> {
     }
 }
 
-fn conflicts_with(option: MountOption) -> Option<MountOption> {
+priv fn conflicts_with(option: MountOption) -> Option<MountOption> {
     match option {
         .Dev => .Some(.NoDev),
         .NoDev => .Some(.Dev),
@@ -66,7 +66,7 @@ pub fn check_option_conflicts(config: view Config) -> () fails { bfuser.errno.Er
     ()
 }
 
-fn has_byte(value: str, wanted: u8) -> bool {
+priv fn has_byte(value: str, wanted: u8) -> bool {
     for i in 0..value.len() {
         if value.byte(i) == wanted {
             return true
@@ -75,7 +75,7 @@ fn has_byte(value: str, wanted: u8) -> bool {
     false
 }
 
-fn check_option_value(value: str, comma_and_backslash: bool) -> () fails { bfuser.errno.Errno } {
+priv fn check_option_value(value: str, comma_and_backslash: bool) -> () fails { bfuser.errno.Errno } {
     if has_byte(value, 0) {
         fail bfuser.errno.Errno.EINVAL
     }
@@ -130,7 +130,7 @@ pub fn option_to_string(option: MountOption) -> str {
     }
 }
 
-fn escape_option_value(value: str) -> str {
+priv fn escape_option_value(value: str) -> str {
     value.replace("\\", "\\\\").replace(",", "\\,")
 }
 
@@ -153,8 +153,8 @@ pub fn option_group(option: MountOption) -> MountOptionGroup {
     }
 }
 
-/// Convert a kernel-flag option into its `mount(2)` bit. Parameterless options have no
-/// representation as a standalone flag and fail with `EINVAL`.
+/// Convert a kernel-flag option into its `mount(2)` bit. Options that clear a kernel
+/// default map to `0`; options outside the kernel-flag group fail with `EINVAL`.
 pub fn option_to_flag(option: MountOption) -> u64 fails { bfuser.errno.Errno } {
     match option {
         .Dev => 0,

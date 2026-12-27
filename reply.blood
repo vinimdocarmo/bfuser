@@ -1,0 +1,291 @@
+namespace bfuser.session
+
+/// Semantic reply payloads. The protocol layer (#3) owns their wire encoding.
+pub enum ReplyOutcome {
+    Empty,
+    Error(bfuser.errno.Errno),
+    Entry(bfuser.filesystem.EntryReply),
+    Attr(bfuser.filesystem.AttrReply),
+    Statx(bfuser.filesystem.StatxReply),
+    Open(bfuser.filesystem.OpenReply),
+    Create(bfuser.filesystem.CreateReply),
+    Data(bfuser.filesystem.DataReply),
+    Write(bfuser.filesystem.WriteReply),
+    Directory(bfuser.filesystem.DirectoryReply),
+    DirectoryPlus(bfuser.filesystem.DirectoryPlusReply),
+    Statfs(bfuser.filesystem.StatfsReply),
+    Xattr(bfuser.filesystem.XattrReply),
+    Lock(bfuser.filesystem.LockReply),
+    Block(bfuser.filesystem.BlockReply),
+    Ioctl(bfuser.filesystem.IoctlReply),
+    Poll(bfuser.flags.PollEvents),
+    Seek(bfuser.filesystem.SeekReply),
+    Copy(bfuser.filesystem.CopyReply),
+    Init(bfuser.filesystem.KernelConfig),
+    InitVersionOnly(bfuser.values.Version),
+    InitUnsupported,
+}
+
+/// A completed reply waiting for the session to encode and send it.
+pub struct ReplyMessage {
+    pub id: bfuser.values.RequestId,
+    pub outcome: ReplyOutcome,
+    pub directory_size: u32 = 0,
+    pub copy_wide: bool = false,
+}
+
+@derive(Copy)
+pub struct ReplyMeta {
+    pub directory_size: u32 = 0,
+    pub copy_wide: bool = false,
+}
+
+@derive(Copy, Eq)
+priv struct ReplyState {
+    answered: bool,
+}
+
+@derive(Copy)
+priv struct ReplyMarker<T> {
+    priv _unused: (),
+}
+
+/// Converts a typed callback result into its semantic reply payload.
+pub trait ReplyPayload {
+    fn into_outcome(move value: Self) -> ReplyOutcome;
+}
+
+impl ReplyPayload for () {
+    fn into_outcome(move value: ()) -> ReplyOutcome {
+        let _ = value
+        ReplyOutcome.Empty
+    }
+}
+
+impl ReplyPayload for bfuser.filesystem.EntryReply {
+    fn into_outcome(move value: bfuser.filesystem.EntryReply) -> ReplyOutcome {
+        ReplyOutcome.Entry(move value)
+    }
+}
+
+impl ReplyPayload for bfuser.filesystem.AttrReply {
+    fn into_outcome(move value: bfuser.filesystem.AttrReply) -> ReplyOutcome {
+        ReplyOutcome.Attr(move value)
+    }
+}
+
+impl ReplyPayload for bfuser.filesystem.StatxReply {
+    fn into_outcome(move value: bfuser.filesystem.StatxReply) -> ReplyOutcome {
+        ReplyOutcome.Statx(move value)
+    }
+}
+
+impl ReplyPayload for bfuser.filesystem.OpenReply {
+    fn into_outcome(move value: bfuser.filesystem.OpenReply) -> ReplyOutcome {
+        ReplyOutcome.Open(move value)
+    }
+}
+
+impl ReplyPayload for bfuser.filesystem.CreateReply {
+    fn into_outcome(move value: bfuser.filesystem.CreateReply) -> ReplyOutcome {
+        ReplyOutcome.Create(move value)
+    }
+}
+
+impl ReplyPayload for bfuser.filesystem.DataReply {
+    fn into_outcome(move value: bfuser.filesystem.DataReply) -> ReplyOutcome {
+        ReplyOutcome.Data(move value)
+    }
+}
+
+impl ReplyPayload for bfuser.filesystem.WriteReply {
+    fn into_outcome(move value: bfuser.filesystem.WriteReply) -> ReplyOutcome {
+        ReplyOutcome.Write(move value)
+    }
+}
+
+impl ReplyPayload for bfuser.filesystem.DirectoryReply {
+    fn into_outcome(move value: bfuser.filesystem.DirectoryReply) -> ReplyOutcome {
+        ReplyOutcome.Directory(move value)
+    }
+}
+
+impl ReplyPayload for bfuser.filesystem.DirectoryPlusReply {
+    fn into_outcome(move value: bfuser.filesystem.DirectoryPlusReply) -> ReplyOutcome {
+        ReplyOutcome.DirectoryPlus(move value)
+    }
+}
+
+impl ReplyPayload for bfuser.filesystem.StatfsReply {
+    fn into_outcome(move value: bfuser.filesystem.StatfsReply) -> ReplyOutcome {
+        ReplyOutcome.Statfs(move value)
+    }
+}
+
+impl ReplyPayload for bfuser.filesystem.XattrReply {
+    fn into_outcome(move value: bfuser.filesystem.XattrReply) -> ReplyOutcome {
+        ReplyOutcome.Xattr(move value)
+    }
+}
+
+impl ReplyPayload for bfuser.filesystem.LockReply {
+    fn into_outcome(move value: bfuser.filesystem.LockReply) -> ReplyOutcome {
+        ReplyOutcome.Lock(move value)
+    }
+}
+
+impl ReplyPayload for bfuser.filesystem.BlockReply {
+    fn into_outcome(move value: bfuser.filesystem.BlockReply) -> ReplyOutcome {
+        ReplyOutcome.Block(move value)
+    }
+}
+
+impl ReplyPayload for bfuser.filesystem.IoctlReply {
+    fn into_outcome(move value: bfuser.filesystem.IoctlReply) -> ReplyOutcome {
+        ReplyOutcome.Ioctl(move value)
+    }
+}
+
+impl ReplyPayload for bfuser.flags.PollEvents {
+    fn into_outcome(move value: bfuser.flags.PollEvents) -> ReplyOutcome {
+        ReplyOutcome.Poll(move value)
+    }
+}
+
+impl ReplyPayload for bfuser.filesystem.SeekReply {
+    fn into_outcome(move value: bfuser.filesystem.SeekReply) -> ReplyOutcome {
+        ReplyOutcome.Seek(move value)
+    }
+}
+
+impl ReplyPayload for bfuser.filesystem.CopyReply {
+    fn into_outcome(move value: bfuser.filesystem.CopyReply) -> ReplyOutcome {
+        ReplyOutcome.Copy(move value)
+    }
+}
+
+impl ReplyPayload for bfuser.filesystem.KernelConfig {
+    fn into_outcome(move value: bfuser.filesystem.KernelConfig) -> ReplyOutcome {
+        ReplyOutcome.Init(move value)
+    }
+}
+
+impl ReplyPayload for bfuser.values.Version {
+    fn into_outcome(move value: bfuser.values.Version) -> ReplyOutcome {
+        ReplyOutcome.InitVersionOnly(move value)
+    }
+}
+
+/// Shared completion queue for one session. Replies may be completed from any session
+/// worker; the session drains this queue and hands each message to the protocol encoder.
+pub linear struct ReplyOutbox {
+    priv messages: std.sync.Shared<std.sync.Mutex<Vec<ReplyMessage>>>,
+}
+
+pub fn ReplyOutbox.new() -> ReplyOutbox {
+    ReplyOutbox { messages: std.sync.Shared.new_mutex(Vec.new<ReplyMessage>()) }
+}
+
+/// Bind a fresh reply token to a request. The token must be completed, failed, or
+/// abandoned exactly once; moving it to deferred work is safe.
+pub fn ReplyOutbox.reply<T>(outbox: ReplyOutbox, id: bfuser.values.RequestId) -> Reply<T> {
+    outbox.reply_with_meta<T>(id, ReplyMeta {})
+}
+
+pub fn ReplyOutbox.reply_with_meta<T>(outbox: ReplyOutbox, id: bfuser.values.RequestId, meta: ReplyMeta) -> Reply<T> {
+    Reply<T> {
+        id,
+        state: std.sync.Shared.new_mutex(ReplyState { answered: false }),
+        messages: outbox.messages.share(),
+        meta,
+        marker: ReplyMarker<T> { _unused: () },
+    }
+}
+
+/// Remove all completed messages in completion order.
+pub fn ReplyOutbox.take(outbox: ReplyOutbox) -> Vec<ReplyMessage> {
+    std.sync.Shared.with_mutex(outbox.messages, { mut queue =>
+        std.mem.take(mut queue)
+    })
+}
+
+pub fn ReplyOutbox.pending_count(outbox: ReplyOutbox) -> u64 {
+    std.sync.Shared.with_mutex(outbox.messages, { queue => queue.len() })
+}
+
+/// Whether a completed message for `id` is waiting to be flushed. A reply-taking handler
+/// that did not complete inline leaves no message here, so the session can pass on a held
+/// interrupt after the handler returns.
+pub fn ReplyOutbox.has_message(outbox: ReplyOutbox, id: bfuser.values.RequestId) -> bool {
+    std.sync.Shared.with_mutex(outbox.messages, { queue =>
+        for message in queue {
+            if message.id == id {
+                return true
+            }
+        }
+        false
+    })
+}
+
+pub fn ReplyOutbox.release(move outbox: ReplyOutbox) {
+    let ReplyOutbox { messages } = move outbox
+    std.sync.Shared.release_mutex(move messages)
+}
+
+/// A typed, request-bound reply token. Completion is once-only even if a wrapper tries
+/// twice; abandoning an unanswered token sends `EIO`.
+pub linear struct Reply<T> {
+    priv id: bfuser.values.RequestId,
+    priv state: std.sync.Shared<std.sync.Mutex<ReplyState>>,
+    priv messages: std.sync.Shared<std.sync.Mutex<Vec<ReplyMessage>>>,
+    priv meta: ReplyMeta,
+    priv marker: ReplyMarker<T>,
+}
+
+pub fn Reply.id<T>(reply: Reply<T>) -> bfuser.values.RequestId {
+    reply.id
+}
+
+pub fn Reply.complete<T: ReplyPayload>(move reply: Reply<T>, move value: T) -> bool {
+    reply.finish(value.into_outcome())
+}
+
+pub fn Reply.error<T>(move reply: Reply<T>, error: bfuser.errno.Errno) -> bool {
+    reply.finish(ReplyOutcome.Error(error))
+}
+
+/// Drop an unanswered reply. An already answered token is left untouched.
+pub fn Reply.abandon<T>(move reply: Reply<T>) -> bool {
+    reply.finish(ReplyOutcome.Error(bfuser.errno.Errno.EIO))
+}
+
+pub fn Reply.complete_outcome<T>(move reply: Reply<T>, move outcome: ReplyOutcome) -> bool {
+    reply.finish(move outcome)
+}
+
+priv fn Reply.finish<T>(move reply: Reply<T>, move outcome: ReplyOutcome) -> bool {
+    let Reply { id, state, messages, meta, marker } = move reply
+    let ReplyMarker { _unused } = marker
+    let _ = _unused
+    let first = std.sync.Shared.with_mutex(state, { mut current =>
+        if current.answered {
+            false
+        } else {
+            current.answered = true
+            true
+        }
+    })
+    if first {
+        std.sync.Shared.with_mutex(messages, { mut queue =>
+            queue.push(ReplyMessage {
+                id,
+                outcome: move outcome,
+                directory_size: meta.directory_size,
+                copy_wide: meta.copy_wide,
+            })
+        })
+    }
+    std.sync.Shared.release_mutex(move state)
+    std.sync.Shared.release_mutex(move messages)
+    first
+}

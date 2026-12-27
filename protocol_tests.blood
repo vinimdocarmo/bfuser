@@ -524,24 +524,31 @@ test "getattr, statx, and setattr decode handles, masks, and selected changes" {
     }
     assert now_changes.atime == .Some(.Now)
 
-    let bad_time = std.bytes.Bytes.new()
-    bad_time.push_u32_le(16)
-    bad_time.push_u32_le(0)
-    bad_time.push_u64_le(0)
-    bad_time.push_u64_le(0)
-    bad_time.push_u64_le(0)
-    bad_time.push_u64_le(0)
-    bad_time.push_u64_le(0)
-    bad_time.push_u64_le(0)
-    bad_time.push_u32_le(1_000_000_000)
-    bad_time.push_u32_le(0)
-    bad_time.push_u32_le(0)
-    bad_time.push_u32_le(0)
-    bad_time.push_u32_le(0)
-    bad_time.push_u32_le(0)
-    bad_time.push_u32_le(0)
-    bad_time.push_u32_le(0)
-    assert (try bfuser.protocol.parse_request(frame(4, 1, 5, bad_time.into_vec()), flags)).err() == .Some(.InvalidTimestamp)
+    let clamped_time = std.bytes.Bytes.new()
+    clamped_time.push_u32_le(16 | 32 | 1024)
+    clamped_time.push_u32_le(0)
+    clamped_time.push_u64_le(0)
+    clamped_time.push_u64_le(0)
+    clamped_time.push_u64_le(0)
+    clamped_time.push_u64_le(1_700_000_001)
+    clamped_time.push_u64_le(33)
+    clamped_time.push_u64_le(0)
+    clamped_time.push_u32_le(1_000_000_000)
+    clamped_time.push_u32_le(std.u32.MAX)
+    clamped_time.push_u32_le(1_000_000_001)
+    clamped_time.push_u32_le(0)
+    clamped_time.push_u32_le(0)
+    clamped_time.push_u32_le(0)
+    clamped_time.push_u32_le(0)
+    clamped_time.push_u32_le(0)
+    let parsed_clamped = bfuser.protocol.parse_request(frame(4, 1, 5, clamped_time.into_vec()), flags)?
+    let .SetAttr { changes: clamped_changes, .. } = parsed_clamped.operation else {
+        assert false
+        return
+    }
+    assert clamped_changes.atime == .Some(.SpecificTime(bfuser.values.Timestamp { seconds: 1_700_000_001, nanoseconds: 999_999_999 }))
+    assert clamped_changes.mtime == .Some(.SpecificTime(bfuser.values.Timestamp { seconds: 33, nanoseconds: 999_999_999 }))
+    assert clamped_changes.ctime == .Some(bfuser.values.Timestamp { seconds: 0, nanoseconds: 999_999_999 })
 }
 
 test "read, write, flush, release, fsync, and directory handles decode flags" {
@@ -1117,12 +1124,14 @@ priv fn groups_extension(groups: [u32]) -> Vec<u8> {
 test "namespace and creation requests preserve raw bytes and owners" {
     let none = bfuser.flags.InitFlags.empty()
     let parsed_symlink = bfuser.protocol.parse_request(frame(6, 1, 10, [0xff, 0, 0x2f, 0xfe, 0]), none)?
-    let .SymLink { name: sym_name, target: sym_target } = parsed_symlink.operation else {
+    let .SymLink { name: sym_name, target: sym_target, owner: sym_owner, security_contexts: sym_contexts } = parsed_symlink.operation else {
         assert false
         return
     }
     assert sym_name == [0xff]
     assert sym_target == [0x2f, 0xfe]
+    assert sym_owner == bfuser.values.Owner { uid: 1000, gid: 1001, supplementary_gid: .None }
+    assert sym_contexts.is_empty()
 
     let mknod = std.bytes.Bytes.new()
     mknod.push_u32_le(0o020600)

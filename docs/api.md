@@ -10,9 +10,10 @@ The target is GNU/Linux on x86-64 and arm64. The API can be compiled and tested 
 | --- | --- |
 | `bfuser.filesystem` | Filesystem service, request context, typed results, reply payloads, and `KernelConfig` negotiation defaults, capabilities, and limits. |
 | `bfuser.protocol` | Pure Linux FUSE ABI 7.47 codec: request framing and records, reply frames, notification records, and INIT handshake steps. |
+| `bfuser.notifier` | Linux notification capability and ABI gates, `ENOENT` policy, `PollNotifier`, and the callback transport seam over `protocol.encode_notification`. |
 | `bfuser.values`, `bfuser.flags`, `bfuser.errno` | IDs, inode metadata, native serialization, flag domains, and positive Linux error codes. |
 | `bfuser.session` | Notification inputs. [#4][session] adds dispatch, mount-independent connection handling, reply lifetimes, interrupts, and teardown. |
-| `bfuser.linux` | Linux mount configuration, direct mount, mount-helper discovery and lifecycle, and unmount ownership. `mount` returns `Mounted { connection, owner }`; `MountOwner.unmount` stays usable after the connection is handed to a session. |
+| `bfuser.linux` | Linux mount configuration, connection adapter, mount ownership, direct-mount fallback, mount-helper discovery and lifecycle, unmount, and backing-ID registration with its ioctl seam. `mount` returns `Mounted { connection, owner }`; `MountOwner.unmount` stays usable after the connection is handed to a session. |
 | `bfuser.mount_helper` | Narrow native handoff boundary: Unix socket pair, child-only `_FUSE_COMMFD` inheritance, `SCM_RIGHTS` descriptor receipt, captured helper output, wait, and reap. FUSE framing and filesystem logic stay in Blood. |
 
 The protocol layer has no OS or session dependencies. `parse_request` turns complete request
@@ -31,6 +32,54 @@ including entry headers and 8-byte alignment. Sizing constants such as `READ_BUF
 `max_pages`; the session or Linux adapter must supply the real page size. Request decoding
 preserves the setxattr extension flags and non-wide `copy_file_range` length so dispatch can
 apply the upstream `ENOTSUP` and 32-bit-count policies.
+
+`bfuser.notifier` owns notification gating and delivery. `Notifier` retains the kernel's
+offered capabilities and offered ABI through `Notifier.new` or `Notifier.from_config` and is
+cloneable. Every operation encodes with `bfuser.protocol.encode_notification` and sends one
+complete frame through its inline `send: [u8] -> Result<(), std.sys.IoError>` callback. That
+callback is the transport seam left for [#4][session] and [#5][linux] to bind to the session's
+connection; the notifier owns no connection or mount state. `PollNotifier` pairs a
+`PollHandle` with a notifier clone, exposes `handle()`, and consumes itself on `notify`.
+Operations return `NotifierError`: `Unsupported` maps to `ENOTSUP`, `Encode` preserves record
+limit failures, and `Transport` preserves transport I/O errors. Invalidation-style records
+(`inval_entry`, `inval_inode`, `store`, `delete`, and `expire_entry`) ignore kernel `ENOENT`;
+`poll`, `inc_epoch`, `prune`, and `resend` preserve it. `expire_entry` and `resend` gate on the
+kernel offer bits `FUSE_HAS_EXPIRE_ONLY` and `FUSE_HAS_RESEND`; `inc_epoch` and `prune` gate on
+the componentwise lower of the kernel-offered ABI and this package's 7.47 ABI (7.44 and 7.45
+respectively). Resent requests keep their original ID with its high bit set (`1 << 63`) and
+only the new ID is answerable; the session dispatch owns that ID policy.
+
+`bfuser.linux` owns backing registration. `Kernel.ioctl_backing_open` and
+`Kernel.ioctl_backing_close` preserve the `fuse_backing_map { fd, flags, padding }` and `u32`
+ioctl arguments for `FUSE_DEV_IOC_BACKING_OPEN`/`FUSE_DEV_IOC_BACKING_CLOSE`, and
+`Kernel.Libc` packs their 16-byte and 4-byte payloads at the Linux request numbers. Raw
+operations `bfuser.linux.BackingId.create_raw` and `close_raw` take a raw FUSE device fd
+and transfer close responsibility to the caller. The managed `bfuser.linux.BackingId` is
+linear: `BackingId.create(channel, fd)` or `BackingId.wrap_raw(channel, id)` observes a
+`BackingChannel`; `close(move id)` sends the close ioctl only while a strong channel handle
+still exists and ignores close errors like upstream `Drop`; `into_raw(move id)` transfers
+close responsibility without an ioctl. `raw()`, `wire()`, `open_reply()`, and
+`create_reply()` reuse one registration across open handles and encode through the real
+codec into `bfuser.filesystem.OpenReply`/`CreateReply`. `BackingEligibility.from_config`
+preflights the negotiated ABI (capped at 7.47, minimum 7.40), `FUSE_PASSTHROUGH`, stack
+depth `1..=2`, and the `FUSE_WRITEBACK_CACHE` conflict; kernel eligibility and failures
+(`EPERM`, `EINVAL`, `EBADF`, `ELOOP`, `EOPNOTSUPP`, `ENOTTY`, `ENOENT`) remain ioctl errno
+values rather than being rewritten.
+
+`LinuxConnection` is linear and owns the single strong `BackingChannel` that owns its
+descriptor lifetime. `LinuxConnection.backing_channel()` returns a strong share over that
+same lifetime, so closing the connection handle keeps the descriptor open until every
+strong channel handle closes; managed `BackingId` values hold only observer references and
+do not keep it alive. Descriptor close and managed open/close ioctls run under the shared
+lifetime lock, so the last close marks the descriptor closed before releasing the lock and
+no managed operation can ioctl a closed or reused number. `BackingChannel.new` takes
+ownership of a standalone descriptor and its last close closes it as well.
+
+The remaining session wiring is to take strong `LinuxConnection.backing_channel()` shares
+for reply handlers that may outlive the connection handle, release every strong share at
+teardown, and pass the channel to open/create handlers so they can call `BackingId.create`
+or `wrap_raw` and build passthrough `OpenReply`/`CreateReply` values. That reply integration
+and the live privileged passthrough run are not part of this branch.
 
 `bfuser.filesystem.Filesystem` is a Blood service. A filesystem layer can override a
 subset of its methods, including methods that need host capabilities. Use
@@ -102,8 +151,8 @@ and forget never sends a reply. Tokio runtime modes are outside the contract.
 | INIT ABI, offered flags, atomic add and remove, and negotiated limits | `Version`, `InitFlags`, and `KernelConfig`. The protocol layer implements handshake decisions, capability checks, defaults, limit setters, and INIT reply encoding; the session owns the handshake. |
 | `mount`, `spawn_mount`, owned external `from_fd`, session `run` and `spawn` | `bfuser.linux.Config` records mount options, ACL, worker count, and fd cloning. The session owns readiness and INIT. The Linux adapter owns the mount and device fd. External fds carry no mount ownership. [#4][session], [#5][linux], [#6][helper]. |
 | Unmounter, join, unmount-then-join, and background teardown | [#4][session] owns serving and destroy ordering. [#5][linux] owns native unmount and detach outcomes. |
-| Kernel poll wakeup, entry and inode invalidation, store, delete, expiry, epoch, prune, and resend | `bfuser.session.Notification` has a variant for each. [#7][notifier] adds the connection-bound notifier, capability gates, and transport error handling. |
-| Linux backing-file registration and passthrough | `OpenReply.passthrough` takes a `BackingId`, also usable in `CreateReply`. [#8][backing] adds registration lifetime, raw fd operations, and eligibility checks. `OpenReply.ordinary` returns `EINVAL` if given the passthrough flag. |
+| Kernel poll wakeup, entry and inode invalidation, store, delete, expiry, epoch, prune, and resend | `bfuser.session.Notification` has a variant for each. `bfuser.notifier` implements the capability and ABI gates, `ENOENT` policy, `PollNotifier`, and the callback transport seam over `protocol.encode_notification`. [#4][session] and [#5][linux] still bind session and connection handles to that seam and own resent-ID dispatch policy. |
+| Linux backing-file registration and passthrough | `OpenReply.passthrough` takes a wire `bfuser.filesystem.BackingId`, also usable in `CreateReply`. `bfuser.linux.BackingId` implements raw and managed registration lifetime, `BackingChannel` liveness, reuse helpers, the ioctl seam, and `BackingEligibility`. `OpenReply.ordinary` returns `EINVAL` if given the passthrough flag. Session reply wiring and live passthrough evidence remain pending. |
 
 ### Mount helper boundary and consumer authority
 
@@ -150,8 +199,15 @@ caller retains `Mounted.owner` for unmount and teardown.
 There is no live backend in the foundation. The planned GNU/Linux `/dev/fuse`
 backend uses native FUSE with an ABI ceiling of 7.47. The negotiated ABI and kernel
 offer determine whether a feature is usable. Unrestricted ioctl gets an explicit
-`ENOSYS`. Unsupported notifier calls get `ENOTSUP`. An operation such as `statx`
+`ENOSYS`. Unsupported notifier calls get `ENOTSUP`; their transport callback is supplied
+by the session or Linux adapter. An operation such as `statx`
 can stop arriving after `ENOSYS`. These are different outcomes.
+
+Backing passthrough has deterministic adapter and reply-encoding tests only on this
+branch. No privileged Linux run has exercised `FUSE_DEV_IOC_BACKING_OPEN`/`CLOSE` on a
+real `/dev/fuse`, so live backing bytes, concurrent reuse, stat size, and kernel effect
+observation remain unclaimed until a kernel/ABI 7.40+ environment with root in the
+initial user namespace, `CAP_SYS_ADMIN`, and `CONFIG_FUSE_PASSTHROUGH` records evidence.
 
 macOS backends are outside this Linux port. The upstream FSKit backend cannot
 deliver Linux kernel notification effects and may report a successful `chown`

@@ -1,0 +1,15 @@
+namespace bfuser.examples.support
+
+/// Flatten a data reply for example test assertions.
+pub fn read_bytes(reply: bfuser.filesystem.DataReply) -> Vec<u8> {
+    match reply {
+        .Bytes(bytes) => bytes.clone(),
+        .Vectored(parts) => {
+            let joined: Vec<u8> = []
+            for part in parts {
+                joined.push_bytes(part.view_of())
+            }
+            joined
+        },
+    }
+}

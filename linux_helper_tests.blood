@@ -220,6 +220,12 @@ priv layer MountHelperHost.Fake(move state: Shared<Mutex<FakeHelperState>>): Mou
     }
 }
 
+@derive(Copy, Eq, Show)
+enum HelperPollStep {
+    Events(i16),
+    Err(i32),
+}
+
 @derive(Eq, Show)
 enum HelperKernelCall {
     Open { path: str, flags: i32, mode: u32 },
@@ -245,7 +251,7 @@ struct HelperKernelState {
     mount_errno: i32 = 0,
     umount2_script: Vec<i32> = [],
     umount2_index: u64 = 0,
-    poll_script: Vec<i16> = [],
+    poll_script: Vec<HelperPollStep> = [],
     poll_index: u64 = 0,
     fstat_mode: u32 = 0o40755,
 }
@@ -298,20 +304,43 @@ priv layer Kernel.HelperFake(move state: Shared<Mutex<HelperKernelState>>): Kern
     }
 
     fn poll_events(fd: i32, timeout_ms: i32) -> i16 fails { std.os.Errno } {
-        Shared.with_mutex(state, { mut s => {
+        let step: HelperPollStep = Shared.with_mutex(state, { mut s => {
             s.calls.push(.Poll { fd, timeout_ms })
             let next = s.poll_script.get_cloned(s.poll_index)
             s.poll_index += 1
             match next {
                 .Some(events) => events,
-                .None => 0,
+                .None => HelperPollStep.Events(0),
             }
         } })
+        match step {
+            .Events(events) => events,
+            .Err(code) => fail std.os.Errno { code },
+        }
     }
 
     fn ioctl_clone(target_fd: i32, source_fd: i32) -> () fails { std.os.Errno } {
         let _ = target_fd
         let _ = source_fd
+        ()
+    }
+
+    fn ioctl_backing_open(
+        device_fd: i32,
+        backing_fd: i32,
+        flags: u32,
+        padding: u64,
+    ) -> u32 fails { std.os.Errno } {
+        let _ = device_fd
+        let _ = backing_fd
+        let _ = flags
+        let _ = padding
+        1
+    }
+
+    fn ioctl_backing_close(device_fd: i32, backing_id: u32) -> () fails { std.os.Errno } {
+        let _ = device_fd
+        let _ = backing_id
         ()
     }
 
@@ -384,7 +413,11 @@ priv fn push_kernel_umount2(state: view Shared<Mutex<HelperKernelState>>, code: 
 }
 
 priv fn push_kernel_poll(state: view Shared<Mutex<HelperKernelState>>, events: i16) -> () {
-    Shared.with_mutex(state, { mut s => s.poll_script.push(events) })
+    Shared.with_mutex(state, { mut s => s.poll_script.push(HelperPollStep.Events(events)) })
+}
+
+priv fn push_kernel_poll_error(state: view Shared<Mutex<HelperKernelState>>, code: i32) -> () {
+    Shared.with_mutex(state, { mut s => s.poll_script.push(HelperPollStep.Err(code)) })
 }
 
 priv fn helper_kernel_calls(state: view Shared<Mutex<HelperKernelState>>) -> Vec<HelperKernelCall> {
@@ -397,6 +430,38 @@ priv fn helper_config(move options: Vec<MountOption>, acl: SessionAcl) -> Config
         acl,
         n_threads: .None,
         clone_fd: false,
+    }
+}
+
+priv fn helper_mount_error(path: str, config: Config) -> Option<bfuser.errno.Errno> needs {
+    Kernel,
+    MountHelperHost,
+} {
+    let outcome = try mount(path, config)
+    match move outcome {
+        .Ok(mounted) => {
+            let Mounted { connection, owner } = move mounted
+            let _ = owner
+            LinuxConnection.close(move connection)
+            .None
+        },
+        .Err(error) => .Some(error),
+    }
+}
+
+priv fn helper_mount_through_error(
+    path: str,
+    config: Config,
+) -> Option<bfuser.errno.Errno> needs { Kernel, MountHelperHost } {
+    let outcome = try mount_through_helper(path, config)
+    match move outcome {
+        .Ok(mounted) => {
+            let Mounted { connection, owner } = move mounted
+            let _ = owner
+            LinuxConnection.close(move connection)
+            .None
+        },
+        .Err(error) => .Some(error),
     }
 }
 
@@ -700,11 +765,12 @@ test "unified mount prefers direct mount when permitted and starts no helper" {
         MountHelperHost.Fake(Shared.share(helper_state)),
     } {
         let mounted = mount("/mnt/direct", helper_config([], .Owner))?
-        assert mounted.connection.raw_fd() == 11
-        assert mounted.owner.kind() == .Direct
-        assert mounted.owner.auto_unmount_pid() is .None
-        assert mounted.owner.is_attached()
-        mounted.connection.close()
+        let Mounted { connection, owner } = move mounted
+        defer LinuxConnection.close(move connection)
+        assert connection.raw_fd() == 11
+        assert owner.kind() == .Direct
+        assert owner.auto_unmount_pid() is .None
+        assert owner.is_attached()
     }
     let host_calls = helper_calls(helper_state)
     assert host_calls.len() == 1
@@ -745,15 +811,16 @@ test "direct mount EPERM falls back to helper with escaped options and reaps it"
         MountHelperHost.Fake(Shared.share(helper_state)),
     } {
         let mounted = mount("/mnt/helper", config)?
-        assert mounted.connection.raw_fd() == 30
-        assert mounted.owner.kind() == .Helper
-        assert mounted.owner.auto_unmount_pid() is .None
-        assert mounted.owner.is_attached()
-        let unmounted = mounted.owner.unmount(mounted.connection)?
+        let Mounted { connection, owner } = move mounted
+        defer LinuxConnection.close(move connection)
+        assert connection.raw_fd() == 30
+        assert owner.kind() == .Helper
+        assert owner.auto_unmount_pid() is .None
+        assert owner.is_attached()
+        let unmounted = owner.unmount(connection)?
         assert unmounted == .Detached
-        assert !mounted.owner.is_attached()
-        assert mounted.connection.raw_fd() == 30
-        mounted.connection.close()
+        assert !owner.is_attached()
+        assert connection.raw_fd() == 30
     }
     let host_calls = helper_calls(helper_state)
     assert host_calls.len() == 7
@@ -810,17 +877,18 @@ test "AutoUnmount mounts through the helper, drains diagnostics, and releases wa
         MountHelperHost.Fake(Shared.share(helper_state)),
     } {
         let mounted = mount("/mnt/auto", config)?
-        assert mounted.connection.raw_fd() == 30
-        assert mounted.owner.kind() == .Helper
-        assert mounted.owner.auto_unmount_pid() == .Some(300)
-        assert mounted.owner.is_attached()
-        let unmounted = mounted.owner.unmount(mounted.connection)?
+        let Mounted { connection, owner } = move mounted
+        defer LinuxConnection.close(move connection)
+        assert connection.raw_fd() == 30
+        assert owner.kind() == .Helper
+        assert owner.auto_unmount_pid() == .Some(300)
+        assert owner.is_attached()
+        let unmounted = owner.unmount(connection)?
         assert unmounted == .Detached
-        assert !mounted.owner.is_attached()
-        assert mounted.owner.auto_unmount_pid() is .None
-        let again = mounted.owner.unmount(mounted.connection)?
+        assert !owner.is_attached()
+        assert owner.auto_unmount_pid() is .None
+        let again = owner.unmount(connection)?
         assert again == .AlreadyDetached
-        mounted.connection.close()
     }
     let host_calls = helper_calls(helper_state)
     assert host_calls.len() == 12
@@ -878,12 +946,13 @@ test "AutoUnmount dead connection skips path unmount and releases only its watch
         MountHelperHost.Fake(Shared.share(helper_state)),
     } {
         let mounted = mount("/mnt/auto-dead", config)?
+        let Mounted { connection, owner } = move mounted
+        defer LinuxConnection.close(move connection)
         push_kernel_poll(kernel_state, std.os.POLLERR)
-        let unmounted = mounted.owner.unmount(mounted.connection)?
+        let unmounted = owner.unmount(connection)?
         assert unmounted == .ConnectionGone
-        assert !mounted.owner.is_attached()
-        assert mounted.owner.auto_unmount_pid() is .None
-        mounted.connection.close()
+        assert !owner.is_attached()
+        assert owner.auto_unmount_pid() is .None
     }
     let host_calls = helper_calls(helper_state)
     assert host_calls.len() == 10
@@ -914,12 +983,13 @@ test "AutoUnmount EPERM unmount uses helper and releases watcher after success" 
         MountHelperHost.Fake(Shared.share(helper_state)),
     } {
         let mounted = mount("/mnt/auto-unmount", config)?
+        let Mounted { connection, owner } = move mounted
+        defer LinuxConnection.close(move connection)
         push_kernel_umount2(kernel_state, bfuser.errno.Errno.EPERM.code())
-        let unmounted = mounted.owner.unmount(mounted.connection)?
+        let unmounted = owner.unmount(connection)?
         assert unmounted == .Detached
-        assert !mounted.owner.is_attached()
-        assert mounted.owner.auto_unmount_pid() is .None
-        mounted.connection.close()
+        assert !owner.is_attached()
+        assert owner.auto_unmount_pid() is .None
     }
     let host_calls = helper_calls(helper_state)
     assert host_calls.len() == 12
@@ -958,14 +1028,15 @@ test "failed helper unmount keeps owner retryable and still drops the AutoUnmoun
         MountHelperHost.Fake(Shared.share(helper_state)),
     } {
         let mounted = mount("/mnt/auto-fail", config)?
-        let first = try mounted.owner.unmount(mounted.connection)
+        let Mounted { connection, owner } = move mounted
+        defer LinuxConnection.close(move connection)
+        let first = try owner.unmount(connection)
         assert first.err() == .Some(bfuser.errno.Errno.EIO)
-        assert mounted.owner.is_attached()
-        assert mounted.owner.auto_unmount_pid() is .None
-        let second = mounted.owner.unmount(mounted.connection)?
+        assert owner.is_attached()
+        assert owner.auto_unmount_pid() is .None
+        let second = owner.unmount(connection)?
         assert second == .Detached
-        assert !mounted.owner.is_attached()
-        mounted.connection.close()
+        assert !owner.is_attached()
     }
     let host_calls = helper_calls(helper_state)
     assert host_calls.len() == 12
@@ -993,6 +1064,7 @@ test "direct owner helper unmount preserves spawn errno, reports nonzero status,
             assert false
             return
         };
+        defer LinuxConnection.close(move connection)
         let first = try owner.unmount(connection)
         assert first.err() == .Some(bfuser.errno.Errno.ENOENT)
         assert owner.is_attached()
@@ -1002,7 +1074,6 @@ test "direct owner helper unmount preserves spawn errno, reports nonzero status,
         let third = owner.unmount(connection)?
         assert third == .Detached
         assert !owner.is_attached()
-        connection.close()
     }
     let runs: u64 = 0
     for call in helper_calls(helper_state) {
@@ -1035,8 +1106,7 @@ test "helper handoff failures classify allow_other, silent failures, start error
         Kernel.HelperFake(Shared.share(allow_kernel)),
         MountHelperHost.Fake(Shared.share(allow_state)),
     } {
-        let result = try mount("/mnt/allow", config)
-        assert result.err() == .Some(bfuser.errno.Errno.EACCES)
+        assert helper_mount_error("/mnt/allow", config) == .Some(bfuser.errno.Errno.EACCES)
     }
     let allow_calls = helper_calls(allow_state)
     assert allow_calls.len() == 6
@@ -1055,8 +1125,7 @@ test "helper handoff failures classify allow_other, silent failures, start error
         Kernel.HelperFake(Shared.share(silent_kernel)),
         MountHelperHost.Fake(Shared.share(silent_state)),
     } {
-        let result = try mount("/mnt/silent", config)
-        assert result.err() == .Some(bfuser.errno.Errno.EIO)
+        assert helper_mount_error("/mnt/silent", config) == .Some(bfuser.errno.Errno.EIO)
     }
 
     let start_state = Shared.new_mutex(FakeHelperState {})
@@ -1069,8 +1138,7 @@ test "helper handoff failures classify allow_other, silent failures, start error
         Kernel.HelperFake(Shared.share(start_kernel)),
         MountHelperHost.Fake(Shared.share(start_state)),
     } {
-        let result = try mount("/mnt/start", config)
-        assert result.err() == .Some(bfuser.errno.Errno.ENOENT)
+        assert helper_mount_error("/mnt/start", config) == .Some(bfuser.errno.Errno.ENOENT)
     }
     let start_calls = helper_calls(start_state)
     assert start_calls.len() == 3
@@ -1093,8 +1161,7 @@ test "helper handoff failures classify allow_other, silent failures, start error
         Kernel.HelperFake(Shared.share(wait_kernel)),
         MountHelperHost.Fake(Shared.share(wait_state)),
     } {
-        let result = try mount_through_helper("/mnt/wait-fail", plain_config)
-        assert result.err() == .Some(bfuser.errno.Errno.ECHILD)
+        assert helper_mount_through_error("/mnt/wait-fail", plain_config) == .Some(bfuser.errno.Errno.ECHILD)
     }
     let wait_calls = helper_calls(wait_state)
     assert wait_calls.len() == 7
@@ -1114,9 +1181,10 @@ test "helper handoff failures classify allow_other, silent failures, start error
         MountHelperHost.Fake(Shared.share(status_state)),
     } {
         let mounted = mount_through_helper("/mnt/status", plain_config)?
-        assert mounted.owner.kind() == .Helper
-        assert mounted.connection.raw_fd() == 30
-        mounted.connection.close()
+        let Mounted { connection, owner } = move mounted
+        defer LinuxConnection.close(move connection)
+        assert owner.kind() == .Helper
+        assert connection.raw_fd() == 30
     }
 }
 
@@ -1134,8 +1202,7 @@ test "AutoUnmount Owner version failure happens before resolve or helper start" 
         Kernel.HelperFake(Shared.share(kernel_state)),
         MountHelperHost.Fake(Shared.share(helper_state)),
     } {
-        let result = try mount("/mnt/old-helper", config)
-        assert result.err() == .Some(bfuser.errno.Errno.EINVAL)
+        assert helper_mount_error("/mnt/old-helper", config) == .Some(bfuser.errno.Errno.EINVAL)
     }
     let calls = helper_calls(helper_state)
     assert calls.len() == 2
@@ -1168,24 +1235,26 @@ test "concurrent helper mounts keep independent watchers and replacement unmount
         MountHelperHost.Fake(Shared.share(helper_state)),
     } {
         let first = mount("/mnt/one", config)?
+        let Mounted { connection: first_connection, owner: first_owner } = move first
+        defer LinuxConnection.close(move first_connection)
         let second = mount("/mnt/two", config)?
-        assert first.owner.auto_unmount_pid() == .Some(300)
-        assert second.owner.auto_unmount_pid() == .Some(301)
-        assert first.connection.raw_fd() == 30
-        assert second.connection.raw_fd() == 31
+        let Mounted { connection: second_connection, owner: second_owner } = move second
+        defer LinuxConnection.close(move second_connection)
+        assert first_owner.auto_unmount_pid() == .Some(300)
+        assert second_owner.auto_unmount_pid() == .Some(301)
+        assert first_connection.raw_fd() == 30
+        assert second_connection.raw_fd() == 31
 
         push_kernel_poll(kernel_state, std.os.POLLERR)
-        let old_unmounted = first.owner.unmount(first.connection)?
+        let old_unmounted = first_owner.unmount(first_connection)?
         assert old_unmounted == .ConnectionGone
-        assert !first.owner.is_attached()
-        assert second.owner.is_attached()
-        assert second.owner.auto_unmount_pid() == .Some(301)
+        assert !first_owner.is_attached()
+        assert second_owner.is_attached()
+        assert second_owner.auto_unmount_pid() == .Some(301)
 
-        let replacement_unmounted = second.owner.unmount(second.connection)?
+        let replacement_unmounted = second_owner.unmount(second_connection)?
         assert replacement_unmounted == .Detached
-        assert !second.owner.is_attached()
-        first.connection.close()
-        second.connection.close()
+        assert !second_owner.is_attached()
     }
     let host_calls = helper_calls(helper_state)
     // Second mount drains and closes its own stdio, then old watcher closes 20/300,
@@ -1212,6 +1281,46 @@ test "concurrent helper mounts keep independent watchers and replacement unmount
     let kernel_calls = helper_kernel_calls(kernel_state)
     let umounts: u64 = 0
     for call in kernel_calls {
+        if call is .Umount2 { .. } {
+            umounts += 1
+        }
+    }
+    assert umounts == 1
+}
+
+test "helper unmount propagates liveness failure and keeps the owner retryable" {
+    let kernel_state = Shared.new_mutex(HelperKernelState { next_fd: 10, uid: 0 })
+    let helper_state = Shared.new_mutex(FakeHelperState {})
+    defer Shared.release_mutex(move kernel_state)
+    defer Shared.release_mutex(move helper_state)
+    helper_env(helper_state, "/helper/fm")
+    push_helper_start(helper_state, helper_start(20, 300, 21, 22))
+    push_helper_receive(helper_state, FakeHelperReceive { errno: 0, fd: 30 })
+    let options: Vec<MountOption> = []
+    options.push(.AutoUnmount)
+    let config = helper_config(options, .Owner)
+    provide {
+        Kernel.HelperFake(Shared.share(kernel_state)),
+        MountHelperHost.Fake(Shared.share(helper_state)),
+    } {
+        let mounted = mount("/mnt/auto-poll-fail", config)?
+        let Mounted { connection, owner } = move mounted
+        defer LinuxConnection.close(move connection)
+        push_kernel_poll_error(kernel_state, bfuser.errno.Errno.EBADF.code())
+        let first = try owner.unmount(connection)
+        assert first.err() == .Some(bfuser.errno.Errno.EBADF)
+        assert owner.is_attached()
+        assert owner.auto_unmount_pid() is .None
+        let second = owner.unmount(connection)?
+        assert second == .Detached
+        assert !owner.is_attached()
+    }
+    let host_calls = helper_calls(helper_state)
+    assert host_calls.len() == 10
+    assert host_calls[8] == FakeHelperCall.Close { fd: 20 }
+    assert host_calls[9] == FakeHelperCall.ReapAsync { pid: 300 }
+    let umounts: u64 = 0
+    for call in helper_kernel_calls(kernel_state) {
         if call is .Umount2 { .. } {
             umounts += 1
         }

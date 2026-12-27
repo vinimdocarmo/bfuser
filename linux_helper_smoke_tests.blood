@@ -41,19 +41,20 @@ test "Linux helper smoke test mounts escaped name and subtype and unmounts" {
         let .Some(mounted) = mounted_opt else {
             return
         };
-        assert mounted.owner.kind() == .Helper
-        assert mounted.owner.auto_unmount_pid() is .None
-        assert mounted.connection.is_alive()
+        let Mounted { connection, owner } = move mounted
+        defer LinuxConnection.close(move connection)
+        assert owner.kind() == .Helper
+        assert owner.auto_unmount_pid() is .None
+        assert connection.is_alive()?
         let mounts = std.sys.Fs.read_text("/proc/self/mounts") ?? ""
         assert mounts.contains(mountpoint)
         assert mounts.contains("fuser,helper")
         assert mounts.contains("fuse.bfuserhelper")
-        let unmounted = mounted.owner.unmount(mounted.connection)?
+        let unmounted = owner.unmount(connection)?
         assert unmounted == .Detached
-        assert !mounted.owner.is_attached()
+        assert !owner.is_attached()
         let after = std.sys.Fs.read_text("/proc/self/mounts") ?? ""
         assert !after.contains(mountpoint)
-        mounted.connection.close()
     }
 }
 
@@ -96,9 +97,11 @@ test "Linux AutoUnmount smoke test mounts through helper and reaps watcher" {
         let .Some(mounted) = mounted_opt else {
             return
         };
-        assert mounted.owner.kind() == .Helper
-        assert mounted.connection.is_alive()
-        let pid = match mounted.owner.auto_unmount_pid() {
+        let Mounted { connection, owner } = move mounted
+        defer LinuxConnection.close(move connection)
+        assert owner.kind() == .Helper
+        assert connection.is_alive()?
+        let pid = match owner.auto_unmount_pid() {
             .Some(pid) => pid,
             .None => {
                 assert false
@@ -108,10 +111,10 @@ test "Linux AutoUnmount smoke test mounts through helper and reaps watcher" {
         assert std.sys.Fs.exists("/proc/${pid}") ?? false
         let mounts = std.sys.Fs.read_text("/proc/self/mounts") ?? ""
         assert mounts.contains(mountpoint)
-        let unmounted = mounted.owner.unmount(mounted.connection)?
+        let unmounted = owner.unmount(connection)?
         assert unmounted == .Detached
-        assert !mounted.owner.is_attached()
-        assert mounted.owner.auto_unmount_pid() is .None
+        assert !owner.is_attached()
+        assert owner.auto_unmount_pid() is .None
         let after = std.sys.Fs.read_text("/proc/self/mounts") ?? ""
         assert !after.contains(mountpoint)
         let deadline = std.perf.now_ns() + 5_000_000_000u64
@@ -121,7 +124,6 @@ test "Linux AutoUnmount smoke test mounts through helper and reaps watcher" {
             }
         }
         assert !(std.sys.Fs.exists("/proc/${pid}") ?? false)
-        mounted.connection.close()
     }
 }
 
@@ -167,15 +169,16 @@ test "Linux unprivileged unified mount falls back to helper and unmounts through
         let .Some(mounted) = mounted_opt else {
             return
         };
-        assert mounted.owner.kind() == .Helper
-        assert mounted.connection.is_alive()
+        let Mounted { connection, owner } = move mounted
+        defer LinuxConnection.close(move connection)
+        assert owner.kind() == .Helper
+        assert connection.is_alive()?
         let mounts = std.sys.Fs.read_text("/proc/self/mounts") ?? ""
         assert mounts.contains(mountpoint)
-        let unmounted = mounted.owner.unmount(mounted.connection)?
+        let unmounted = owner.unmount(connection)?
         assert unmounted == .Detached
         let after = std.sys.Fs.read_text("/proc/self/mounts") ?? ""
         assert !after.contains(mountpoint)
-        mounted.connection.close()
     }
 }
 

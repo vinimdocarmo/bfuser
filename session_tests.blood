@@ -1,0 +1,1074 @@
+namespace bfuser.session
+
+priv fn id(value: u64) -> bfuser.values.RequestId {
+    bfuser.values.RequestId { value }
+}
+
+priv fn ino(value: u64) -> bfuser.values.INodeNo {
+    bfuser.values.INodeNo { value }
+}
+
+priv fn frame_full(
+    opcode: u32,
+    unique: u64,
+    nodeid: u64,
+    uid: u32,
+    gid: u32,
+    pid: u32,
+    total_extlen: u16,
+    payload: [u8],
+) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(40 + payload.len())
+    out.push_u32_le((40 + payload.len()).to_u32())
+    out.push_u32_le(opcode)
+    out.push_u64_le(unique)
+    out.push_u64_le(nodeid)
+    out.push_u32_le(uid)
+    out.push_u32_le(gid)
+    out.push_u32_le(pid)
+    out.push_u16_le(total_extlen)
+    out.push_u16_le(0)
+    out.push_bytes(payload)
+    out.into_vec()
+}
+
+priv fn frame(opcode: u32, unique: u64, nodeid: u64, payload: [u8]) -> Vec<u8> {
+    frame_full(opcode, unique, nodeid, 1000, 1001, 42, 0, payload)
+}
+
+priv fn init_payload(major: u32, minor: u32, max_readahead: u32, offered: u64) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(16)
+    out.push_u32_le(major)
+    out.push_u32_le(minor)
+    out.push_u32_le(max_readahead)
+    out.push_u32_le((offered & 0xffff_ffff).to_u32())
+    out.into_vec()
+}
+
+priv fn init_frame(unique: u64, major: u32, minor: u32, offered: u64) -> Vec<u8> {
+    frame(26, unique, 0, init_payload(major, minor, 0x20000, offered))
+}
+
+priv fn lookup_frame(unique: u64, parent: u64, name: [u8]) -> Vec<u8> {
+    let payload = std.bytes.Bytes.new()
+    payload.push_bytes(name)
+    payload.push_byte(0)
+    frame(1, unique, parent, payload.into_vec())
+}
+
+priv fn destroy_frame(unique: u64) -> Vec<u8> {
+    frame(38, unique, 0, [])
+}
+
+priv fn forget_frame(unique: u64, nodeid: u64, lookups: u64) -> Vec<u8> {
+    let payload = std.bytes.Bytes.with_capacity(8)
+    payload.push_u64_le(lookups)
+    frame(2, unique, nodeid, payload.into_vec())
+}
+
+priv fn batch_forget_frame(unique: u64, nodes: [bfuser.filesystem.Forget]) -> Vec<u8> {
+    let payload = std.bytes.Bytes.new()
+    payload.push_u32_le(nodes.len().to_u32())
+    payload.push_u32_le(0)
+    for node in nodes {
+        payload.push_u64_le(node.ino.value)
+        payload.push_u64_le(node.lookups)
+    }
+    frame(42, unique, 0, payload.into_vec())
+}
+
+priv fn interrupt_frame(unique: u64, target: u64) -> Vec<u8> {
+    let payload = std.bytes.Bytes.with_capacity(8)
+    payload.push_u64_le(target)
+    frame(36, unique, 0, payload.into_vec())
+}
+
+priv fn setxattr_frame(unique: u64, ino_value: u64, ext_bits: u32, extended: bool) -> Vec<u8> {
+    let payload = std.bytes.Bytes.new()
+    payload.push_u32_le(1)
+    payload.push_u32_le(0)
+    if extended {
+        payload.push_u32_le(ext_bits)
+        payload.push_u32_le(0)
+    }
+    payload.push_bytes([117, 115, 101, 114, 46, 120, 0])
+    payload.push_bytes([7])
+    frame(21, unique, ino_value, payload.into_vec())
+}
+
+priv fn ioctl_frame(unique: u64, ino_value: u64, flags: u32) -> Vec<u8> {
+    let payload = std.bytes.Bytes.new()
+    payload.push_u64_le(1)
+    payload.push_u32_le(flags)
+    payload.push_u32_le(9)
+    payload.push_u64_le(0)
+    payload.push_u32_le(0)
+    payload.push_u32_le(8)
+    frame(39, unique, ino_value, payload.into_vec())
+}
+
+priv fn copy_frame(unique: u64, opcode: u32, length: u64) -> Vec<u8> {
+    let payload = std.bytes.Bytes.new()
+    payload.push_u64_le(1)
+    payload.push_u64_le(10)
+    payload.push_u64_le(2)
+    payload.push_u64_le(3)
+    payload.push_u64_le(20)
+    payload.push_u64_le(length)
+    payload.push_u64_le(0)
+    frame(opcode, unique, 5, payload.into_vec())
+}
+
+priv fn readdir_frame(unique: u64, ino_value: u64, size: u32) -> Vec<u8> {
+    let payload = std.bytes.Bytes.new()
+    payload.push_u64_le(1)
+    payload.push_u64_le(0)
+    payload.push_u32_le(size)
+    payload.push_u32_le(0)
+    payload.push_u64_le(0)
+    payload.push_u32_le(0)
+    payload.push_u32_le(0)
+    frame(28, unique, ino_value, payload.into_vec())
+}
+
+priv fn frame_len(frame: bfuser.protocol.ReplyFrame) -> u64 {
+    frame.total_len.to_u64()
+}
+
+priv fn frame_error(frame: bfuser.protocol.ReplyFrame) -> i32 {
+    frame.error
+}
+
+priv fn frame_unique(frame: bfuser.protocol.ReplyFrame) -> u64 {
+    frame.unique.value
+}
+
+priv fn test_attr(ino_value: u64) -> bfuser.values.FileAttr {
+    bfuser.values.FileAttr {
+        ino: ino(ino_value),
+        size: 0,
+        blocks: 0,
+        atime: bfuser.values.Timestamp.EPOCH,
+        mtime: bfuser.values.Timestamp.EPOCH,
+        ctime: bfuser.values.Timestamp.EPOCH,
+        crtime: bfuser.values.Timestamp.EPOCH,
+        kind: .RegularFile,
+        perm: bfuser.flags.Mode.permissions_of(0o644),
+        nlink: 1,
+        uid: 1000,
+        gid: 1001,
+        rdev: 0,
+        blksize: 4096,
+        flags: 0,
+    }
+}
+
+priv fn entry_reply(ino_value: u64) -> bfuser.filesystem.EntryReply {
+    bfuser.filesystem.EntryReply {
+        attr: test_attr(ino_value),
+        generation: bfuser.values.Generation { value: 1 },
+        entry_ttl: bfuser.filesystem.CacheTime { seconds: 1 },
+        attr_ttl: bfuser.filesystem.CacheTime { seconds: 1 },
+    }
+}
+
+priv fn directory_reply() -> bfuser.filesystem.DirectoryReply {
+    let entries: Vec<bfuser.filesystem.DirectoryEntry> = [
+        bfuser.filesystem.DirectoryEntry {
+            ino: ino(2),
+            kind: .RegularFile,
+            name: [97, 98, 99],
+            next_cookie: bfuser.filesystem.DirectoryCookie { value: 1 },
+        },
+    ]
+    bfuser.filesystem.DirectoryReply { entries }
+}
+
+priv struct FsState {
+    events: Vec<u8>,
+    init_requested: u64,
+    lookup_calls: u64,
+    forget_calls: u64,
+    destroy_calls: u64,
+    interrupt_calls: u64,
+    interrupt_eagain: u64,
+    interrupt_enosys: bool,
+    copy_len: u64,
+    setxattr_calls: u64,
+    ioctl_calls: u64,
+    last_lookup_name: Vec<u8>,
+}
+
+priv fn new_fs_state() -> std.sync.Shared<std.sync.Mutex<FsState>> {
+    std.sync.Shared.new_mutex(FsState {
+        events: [],
+        init_requested: 0,
+        lookup_calls: 0,
+        forget_calls: 0,
+        destroy_calls: 0,
+        interrupt_calls: 0,
+        interrupt_eagain: 0,
+        interrupt_enosys: false,
+        copy_len: 0,
+        setxattr_calls: 0,
+        ioctl_calls: 0,
+        last_lookup_name: [],
+    })
+}
+
+priv layer RecordingFs(move state: std.sync.Shared<std.sync.Mutex<FsState>>): SyncFilesystem {
+    fn init(req: bfuser.filesystem.RequestContext, mut config: bfuser.filesystem.KernelConfig) -> () fails { bfuser.filesystem.InitError } {
+        let _ = req
+        std.sync.Shared.with_mutex(state, { mut s =>
+            s.events.push(1)
+            s.init_requested = config.requested.bits
+        })
+        config.requested = config.requested.union(bfuser.flags.InitFlags.FUSE_EXPORT_SUPPORT)
+    }
+
+    fn destroy() -> () {
+        std.sync.Shared.with_mutex(state, { mut s =>
+            s.events.push(9)
+            s.destroy_calls += 1
+        })
+    }
+
+    fn lookup(
+        req: bfuser.filesystem.RequestContext,
+        parent: bfuser.values.INodeNo,
+        name: [u8],
+        move reply: Reply<bfuser.filesystem.EntryReply>,
+    ) -> () {
+        let _ = (req, parent)
+        std.sync.Shared.with_mutex(state, { mut s =>
+            s.events.push(2)
+            s.lookup_calls += 1
+            s.last_lookup_name = name.to_vec()
+        })
+        let _ = reply.complete(entry_reply(parent.value + 1))
+    }
+
+    fn forget(req: bfuser.filesystem.RequestContext, node: bfuser.filesystem.Forget) -> () {
+        let _ = (req, node)
+        std.sync.Shared.with_mutex(state, { mut s =>
+            s.events.push(3)
+            s.forget_calls += 1
+        })
+    }
+
+    fn interrupt(req: bfuser.filesystem.RequestContext, target: bfuser.values.RequestId) -> () fails { bfuser.errno.Errno } {
+        let _ = (req, target)
+        let mode = std.sync.Shared.with_mutex(state, { mut s =>
+            s.events.push(5)
+            s.interrupt_calls += 1
+            if s.interrupt_eagain > 0u64 {
+                s.interrupt_eagain -= 1u64
+                1u8
+            } else if s.interrupt_enosys {
+                2u8
+            } else {
+                0u8
+            }
+        })
+        if mode == 1u8 {
+            fail bfuser.errno.Errno.EAGAIN
+        }
+        if mode == 2u8 {
+            fail bfuser.errno.Errno.ENOSYS
+        }
+        ()
+    }
+
+    fn setxattr(
+        req: bfuser.filesystem.RequestContext,
+        ino_value: bfuser.values.INodeNo,
+        name: [u8],
+        value: [u8],
+        flags: bfuser.flags.XattrFlags,
+        kill_sgid: bool,
+        move reply: Reply<()>,
+    ) -> () {
+        let _ = (req, ino_value, name, value, flags, kill_sgid)
+        std.sync.Shared.with_mutex(state, { mut s =>
+            s.events.push(6)
+            s.setxattr_calls += 1
+        })
+        let _ = reply.complete(())
+    }
+
+    fn ioctl(
+        req: bfuser.filesystem.RequestContext,
+        ino_value: bfuser.values.INodeNo,
+        handle: bfuser.values.FileHandle,
+        flags: bfuser.flags.IoctlFlags,
+        cmd: u32,
+        input: [u8],
+        out_size: u32,
+        move reply: Reply<bfuser.filesystem.IoctlReply>,
+    ) -> () {
+        let _ = (req, ino_value, handle, flags, cmd, input, out_size)
+        std.sync.Shared.with_mutex(state, { mut s =>
+            s.events.push(7)
+            s.ioctl_calls += 1
+        })
+        let _ = reply.complete(bfuser.filesystem.IoctlReply { result: 0, data: [] })
+    }
+
+    fn copy_file_range(
+        req: bfuser.filesystem.RequestContext,
+        source: bfuser.filesystem.FilePosition,
+        destination: bfuser.filesystem.FilePosition,
+        length: u64,
+        flags: bfuser.flags.CopyFileRangeFlags,
+        move reply: Reply<bfuser.filesystem.CopyReply>,
+    ) -> () {
+        let _ = (req, source, destination, flags)
+        std.sync.Shared.with_mutex(state, { mut s =>
+            s.events.push(8)
+            s.copy_len = length
+        })
+        let _ = reply.complete(bfuser.filesystem.CopyReply { count: length })
+    }
+
+    fn readdir(
+        req: bfuser.filesystem.RequestContext,
+        dir: bfuser.filesystem.DirectoryPosition,
+        size: u32,
+        move reply: Reply<bfuser.filesystem.DirectoryReply>,
+    ) -> () {
+        let _ = (req, dir, size)
+        let _ = reply.complete(directory_reply())
+    }
+}
+
+priv layer FailInit: SyncFilesystem {
+    fn init(req: bfuser.filesystem.RequestContext, mut config: bfuser.filesystem.KernelConfig) -> () fails { bfuser.filesystem.InitError } {
+        let _ = (req, config)
+        fail bfuser.filesystem.InitError {
+            error: std.sys.IoError { path: "backing directory", kind: .Denied },
+            native_errno: .Some(bfuser.errno.Errno.EPERM),
+        }
+    }
+}
+
+priv fn release_held(move held: std.sync.Shared<std.sync.Mutex<Vec<Reply<bfuser.filesystem.EntryReply>>>>) {
+    std.sync.Shared.release_mutex_with(move held, |move items| {
+        items.drain_with(|move item| { let _ = item.abandon() })
+    })
+}
+
+priv fn release_defer_state(move state: std.sync.Shared<std.sync.Mutex<FsState>>) {
+    std.sync.Shared.release_mutex(move state)
+}
+
+priv fn take_held(held: std.sync.Shared<std.sync.Mutex<Vec<Reply<bfuser.filesystem.EntryReply>>>>) -> Option<Reply<bfuser.filesystem.EntryReply>> {
+    std.sync.Shared.with_mutex(held, { mut items => items.try_pop() })
+}
+
+priv fn held_count(held: std.sync.Shared<std.sync.Mutex<Vec<Reply<bfuser.filesystem.EntryReply>>>>) -> u64 {
+    std.sync.Shared.with_mutex(held, { items => items.len() })
+}
+
+priv layer DeferFs(
+    move state: std.sync.Shared<std.sync.Mutex<FsState>>,
+    held: std.sync.Shared<std.sync.Mutex<Vec<Reply<bfuser.filesystem.EntryReply>>>>,
+): SyncFilesystem {
+    fn lookup(
+        req: bfuser.filesystem.RequestContext,
+        parent: bfuser.values.INodeNo,
+        name: [u8],
+        move reply: Reply<bfuser.filesystem.EntryReply>,
+    ) -> () {
+        let _ = (req, parent)
+        std.sync.Shared.with_mutex(state, { mut s =>
+            s.events.push(2)
+            s.lookup_calls += 1
+            s.last_lookup_name = name.to_vec()
+        })
+        std.sync.Shared.with_mutex(held, { mut items => items.push_linear(move reply) })
+    }
+
+    fn interrupt(req: bfuser.filesystem.RequestContext, target: bfuser.values.RequestId) -> () fails { bfuser.errno.Errno } {
+        let _ = (req, target)
+        let mode = std.sync.Shared.with_mutex(state, { mut s =>
+            s.events.push(5)
+            s.interrupt_calls += 1
+            if s.interrupt_eagain > 0u64 {
+                s.interrupt_eagain -= 1u64
+                1u8
+            } else if s.interrupt_enosys {
+                2u8
+            } else {
+                0u8
+            }
+        })
+        if mode == 1u8 {
+            fail bfuser.errno.Errno.EAGAIN
+        }
+        if mode == 2u8 {
+            fail bfuser.errno.Errno.ENOSYS
+        }
+        ()
+    }
+}
+
+priv fn options() -> bfuser.protocol.InitOptions {
+    bfuser.protocol.InitOptions {
+        default_permissions: false,
+        acl: .Owner,
+        page_size: 4096,
+    }
+}
+
+priv fn offered_flags() -> bfuser.flags.InitFlags {
+    bfuser.filesystem.DEFAULT_INIT_FLAGS.union(bfuser.flags.InitFlags.FUSE_EXPORT_SUPPORT)
+}
+
+priv fn fs_snapshot(state: std.sync.Shared<std.sync.Mutex<FsState>>) -> FsState {
+    std.sync.Shared.with_mutex(state, { s => s.clone() })
+}
+
+test "INIT runs filesystem init before serving and negotiates offered flags" {
+    let state = new_fs_state()
+    defer release_defer_state(move state)
+    let link = MemoryConnection.new()
+    defer link.release()
+    let session = Session.new_with_owner(7, 1000)
+    defer session.release()
+    provide { Connection.Memory(link.state()), RecordingFs(state.share()), std.sys.Stdio.Null } {
+        assert Session.phase(session) == .Handshaking
+        assert !Session.is_ready(session)
+        let step = Session.handshake_frame(session, init_frame(100, 7, 47, offered_flags().bits), options())?
+        assert step == .Ready
+        assert Session.phase(session) == .Serving
+        assert Session.is_ready(session)
+        let negotiated = Session.negotiated(session)
+        let .Some(neg) = negotiated else { assert false; return }
+        assert neg.version == bfuser.values.Version { major: 7, minor: 47 }
+        assert neg.negotiated.contains(bfuser.flags.InitFlags.FUSE_ASYNC_READ)
+        assert neg.negotiated.contains(bfuser.flags.InitFlags.FUSE_EXPORT_SUPPORT)
+        assert neg.kernel_capabilities.contains(bfuser.flags.InitFlags.FUSE_EXPORT_SUPPORT)
+        assert Session.flush_replies(session).sent == 1
+    }
+    let sent = link.sent_frames()
+    assert sent.len() == 1
+    assert frame_error(sent[0]) == 0
+    assert frame_unique(sent[0]) == 100
+    let snapshot = fs_snapshot(state)
+    assert snapshot.events == [1]
+    assert snapshot.init_requested == bfuser.filesystem.DEFAULT_INIT_FLAGS.bits
+}
+
+test "INIT newer-major retry sends version only and keeps waiting" {
+    let state = new_fs_state()
+    defer release_defer_state(move state)
+    let link = MemoryConnection.new()
+    defer link.release()
+    let session = Session.new_with_owner(8, 1000)
+    defer session.release()
+    provide { Connection.Memory(link.state()), RecordingFs(state.share()), std.sys.Stdio.Null } {
+        let retry = Session.handshake_frame(session, init_frame(101, 8, 0, offered_flags().bits), options())?
+        assert retry == .Retry
+        assert Session.phase(session) == .Handshaking
+        assert Session.flush_replies(session).sent == 1
+        let ready = Session.handshake_frame(session, init_frame(102, 7, 47, offered_flags().bits), options())?
+        assert ready == .Ready
+        assert Session.flush_replies(session).sent == 1
+    }
+    let sent = link.sent_frames()
+    assert sent.len() == 2
+    assert frame_unique(sent[0]) == 101 && frame_error(sent[0]) == 0
+    assert sent[0].to_bytes() == bfuser.protocol.encode_init_version_only(id(101)).to_bytes()
+    assert frame_unique(sent[1]) == 102 && frame_error(sent[1]) == 0
+    assert fs_snapshot(state).events == [1]
+}
+
+test "INIT unsupported version sends encode_init_unsupported with EPROTO" {
+    let state = new_fs_state()
+    defer release_defer_state(move state)
+    let link = MemoryConnection.new()
+    defer link.release()
+    let session = Session.new_with_owner(9, 1000)
+    defer session.release()
+    provide { Connection.Memory(link.state()), RecordingFs(state.share()), std.sys.Stdio.Null } {
+        let result: Result<HandshakeStep, SessionFailure> =
+            try Session.handshake_frame(session, init_frame(103, 7, 5, offered_flags().bits), options())
+        let .Err(failure) = result else { assert false; return }
+        match failure {
+            .InitRejected(error) => assert error == bfuser.errno.Errno.EPROTO,
+            _ => assert false,
+        }
+        assert Session.phase(session) == .Handshaking
+        assert Session.flush_replies(session).sent == 1
+    }
+    let sent = link.sent_frames()
+    assert sent.len() == 1
+    assert sent[0].to_bytes() == bfuser.protocol.encode_init_unsupported(id(103)).to_bytes()
+    assert frame_error(sent[0]) == -71
+    assert fs_snapshot(state).events.len() == 0
+}
+
+test "INIT failure keeps the original mounter error and sends its wire errno" {
+    let link = MemoryConnection.new()
+    defer link.release()
+    let session = Session.new_with_owner(10, 1000)
+    defer session.release()
+    provide { Connection.Memory(link.state()), FailInit, std.sys.Stdio.Null } {
+        let result: Result<HandshakeStep, SessionFailure> =
+            try Session.handshake_frame(session, init_frame(104, 7, 47, offered_flags().bits), options())
+        let .Err(failure) = result else { assert false; return }
+        match failure {
+            .Init(error) => {
+                assert error.error.kind == .Denied
+                assert error.error.path == "backing directory"
+                assert error.native_errno == .Some(bfuser.errno.Errno.EPERM)
+            },
+            _ => assert false,
+        }
+        assert Session.phase(session) == .Handshaking
+        assert Session.flush_replies(session).sent == 1
+    }
+    let sent = link.sent_frames()
+    assert sent.len() == 1
+    assert frame_error(sent[0]) == -1
+    assert frame_unique(sent[0]) == 104
+}
+
+test "non-INIT before handshake completion gets EIO and no callback" {
+    let state = new_fs_state()
+    defer release_defer_state(move state)
+    let link = MemoryConnection.new()
+    defer link.release()
+    let session = Session.new_with_owner(11, 1000)
+    defer session.release()
+    provide { Connection.Memory(link.state()), RecordingFs(state.share()), std.sys.Stdio.Null } {
+        let result: Result<HandshakeStep, SessionFailure> =
+            try Session.handshake_frame(session, lookup_frame(105, 1, [102, 111, 111]), options())
+        assert result.is_err()
+        assert Session.flush_replies(session).sent == 1
+    }
+    let sent = link.sent_frames()
+    assert sent.len() == 1
+    assert frame_unique(sent[0]) == 105
+    assert frame_error(sent[0]) == -5
+    assert fs_snapshot(state).lookup_calls == 0
+}
+
+priv fn negotiated_flags(session: Session) -> bfuser.flags.InitFlags {
+    let value = Session.negotiated(session)
+    let .Some(neg) = value else { return bfuser.flags.InitFlags.empty() }
+    neg.negotiated
+}
+
+priv layer VectoredFs: SyncFilesystem {
+    fn read(
+        req: bfuser.filesystem.RequestContext,
+        file: bfuser.filesystem.FilePosition,
+        size: u32,
+        flags: bfuser.flags.OpenFlags,
+        lock_owner: Option<bfuser.values.LockOwner>,
+        move reply: Reply<bfuser.filesystem.DataReply>,
+    ) -> () {
+        let _ = (req, file, size, flags, lock_owner)
+        let segments: Vec<Vec<u8>> = [[1, 2], [3, 4, 5]]
+        let _ = reply.complete(bfuser.filesystem.DataReply.Vectored(move segments))
+    }
+}
+
+priv fn read_frame(unique: u64, ino_value: u64, size: u32) -> Vec<u8> {
+    let payload = std.bytes.Bytes.new()
+    payload.push_u64_le(0)
+    payload.push_u64_le(0)
+    payload.push_u32_le(size)
+    payload.push_u32_le(0)
+    payload.push_u64_le(0)
+    payload.push_u32_le(0)
+    payload.push_u32_le(0)
+    frame(15, unique, ino_value, payload.into_vec())
+}
+
+test "session dispatch completes inline replies and drops no-reply forgets" {
+    let state = new_fs_state()
+    defer release_defer_state(move state)
+    let link = MemoryConnection.new()
+    defer link.release()
+    let session = Session.new_with_owner(20, 1000)
+    defer session.release()
+    provide { Connection.Memory(link.state()), RecordingFs(state.share()), std.sys.Stdio.Null } {
+        let _ = Session.handshake_frame(session, init_frame(200, 7, 47, offered_flags().bits), options())?
+        let _ = Session.flush_replies(session)
+        let lookup = bfuser.protocol.parse_request(lookup_frame(201, 1, [102, 111, 111]), negotiated_flags(session))?
+        assert Session.dispatch(session, move lookup, 0) == .Dispatched
+        assert Session.flush_replies(session).sent == 1
+
+        let forget = bfuser.protocol.parse_request(forget_frame(202, 5, 2), negotiated_flags(session))?
+        assert Session.dispatch(session, move forget, 0) == .NoReply
+        let nodes: Vec<bfuser.filesystem.Forget> = [
+            bfuser.filesystem.Forget { ino: ino(6), lookups: 1 },
+            bfuser.filesystem.Forget { ino: ino(7), lookups: 3 },
+        ]
+        let batch = bfuser.protocol.parse_request(batch_forget_frame(203, nodes), negotiated_flags(session))?
+        assert Session.dispatch(session, move batch, 0) == .NoReply
+        assert Session.flush_replies(session).sent == 0
+
+        let getattr_payload = std.bytes.Bytes.new()
+        getattr_payload.push_u32_le(0)
+        getattr_payload.push_u32_le(0)
+        getattr_payload.push_u64_le(0)
+        let getattr = bfuser.protocol.parse_request(frame(3, 204, 1, getattr_payload.into_vec()), negotiated_flags(session))?
+        assert Session.dispatch(session, move getattr, 0) == .Dispatched
+        assert Session.flush_replies(session).sent == 1
+    }
+    let sent = link.sent_frames()
+    assert sent.len() == 3
+    assert frame_unique(sent[0]) == 200
+    assert frame_unique(sent[1]) == 201 && frame_error(sent[1]) == 0
+    assert frame_unique(sent[2]) == 204 && frame_error(sent[2]) == -38
+    let snapshot = fs_snapshot(state)
+    assert snapshot.lookup_calls == 1
+    assert snapshot.forget_calls == 3
+    assert snapshot.last_lookup_name == [102, 111, 111]
+}
+
+test "session preserves vectored data reply parts" {
+    let link = MemoryConnection.new()
+    defer link.release()
+    let session = Session.new_with_owner(21, 1000)
+    defer session.release()
+    provide { Connection.Memory(link.state()), VectoredFs, std.sys.Stdio.Null } {
+        let _ = Session.handshake_frame(session, init_frame(210, 7, 47, offered_flags().bits), options())?
+        let _ = Session.flush_replies(session)
+        let read = bfuser.protocol.parse_request(read_frame(211, 1, 5), negotiated_flags(session))?
+        assert Session.dispatch(session, move read, 0) == .Dispatched
+        assert Session.flush_replies(session).sent == 1
+    }
+    let sent = link.sent_frames()
+    assert sent.len() == 2
+    assert sent[1].unique == id(211)
+    assert sent[1].error == 0
+    assert sent[1].parts.len() == 3
+    assert sent[1].parts[1] == [1, 2]
+    assert sent[1].parts[2] == [3, 4, 5]
+    assert sent[1].total_len == 21
+}
+
+test "setxattr unknown extension bits are rejected with ENOTSUP before the callback" {
+    let state = new_fs_state()
+    defer release_defer_state(move state)
+    let link = MemoryConnection.new()
+    defer link.release()
+    let session = Session.new_with_owner(22, 1000)
+    defer session.release()
+    provide { Connection.Memory(link.state()), RecordingFs(state.share()), std.sys.Stdio.Null } {
+        let _ = Session.handshake_frame(session, init_frame(220, 7, 47, offered_flags().bits), options())?
+        let _ = Session.flush_replies(session)
+        let flags = negotiated_flags(session)
+        assert flags.contains(bfuser.flags.InitFlags.FUSE_SETXATTR_EXT)
+        let rejected = bfuser.protocol.parse_request(setxattr_frame(221, 1, 3, true), flags)?
+        assert Session.dispatch(session, move rejected, 0) == .Dispatched
+        assert Session.flush_replies(session).sent == 1
+        let accepted = bfuser.protocol.parse_request(setxattr_frame(222, 1, 1, true), flags)?
+        assert Session.dispatch(session, move accepted, 0) == .Dispatched
+        assert Session.flush_replies(session).sent == 1
+    }
+    let sent = link.sent_frames()
+    assert sent.len() == 3
+    assert frame_unique(sent[1]) == 221 && frame_error(sent[1]) == -95
+    assert frame_unique(sent[2]) == 222 && frame_error(sent[2]) == 0
+    assert fs_snapshot(state).setxattr_calls == 1
+}
+
+test "unrestricted ioctl is rejected with ENOSYS before the callback" {
+    let state = new_fs_state()
+    defer release_defer_state(move state)
+    let link = MemoryConnection.new()
+    defer link.release()
+    let session = Session.new_with_owner(23, 1000)
+    defer session.release()
+    provide { Connection.Memory(link.state()), RecordingFs(state.share()), std.sys.Stdio.Null } {
+        let _ = Session.handshake_frame(session, init_frame(230, 7, 47, offered_flags().bits), options())?
+        let _ = Session.flush_replies(session)
+        let flags = negotiated_flags(session)
+        let rejected = bfuser.protocol.parse_request(ioctl_frame(231, 1, 2), flags)?
+        assert Session.dispatch(session, move rejected, 0) == .Dispatched
+        let _ = Session.flush_replies(session)
+        let accepted = bfuser.protocol.parse_request(ioctl_frame(232, 1, 0), flags)?
+        assert Session.dispatch(session, move accepted, 0) == .Dispatched
+        let _ = Session.flush_replies(session)
+    }
+    let sent = link.sent_frames()
+    assert sent.len() == 3
+    assert frame_unique(sent[1]) == 231 && frame_error(sent[1]) == -38
+    assert frame_unique(sent[2]) == 232 && frame_error(sent[2]) == 0
+    assert fs_snapshot(state).ioctl_calls == 1
+}
+
+test "non-wide copy_file_range lengths clamp to the page-aligned 32-bit maximum" {
+    let state = new_fs_state()
+    defer release_defer_state(move state)
+    let link = MemoryConnection.new()
+    defer link.release()
+    let session = Session.new_with_owner(24, 1000)
+    defer session.release()
+    provide { Connection.Memory(link.state()), RecordingFs(state.share()), std.sys.Stdio.Null } {
+        let _ = Session.handshake_frame(session, init_frame(240, 7, 47, offered_flags().bits), options())?
+        let _ = Session.flush_replies(session)
+        let flags = negotiated_flags(session)
+        let narrow = bfuser.protocol.parse_request(copy_frame(241, 47, 5_000_000_000), flags)?
+        assert Session.dispatch(session, move narrow, 0) == .Dispatched
+        let narrow_len = fs_snapshot(state).copy_len
+        assert narrow_len == 4_294_963_200u64
+        let _ = Session.flush_replies(session)
+        let wide = bfuser.protocol.parse_request(copy_frame(242, 53, 5_000_000_000), flags)?
+        assert Session.dispatch(session, move wide, 0) == .Dispatched
+        assert fs_snapshot(state).copy_len == 5_000_000_000u64
+        let _ = Session.flush_replies(session)
+    }
+    let sent = link.sent_frames()
+    assert sent.len() == 3
+    assert frame_unique(sent[1]) == 241 && frame_error(sent[1]) == 0
+    let narrow_bytes = sent[1].to_bytes()
+    assert std.bytes.load_u32_le(narrow_bytes, 16) == 4_294_963_200u32
+    assert frame_unique(sent[2]) == 242 && frame_error(sent[2]) == 0
+    let wide_bytes = sent[2].to_bytes()
+    assert std.bytes.load_u64_le(wide_bytes, 16) == 5_000_000_000u64
+}
+
+test "readdir replies encode against the request size carried in the reply token" {
+    let state = new_fs_state()
+    defer release_defer_state(move state)
+    let link = MemoryConnection.new()
+    defer link.release()
+    let session = Session.new_with_owner(25, 1000)
+    defer session.release()
+    provide { Connection.Memory(link.state()), RecordingFs(state.share()), std.sys.Stdio.Null } {
+        let _ = Session.handshake_frame(session, init_frame(250, 7, 47, offered_flags().bits), options())?
+        let _ = Session.flush_replies(session)
+        let readdir = bfuser.protocol.parse_request(readdir_frame(251, 1, 4096), negotiated_flags(session))?
+        assert Session.dispatch(session, move readdir, 0) == .Dispatched
+        let _ = Session.flush_replies(session)
+    }
+    let sent = link.sent_frames()
+    assert sent.len() == 2
+    assert frame_unique(sent[1]) == 251 && frame_error(sent[1]) == 0
+    assert frame_len(sent[1]) == 48u64
+}
+
+test "a deferred sync reply can answer EINTR after an EAGAIN interrupt retry" {
+    let state = new_fs_state()
+    defer release_defer_state(move state)
+    let held = std.sync.Shared.new_mutex(Vec.new_linear<Reply<bfuser.filesystem.EntryReply>>())
+    defer release_held(move held)
+    let link = MemoryConnection.new()
+    defer link.release()
+    let session = Session.new_with_owner(26, 1000)
+    defer session.release()
+    provide { Connection.Memory(link.state()), DeferFs(state.share(), held), std.sys.Stdio.Null } {
+        let _ = Session.handshake_frame(session, init_frame(300, 7, 47, offered_flags().bits), options())?
+        let _ = Session.flush_replies(session)
+        std.sync.Shared.with_mutex(state, { mut s => s.interrupt_eagain = 1u64 })
+
+        let lookup = bfuser.protocol.parse_request(lookup_frame(301, 1, [98, 97, 114]), negotiated_flags(session))?
+        assert Session.dispatch(session, move lookup, 0) == .Dispatched
+        assert Session.flush_replies(session).sent == 0
+        assert held_count(held) == 1
+
+        let interrupt = bfuser.protocol.parse_request(interrupt_frame(302, 301), negotiated_flags(session))?
+        assert Session.dispatch(session, move interrupt, 0) == .InterruptRetryScheduled(10_000_000)
+        assert Session.flush_replies(session).sent == 0
+        assert fs_snapshot(state).interrupt_calls == 1
+        assert Session.poll_interrupts(session, 9_999_999) == 0
+        assert Session.poll_interrupts(session, 10_000_000) == 1
+        assert fs_snapshot(state).interrupt_calls == 2
+
+        let deferred = take_held(held)
+        let .Some(reply) = deferred else { assert false; return }
+        assert reply.error(bfuser.errno.Errno.EINTR)
+        assert Session.flush_replies(session).sent == 1
+
+        let stale = bfuser.protocol.parse_request(interrupt_frame(303, 301), negotiated_flags(session))?
+        assert Session.dispatch(session, move stale, 5) == .InterruptHeld
+        assert fs_snapshot(state).interrupt_calls == 2
+    }
+    let sent = link.sent_frames()
+    assert sent.len() == 2
+    assert frame_unique(sent[0]) == 300
+    assert frame_unique(sent[1]) == 301 && frame_error(sent[1]) == -4
+}
+
+test "an early interrupt is held until dispatch and passed on when the handler defers its reply" {
+    let state = new_fs_state()
+    defer release_defer_state(move state)
+    let held = std.sync.Shared.new_mutex(Vec.new_linear<Reply<bfuser.filesystem.EntryReply>>())
+    defer release_held(move held)
+    let link = MemoryConnection.new()
+    defer link.release()
+    let session = Session.new_with_owner(27, 1000)
+    defer session.release()
+    provide { Connection.Memory(link.state()), DeferFs(state.share(), held), std.sys.Stdio.Null } {
+        let _ = Session.handshake_frame(session, init_frame(310, 7, 47, offered_flags().bits), options())?
+        let _ = Session.flush_replies(session)
+        let early = bfuser.protocol.parse_request(interrupt_frame(311, 312), negotiated_flags(session))?
+        assert Session.dispatch(session, move early, 0) == .InterruptHeld
+        assert fs_snapshot(state).interrupt_calls == 0
+
+        let lookup = bfuser.protocol.parse_request(lookup_frame(312, 1, [120]), negotiated_flags(session))?
+        assert Session.dispatch(session, move lookup, 0) == .Dispatched
+        assert fs_snapshot(state).interrupt_calls == 1
+        assert Session.poll_interrupts(session, 10_000_000) == 0
+
+        let deferred = take_held(held)
+        let .Some(reply) = deferred else { assert false; return }
+        assert reply.complete(entry_reply(3))
+        assert Session.flush_replies(session).sent == 1
+    }
+    assert link.sent_frames().len() == 2
+}
+
+test "ENOSYS disables interrupt callbacks and answers the interrupt request" {
+    let state = new_fs_state()
+    defer release_defer_state(move state)
+    let held = std.sync.Shared.new_mutex(Vec.new_linear<Reply<bfuser.filesystem.EntryReply>>())
+    defer release_held(move held)
+    let link = MemoryConnection.new()
+    defer link.release()
+    let session = Session.new_with_owner(28, 1000)
+    defer session.release()
+    provide { Connection.Memory(link.state()), DeferFs(state.share(), held), std.sys.Stdio.Null } {
+        let _ = Session.handshake_frame(session, init_frame(320, 7, 47, offered_flags().bits), options())?
+        let _ = Session.flush_replies(session)
+        std.sync.Shared.with_mutex(state, { mut s => s.interrupt_enosys = true })
+        let lookup = bfuser.protocol.parse_request(lookup_frame(321, 1, [120]), negotiated_flags(session))?
+        assert Session.dispatch(session, move lookup, 0) == .Dispatched
+
+        let first = bfuser.protocol.parse_request(interrupt_frame(322, 321), negotiated_flags(session))?
+        assert Session.dispatch(session, move first, 0) == .InterruptEnosys
+        assert Session.flush_replies(session).sent == 1
+        assert fs_snapshot(state).interrupt_calls == 1
+
+        let second = bfuser.protocol.parse_request(interrupt_frame(323, 321), negotiated_flags(session))?
+        assert Session.dispatch(session, move second, 1) == .InterruptEnosys
+        assert Session.flush_replies(session).sent == 1
+        let third = bfuser.protocol.parse_request(interrupt_frame(324, 321), negotiated_flags(session))?
+        assert Session.dispatch(session, move third, 2) == .InterruptEnosys
+        assert Session.flush_replies(session).sent == 1
+        assert fs_snapshot(state).interrupt_calls == 1
+
+        let deferred = take_held(held)
+        let .Some(reply) = deferred else { assert false; return }
+        assert reply.abandon()
+        assert Session.flush_replies(session).sent == 1
+    }
+    let sent = link.sent_frames()
+    assert sent.len() == 5
+    assert frame_unique(sent[1]) == 322 && frame_error(sent[1]) == -38
+    assert frame_unique(sent[2]) == 323 && frame_error(sent[2]) == -38
+    assert frame_unique(sent[3]) == 324 && frame_error(sent[3]) == -38
+    assert frame_unique(sent[4]) == 321 && frame_error(sent[4]) == -5
+}
+
+test "abandoning a deferred sync reply sends EIO" {
+    let state = new_fs_state()
+    defer release_defer_state(move state)
+    let held = std.sync.Shared.new_mutex(Vec.new_linear<Reply<bfuser.filesystem.EntryReply>>())
+    defer release_held(move held)
+    let link = MemoryConnection.new()
+    defer link.release()
+    let session = Session.new_with_owner(29, 1000)
+    defer session.release()
+    provide { Connection.Memory(link.state()), DeferFs(state.share(), held), std.sys.Stdio.Null } {
+        let _ = Session.handshake_frame(session, init_frame(330, 7, 47, offered_flags().bits), options())?
+        let _ = Session.flush_replies(session)
+        let lookup = bfuser.protocol.parse_request(lookup_frame(331, 1, [120]), negotiated_flags(session))?
+        assert Session.dispatch(session, move lookup, 0) == .Dispatched
+        let deferred = take_held(held)
+        let .Some(reply) = deferred else { assert false; return }
+        assert reply.abandon()
+        assert Session.flush_replies(session).sent == 1
+    }
+    let sent = link.sent_frames()
+    assert sent.len() == 2
+    assert frame_unique(sent[1]) == 331 && frame_error(sent[1]) == -5
+}
+
+test "session run serves INIT, dispatch, and destroy once when the connection ends" {
+    let state = new_fs_state()
+    defer release_defer_state(move state)
+    let link = MemoryConnection.new()
+    defer link.release()
+    link.push(init_frame(400, 7, 47, offered_flags().bits))
+    link.push(lookup_frame(401, 1, [102, 111, 111]))
+    link.close()
+    let session = Session.new_with_owner(30, 1000)
+    defer session.release()
+    let outcome = provide { Connection.Memory(link.state()), RecordingFs(state.share()), std.sys.Stdio.Null } {
+        Session.run(session, options())?
+    }
+    assert outcome.session_id == 30
+    assert outcome.destroyed
+    assert outcome.negotiated is .Some(_)
+    assert Session.phase(session) == .Ended
+    let sent = link.sent_frames()
+    assert sent.len() == 2
+    assert frame_unique(sent[0]) == 400 && frame_error(sent[0]) == 0
+    assert frame_unique(sent[1]) == 401 && frame_error(sent[1]) == 0
+    let snapshot = fs_snapshot(state)
+    assert snapshot.events == [1, 2, 9]
+    assert snapshot.destroy_calls == 1
+}
+
+test "session run stops delivery after a destroy request and answers it after destroy" {
+    let state = new_fs_state()
+    defer release_defer_state(move state)
+    let link = MemoryConnection.new()
+    defer link.release()
+    link.push(init_frame(410, 7, 47, offered_flags().bits))
+    link.push(lookup_frame(411, 1, [102]))
+    link.push(destroy_frame(412))
+    link.close()
+    let session = Session.new_with_owner(31, 1000)
+    defer session.release()
+    let outcome = provide { Connection.Memory(link.state()), RecordingFs(state.share()), std.sys.Stdio.Null } {
+        Session.run(session, options())?
+    }
+    assert outcome.destroyed
+    let sent = link.sent_frames()
+    assert sent.len() == 3
+    assert frame_unique(sent[2]) == 412 && frame_error(sent[2]) == 0
+    assert frame_len(sent[2]) == 16u64
+    let snapshot = fs_snapshot(state)
+    assert snapshot.events == [1, 2, 9]
+    assert snapshot.destroy_calls == 1
+}
+
+test "session run answers a decoded operation error with its protocol errno" {
+    let state = new_fs_state()
+    defer release_defer_state(move state)
+    let link = MemoryConnection.new()
+    defer link.release()
+    link.push(init_frame(420, 7, 47, offered_flags().bits))
+    link.push(frame(99, 421, 0, []))
+    link.close()
+    let session = Session.new_with_owner(32, 1000)
+    defer session.release()
+    let outcome = provide { Connection.Memory(link.state()), RecordingFs(state.share()), std.sys.Stdio.Null } {
+        Session.run(session, options())?
+    }
+    assert outcome.destroyed
+    let sent = link.sent_frames()
+    assert sent.len() == 2
+    assert frame_unique(sent[1]) == 421 && frame_error(sent[1]) == -38
+    assert fs_snapshot(state).destroy_calls == 1
+}
+
+test "destroy runs once before its reply and refuses later requests with EIO" {
+    let state = new_fs_state()
+    defer release_defer_state(move state)
+    let link = MemoryConnection.new()
+    defer link.release()
+    let session = Session.new_with_owner(33, 1000)
+    defer session.release()
+    provide { Connection.Memory(link.state()), RecordingFs(state.share()), std.sys.Stdio.Null } {
+        let _ = Session.handshake_frame(session, init_frame(500, 7, 47, offered_flags().bits), options())?
+        let _ = Session.flush_replies(session)
+        let destroy = bfuser.protocol.parse_request(destroy_frame(501), negotiated_flags(session))?
+        assert Session.dispatch(session, move destroy, 0) == .Destroyed
+        assert Session.phase(session) == .Destroyed
+        assert fs_snapshot(state).destroy_calls == 1
+        assert fs_snapshot(state).events == [1, 9]
+        let _ = Session.flush_replies(session)
+
+        let lookup = bfuser.protocol.parse_request(lookup_frame(502, 1, [120]), negotiated_flags(session))?
+        assert Session.dispatch(session, move lookup, 1) == .RefusedEio
+        let forget = bfuser.protocol.parse_request(forget_frame(503, 1, 1), negotiated_flags(session))?
+        assert Session.dispatch(session, move forget, 1) == .Dropped
+        let second_destroy = bfuser.protocol.parse_request(destroy_frame(504), negotiated_flags(session))?
+        assert Session.dispatch(session, move second_destroy, 1) == .RefusedEio
+        let _ = Session.flush_replies(session)
+        assert fs_snapshot(state).lookup_calls == 0
+        assert fs_snapshot(state).forget_calls == 0
+        assert fs_snapshot(state).destroy_calls == 1
+    }
+    let sent = link.sent_frames()
+    assert sent.len() == 4
+    assert frame_unique(sent[0]) == 500 && frame_error(sent[0]) == 0
+    assert frame_unique(sent[1]) == 501 && frame_error(sent[1]) == 0
+    assert frame_unique(sent[2]) == 502 && frame_error(sent[2]) == -5
+    assert frame_unique(sent[3]) == 504 && frame_error(sent[3]) == -5
+}
+
+test "destroy waits for active dispatch and interrupts remain allowed while waiting" {
+    let state = new_fs_state()
+    defer release_defer_state(move state)
+    let link = MemoryConnection.new()
+    defer link.release()
+    let session = Session.new_with_owner(34, 1000)
+    defer session.release()
+    provide { Connection.Memory(link.state()), RecordingFs(state.share()), std.sys.Stdio.Null } {
+        let _ = Session.handshake_frame(session, init_frame(510, 7, 47, offered_flags().bits), options())?
+        let _ = Session.flush_replies(session)
+        assert Session.begin_worker(session)
+        let destroy = bfuser.protocol.parse_request(destroy_frame(511), negotiated_flags(session))?
+        assert Session.dispatch(session, move destroy, 0) == .DestroyWaiting
+        assert Session.phase(session) == .Destroying
+        assert fs_snapshot(state).destroy_calls == 0
+
+        let interrupt = bfuser.protocol.parse_request(interrupt_frame(512, 99), negotiated_flags(session))?
+        assert Session.dispatch(session, move interrupt, 0) == .InterruptHeld
+        assert fs_snapshot(state).destroy_calls == 0
+
+        assert Session.end_worker(session) == .DestroyReady
+        assert fs_snapshot(state).destroy_calls == 0
+        assert Session.run_destroy(session)
+        assert fs_snapshot(state).destroy_calls == 1
+        assert fs_snapshot(state).events == [1, 9]
+        let _ = Session.flush_replies(session)
+        assert Session.end_worker(session) == .Idle
+    }
+    let sent = link.sent_frames()
+    assert sent.len() == 2
+    assert frame_unique(sent[1]) == 511 && frame_error(sent[1]) == 0
+}
+
+test "reply send errors are logged and later replies still flush" {
+    let state = new_fs_state()
+    defer release_defer_state(move state)
+    let link = MemoryConnection.new()
+    defer link.release()
+    let session = Session.new_with_owner(35, 1000)
+    defer session.release()
+    provide { Connection.Memory(link.state()), RecordingFs(state.share()), std.sys.Stdio.Capture } {
+        let _ = Session.handshake_frame(session, init_frame(520, 7, 47, offered_flags().bits), options())?
+        link.fail_next_send(true)
+        let failed = Session.flush_replies(session)
+        assert failed.sent == 0 && failed.failed == 1
+        let text = std.sys.Stdio.Capture.stderr_text()?
+        assert text.contains("failed to send reply for request 520")
+        link.fail_next_send(false)
+        let lookup = bfuser.protocol.parse_request(lookup_frame(521, 1, [102]), negotiated_flags(session))?
+        assert Session.dispatch(session, move lookup, 0) == .Dispatched
+        let ok = Session.flush_replies(session)
+        assert ok.sent == 1 && ok.failed == 0
+    }
+    let sent = link.sent_frames()
+    assert sent.len() == 1
+    assert frame_unique(sent[0]) == 521 && frame_error(sent[0]) == 0
+}
+
+test "background outcomes distinguish waiting, unmounting, self-join, and detach" {
+    let ok = BackgroundStatus { unmount_succeeded: true, connection_ended: true }
+    let live = BackgroundStatus { unmount_succeeded: true, connection_ended: false }
+    let bad_unmount = BackgroundStatus { unmount_succeeded: false, connection_ended: true }
+    assert background_outcome(1, 2, .OwnedMount, .Join, ok) == .Wait
+    assert background_outcome(2, 2, .OwnedMount, .Join, ok) == .SelfJoin
+    assert background_outcome(2, 2, .OwnedMount, .UnmountAndJoin, ok) == .SelfJoin
+    assert background_outcome(2, 2, .OwnedMount, .Drop, ok) == .SelfDetached
+    assert background_outcome(2, 2, .OwnedMount, .Drop, bad_unmount) == .UnmountFailed
+    assert background_outcome(1, 2, .External, .Join, ok) == .Wait
+    assert background_outcome(1, 2, .External, .UnmountAndJoin, ok) == .Wait
+    assert background_outcome(1, 2, .External, .Drop, ok) == .DetachedExternal
+    assert background_outcome(1, 2, .OwnedMount, .UnmountAndJoin, bad_unmount) == .UnmountFailed
+    assert background_outcome(1, 2, .OwnedMount, .UnmountAndJoin, live) == .DetachedAfterUnmount
+    assert background_outcome(1, 2, .OwnedMount, .UnmountAndJoin, ok) == .UnmountThenWait
+    assert background_outcome(1, 2, .OwnedMount, .Drop, ok) == .UnmountThenWait
+}
