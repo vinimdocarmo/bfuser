@@ -1,0 +1,46 @@
+namespace bfuser.session
+
+test "memory connection delivers complete request frames and records reply frames" {
+    let link = MemoryConnection.new()
+    defer link.release()
+    link.push([1, 2, 3])
+    link.push([4, 5])
+    link.close()
+    provide { Connection.Memory(link.state()) } {
+        let first = Connection.receive()?
+        let second = Connection.receive()?
+        let done = Connection.receive()?
+        let .Frame(a) = first else { assert false; return }
+        let .Frame(b) = second else { assert false; return }
+        assert a == [1, 2, 3]
+        assert b == [4, 5]
+        assert done is .Closed
+        Connection.send([9, 8])?
+    }
+    let sent = link.sent_frames()
+    assert sent.len() == 1
+    assert sent[0] == [9, 8]
+}
+
+test "memory connection reports send failure without recording the frame" {
+    let link = MemoryConnection.new()
+    defer link.release()
+    link.fail_next_send(true)
+    let failed = provide { Connection.Memory(link.state()) } {
+        try {
+            Connection.send([1])?
+            false
+        } catch {
+            std.sys.IoError { .. } => true,
+        }
+    }
+    assert failed
+    link.fail_next_send(false)
+    provide { Connection.Memory(link.state()) } {
+        Connection.send([2])?
+    }
+    let sent = link.sent_frames()
+    assert sent.len() == 1
+    assert sent[0] == [2]
+}
+
