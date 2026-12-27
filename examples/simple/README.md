@@ -120,6 +120,10 @@ Supported flags:
   without the requested behavior.
 - `--posix-acl` negotiates `FUSE_POSIX_ACL` and `FUSE_DONT_MASK` with kernel-side
   access checks, storing and inheriting POSIX access/default ACL xattrs.
+- Every mount requests `FUSE_DONT_MASK` when the kernel offers it, so the
+  filesystem applies the umask itself and stored default ACLs still control
+  creation modes on main and idmapped mounts without `FUSE_POSIX_ACL`;
+  inherited access ACL xattrs are stored only with `--posix-acl`.
 - `-o OPTION` / `--option OPTION` passes `MountOption.Custom` through the
   existing mount option validation
 - `-h` / `--help`

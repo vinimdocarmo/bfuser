@@ -985,17 +985,10 @@ priv fn stored_xattr_text(name: str, value: [u8]) -> StoredXattr {
 }
 
 priv fn prepare_creation_mode(state: view SimpleState, req: bfuser.filesystem.RequestContext, parent_index: u64, creation: bfuser.filesystem.Creation, kind: bfuser.values.FileType) -> (bfuser.flags.Mode, Vec<StoredXattr>) {
-    let mode: u16 = if state.posix_acl {
-        creation.mode.bits
-    } else {
-        creation.mode.bits & (0o7777 ^ creation.umask.bits)
-    }
+    let mode: u16 = creation.mode.bits
     let bits = if is_root(state, req) { mode } else { mode & (0o7777 ^ 0o6000) }
-    if !state.posix_acl {
-        mode = bits
-    }
     let xattrs: Vec<StoredXattr> = []
-    if state.posix_acl && kind != .Symlink {
+    if kind != .Symlink {
         let default_acl: Option<Vec<u8>> = if xattr_index(state, parent_index, std.bytes.of_str("system.posix_acl_default").view_of()) is .Some(i) {
             .Some(state.nodes[parent_index].xattrs[i].value.clone())
         } else {
@@ -1006,7 +999,9 @@ priv fn prepare_creation_mode(state: view SimpleState, req: bfuser.filesystem.Re
                 let (new_mode, access) = acl_inherit(value.view_of(), bits)
                 mode = new_mode
                 if access is .Some(acl_value) {
-                    xattrs.push(stored_xattr_text("system.posix_acl_access", acl_value.view_of()))
+                    if state.posix_acl {
+                        xattrs.push(stored_xattr_text("system.posix_acl_access", acl_value.view_of()))
+                    }
                 }
                 if kind == .Directory {
                     xattrs.push(stored_xattr_text("system.posix_acl_default", value.view_of()))
@@ -1020,6 +1015,8 @@ priv fn prepare_creation_mode(state: view SimpleState, req: bfuser.filesystem.Re
         if !inherited {
             mode = bits & (0o7777 ^ creation.umask.bits)
         }
+    } else {
+        mode = bits
     }
     if !state.suid_support {
         mode = mode & (0o7777 ^ 0o6000)
@@ -3120,6 +3117,17 @@ priv fn init_features(idmapped: bool, posix_acl: bool, suid_support: bool, mut c
                 error: std.sys.IoError { path: "simple posix acl init", kind: .Other { code: bfuser.errno.Errno.EOPNOTSUPP.code() } },
                 native_errno: .Some(bfuser.errno.Errno.EOPNOTSUPP),
             },
+        }
+    } else {
+        // Leave umask application to the filesystem on every mount so a
+        // directory's stored default ACL still controls inherited group bits
+        // on main and idmapped mounts that did not negotiate FUSE_POSIX_ACL.
+        let added: Result<(), bfuser.filesystem.CapabilitiesError> = try {
+            config.add_capabilities(bfuser.flags.InitFlags.FUSE_DONT_MASK)?
+        };
+        match added {
+            .Ok(_) => (),
+            .Err(_) => (),
         }
     }
     if idmapped {

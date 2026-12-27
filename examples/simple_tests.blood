@@ -1240,7 +1240,9 @@ test "simple init negotiates killpriv, POSIX ACL, and idmap capabilities with mo
         let normal = Shared.new_mutex(SimpleState.configure_suid_support(SimpleState.new(), true))
         defer Shared.release_mutex(move normal)
         provide { Filesystem.Simple(Shared.share(normal)) } {
-            let offered = bfuser.filesystem.DEFAULT_INIT_FLAGS.union(bfuser.flags.InitFlags.FUSE_HANDLE_KILLPRIV_V2)
+            let offered = bfuser.filesystem.DEFAULT_INIT_FLAGS
+                .union(bfuser.flags.InitFlags.FUSE_HANDLE_KILLPRIV_V2)
+                .union(bfuser.flags.InitFlags.FUSE_DONT_MASK)
             let config = bfuser.filesystem.KernelConfig.from_init(
                 bfuser.values.Version { major: 7, minor: 40 },
                 offered,
@@ -1251,6 +1253,7 @@ test "simple init negotiates killpriv, POSIX ACL, and idmap capabilities with mo
             )
             bfuser.filesystem.Filesystem.init(owner_request(), mut config)?
             assert config.requested.contains(bfuser.flags.InitFlags.FUSE_HANDLE_KILLPRIV_V2)
+            assert config.requested.contains(bfuser.flags.InitFlags.FUSE_DONT_MASK)
             assert !config.requested.contains(bfuser.flags.InitFlags.FUSE_POSIX_ACL)
             assert !config.requested.contains(bfuser.flags.InitFlags.FUSE_ALLOW_IDMAP)
         }
@@ -1311,6 +1314,7 @@ test "simple init negotiates killpriv, POSIX ACL, and idmap capabilities with mo
             let offered = bfuser.filesystem.DEFAULT_INIT_FLAGS
                 .union(bfuser.flags.InitFlags.FUSE_ALLOW_IDMAP)
                 .union(bfuser.flags.InitFlags.FUSE_HANDLE_KILLPRIV_V2)
+                .union(bfuser.flags.InitFlags.FUSE_DONT_MASK)
             let config = bfuser.filesystem.KernelConfig.from_init(
                 bfuser.values.Version { major: 7, minor: 40 },
                 offered,
@@ -1321,6 +1325,7 @@ test "simple init negotiates killpriv, POSIX ACL, and idmap capabilities with mo
             )
             bfuser.filesystem.Filesystem.init(owner_request(), mut config)?
             assert config.requested.contains(bfuser.flags.InitFlags.FUSE_ALLOW_IDMAP)
+            assert config.requested.contains(bfuser.flags.InitFlags.FUSE_DONT_MASK)
             assert !config.requested.contains(bfuser.flags.InitFlags.FUSE_HANDLE_KILLPRIV_V2)
             let no_permissions = bfuser.filesystem.KernelConfig.from_init(
                 bfuser.values.Version { major: 7, minor: 40 },
@@ -1427,6 +1432,62 @@ test "simple POSIX ACLs inherit from default ACLs, update mode bits, and follow 
             bfuser.filesystem.Filesystem.setxattr(req, mode_ino, std.bytes.of_str("system.posix_acl_access"), equivalent, bfuser.flags.XattrFlags.empty(), false)?
             assert (bfuser.filesystem.Filesystem.getattr(req, mode_ino, .None)?).attr.perm.bits == 0o754
             assert (try bfuser.filesystem.Filesystem.getxattr(req, mode_ino, std.bytes.of_str("system.posix_acl_access"), 0)).err() == .Some(bfuser.errno.Errno.ENODATA)
+        }
+    }
+}
+
+test "simple creation inherits a default ACL without FUSE_POSIX_ACL" {
+    provide { std.sys.MemFs } {
+        let state = Shared.new_mutex(SimpleState.new())
+        defer Shared.release_mutex(move state)
+        provide { Filesystem.Simple(Shared.share(state)) } {
+            let req = root_request()
+            let root = bfuser.values.INodeNo.ROOT
+            let dir = bfuser.filesystem.Filesystem.mkdir(req, creation(root, 0o777, 0), std.bytes.of_str("acl-dir"))?
+            let dir_ino = dir.attr.ino
+            let default_acl_no_mask: [u8] = [2,0,0,0, 1,0,7,0,0,0,0,0, 4,0,7,0,0,0,0,0, 32,0,7,0,0,0,0,0]
+            bfuser.filesystem.Filesystem.setxattr(
+                req,
+                dir_ino,
+                std.bytes.of_str("system.posix_acl_default"),
+                default_acl_no_mask,
+                bfuser.flags.XattrFlags.empty(),
+                false,
+            )?
+            let file = bfuser.filesystem.Filesystem.create(
+                req,
+                creation(dir_ino, 0o2010, 0o010),
+                std.bytes.of_str("child"),
+                bfuser.flags.OpenFlags { bits: 2 },
+                false,
+            )?
+            assert file.entry.attr.perm.bits == 0o0010
+            let mask_dir = bfuser.filesystem.Filesystem.mkdir(req, creation(root, 0o777, 0), std.bytes.of_str("acl-mask-dir"))?
+            let default_acl_mask: [u8] = [2,0,0,0, 1,0,7,0,0,0,0,0, 4,0,7,0,0,0,0,0, 16,0,6,0,0,0,0,0, 32,0,7,0,0,0,0,0]
+            bfuser.filesystem.Filesystem.setxattr(
+                req,
+                mask_dir.attr.ino,
+                std.bytes.of_str("system.posix_acl_default"),
+                default_acl_mask,
+                bfuser.flags.XattrFlags.empty(),
+                false,
+            )?
+            let masked = bfuser.filesystem.Filesystem.create(
+                req,
+                creation(mask_dir.attr.ino, 0o2010, 0o010),
+                std.bytes.of_str("masked"),
+                bfuser.flags.OpenFlags { bits: 2 },
+                false,
+            )?
+            assert masked.entry.attr.perm.bits == 0
+            let plain = bfuser.filesystem.Filesystem.create(
+                req,
+                creation(root, 0o666, 0o022),
+                std.bytes.of_str("plain"),
+                bfuser.flags.OpenFlags { bits: 2 },
+                false,
+            )?
+            assert plain.entry.attr.perm.bits == 0o644
         }
     }
 }
