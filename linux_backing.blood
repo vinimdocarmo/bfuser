@@ -286,8 +286,10 @@ pub fn BackingId.create_reply(
     handle: bfuser.values.FileHandle,
     flags: bfuser.flags.FopenFlags,
 ) -> bfuser.filesystem.CreateReply {
-    bfuser.filesystem.CreateReply {
-        entry,
-        opened: bfuser.filesystem.OpenReply.passthrough(handle, flags, backing.wire()),
-    }
+    bfuser.filesystem.CreateReply.passthrough(
+        move entry,
+        handle,
+        flags,
+        backing.wire(),
+    )
 }

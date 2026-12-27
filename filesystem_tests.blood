@@ -25,14 +25,54 @@ test "a stateless filesystem can open and release a file or directory" {
     }
 }
 
+priv fn create_sample_entry() -> EntryReply {
+    EntryReply {
+        attr: bfuser.values.FileAttr {
+            ino: bfuser.values.INodeNo { value: 2 },
+            size: 0,
+            blocks: 0,
+            atime: bfuser.values.Timestamp.EPOCH,
+            mtime: bfuser.values.Timestamp.EPOCH,
+            ctime: bfuser.values.Timestamp.EPOCH,
+            crtime: bfuser.values.Timestamp.EPOCH,
+            kind: .RegularFile,
+            perm: bfuser.flags.Mode.permissions_of(0o644),
+            nlink: 1,
+            uid: 0,
+            gid: 0,
+            rdev: 0,
+            blksize: 4096,
+            flags: 0,
+        },
+        generation: bfuser.values.Generation { value: 0 },
+        entry_ttl: CacheTime { seconds: 0 },
+        attr_ttl: CacheTime { seconds: 0 },
+    }
+}
+
 test "passthrough requires a backing ID in an open reply" {
     let handle = bfuser.values.FileHandle { value: 10 }
     let flags = bfuser.flags.FopenFlags.FOPEN_PASSTHROUGH
     let invalid = try OpenReply.ordinary(handle, flags)
     assert invalid.err() == .Some(bfuser.errno.Errno.EINVAL)
+    let invalid_create = try CreateReply.ordinary(create_sample_entry(), handle, flags)
+    assert invalid_create.err() == .Some(bfuser.errno.Errno.EINVAL)
     let backing_id = BackingId { raw: 7 }
     let opened = OpenReply.passthrough(handle, bfuser.flags.FopenFlags.empty(), backing_id)
     assert opened.mode() == .Passthrough(flags, backing_id)
+    let created = CreateReply.passthrough(
+        create_sample_entry(),
+        handle,
+        bfuser.flags.FopenFlags.empty(),
+        backing_id,
+    )
+    assert created.opened.mode() == .Passthrough(flags, backing_id)
+    let ordinary = CreateReply.ordinary(
+        create_sample_entry(),
+        handle,
+        bfuser.flags.FopenFlags.FOPEN_DIRECT_IO,
+    )?
+    assert ordinary.opened.mode() == .Ordinary(bfuser.flags.FopenFlags.FOPEN_DIRECT_IO)
 }
 
 test "unimplemented callbacks distinguish permission from unsupported operations" {

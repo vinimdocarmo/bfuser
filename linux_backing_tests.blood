@@ -572,11 +572,29 @@ test "reused backing registration encodes open and create passthrough replies" {
         assert std.bytes.load_u32_le(create_bytes, 152) == 0x81
         assert std.bytes.load_u32_le(create_bytes, 156) == 0x55
 
-        let invalid = try bfuser.filesystem.OpenReply.ordinary(
+        let invalid_open = try bfuser.filesystem.OpenReply.ordinary(
             first_handle,
             bfuser.flags.FopenFlags.FOPEN_PASSTHROUGH,
         )
-        assert invalid.err() == .Some(bfuser.errno.Errno.EINVAL)
+        assert invalid_open.err() == .Some(bfuser.errno.Errno.EINVAL)
+        let invalid_create = try bfuser.filesystem.CreateReply.ordinary(
+            backing_entry(),
+            first_handle,
+            bfuser.flags.FopenFlags.FOPEN_PASSTHROUGH,
+        )
+        assert invalid_create.err() == .Some(bfuser.errno.Errno.EINVAL)
+        let ordinary_create = bfuser.protocol.encode_response(
+            bfuser.values.RequestId { value: 4 },
+            .Create(bfuser.filesystem.CreateReply.ordinary(
+                backing_entry(),
+                second_handle,
+                bfuser.flags.FopenFlags.FOPEN_DIRECT_IO,
+            )?),
+        )?.to_bytes()
+        assert ordinary_create.len() == 160
+        assert std.bytes.load_u64_le(ordinary_create, 144) == 0x202
+        assert std.bytes.load_u32_le(ordinary_create, 152) == 0x01
+        assert std.bytes.load_u32_le(ordinary_create, 156) == 0
     }
     let closes = backing_close_calls(state)
     assert closes.len() == 1
