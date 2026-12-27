@@ -2,12 +2,14 @@
 
 Prepared runners, checks, and the native `/dev/fuse` live CI lane for issue
 #14. No pinned pjdfstest or fuse-xfstests suite run has been executed. The
-separate hosted live CI lane ran the root live tests and supported
-hello/null/simple smoke commands; its per-target evidence is recorded in
-[`L-sync-x64-20261227-a`](../../docs/parity/evidence/L-sync-x64-20261227-a.md)
+separate hosted live CI lane ran the root live tests, unprivileged helper case,
+and supported hello/null/simple smoke and persistence commands; its latest
+per-target evidence is recorded in
+[`L-sync-x64-20261227-b`](../../docs/parity/evidence/L-sync-x64-20261227-b.md)
 and
-[`L-sync-arm64-20261227-b`](../../docs/parity/evidence/L-sync-arm64-20261227-b.md),
-with FUSE ABI/feature prerequisites unknown in the artifacts. Pinned POSIX
+[`L-sync-arm64-20261227-c`](../../docs/parity/evidence/L-sync-arm64-20261227-c.md)
+(run 52110121016 at `9a9798c`). The notifier entry-invalidation test printed
+the only ABI diagnostic, scoped to that test and hosted kernels. Pinned POSIX
 suites remain pending.
 
 Blocked POSIX work remains until the bfuser examples and a mount fixture exist:
@@ -174,15 +176,18 @@ touch a real mount.
   missing prerequisites or empty/skipped selections as `not-verified`/fail,
   and keeps pinned POSIX suites separate. The root lane still runs and reports
   even if the unprivileged case cannot run, and the job fails if either step
-  fails. Its first hosted run
-  [52107453646](https://github.com/vinimdocarmo/bfuser/actions/runs/52107453646)
-  passed on both targets at `04a75d4`; the records are
-  [`L-sync-x64-20261227-a`](../../docs/parity/evidence/L-sync-x64-20261227-a.md)
+  fails. Latest hosted run
+  [52110121016](https://github.com/vinimdocarmo/bfuser/actions/runs/52110121016)
+  passed on both targets at `9a9798c` with 9/9 root-live aggregate, the
+  unprivileged helper fallback, and eleven smoke/persistence cases; the records
+  are
+  [`L-sync-x64-20261227-b`](../../docs/parity/evidence/L-sync-x64-20261227-b.md)
   and
-  [`L-sync-arm64-20261227-b`](../../docs/parity/evidence/L-sync-arm64-20261227-b.md).
-  That artifact does not record negotiated FUSE ABI, capability flags, or
-  unprivileged helper evidence; the persistence smoke cases, `--show-output`
-  live diagnostics, and the unprivileged case await the next hosted run.
+  [`L-sync-arm64-20261227-c`](../../docs/parity/evidence/L-sync-arm64-20261227-c.md).
+  The notifier entry-invalidation test printed the only ABI diagnostic, scoped
+  to that test and hosted kernels; the backing test did not print its own
+  ABI/flags. Historical failed arm64 run 52109430119 is kept in those records as
+  a resolved release-race test result.
 - Run real pjdfstest and xfstests suites on disposable Linux x86-64 and arm64
   environments with `/dev/fuse` and record kernel, ABI, privilege, mount mode,
   suite revisions, exclusions, and per-case outcomes in #13's matrix. Bind

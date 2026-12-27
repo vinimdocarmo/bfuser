@@ -164,33 +164,37 @@ pins `actions/upload-artifact` to the `v4.6.2` commit SHA.
 ## Scope and pending evidence
 
 `blood test` discovers `*_tests.blood` files, so executable protocol and session
-tests run in the mount-free workflow. Hosted mount-free run
-[52107453516](https://github.com/vinimdocarmo/bfuser/actions/runs/52107453516)
-passed on both native targets at revision `04a75d4`: `blood check` was ok,
+tests run in the mount-free workflow. Latest hosted mount-free run
+[52110121008](https://github.com/vinimdocarmo/bfuser/actions/runs/52110121008)
+passed on both native targets at revision `9a9798c`: `blood check` was ok,
 `blood lint` completed with one `advice lint[unmarked_copy]` message (advice
-only), and 304 mount-free tests passed per target (`skipped=0`). That run does
+only), and 331 mount-free tests passed per target (`skipped=0`). That run does
 not map individual rows in the parity matrix; one local Linux arm64 mount-free
 run is recorded in [D-arm64-20261227-a](parity/evidence/D-arm64-20261227-a.md)
 for deterministic protocol cells only.
 
-The first hosted [Live Linux CI run
-52107453646](https://github.com/vinimdocarmo/bfuser/actions/runs/52107453646)
-passed on both hosted `linux-x64` and `linux-arm64` at `04a75d4`: the root
-live-tagged aggregate was 7/7 with no skips, and all nine hello/null/simple
-smoke commands exited 0. Its per-target records are
-[L-sync-x64-20261227-a](parity/evidence/L-sync-x64-20261227-a.md) and
-[L-sync-arm64-20261227-b](parity/evidence/L-sync-arm64-20261227-b.md). The
-artifacts record kernel, runner, libc, privilege, `/dev/fuse`, helper, and
-per-case outcomes, but not FUSE ABI or negotiated capability flags, which
-remain unknown for that run. The two `examples/simple/persistence_smoke.sh`
-cases, `--show-output` ABI diagnostics, and the distinct unprivileged helper
-case were added after that run and await the next hosted live run. The first
-run's root command excluded `live-unprivileged`, so unprivileged evidence is
-still pending until that rerun. Pinned pjdfstest and fuse-xfstests were reported
-separately as `not-run-fixture-incompatible` and remain pending; the canonical
-fetched consumer was not exercised. Full live async coverage, feature-specific
-live rows, and parity row outcomes remain pending. Neither workflow marks a
-parity row as passing.
+Latest hosted [Live Linux CI run
+52110121016](https://github.com/vinimdocarmo/bfuser/actions/runs/52110121016)
+passed on both hosted `linux-x64` and `linux-arm64` at `9a9798c`: the root
+live-tagged aggregate was 9/9 with no skips, the unprivileged helper fallback
+case passed as uid 1001 with `CapEff 0`, both synchronous and session-thread
+persistence smoke cases passed, and all smoke cases exited 0. The root aggregate
+includes two-worker shared-FD and cloned-FD background tests, and the backing
+test passed after the release-race fix in `9a9798c`. Its per-target records are
+[L-sync-x64-20261227-b](parity/evidence/L-sync-x64-20261227-b.md) and
+[L-sync-arm64-20261227-c](parity/evidence/L-sync-arm64-20261227-c.md). The
+notifier entry-invalidation test printed the only ABI diagnostic: negotiated
+7.45, offered flags `0x5ff73fffffb`, reply flags `0x60408021`, negotiated flags
+`0x20408021`, kernel capabilities `0x5ff33fffffb` on both hosted kernels; this
+is scoped to that test and those kernels, not an all-kernel assumption. The
+backing test did not print its own ABI or flags. Historical failed arm64 run
+[52109430119](https://github.com/vinimdocarmo/bfuser/actions/runs/52109430119)
+is retained in the latest records as a resolved test-race result. Pinned
+pjdfstest and fuse-xfstests were reported separately as
+`not-run-fixture-incompatible` and remain pending; the canonical fetched consumer
+was not exercised. Full live async coverage, feature-specific live rows, and
+parity row outcomes remain pending. Neither workflow marks a parity row as
+passing.
 
 The live workflow's run metadata and per-case results are attached to each run
 as artifacts. A hosted live run becomes evidence only after its run record is
