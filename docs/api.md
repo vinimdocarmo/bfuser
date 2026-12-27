@@ -61,8 +61,10 @@ gate on the componentwise lower of the kernel-offered ABI and this package's 7.4
 and 7.45 respectively). The notifier only gates and sends the resend notification. Linux
 rewrites resent request IDs with `FUSE_UNIQUE_RESEND` (`1 << 63`) and accepts answers only
 under that resent ID; codec and session dispatch preserve the full received request ID in
-the reply header. The notifier does not add ID rewriting, cancellation, or dedup behavior,
-and live kernel resend effects remain unverified here.
+the reply header. The notifier does not add ID rewriting, cancellation, or dedup behavior.
+A privileged Linux arm64 run records the `inval_entry` cached-entry refresh effect in
+[L-sync-arm64-20261227-a](parity/evidence/L-sync-arm64-20261227-a.md); other live kernel
+notification effects, including resend, remain unverified here.
 
 `bfuser.linux` owns backing registration. `Kernel.ioctl_backing_open` and
 `Kernel.ioctl_backing_close` preserve the `fuse_backing_map { fd, flags, padding }` and `u32`
@@ -189,7 +191,7 @@ and forget never sends a reply. Tokio runtime modes are outside the contract.
 | INIT ABI, offered flags, atomic add and remove, and negotiated limits | `Version`, `InitFlags`, and `KernelConfig`. The protocol layer implements handshake decisions, capability checks, defaults, limit setters, and INIT reply encoding; the session owns the handshake. |
 | `mount`, `spawn_mount`, owned external `from_fd`, session `run` and `spawn` | `bfuser.linux.Config` records mount options, ACL, worker count, and fd cloning. The session owns readiness and INIT. The Linux adapter owns the mount and device fd. External fds carry no mount ownership. [#4][session], [#5][linux], [#6][helper]. |
 | Unmounter, join, unmount-then-join, and background teardown | [#4][session] owns serving and destroy ordering. [#5][linux] owns native unmount and detach outcomes. |
-| Kernel poll wakeup, entry and inode invalidation, store, delete, expiry, epoch, prune, and resend | `bfuser.session.Notification` has a variant for each. `bfuser.notifier` implements the capability and ABI gates, `ENOENT` policy, `PollNotifier`, session metadata helpers, callback delivery, and connection-bound delivery over `bfuser.session.Connection.send(ReplyFrame)`. Codec and session dispatch preserve the full received request ID, including the kernel's resend high bit; live kernel effects remain pending. |
+| Kernel poll wakeup, entry and inode invalidation, store, delete, expiry, epoch, prune, and resend | `bfuser.session.Notification` has a variant for each. `bfuser.notifier` implements the capability and ABI gates, `ENOENT` policy, `PollNotifier`, session metadata helpers, callback delivery, and connection-bound delivery over `bfuser.session.Connection.send(ReplyFrame)`. Codec and session dispatch preserve the full received request ID, including the kernel's resend high bit. Live arm64 entry invalidation is recorded in [L-sync-arm64-20261227-a](parity/evidence/L-sync-arm64-20261227-a.md); other live kernel notification effects remain pending. |
 | Linux backing-file registration and passthrough | `OpenReply.passthrough` takes a wire `bfuser.filesystem.BackingId`, also usable in `CreateReply`. `bfuser.linux.BackingId` implements raw and managed registration lifetime, `BackingChannel` liveness, reuse helpers, the ioctl seam, and `BackingEligibility`. `OpenReply.ordinary` returns `EINVAL` if given the passthrough flag. [P-arm64-20261227-a](parity/evidence/P-arm64-20261227-a.md) records the live arm64 open-reply path; general session reply wiring through `RequestContext` remains pending. |
 
 ### Mount helper boundary and consumer authority
@@ -242,8 +244,10 @@ backend uses native FUSE with an ABI ceiling of 7.47. The negotiated ABI and ker
 offer determine whether a feature is usable. Unrestricted ioctl gets an explicit
 `ENOSYS`. Unsupported notifier calls get `ENOTSUP`; connection-bound notifier methods send
 through the session's `Connection` service, while callback methods remain for tests and
-examples. Live kernel notification effects are not verified here. An operation such as
-`statx` can stop arriving after `ENOSYS`. These are different outcomes.
+examples. Live Linux arm64 entry invalidation is recorded in
+[L-sync-arm64-20261227-a](parity/evidence/L-sync-arm64-20261227-a.md); other live kernel
+notification effects remain pending. An operation such as `statx` can stop arriving after
+`ENOSYS`. These are different outcomes.
 
 Backing passthrough has deterministic adapter and reply-encoding tests plus a privileged
 Linux arm64 live run recorded as [P-arm64-20261227-a](parity/evidence/P-arm64-20261227-a.md)
