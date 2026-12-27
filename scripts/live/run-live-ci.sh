@@ -2,10 +2,12 @@
 # Native privileged /dev/fuse live CI lane for bfuser.
 #
 # Run as root on GNU/Linux. The lane verifies the real environment first, then
-# runs the root live-tagged Blood tests and the verified hello/null/simple smoke
-# commands. Missing prerequisites are recorded as not-verified and fail the
-# lane; skips never count as a pass. Pinned pjdfstest and fuse-xfstests remain
-# unbound while examples/simple is fixture-incompatible.
+# runs the root live-tagged Blood tests and the verified example smoke commands.
+# Feature-dependent passthrough smokes are gated by an explicit kernel/device
+# probe and reported as not-applicable when a valid kernel lacks passthrough.
+# Missing prerequisites are recorded as not-verified and fail the lane; skips
+# never count as a pass. Pinned pjdfstest and fuse-xfstests remain unbound while
+# examples/simple is fixture-incompatible.
 set -u
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
@@ -25,8 +27,8 @@ Usage: run-live-ci.sh [--log-dir DIR]
 
 Run the native privileged /dev/fuse live CI lane as root on GNU/Linux.
 Probes /dev/fuse, CAP_SYS_ADMIN, mount permission, and the FUSE helper;
-records metadata, root live-tagged tests, and the verified hello/null/simple
-smoke commands under DIR, then exits non-zero unless every case passed.
+records metadata, root live-tagged tests, and the verified example smoke
+commands under DIR, then exits non-zero unless every required case passed.
 EOF
 }
 
@@ -100,37 +102,71 @@ record_result() {
         "$(sanitize_one_line "$notes")" >> "$RESULTS"
 }
 
-record_all_not_verified() {
-    local reason=$1 name command notes
-    while IFS='|' read -r name command notes; do
-        [ -n "$name" ] || continue
-        record_result "$name" "$command" not-verified - "$reason; $notes"
-    done <<'EOF'
-root-live-tests|blood test --no-color --show-output --tag live --skip-tag live-unprivileged|root live-tagged tests; excludes live-unprivileged
-hello-sync|bash examples/hello/smoke.sh|direct mount; synchronous entrypoint
-hello-async|bash examples/hello/smoke.sh --async|direct mount; session-thread async
-hello-shared-workers|bash examples/hello/smoke.sh --n-threads 2|direct mount; 2 shared-FD workers; session-thread sync
-hello-cloned-workers|bash examples/hello/smoke.sh --n-threads 2 --clone-fd|direct mount; 2 cloned-FD workers; session-thread sync
-hello-auto-unmount|bash examples/hello/smoke.sh --auto-unmount --allow-root|AutoUnmount helper; --allow-root
-null-sync|bash examples/null/smoke.sh|direct mount; synchronous entrypoint
-null-shared-workers|bash examples/null/smoke.sh --n-threads 2|direct mount; 2 shared-FD workers
-null-cloned-workers|bash examples/null/smoke.sh --n-threads 2 --clone-fd|direct mount; 2 cloned-FD workers
-null-auto-unmount|bash examples/null/smoke.sh --auto-unmount --allow-root|AutoUnmount helper; --allow-root
-simple-sync|bash examples/simple/smoke.sh|direct mount; synchronous entrypoint; nosuid,nodev
-simple-async|bash examples/simple/smoke.sh --async|direct mount; session-thread async
-simple-direct-io|bash examples/simple/smoke.sh --direct-io|direct mount; direct-io entrypoint
-simple-shared-workers|bash examples/simple/smoke.sh --n-threads 2|direct mount; 2 shared-FD workers
-simple-cloned-workers|bash examples/simple/smoke.sh --n-threads 2 --clone-fd|direct mount; 2 cloned-FD workers
-simple-suid-dev|bash examples/simple/smoke.sh --suid --dev|direct mount; cleared nosuid and nodev mount flags
-simple-auto-unmount|bash examples/simple/smoke.sh --auto-unmount|AutoUnmount helper; simple fixture smoke
-simple-persistence-sync|bash examples/simple/persistence_smoke.sh|direct mount; --data-dir persistence and exclusive-lock smoke; synchronous entrypoint
-simple-persistence-async|bash examples/simple/persistence_smoke.sh --async|direct mount; --data-dir persistence and exclusive-lock smoke; session-thread async
+smoke_cases() {
+    cat <<'EOF'
+hello-sync|examples/hello/smoke.sh|direct mount; synchronous entrypoint
+hello-async|examples/hello/smoke.sh --async|direct mount; session-thread async
+hello-shared-workers|examples/hello/smoke.sh --n-threads 2|direct mount; 2 shared-FD workers; session-thread sync
+hello-cloned-workers|examples/hello/smoke.sh --n-threads 2 --clone-fd|direct mount; 2 cloned-FD workers; session-thread sync
+hello-auto-unmount|examples/hello/smoke.sh --auto-unmount --allow-root|AutoUnmount helper; --allow-root
+async-hello-default|examples/async_hello/smoke.sh|direct mount; dedicated session-thread async entrypoint
+async-hello-shared-workers|examples/async_hello/smoke.sh --n-threads 2|direct mount; 2 shared-FD session-thread workers
+async-hello-cloned-workers|examples/async_hello/smoke.sh --n-threads 2 --clone-fd|direct mount; 2 cloned-FD session-thread workers
+async-hello-auto-unmount|examples/async_hello/smoke.sh --auto-unmount --allow-root|AutoUnmount helper; --allow-root; session-thread entrypoint
+null-sync|examples/null/smoke.sh|direct mount; synchronous entrypoint
+null-shared-workers|examples/null/smoke.sh --n-threads 2|direct mount; 2 shared-FD workers
+null-cloned-workers|examples/null/smoke.sh --n-threads 2 --clone-fd|direct mount; 2 cloned-FD workers
+null-auto-unmount|examples/null/smoke.sh --auto-unmount --allow-root|AutoUnmount helper; --allow-root
+simple-sync|examples/simple/smoke.sh|direct mount; synchronous entrypoint; nosuid,nodev
+simple-async|examples/simple/smoke.sh --async|direct mount; session-thread async
+simple-direct-io|examples/simple/smoke.sh --direct-io|direct mount; direct-io entrypoint
+simple-shared-workers|examples/simple/smoke.sh --n-threads 2|direct mount; 2 shared-FD workers
+simple-cloned-workers|examples/simple/smoke.sh --n-threads 2 --clone-fd|direct mount; 2 cloned-FD workers
+simple-suid-dev|examples/simple/smoke.sh --suid --dev|direct mount; cleared nosuid and nodev mount flags
+simple-auto-unmount|examples/simple/smoke.sh --auto-unmount|AutoUnmount helper; simple fixture smoke
+simple-persistence-sync|examples/simple/persistence_smoke.sh|direct mount; --data-dir persistence and exclusive-lock smoke; synchronous entrypoint
+simple-persistence-async|examples/simple/persistence_smoke.sh --async|direct mount; --data-dir persistence and exclusive-lock smoke; session-thread async
+simple-symlink-sync|examples/simple/symlink_smoke.sh|direct mount; in-memory and --data-dir symlink persistence; synchronous entrypoint
+simple-symlink-async|examples/simple/symlink_smoke.sh --async|direct mount; in-memory and --data-dir symlink persistence; session-thread async
+simple-hardlink-sync|examples/simple/hardlink_smoke.sh|direct mount; in-memory and --data-dir hardlink persistence; synchronous entrypoint
+simple-hardlink-async|examples/simple/hardlink_smoke.sh --async|direct mount; in-memory and --data-dir hardlink persistence; session-thread async
+ioctl-sync|examples/ioctl/smoke.sh|direct mount; restricted ioctl smoke
+ioctl-auto-unmount|examples/ioctl/smoke.sh --auto-unmount|AutoUnmount helper; restricted ioctl smoke
+poll-client|examples/poll_client/smoke.sh|regular-file Linux poll(2) client smoke; no mount
+poll-sync|examples/poll/smoke.sh|direct mount; producer notifications and poll_client over mounted fsel
+poll-auto-unmount|examples/poll/smoke.sh --auto-unmount|AutoUnmount helper; producer notifications and poll_client over mounted fsel
+notify-inval-inode-sync|examples/notify_inval_inode/smoke.sh|direct mount; invalidate-inode clock refresh
+notify-inval-inode-store|examples/notify_inval_inode/smoke.sh --notify-store|direct mount; store clock refresh
+notify-inval-inode-no-notify|examples/notify_inval_inode/smoke.sh --no-notify|direct mount; disabled-notification clock loop
+notify-inval-inode-auto-unmount-store|examples/notify_inval_inode/smoke.sh --auto-unmount --notify-store|AutoUnmount helper; store clock refresh
+notify-inval-entry-sync|examples/notify_inval_entry/smoke.sh|direct mount; invalidate-entry clock refresh
+notify-inval-entry-only-expire|examples/notify_inval_entry/smoke.sh --only-expire|direct mount; expire-entry clock refresh
+notify-inval-entry-no-notify|examples/notify_inval_entry/smoke.sh --no-notify|direct mount; disabled-notification clock loop
+notify-inval-entry-auto-unmount-only-expire|examples/notify_inval_entry/smoke.sh --auto-unmount --only-expire|AutoUnmount helper; expire-entry clock refresh
+passthrough-sync|examples/passthrough/smoke.sh|direct mount; FUSE_PASSTHROUGH backing reuse and bytes
+passthrough-async|examples/passthrough/smoke.sh --async|direct mount; session-thread async; FUSE_PASSTHROUGH backing reuse and bytes
+passthrough-auto-unmount|examples/passthrough/smoke.sh --auto-unmount --allow-root|AutoUnmount helper; --allow-root; FUSE_PASSTHROUGH backing reuse and bytes
+passthrough-fork-sync|examples/passthrough_fork/smoke.sh|direct mount; forked broker and FUSE_PASSTHROUGH backing reuse and bytes
+passthrough-fork-async|examples/passthrough_fork/smoke.sh --async|direct mount; session-thread async; forked broker and FUSE_PASSTHROUGH backing reuse and bytes
+passthrough-fork-auto-unmount|examples/passthrough_fork/smoke.sh --auto-unmount --allow-root|AutoUnmount helper; --allow-root; forked broker and FUSE_PASSTHROUGH backing reuse and bytes
 EOF
+}
+
+OPTIONAL_NOT_APPLICABLE=0
+
+record_all_not_verified() {
+    local reason=$1 name args notes
+    record_result root-live-tests "blood test --no-color --show-output --tag live --skip-tag live-unprivileged" not-verified - "$reason; root live-tagged tests; excludes live-unprivileged"
+    while IFS='|' read -r name args notes; do
+        [ -n "$name" ] || continue
+        record_result "$name" "bash $args" not-verified - "$reason; $notes"
+    done < <(smoke_cases)
 }
 
 print_and_finish() {
     local outcome=$1 rc=$2
     meta finished_at "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+    meta optional_not_applicable_cases "${OPTIONAL_NOT_APPLICABLE:-0}"
     meta outcome "$outcome"
     printf '\n--- live CI metadata ---\n'
     cat "$METADATA"
@@ -422,9 +458,9 @@ meta mount_mode "direct + helper (AutoUnmount smoke uses helper)"
 meta workers "1 default plus 2-worker shared and cloned smokes"
 meta descriptor_mode "shared default plus shared 2-worker and cloned 2-worker smokes"
 meta connection_kind "owned foreground and scoped background mounts through bfuser.linux.mount_and_serve and mount_and_serve_background"
-meta backing_mode "none for FUSE backing in examples (simple --data-dir uses persistent snapshots); root live suite includes privileged backing passthrough test"
-meta suite_revisions "bfuser ${repo_revision} root live tests and examples/hello, examples/null, examples/simple smoke and persistence smoke; pinned pjdfstest and fuse-xfstests not run"
-meta filters_and_exclusions "root live tests: --tag live --skip-tag live-unprivileged with --show-output; eighteen verified hello/null/simple smoke and persistence commands; pinned POSIX suites excluded separately"
+meta backing_mode "FUSE backing for gated passthrough example smokes; simple --data-dir uses persistent snapshots; root live suite includes privileged backing passthrough test"
+meta suite_revisions "bfuser ${repo_revision} root live tests and examples/hello, async_hello, null, simple, ioctl, poll, poll_client, notify_inval_inode, notify_inval_entry, passthrough, passthrough_fork smoke; pinned pjdfstest and fuse-xfstests not run"
+meta filters_and_exclusions "root live tests: --tag live --skip-tag live-unprivileged with --show-output; forty-five verified example smoke and persistence commands; passthrough smokes gated by explicit kernel/device probe and reported not-applicable when absent; pinned POSIX suites excluded separately"
 meta posix_suites_status "not-run-fixture-incompatible"
 meta posix_suites_reason "examples/simple persists a Blood-native snapshot and accepts --suid/--dev but rejects --idmap/--posix-acl and lacks extended callbacks; see examples/simple/README.md"
 meta command "$0 --log-dir $LOG_DIR"
@@ -515,25 +551,75 @@ run_smoke_case() {
     fi
 }
 
+run_passthrough_probe() {
+    local probe="$SCRIPT_DIR/probe-fuse-passthrough.sh"
+    local log="$LOG_DIR/passthrough-probe.log"
+    local rc evidence
+    printf '=== passthrough-prerequisite-probe: %s --device %s\n' "$probe" "$LIVE_DEV_FUSE"
+    bash "$probe" --device "$LIVE_DEV_FUSE" >"$log" 2>&1
+    rc=$?
+    cat "$log" || true
+    evidence=$(grep -E '^probe: (fuse_passthrough_offered|backing_open|result)=' "$log" 2>/dev/null | tr '\n' '; ' | sed 's/; *$//' || true)
+    [ -n "$evidence" ] || evidence="probe exit $rc; see passthrough-probe.log"
+    meta passthrough_probe_log "$log"
+    meta passthrough_probe_evidence "$evidence"
+    case "$rc" in
+        0)
+            PASSTHROUGH_STATUS=supported
+            meta passthrough_prerequisite supported
+            ;;
+        2)
+            PASSTHROUGH_STATUS=not-applicable
+            meta passthrough_prerequisite not-applicable
+            meta passthrough_unavailable_reason "$evidence"
+            ;;
+        *)
+            PASSTHROUGH_STATUS=not-verified
+            meta passthrough_prerequisite not-verified
+            meta passthrough_unavailable_reason "$evidence"
+            OVERALL_NOT_VERIFIED=1
+            ;;
+    esac
+    case "$PASSTHROUGH_STATUS" in
+        supported) ;;
+        not-applicable)
+            PASSTHROUGH_ROW_OUTCOME=not-applicable
+            PASSTHROUGH_ROW_NOTES="not-applicable: kernel/device passthrough prerequisite absent ($evidence); see passthrough-probe.log"
+            ;;
+        *)
+            PASSTHROUGH_ROW_OUTCOME=not-verified
+            PASSTHROUGH_ROW_NOTES="not-verified: kernel/device passthrough prerequisite probe could not establish support ($evidence); see passthrough-probe.log"
+            ;;
+    esac
+}
+
+run_smoke_cases() {
+    local name args notes
+    while IFS='|' read -r name args notes; do
+        [ -n "$name" ] || continue
+        case "$name" in
+            passthrough-*|passthrough-fork-*)
+                if [ "$PASSTHROUGH_STATUS" = "supported" ]; then
+                    run_smoke_case "$name" "$notes" $args
+                else
+                    record_result "$name" "bash $args" "$PASSTHROUGH_ROW_OUTCOME" - "$PASSTHROUGH_ROW_NOTES"
+                    if [ "$PASSTHROUGH_ROW_OUTCOME" = "not-applicable" ]; then
+                        OPTIONAL_NOT_APPLICABLE=$((OPTIONAL_NOT_APPLICABLE + 1))
+                    elif [ "$PASSTHROUGH_ROW_OUTCOME" = "not-verified" ]; then
+                        OVERALL_NOT_VERIFIED=1
+                    fi
+                fi
+                ;;
+            *)
+                run_smoke_case "$name" "$notes" $args
+                ;;
+        esac
+    done < <(smoke_cases)
+}
+
 run_root_live_tests
-run_smoke_case hello-sync "direct mount; synchronous entrypoint" examples/hello/smoke.sh
-run_smoke_case hello-async "direct mount; session-thread async" examples/hello/smoke.sh --async
-run_smoke_case hello-shared-workers "direct mount; 2 shared-FD workers; session-thread sync" examples/hello/smoke.sh --n-threads 2
-run_smoke_case hello-cloned-workers "direct mount; 2 cloned-FD workers; session-thread sync" examples/hello/smoke.sh --n-threads 2 --clone-fd
-run_smoke_case hello-auto-unmount "AutoUnmount helper; --allow-root" examples/hello/smoke.sh --auto-unmount --allow-root
-run_smoke_case null-sync "direct mount; synchronous entrypoint" examples/null/smoke.sh
-run_smoke_case null-shared-workers "direct mount; 2 shared-FD workers" examples/null/smoke.sh --n-threads 2
-run_smoke_case null-cloned-workers "direct mount; 2 cloned-FD workers" examples/null/smoke.sh --n-threads 2 --clone-fd
-run_smoke_case null-auto-unmount "AutoUnmount helper; --allow-root" examples/null/smoke.sh --auto-unmount --allow-root
-run_smoke_case simple-sync "direct mount; synchronous entrypoint; nosuid,nodev" examples/simple/smoke.sh
-run_smoke_case simple-async "direct mount; session-thread async" examples/simple/smoke.sh --async
-run_smoke_case simple-direct-io "direct mount; direct-io entrypoint" examples/simple/smoke.sh --direct-io
-run_smoke_case simple-shared-workers "direct mount; 2 shared-FD workers" examples/simple/smoke.sh --n-threads 2
-run_smoke_case simple-cloned-workers "direct mount; 2 cloned-FD workers" examples/simple/smoke.sh --n-threads 2 --clone-fd
-run_smoke_case simple-suid-dev "direct mount; cleared nosuid and nodev mount flags" examples/simple/smoke.sh --suid --dev
-run_smoke_case simple-auto-unmount "AutoUnmount helper; simple fixture smoke" examples/simple/smoke.sh --auto-unmount
-run_smoke_case simple-persistence-sync "direct mount; --data-dir persistence and exclusive-lock smoke; synchronous entrypoint" examples/simple/persistence_smoke.sh
-run_smoke_case simple-persistence-async "direct mount; --data-dir persistence and exclusive-lock smoke; session-thread async" examples/simple/persistence_smoke.sh --async
+run_passthrough_probe
+run_smoke_cases
 
 if [ "$OVERALL_FAILED" -ne 0 ]; then
     meta outcome_reason "one or more live cases failed"

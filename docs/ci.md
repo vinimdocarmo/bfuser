@@ -68,7 +68,7 @@ collected. Before running any test it probes and records the actual environment:
 
 It then runs the root live-tagged tests with
 `blood test --no-color --show-output --tag live --skip-tag live-unprivileged`
-and the eighteen verified example smoke and persistence commands:
+and the forty-five verified example smoke and persistence commands:
 
 ```sh
 bash examples/hello/smoke.sh
@@ -76,6 +76,10 @@ bash examples/hello/smoke.sh --async
 bash examples/hello/smoke.sh --n-threads 2
 bash examples/hello/smoke.sh --n-threads 2 --clone-fd
 bash examples/hello/smoke.sh --auto-unmount --allow-root
+bash examples/async_hello/smoke.sh
+bash examples/async_hello/smoke.sh --n-threads 2
+bash examples/async_hello/smoke.sh --n-threads 2 --clone-fd
+bash examples/async_hello/smoke.sh --auto-unmount --allow-root
 bash examples/null/smoke.sh
 bash examples/null/smoke.sh --n-threads 2
 bash examples/null/smoke.sh --n-threads 2 --clone-fd
@@ -89,7 +93,40 @@ bash examples/simple/smoke.sh --suid --dev
 bash examples/simple/smoke.sh --auto-unmount
 bash examples/simple/persistence_smoke.sh
 bash examples/simple/persistence_smoke.sh --async
+bash examples/simple/symlink_smoke.sh
+bash examples/simple/symlink_smoke.sh --async
+bash examples/simple/hardlink_smoke.sh
+bash examples/simple/hardlink_smoke.sh --async
+bash examples/ioctl/smoke.sh
+bash examples/ioctl/smoke.sh --auto-unmount
+bash examples/poll_client/smoke.sh
+bash examples/poll/smoke.sh
+bash examples/poll/smoke.sh --auto-unmount
+bash examples/notify_inval_inode/smoke.sh
+bash examples/notify_inval_inode/smoke.sh --notify-store
+bash examples/notify_inval_inode/smoke.sh --no-notify
+bash examples/notify_inval_inode/smoke.sh --auto-unmount --notify-store
+bash examples/notify_inval_entry/smoke.sh
+bash examples/notify_inval_entry/smoke.sh --only-expire
+bash examples/notify_inval_entry/smoke.sh --no-notify
+bash examples/notify_inval_entry/smoke.sh --auto-unmount --only-expire
+bash examples/passthrough/smoke.sh
+bash examples/passthrough/smoke.sh --async
+bash examples/passthrough/smoke.sh --auto-unmount --allow-root
+bash examples/passthrough_fork/smoke.sh
+bash examples/passthrough_fork/smoke.sh --async
+bash examples/passthrough_fork/smoke.sh --auto-unmount --allow-root
 ```
+
+The six `passthrough`/`passthrough_fork` cases are feature-dependent.
+`scripts/live/probe-fuse-passthrough.sh` mounts a short-lived direct `/dev/fuse`
+mount, reads the kernel INIT offer, requires ABI 7.40+ with
+`FUSE_PASSTHROUGH`, and tries `FUSE_DEV_IOC_BACKING_OPEN` on a disposable
+backing file. If a valid kernel/device lacks usable passthrough (probe exit 2),
+those six cases are recorded separately as `not-applicable` with the probe
+evidence/log and the required cases still determine the lane outcome. A probe
+error records `not-verified` and fails the lane; a supported-kernel smoke
+failure records `fail`. A skipped effect is never recorded as a pass.
 
 `--show-output` exposes the existing live-test diagnostic line (including the
 notifier live test's `negotiated=...` ABI and raw flag values) in
@@ -197,12 +234,15 @@ notifier entry-invalidation test printed the only ABI diagnostic: negotiated
 is scoped to that test and those kernels, not an all-kernel assumption. The
 backing test did not print its own ABI or flags. Historical failed arm64 run
 [52109430119](https://github.com/vinimdocarmo/bfuser/actions/runs/52109430119)
-is retained in the latest records as a resolved test-race result. Pinned
-pjdfstest and fuse-xfstests were reported separately as
-`not-run-fixture-incompatible` and remain pending; the canonical fetched consumer
-was not exercised. Full live async coverage, feature-specific live rows, and
-parity row outcomes remain pending. Neither workflow marks a parity row as
-passing.
+is retained in the latest records as a resolved test-race result. The later
+dedicated `async_hello`, simple symlink/hardlink, ioctl, poll_client, poll,
+notification, and passthrough example smoke cases plus the passthrough
+prerequisite probe were added after that run and await the next hosted live
+run. Pinned pjdfstest and
+fuse-xfstests were reported separately as `not-run-fixture-incompatible` and
+remain pending; the canonical fetched consumer was not exercised. Full live
+async coverage, feature-specific live rows, and parity row outcomes remain
+pending. Neither workflow marks a parity row as passing.
 
 The live workflow's run metadata and per-case results are attached to each run
 as artifacts. A hosted live run becomes evidence only after its run record is

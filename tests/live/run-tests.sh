@@ -787,13 +787,33 @@ ok "xfstests cleanup fails closed on nested/bind mounts and mountinfo errors"
 # --- live CI lane and workflow guards --------------------------------------
 
 LIVE_CI_REPO="$TMP_ROOT/live-ci-repo"
-mkdir -p "$LIVE_CI_REPO/scripts/live/lib" "$LIVE_CI_REPO/examples/hello" \
-    "$LIVE_CI_REPO/examples/null" "$LIVE_CI_REPO/examples/simple"
+mkdir -p "$LIVE_CI_REPO/scripts/live/lib" \
+    "$LIVE_CI_REPO/examples/hello" "$LIVE_CI_REPO/examples/async_hello" \
+    "$LIVE_CI_REPO/examples/null" "$LIVE_CI_REPO/examples/simple" \
+    "$LIVE_CI_REPO/examples/ioctl" \
+    "$LIVE_CI_REPO/examples/poll" "$LIVE_CI_REPO/examples/poll_client" \
+    "$LIVE_CI_REPO/examples/notify_inval_inode" \
+    "$LIVE_CI_REPO/examples/notify_inval_entry" \
+    "$LIVE_CI_REPO/examples/passthrough" "$LIVE_CI_REPO/examples/passthrough_fork"
 cp "$LIVE_DIR/run-live-ci.sh" "$LIVE_CI_REPO/scripts/live/run-live-ci.sh"
 cp "$LIVE_DIR/run-live-ci-unprivileged.sh" "$LIVE_CI_REPO/scripts/live/run-live-ci-unprivileged.sh"
 cp "$LIVE_DIR/lib/live-common.sh" "$LIVE_CI_REPO/scripts/live/lib/live-common.sh"
-for example in hello null simple; do
-    cat > "$LIVE_CI_REPO/examples/$example/smoke.sh" <<'EOF'
+for smoke in \
+    examples/hello/smoke.sh \
+    examples/async_hello/smoke.sh \
+    examples/null/smoke.sh \
+    examples/simple/smoke.sh \
+    examples/simple/persistence_smoke.sh \
+    examples/simple/symlink_smoke.sh \
+    examples/simple/hardlink_smoke.sh \
+    examples/ioctl/smoke.sh \
+    examples/poll_client/smoke.sh \
+    examples/poll/smoke.sh \
+    examples/notify_inval_inode/smoke.sh \
+    examples/notify_inval_entry/smoke.sh \
+    examples/passthrough/smoke.sh \
+    examples/passthrough_fork/smoke.sh; do
+    cat > "$LIVE_CI_REPO/$smoke" <<'EOF'
 #!/usr/bin/env bash
 printf '%s %s\n' "$0" "$*" >> "${SMOKE_CALL_LOG:?}"
 case "$0 $*" in
@@ -801,17 +821,30 @@ case "$0 $*" in
 esac
 exit 0
 EOF
-    chmod +x "$LIVE_CI_REPO/examples/$example/smoke.sh"
+    chmod +x "$LIVE_CI_REPO/$smoke"
 done
-cat > "$LIVE_CI_REPO/examples/simple/persistence_smoke.sh" <<'EOF'
+cat > "$LIVE_CI_REPO/scripts/live/probe-fuse-passthrough.sh" <<'EOF'
 #!/usr/bin/env bash
-printf '%s %s\n' "$0" "$*" >> "${SMOKE_CALL_LOG:?}"
-case "$0 $*" in
-    *"${SMOKE_FAIL_MATCH:-__never__}"*) exit 7 ;;
+mode="${MOCK_PASSTHROUGH_PROBE_MODE:-supported}"
+case "$mode" in
+    supported)
+        printf 'probe: fuse_passthrough_offered=yes\n'
+        printf 'probe: backing_open=ok id=1\n'
+        printf 'probe: result=supported\n'
+        exit 0
+        ;;
+    unsupported)
+        printf 'probe: fuse_passthrough_offered=no\n'
+        printf 'probe: result=unsupported reason=fuse_passthrough_not_offered\n'
+        exit 2
+        ;;
+    *)
+        printf 'probe: result=error reason=synthetic\n'
+        exit 1
+        ;;
 esac
-exit 0
 EOF
-chmod +x "$LIVE_CI_REPO/examples/simple/persistence_smoke.sh"
+chmod +x "$LIVE_CI_REPO/scripts/live/probe-fuse-passthrough.sh"
 
 CI_STATUS_OK="$TMP_ROOT/ci-status-ok"
 cat > "$CI_STATUS_OK" <<'EOF'
@@ -894,6 +927,7 @@ run_live_ci() {
         MOCK_BLOOD_TEST_SUMMARY="${MOCK_BLOOD_TEST_SUMMARY:-}" \
         MOCK_BLOOD_TEST_EXIT="${MOCK_BLOOD_TEST_EXIT:-0}" \
         SMOKE_FAIL_MATCH="${SMOKE_FAIL_MATCH:-}" \
+        MOCK_PASSTHROUGH_PROBE_MODE="${MOCK_PASSTHROUGH_PROBE_MODE:-supported}" \
         MOCK_UID="${MOCK_UID:-0}" \
         bash "$LIVE_CI_REPO/scripts/live/run-live-ci.sh" --log-dir "$log_dir"
 }
@@ -960,12 +994,31 @@ assert_contains "$(cat "$ci_ok_logs/metadata.txt")" "posix_suites_reason=example
 assert_contains "$(cat "$ci_ok_logs/metadata.txt")" "root_live_negotiated_output=bfuser-live-notifier entry-invalidation: negotiated=7.45" "live CI raw negotiated output metadata"
 assert_contains "$(cat "$ci_ok_logs/root-live-tests.log")" "negotiated=7.45" "live CI root log keeps live output"
 assert_contains "$(cat "$ci_ok_logs/results.tsv")" $'root-live-tests\tblood test --no-color --show-output --tag live --skip-tag live-unprivileged\tpass\t0' "live CI root test row"
+assert_contains "$(cat "$ci_ok_logs/metadata.txt")" "passthrough_prerequisite=supported" "live CI passthrough probe supported"
+assert_contains "$(cat "$ci_ok_logs/metadata.txt")" "optional_not_applicable_cases=0" "live CI optional not-applicable count"
+assert_contains "$(cat "$ci_ok_logs/metadata.txt")" "passthrough_probe_evidence=" "live CI passthrough probe evidence"
+assert_file "$ci_ok_logs/passthrough-probe.log"
+assert_contains "$(cat "$ci_ok_logs/results.tsv")" $'async-hello-default\tbash examples/async_hello/smoke.sh\tpass\t0' "live CI async_hello default row"
+assert_contains "$(cat "$ci_ok_logs/results.tsv")" $'async-hello-cloned-workers\tbash examples/async_hello/smoke.sh --n-threads 2 --clone-fd\tpass\t0' "live CI async_hello cloned workers row"
+assert_contains "$(cat "$ci_ok_logs/results.tsv")" $'async-hello-auto-unmount\tbash examples/async_hello/smoke.sh --auto-unmount --allow-root\tpass\t0' "live CI async_hello auto-unmount row"
 assert_contains "$(cat "$ci_ok_logs/results.tsv")" $'simple-persistence-sync\tbash examples/simple/persistence_smoke.sh\tpass\t0' "live CI persistence sync row"
 assert_contains "$(cat "$ci_ok_logs/results.tsv")" $'simple-persistence-async\tbash examples/simple/persistence_smoke.sh --async\tpass\t0' "live CI persistence async row"
-assert_eq "$(awk -F '\t' 'NR > 1 && $3 == "pass" { n++ } END { print n + 0 }' "$ci_ok_logs/results.tsv")" "19" "live CI all nineteen cases pass"
+assert_contains "$(cat "$ci_ok_logs/results.tsv")" $'simple-symlink-sync\tbash examples/simple/symlink_smoke.sh\tpass\t0' "live CI symlink sync row"
+assert_contains "$(cat "$ci_ok_logs/results.tsv")" $'simple-hardlink-async\tbash examples/simple/hardlink_smoke.sh --async\tpass\t0' "live CI hardlink async row"
+assert_contains "$(cat "$ci_ok_logs/results.tsv")" $'ioctl-auto-unmount\tbash examples/ioctl/smoke.sh --auto-unmount\tpass\t0' "live CI ioctl auto-unmount row"
+assert_contains "$(cat "$ci_ok_logs/results.tsv")" $'poll-client\tbash examples/poll_client/smoke.sh\tpass\t0' "live CI poll_client row"
+assert_contains "$(cat "$ci_ok_logs/results.tsv")" $'poll-auto-unmount\tbash examples/poll/smoke.sh --auto-unmount\tpass\t0' "live CI poll auto-unmount row"
+assert_contains "$(cat "$ci_ok_logs/results.tsv")" $'notify-inval-inode-store\tbash examples/notify_inval_inode/smoke.sh --notify-store\tpass\t0' "live CI notify inode store row"
+assert_contains "$(cat "$ci_ok_logs/results.tsv")" $'notify-inval-entry-auto-unmount-only-expire\tbash examples/notify_inval_entry/smoke.sh --auto-unmount --only-expire\tpass\t0' "live CI notify entry expire auto-unmount row"
+assert_contains "$(cat "$ci_ok_logs/results.tsv")" $'passthrough-async\tbash examples/passthrough/smoke.sh --async\tpass\t0' "live CI passthrough async row"
+assert_contains "$(cat "$ci_ok_logs/results.tsv")" $'passthrough-fork-sync\tbash examples/passthrough_fork/smoke.sh\tpass\t0' "live CI passthrough_fork sync row"
+assert_eq "$(awk -F '\t' 'NR > 1 && $3 == "pass" { n++ } END { print n + 0 }' "$ci_ok_logs/results.tsv")" "46" "live CI all forty-six cases pass"
 assert_contains "$(cat "$MOCK_BLOOD_LOG")" "test --no-color --show-output --tag live --skip-tag live-unprivileged" "live CI root test command"
-assert_eq "$(wc -l < "$SMOKE_CALL_LOG" | tr -d ' ')" "18" "live CI runs eighteen smoke commands"
+assert_eq "$(wc -l < "$SMOKE_CALL_LOG" | tr -d ' ')" "45" "live CI runs forty-five smoke commands"
 assert_contains "$(cat "$SMOKE_CALL_LOG")" "examples/hello/smoke.sh --async" "live CI hello async smoke"
+assert_contains "$(cat "$SMOKE_CALL_LOG")" "examples/async_hello/smoke.sh --n-threads 2" "live CI async_hello shared workers smoke"
+assert_contains "$(cat "$SMOKE_CALL_LOG")" "examples/async_hello/smoke.sh --n-threads 2 --clone-fd" "live CI async_hello cloned workers smoke"
+assert_contains "$(cat "$SMOKE_CALL_LOG")" "examples/async_hello/smoke.sh --auto-unmount --allow-root" "live CI async_hello auto-unmount smoke"
 assert_contains "$(cat "$SMOKE_CALL_LOG")" "examples/hello/smoke.sh --n-threads 2 --clone-fd" "live CI hello cloned workers smoke"
 assert_contains "$(cat "$SMOKE_CALL_LOG")" "examples/null/smoke.sh --n-threads 2" "live CI null shared workers smoke"
 assert_contains "$(cat "$SMOKE_CALL_LOG")" "examples/simple/smoke.sh --n-threads 2 --clone-fd" "live CI simple cloned workers smoke"
@@ -973,8 +1026,17 @@ assert_contains "$(cat "$SMOKE_CALL_LOG")" "examples/simple/smoke.sh --suid --de
 assert_contains "$(cat "$SMOKE_CALL_LOG")" "examples/simple/smoke.sh --auto-unmount" "live CI simple auto-unmount smoke"
 assert_contains "$(cat "$SMOKE_CALL_LOG")" "examples/simple/persistence_smoke.sh" "live CI persistence sync smoke"
 assert_contains "$(cat "$SMOKE_CALL_LOG")" "examples/simple/persistence_smoke.sh --async" "live CI persistence async smoke"
+assert_contains "$(cat "$SMOKE_CALL_LOG")" "examples/simple/symlink_smoke.sh --async" "live CI symlink async smoke"
+assert_contains "$(cat "$SMOKE_CALL_LOG")" "examples/simple/hardlink_smoke.sh" "live CI hardlink sync smoke"
+assert_contains "$(cat "$SMOKE_CALL_LOG")" "examples/ioctl/smoke.sh --auto-unmount" "live CI ioctl auto-unmount smoke"
+assert_contains "$(cat "$SMOKE_CALL_LOG")" "examples/poll_client/smoke.sh" "live CI poll_client smoke"
+assert_contains "$(cat "$SMOKE_CALL_LOG")" "examples/poll/smoke.sh --auto-unmount" "live CI poll auto-unmount smoke"
+assert_contains "$(cat "$SMOKE_CALL_LOG")" "examples/notify_inval_inode/smoke.sh --no-notify" "live CI notify inode no-notify smoke"
+assert_contains "$(cat "$SMOKE_CALL_LOG")" "examples/notify_inval_entry/smoke.sh --only-expire" "live CI notify entry expire smoke"
+assert_contains "$(cat "$SMOKE_CALL_LOG")" "examples/passthrough/smoke.sh --async" "live CI passthrough async smoke"
+assert_contains "$(cat "$SMOKE_CALL_LOG")" "examples/passthrough_fork/smoke.sh --auto-unmount --allow-root" "live CI passthrough_fork auto-unmount smoke"
 MOCK_BLOOD_TEST_OUTPUT=""
-ok "live CI records metadata, root live tests, and all eighteen smoke outcomes"
+ok "live CI records metadata, root live tests, and all forty-five smoke outcomes"
 
 ci_missing_logs="$TMP_ROOT/ci-missing-fuse-logs"
 ci_missing_mountinfo="$TMP_ROOT/ci-missing-fuse-mountinfo"
@@ -1001,7 +1063,7 @@ assert_contains "$(cat "$ci_missing_logs/metadata.txt")" "outcome=not-verified" 
 assert_contains "$(cat "$ci_missing_logs/metadata.txt")" "dev_fuse=missing" "missing /dev/fuse metadata"
 assert_contains "$(cat "$ci_missing_logs/metadata.txt")" "outcome_reason=missing prerequisite" "missing /dev/fuse reason"
 assert_eq "$(awk -F '\t' 'NR > 1 && $3 == "pass" { n++ } END { print n + 0 }' "$ci_missing_logs/results.tsv")" "0" "missing /dev/fuse cannot record a pass"
-assert_eq "$(awk -F '\t' 'NR > 1 && $3 == "not-verified" { n++ } END { print n + 0 }' "$ci_missing_logs/results.tsv")" "19" "missing /dev/fuse records all nineteen cases not-verified"
+assert_eq "$(awk -F '\t' 'NR > 1 && $3 == "not-verified" { n++ } END { print n + 0 }' "$ci_missing_logs/results.tsv")" "46" "missing /dev/fuse records all forty-six cases not-verified"
 assert_not_contains "$(cat "$MOCK_BLOOD_LOG")" "test" "missing /dev/fuse does not run blood test"
 assert_eq "$(wc -l < "$SMOKE_CALL_LOG" | tr -d ' ')" "0" "missing /dev/fuse does not run smoke"
 CI_DEV_FUSE=/dev/null
@@ -1158,6 +1220,94 @@ assert_contains "$(cat "$ci_wrong_logs/metadata.txt")" "machine_check=failed" "w
 assert_contains "$(cat "$ci_wrong_logs/metadata.txt")" "target_check=failed" "wrong target metadata"
 assert_not_contains "$(cat "$MOCK_BLOOD_LOG")" "test" "wrong machine does not run blood test"
 ok "live CI rejects a non-native machine/target mismatch"
+
+ci_passthrough_na_logs="$TMP_ROOT/ci-passthrough-na-logs"
+ci_passthrough_na_mountinfo="$TMP_ROOT/ci-passthrough-na-mountinfo"
+SMOKE_CALL_LOG="$TMP_ROOT/ci-passthrough-na-smoke.log"
+MOCK_BLOOD_LOG="$TMP_ROOT/ci-passthrough-na-blood.log"
+MOCK_MOUNT_LOG="$TMP_ROOT/ci-passthrough-na-mount.log"
+CI_MOUNTINFO="$ci_passthrough_na_mountinfo"
+CI_DEV_FUSE=/dev/null
+CI_HELPER_PATH="$CI_HELPER"
+CI_EXPECTED_MACHINE=x86_64
+CI_EXPECTED_TARGET=linux-x64
+MOCK_BLOOD_TEST_OUTPUT=""
+MOCK_BLOOD_TEST_SUMMARY=""
+SMOKE_FAIL_MATCH=""
+MOCK_PASSTHROUGH_PROBE_MODE=unsupported
+: > "$SMOKE_CALL_LOG"
+: > "$MOCK_BLOOD_LOG"
+: > "$MOCK_MOUNT_LOG"
+: > "$ci_passthrough_na_mountinfo"
+set +u
+output=$(run_live_ci "$ci_passthrough_na_logs" "$CI_STATUS_OK" 2>&1)
+status=$?
+set -u
+assert_eq "$status" "0" "live CI passthrough not-applicable still exits 0"
+assert_contains "$(cat "$ci_passthrough_na_logs/metadata.txt")" "outcome=pass" "passthrough not-applicable overall outcome"
+assert_contains "$(cat "$ci_passthrough_na_logs/metadata.txt")" "passthrough_prerequisite=not-applicable" "passthrough not-applicable metadata"
+assert_contains "$(cat "$ci_passthrough_na_logs/metadata.txt")" "optional_not_applicable_cases=6" "passthrough not-applicable count"
+assert_contains "$(cat "$ci_passthrough_na_logs/metadata.txt")" "fuse_passthrough_offered=no" "passthrough probe evidence recorded"
+assert_contains "$(cat "$ci_passthrough_na_logs/results.tsv")" $'passthrough-sync\tbash examples/passthrough/smoke.sh\tnot-applicable\t-' "passthrough sync not-applicable row"
+assert_contains "$(cat "$ci_passthrough_na_logs/results.tsv")" $'passthrough-fork-auto-unmount\tbash examples/passthrough_fork/smoke.sh --auto-unmount --allow-root\tnot-applicable\t-' "passthrough_fork auto-unmount not-applicable row"
+assert_eq "$(awk -F '\t' 'NR > 1 && $3 == "pass" { n++ } END { print n + 0 }' "$ci_passthrough_na_logs/results.tsv")" "40" "passthrough not-applicable required pass count"
+assert_eq "$(awk -F '\t' 'NR > 1 && $3 == "not-applicable" { n++ } END { print n + 0 }' "$ci_passthrough_na_logs/results.tsv")" "6" "passthrough not-applicable row count"
+assert_eq "$(wc -l < "$SMOKE_CALL_LOG" | tr -d ' ')" "39" "passthrough not-applicable skips only the six feature smokes"
+assert_not_contains "$(cat "$SMOKE_CALL_LOG")" "examples/passthrough/smoke.sh" "passthrough smoke not run when unavailable"
+assert_not_contains "$(cat "$SMOKE_CALL_LOG")" "examples/passthrough_fork/smoke.sh" "passthrough_fork smoke not run when unavailable"
+assert_contains "$(cat "$ci_passthrough_na_logs/passthrough-probe.log")" "result=unsupported" "passthrough probe log retained"
+MOCK_PASSTHROUGH_PROBE_MODE=supported
+ok "live CI reports unavailable passthrough as not-applicable without failing a valid kernel"
+
+ci_passthrough_err_logs="$TMP_ROOT/ci-passthrough-err-logs"
+ci_passthrough_err_mountinfo="$TMP_ROOT/ci-passthrough-err-mountinfo"
+SMOKE_CALL_LOG="$TMP_ROOT/ci-passthrough-err-smoke.log"
+MOCK_BLOOD_LOG="$TMP_ROOT/ci-passthrough-err-blood.log"
+MOCK_MOUNT_LOG="$TMP_ROOT/ci-passthrough-err-mount.log"
+CI_MOUNTINFO="$ci_passthrough_err_mountinfo"
+MOCK_PASSTHROUGH_PROBE_MODE=error
+: > "$SMOKE_CALL_LOG"
+: > "$MOCK_BLOOD_LOG"
+: > "$MOCK_MOUNT_LOG"
+: > "$ci_passthrough_err_mountinfo"
+set +u
+output=$(run_live_ci "$ci_passthrough_err_logs" "$CI_STATUS_OK" 2>&1)
+status=$?
+set -u
+MOCK_PASSTHROUGH_PROBE_MODE=supported
+if [ "$status" -eq 0 ]; then
+    fail "live CI passthrough probe error must fail as not-verified"
+fi
+assert_contains "$(cat "$ci_passthrough_err_logs/metadata.txt")" "outcome=not-verified" "passthrough probe error outcome"
+assert_contains "$(cat "$ci_passthrough_err_logs/metadata.txt")" "passthrough_prerequisite=not-verified" "passthrough probe error metadata"
+assert_contains "$(cat "$ci_passthrough_err_logs/results.tsv")" $'passthrough-sync\tbash examples/passthrough/smoke.sh\tnot-verified\t-' "passthrough probe error row"
+assert_eq "$(awk -F '\t' 'NR > 1 && $3 == "not-verified" { n++ } END { print n + 0 }' "$ci_passthrough_err_logs/results.tsv")" "6" "passthrough probe error six not-verified rows"
+assert_not_contains "$(cat "$SMOKE_CALL_LOG")" "examples/passthrough/smoke.sh" "passthrough smoke not run on probe error"
+ok "live CI reports passthrough probe errors as not-verified, never pass"
+
+ci_passthrough_fail_logs="$TMP_ROOT/ci-passthrough-fail-logs"
+ci_passthrough_fail_mountinfo="$TMP_ROOT/ci-passthrough-fail-mountinfo"
+SMOKE_CALL_LOG="$TMP_ROOT/ci-passthrough-fail-smoke.log"
+MOCK_BLOOD_LOG="$TMP_ROOT/ci-passthrough-fail-blood.log"
+MOCK_MOUNT_LOG="$TMP_ROOT/ci-passthrough-fail-mount.log"
+CI_MOUNTINFO="$ci_passthrough_fail_mountinfo"
+MOCK_PASSTHROUGH_PROBE_MODE=supported
+SMOKE_FAIL_MATCH="examples/passthrough/smoke.sh --async"
+: > "$SMOKE_CALL_LOG"
+: > "$MOCK_BLOOD_LOG"
+: > "$MOCK_MOUNT_LOG"
+: > "$ci_passthrough_fail_mountinfo"
+set +u
+output=$(run_live_ci "$ci_passthrough_fail_logs" "$CI_STATUS_OK" 2>&1)
+status=$?
+set -u
+SMOKE_FAIL_MATCH=""
+if [ "$status" -eq 0 ]; then
+    fail "supported passthrough smoke failure must fail"
+fi
+assert_contains "$(cat "$ci_passthrough_fail_logs/metadata.txt")" "outcome=fail" "supported passthrough smoke failure outcome"
+assert_contains "$(cat "$ci_passthrough_fail_logs/results.tsv")" $'passthrough-async\tbash examples/passthrough/smoke.sh --async\tfail\t7' "supported passthrough smoke failure row"
+ok "live CI preserves real passthrough smoke failure semantics"
 
 CI_NATIVE_LINE="bfuser.linux.Linux unprivileged unified mount falls back to helper and unmounts through helper (depth 0, Direct) native"
 ci_unpriv_ok_logs="$TMP_ROOT/ci-unpriv-ok-logs"
@@ -1347,7 +1497,7 @@ ok "live workflow is dispatch/integration-branch scoped, pinned, secret-free, an
 
 # --- help and preparation script checks ------------------------------------
 
-for script in "$LIVE_DIR/prepare-suites.sh" "$LIVE_DIR/run-pjdfstest.sh" "$LIVE_DIR/run-xfstests.sh" "$LIVE_DIR/run-live-ci.sh"; do
+for script in "$LIVE_DIR/prepare-suites.sh" "$LIVE_DIR/run-pjdfstest.sh" "$LIVE_DIR/run-xfstests.sh" "$LIVE_DIR/run-live-ci.sh" "$LIVE_DIR/probe-fuse-passthrough.sh"; do
     "$script" --help >/dev/null || fail "--help failed for $script"
 done
 ok "runners expose help text"
