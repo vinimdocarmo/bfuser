@@ -77,11 +77,16 @@ linear: `BackingId.create(channel, fd)` or `BackingId.wrap_raw(channel, id)` obs
 still exists and ignores close errors like upstream `Drop`; `into_raw(move id)` transfers
 close responsibility without an ioctl. `raw()`, `wire()`, `open_reply()`, and
 `create_reply()` reuse one registration across open handles and encode through the real
-codec into `bfuser.filesystem.OpenReply`/`CreateReply`. `BackingEligibility.from_config`
-preflights the negotiated ABI (capped at 7.47, minimum 7.40), `FUSE_PASSTHROUGH`, stack
-depth `1..=2`, and the `FUSE_WRITEBACK_CACHE` conflict; kernel eligibility and failures
-(`EPERM`, `EINVAL`, `EBADF`, `ELOOP`, `EOPNOTSUPP`, `ENOTTY`, `ENOENT`) remain ioctl errno
-values rather than being rewritten.
+codec into `bfuser.filesystem.OpenReply`/`CreateReply`. Linux `CREATE` replies are the
+128-byte `struct fuse_entry_out` followed by the same 16-byte `struct fuse_open_out` used by
+`OPEN`; from ABI 7.40 its trailing `backing_id` field carries the registration.
+`CreateReply.ordinary` rejects `FOPEN_PASSTHROUGH` with `EINVAL` just like
+`OpenReply.ordinary`; `CreateReply.passthrough` and `BackingId.create_reply` add the
+passthrough flag and backing ID. `BackingEligibility.from_config` preflights the negotiated
+ABI (capped at 7.47, minimum 7.40), `FUSE_PASSTHROUGH`, stack depth `1..=2`, and the
+`FUSE_WRITEBACK_CACHE` conflict; kernel eligibility and failures (`EPERM`, `EINVAL`, `EBADF`,
+`ELOOP`, `EOPNOTSUPP`, `ENOTTY`, `ENOENT`) remain ioctl errno values rather than being
+rewritten.
 
 `LinuxConnection` is linear and owns the single strong `BackingChannel` that owns its
 descriptor lifetime. `LinuxConnection.backing_channel()` returns a strong share over that
@@ -96,9 +101,14 @@ The live author fixture in `linux_backing_live_tests.blood` takes a strong
 `LinuxConnection.backing_channel()` share into filesystem author state, creates one managed
 `BackingId` on the first open through `BackingId.create`, reuses its wire ID across two
 concurrent open handles, keeps it through both releases, and closes it while the connection
-descriptor is still open. It serves through the existing `mount_direct`, `Session.run`, and
-`LinuxTransport` seams without a new launcher. General session wiring that passes backing
-access to open/create handlers through `RequestContext` remains pending.
+descriptor is still open. A second live case sends the same managed registration through
+`CreateReply` from `Filesystem.create` for a kernel `FUSE_CREATE` open with `O_CREAT`,
+reuses it for a later open of the created inode, and verifies backing bytes, writes, stat
+size, release ordering, and close effect across the scoped client task. Both serve through
+the existing `mount_direct`, `Session.run`, and `LinuxTransport` seams without a new
+launcher or scheduler change. General session wiring that passes backing access to
+open/create handlers through `RequestContext` remains pending; the live author layer stores
+its own channel share instead.
 
 `bfuser.linux.LinuxTransport` wraps one owned `LinuxConnection` for the session's
 shareable `Connection` seam as `Connection.Linux`. `receive` maps `ReadEvent` directly to
@@ -265,7 +275,7 @@ and forget never sends a reply. Tokio runtime modes are outside the contract.
 | `mount`, `spawn_mount`, owned external `from_fd`, session `run` and `spawn` | `bfuser.linux.Config` records mount options, ACL, worker count, and fd cloning. The session owns readiness and INIT. The Linux adapter owns the mount and device fd. External fds carry no mount ownership. [#4][session], [#5][linux], [#6][helper]. |
 | Unmounter, join, unmount-then-join, and background teardown | [#4][session] owns serving and destroy ordering. [#5][linux] owns native unmount and detach outcomes. |
 | Kernel poll wakeup, entry and inode invalidation, store, delete, expiry, epoch, prune, and resend | `bfuser.notifier` implements ABI and capability gates, `ENOENT` handling, `PollNotifier`, and callback or connection-bound delivery. Codec and session dispatch preserve the kernel's resend high bit. [L-sync-arm64-20261227-a](parity/evidence/L-sync-arm64-20261227-a.md) verifies connection-bound entry invalidation; [E-arm64-20261227-c](parity/evidence/E-arm64-20261227-c.md) records connection-bound example poll, inode invalidation/store, and entry invalidation/expiry through the background session; earlier callback-delivered example smoke is recorded in [E-arm64-20261227-b](parity/evidence/E-arm64-20261227-b.md). |
-| Linux backing-file registration and passthrough | `OpenReply.passthrough` takes a wire `bfuser.filesystem.BackingId`, also usable in `CreateReply`. `bfuser.linux.BackingId` implements raw and managed registration lifetime, `BackingChannel` liveness, reuse helpers, the ioctl seam, and `BackingEligibility`. `OpenReply.ordinary` returns `EINVAL` if given the passthrough flag. [P-arm64-20261227-a](parity/evidence/P-arm64-20261227-a.md) records the live arm64 open-reply path; general session reply wiring through `RequestContext` remains pending. |
+| Linux backing-file registration and passthrough | `OpenReply.passthrough` takes a wire `bfuser.filesystem.BackingId`, also usable in `CreateReply.passthrough`; `OpenReply.ordinary` and `CreateReply.ordinary` return `EINVAL` if given the passthrough flag. `bfuser.linux.BackingId` implements raw and managed registration lifetime, `BackingChannel` liveness, reuse helpers, the ioctl seam, and `BackingEligibility`. [P-arm64-20261227-a](parity/evidence/P-arm64-20261227-a.md) records the live arm64 open-reply path and [P-arm64-20261227-b](parity/evidence/P-arm64-20261227-b.md) records the live create-reply path; general session wiring through `RequestContext` remains pending. |
 
 ### Mount helper boundary and consumer authority
 
