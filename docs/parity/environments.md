@@ -124,6 +124,16 @@ as universal claims.
 | `E-x64`, `E-arm64` | Ported example workflows | `linux-x64`, `linux-arm64` | Live environment run | partial: E-arm64 hello/null/simple supported smoke recorded; x64 and remaining example workflows pending [examples, live] |
 | `F-x64`, `F-arm64` | GitHub-fetched consumer build and checks | `linux-x64`, `linux-arm64` | Release pin | pending [fetched]: fixture added at `fixtures/fetched-consumer/`; canonical tag/commit locks and anonymous evidence remain pending because the canonical repository is private and has no release tag |
 
+The native privileged `/dev/fuse` workflow
+[`.github/workflows/live-linux.yml`](../../.github/workflows/live-linux.yml) is
+prepared for the root live tests and the supported hello/null/simple smoke slice
+on hosted `linux-x64` and `linux-arm64`, capturing kernel, runner, helper,
+privilege, and per-case outcome metadata. No hosted live run or evidence record
+exists yet. Pinned pjdfstest and fuse-xfstests are deliberately not bound to it
+while `examples/simple` remains fixture-incompatible; a live run reports their
+status separately as not run rather than counting them as passes. See
+[`docs/ci.md`](../ci.md).
+
 ## Evidence ledger
 
 Three evidence records exist at this baseline. Future records live under

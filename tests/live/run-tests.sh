@@ -183,10 +183,11 @@ EOF
 
 cat > "$MOCKBIN/id" <<'EOF'
 #!/usr/bin/env bash
+uid="${MOCK_UID:-0}"
 if [ "${1:-}" = "-u" ]; then
-    printf '0\n'
+    printf '%s\n' "$uid"
 else
-    printf 'uid=0(root) gid=0(root)\n'
+    printf 'uid=%s gid=0\n' "$uid"
 fi
 EOF
 
@@ -238,6 +239,40 @@ EOF
 cat > "$MOCKBIN/umount" <<'EOF'
 #!/usr/bin/env bash
 exit 0
+EOF
+
+cat > "$MOCKBIN/mount" <<'EOF'
+#!/usr/bin/env bash
+printf 'mount %s\n' "$*" >> "${MOCK_MOUNT_LOG:-/dev/null}"
+if [ "${MOCK_MOUNT_EXIT:-0}" = "0" ] && [ -n "${MOCK_MOUNTINFO:-}" ]; then
+    mnt=""
+    for arg in "$@"; do
+        mnt=$arg
+    done
+    printf '901 1 0:90 / %s rw - tmpfs tmpfs rw\n' "$mnt" >> "$MOCK_MOUNTINFO"
+fi
+exit "${MOCK_MOUNT_EXIT:-0}"
+EOF
+
+cat > "$MOCKBIN/blood" <<'EOF'
+#!/usr/bin/env bash
+printf '%s\n' "$*" >> "${MOCK_BLOOD_LOG:-/dev/null}"
+case "${1:-}" in
+    --version)
+        printf 'blood 0.0.23 (test)\n'
+        ;;
+    test)
+        if [ -n "${MOCK_BLOOD_TEST_SUMMARY:-}" ]; then
+            printf '%s\n' "$MOCK_BLOOD_TEST_SUMMARY"
+        else
+            printf 'ok listed=0 picked=5 executed=5 passed=5 failed=0 skipped=0 refused=0\n'
+        fi
+        exit "${MOCK_BLOOD_TEST_EXIT:-0}"
+        ;;
+    *)
+        exit 0
+        ;;
+esac
 EOF
 
 cat > "$MOCKBIN/tee" <<'EOF'
@@ -746,9 +781,330 @@ remaining=$(find "$inspect_fixture_root" -mindepth 1 -maxdepth 1 -type d -name '
 rm -rf "$inspect_fixture_root"
 ok "xfstests cleanup fails closed on nested/bind mounts and mountinfo errors"
 
+# --- live CI lane and workflow guards --------------------------------------
+
+LIVE_CI_REPO="$TMP_ROOT/live-ci-repo"
+mkdir -p "$LIVE_CI_REPO/scripts/live/lib" "$LIVE_CI_REPO/examples/hello" \
+    "$LIVE_CI_REPO/examples/null" "$LIVE_CI_REPO/examples/simple"
+cp "$LIVE_DIR/run-live-ci.sh" "$LIVE_CI_REPO/scripts/live/run-live-ci.sh"
+cp "$LIVE_DIR/lib/live-common.sh" "$LIVE_CI_REPO/scripts/live/lib/live-common.sh"
+for example in hello null simple; do
+    cat > "$LIVE_CI_REPO/examples/$example/smoke.sh" <<'EOF'
+#!/usr/bin/env bash
+printf '%s %s\n' "$0" "$*" >> "${SMOKE_CALL_LOG:?}"
+case "$0 $*" in
+    *"${SMOKE_FAIL_MATCH:-__never__}"*) exit 7 ;;
+esac
+exit 0
+EOF
+    chmod +x "$LIVE_CI_REPO/examples/$example/smoke.sh"
+done
+
+CI_STATUS_OK="$TMP_ROOT/ci-status-ok"
+cat > "$CI_STATUS_OK" <<'EOF'
+Name:	test
+Uid:	0	0	0	0
+Gid:	0	0	0	0
+CapEff:	000001ffffffffff
+CapBnd:	000001ffffffffff
+EOF
+CI_STATUS_NOCAP="$TMP_ROOT/ci-status-nocap"
+cat > "$CI_STATUS_NOCAP" <<'EOF'
+Name:	test
+Uid:	0	0	0	0
+Gid:	0	0	0	0
+CapEff:	0000000000000000
+CapBnd:	0000000000000000
+EOF
+CI_FILESYSTEMS="$TMP_ROOT/ci-filesystems"
+printf 'nodev\tfuse\n' > "$CI_FILESYSTEMS"
+CI_UID_MAP="$TMP_ROOT/ci-uid-map"
+printf '         0          0 4294967295\n' > "$CI_UID_MAP"
+CI_GID_MAP="$TMP_ROOT/ci-gid-map"
+printf '         0          0 4294967295\n' > "$CI_GID_MAP"
+CI_FUSE_CONF="$TMP_ROOT/ci-fuse-conf"
+printf '#user_allow_other\n' > "$CI_FUSE_CONF"
+CI_HELPER="$TMP_ROOT/ci-fusermount3"
+cat > "$CI_HELPER" <<'EOF'
+#!/usr/bin/env bash
+if [ "${1:-}" = "-V" ]; then
+    printf 'fusermount3 version: 3.14.0\n'
+fi
+exit 0
+EOF
+chmod +x "$CI_HELPER"
+
+run_live_ci() {
+    local log_dir=$1 status_file=$2
+    env \
+        GITHUB_SHA=testsha \
+        EXPECTED_MACHINE="${CI_EXPECTED_MACHINE:-x86_64}" \
+        EXPECTED_TARGET="${CI_EXPECTED_TARGET:-linux-x64}" \
+        EXPECTED_BLOOD_VERSION=0.0.23 \
+        RUNNER_LABEL=ubuntu-24.04 \
+        RUNNER_NAME=test-runner \
+        RUNNER_OS=Linux \
+        RUNNER_ARCH=X64 \
+        RUNNER_ENVIRONMENT=github-hosted \
+        ImageOS=ubuntu24 \
+        ImageVersion=test \
+        BFUSER_LIVE_DEV_FUSE="${CI_DEV_FUSE:-/dev/null}" \
+        BFUSER_LIVE_PROC_STATUS="$status_file" \
+        BFUSER_LIVE_PROC_FILESYSTEMS="$CI_FILESYSTEMS" \
+        BFUSER_LIVE_UID_MAP="$CI_UID_MAP" \
+        BFUSER_LIVE_GID_MAP="$CI_GID_MAP" \
+        BFUSER_LIVE_FUSE_CONF="$CI_FUSE_CONF" \
+        BFUSER_LIVE_MOUNTINFO="${CI_MOUNTINFO:?}" \
+        FUSERMOUNT_PATH="${CI_HELPER_PATH:-$CI_HELPER}" \
+        MOCK_MOUNT_EXIT="${MOCK_MOUNT_EXIT:-0}" \
+        MOCK_MOUNT_LOG="${MOCK_MOUNT_LOG:-/dev/null}" \
+        MOCK_MOUNTINFO="${CI_MOUNTINFO:?}" \
+        SMOKE_CALL_LOG="${SMOKE_CALL_LOG:?}" \
+        MOCK_BLOOD_LOG="${MOCK_BLOOD_LOG:?}" \
+        MOCK_BLOOD_TEST_SUMMARY="${MOCK_BLOOD_TEST_SUMMARY:-}" \
+        MOCK_BLOOD_TEST_EXIT="${MOCK_BLOOD_TEST_EXIT:-0}" \
+        SMOKE_FAIL_MATCH="${SMOKE_FAIL_MATCH:-}" \
+        MOCK_UID="${MOCK_UID:-0}" \
+        bash "$LIVE_CI_REPO/scripts/live/run-live-ci.sh" --log-dir "$log_dir"
+}
+
+ci_ok_logs="$TMP_ROOT/ci-ok-logs"
+ci_ok_mountinfo="$TMP_ROOT/ci-ok-mountinfo"
+SMOKE_CALL_LOG="$TMP_ROOT/ci-ok-smoke.log"
+MOCK_BLOOD_LOG="$TMP_ROOT/ci-ok-blood.log"
+MOCK_MOUNT_LOG="$TMP_ROOT/ci-ok-mount.log"
+CI_MOUNTINFO="$ci_ok_mountinfo"
+CI_DEV_FUSE=/dev/null
+CI_HELPER_PATH="$CI_HELPER"
+CI_EXPECTED_MACHINE=x86_64
+CI_EXPECTED_TARGET=linux-x64
+: > "$SMOKE_CALL_LOG"
+: > "$MOCK_BLOOD_LOG"
+: > "$MOCK_MOUNT_LOG"
+: > "$ci_ok_mountinfo"
+set +u
+output=$(run_live_ci "$ci_ok_logs" "$CI_STATUS_OK" 2>&1)
+status=$?
+set -u
+assert_eq "$status" "0" "live CI success exit status"
+assert_contains "$(cat "$ci_ok_logs/metadata.txt")" "outcome=pass" "live CI success metadata outcome"
+assert_contains "$(cat "$ci_ok_logs/metadata.txt")" "target=linux-x64" "live CI target metadata"
+assert_contains "$(cat "$ci_ok_logs/metadata.txt")" "kernel=Linux 6.12.0-test x86_64" "live CI kernel metadata"
+assert_contains "$(cat "$ci_ok_logs/metadata.txt")" "runner_name=test-runner" "live CI runner metadata"
+assert_contains "$(cat "$ci_ok_logs/metadata.txt")" "fuse_helper_version=fusermount3 version: 3.14.0" "live CI helper metadata"
+assert_contains "$(cat "$ci_ok_logs/metadata.txt")" "privilege=uid=0 euid=0 cap_eff=000001ffffffffff" "live CI privilege metadata"
+assert_contains "$(cat "$ci_ok_logs/metadata.txt")" "mount_permission=ok" "live CI mount probe metadata"
+assert_contains "$(cat "$ci_ok_logs/metadata.txt")" "posix_suites_status=not-run-fixture-incompatible" "live CI POSIX status separate"
+assert_contains "$(cat "$ci_ok_logs/results.tsv")" $'root-live-tests\tblood test --no-color --tag live --skip-tag live-unprivileged\tpass\t0' "live CI root test row"
+assert_eq "$(awk -F '\t' 'NR > 1 && $3 == "pass" { n++ } END { print n + 0 }' "$ci_ok_logs/results.tsv")" "10" "live CI all ten cases pass"
+assert_contains "$(cat "$MOCK_BLOOD_LOG")" "test --no-color --tag live --skip-tag live-unprivileged" "live CI root test command"
+assert_eq "$(wc -l < "$SMOKE_CALL_LOG" | tr -d ' ')" "9" "live CI runs nine smoke commands"
+assert_contains "$(cat "$SMOKE_CALL_LOG")" "examples/hello/smoke.sh --async" "live CI hello async smoke"
+assert_contains "$(cat "$SMOKE_CALL_LOG")" "examples/simple/smoke.sh --auto-unmount" "live CI simple auto-unmount smoke"
+ok "live CI records metadata, root live tests, and all nine smoke outcomes"
+
+ci_missing_logs="$TMP_ROOT/ci-missing-fuse-logs"
+ci_missing_mountinfo="$TMP_ROOT/ci-missing-fuse-mountinfo"
+SMOKE_CALL_LOG="$TMP_ROOT/ci-missing-smoke.log"
+MOCK_BLOOD_LOG="$TMP_ROOT/ci-missing-blood.log"
+MOCK_MOUNT_LOG="$TMP_ROOT/ci-missing-mount.log"
+CI_MOUNTINFO="$ci_missing_mountinfo"
+CI_DEV_FUSE="$TMP_ROOT/ci-missing-dev-fuse"
+CI_HELPER_PATH="$CI_HELPER"
+CI_EXPECTED_MACHINE=x86_64
+CI_EXPECTED_TARGET=linux-x64
+: > "$SMOKE_CALL_LOG"
+: > "$MOCK_BLOOD_LOG"
+: > "$MOCK_MOUNT_LOG"
+: > "$ci_missing_mountinfo"
+set +u
+output=$(run_live_ci "$ci_missing_logs" "$CI_STATUS_OK" 2>&1)
+status=$?
+set -u
+if [ "$status" -eq 0 ]; then
+    fail "live CI missing /dev/fuse must fail"
+fi
+assert_contains "$(cat "$ci_missing_logs/metadata.txt")" "outcome=not-verified" "missing /dev/fuse outcome"
+assert_contains "$(cat "$ci_missing_logs/metadata.txt")" "dev_fuse=missing" "missing /dev/fuse metadata"
+assert_contains "$(cat "$ci_missing_logs/metadata.txt")" "outcome_reason=missing prerequisite" "missing /dev/fuse reason"
+assert_eq "$(awk -F '\t' 'NR > 1 && $3 == "pass" { n++ } END { print n + 0 }' "$ci_missing_logs/results.tsv")" "0" "missing /dev/fuse cannot record a pass"
+assert_not_contains "$(cat "$MOCK_BLOOD_LOG")" "test" "missing /dev/fuse does not run blood test"
+assert_eq "$(wc -l < "$SMOKE_CALL_LOG" | tr -d ' ')" "0" "missing /dev/fuse does not run smoke"
+CI_DEV_FUSE=/dev/null
+ok "live CI missing /dev/fuse fails as not-verified without skips or passes"
+
+ci_nocap_logs="$TMP_ROOT/ci-nocap-logs"
+ci_nocap_mountinfo="$TMP_ROOT/ci-nocap-mountinfo"
+SMOKE_CALL_LOG="$TMP_ROOT/ci-nocap-smoke.log"
+MOCK_BLOOD_LOG="$TMP_ROOT/ci-nocap-blood.log"
+MOCK_MOUNT_LOG="$TMP_ROOT/ci-nocap-mount.log"
+CI_MOUNTINFO="$ci_nocap_mountinfo"
+CI_DEV_FUSE=/dev/null
+CI_HELPER_PATH="$CI_HELPER"
+: > "$SMOKE_CALL_LOG"
+: > "$MOCK_BLOOD_LOG"
+: > "$MOCK_MOUNT_LOG"
+: > "$ci_nocap_mountinfo"
+set +u
+output=$(run_live_ci "$ci_nocap_logs" "$CI_STATUS_NOCAP" 2>&1)
+status=$?
+set -u
+if [ "$status" -eq 0 ]; then
+    fail "live CI without CAP_SYS_ADMIN must fail"
+fi
+assert_contains "$(cat "$ci_nocap_logs/metadata.txt")" "cap_sys_admin=no" "missing capability metadata"
+assert_contains "$(cat "$ci_nocap_logs/metadata.txt")" "outcome=not-verified" "missing capability outcome"
+assert_not_contains "$(cat "$MOCK_BLOOD_LOG")" "test" "missing capability does not run blood test"
+ok "live CI missing CAP_SYS_ADMIN fails as not-verified"
+
+ci_mount_logs="$TMP_ROOT/ci-mountfail-logs"
+ci_mount_mountinfo="$TMP_ROOT/ci-mountfail-mountinfo"
+SMOKE_CALL_LOG="$TMP_ROOT/ci-mountfail-smoke.log"
+MOCK_BLOOD_LOG="$TMP_ROOT/ci-mountfail-blood.log"
+MOCK_MOUNT_LOG="$TMP_ROOT/ci-mountfail-mount.log"
+CI_MOUNTINFO="$ci_mount_mountinfo"
+CI_DEV_FUSE=/dev/null
+CI_HELPER_PATH="$CI_HELPER"
+MOCK_MOUNT_EXIT=1
+: > "$SMOKE_CALL_LOG"
+: > "$MOCK_BLOOD_LOG"
+: > "$MOCK_MOUNT_LOG"
+: > "$ci_mount_mountinfo"
+set +u
+output=$(run_live_ci "$ci_mount_logs" "$CI_STATUS_OK" 2>&1)
+status=$?
+set -u
+MOCK_MOUNT_EXIT=0
+if [ "$status" -eq 0 ]; then
+    fail "live CI mount permission failure must fail"
+fi
+assert_contains "$(cat "$ci_mount_logs/metadata.txt")" "mount_permission=denied" "mount permission denied metadata"
+assert_contains "$(cat "$ci_mount_logs/metadata.txt")" "outcome=not-verified" "mount permission denied outcome"
+assert_not_contains "$(cat "$MOCK_BLOOD_LOG")" "test" "mount permission denied does not run blood test"
+ok "live CI mount permission denial fails as not-verified"
+
+ci_helper_logs="$TMP_ROOT/ci-helper-logs"
+ci_helper_mountinfo="$TMP_ROOT/ci-helper-mountinfo"
+SMOKE_CALL_LOG="$TMP_ROOT/ci-helper-smoke.log"
+MOCK_BLOOD_LOG="$TMP_ROOT/ci-helper-blood.log"
+MOCK_MOUNT_LOG="$TMP_ROOT/ci-helper-mount.log"
+CI_MOUNTINFO="$ci_helper_mountinfo"
+CI_DEV_FUSE=/dev/null
+CI_HELPER_PATH="$TMP_ROOT/ci-missing-helper"
+: > "$SMOKE_CALL_LOG"
+: > "$MOCK_BLOOD_LOG"
+: > "$MOCK_MOUNT_LOG"
+: > "$ci_helper_mountinfo"
+set +u
+output=$(run_live_ci "$ci_helper_logs" "$CI_STATUS_OK" 2>&1)
+status=$?
+set -u
+if [ "$status" -eq 0 ]; then
+    fail "live CI missing helper must fail"
+fi
+assert_contains "$(cat "$ci_helper_logs/metadata.txt")" "fuse_helper=missing" "missing helper metadata"
+assert_contains "$(cat "$ci_helper_logs/metadata.txt")" "outcome=not-verified" "missing helper outcome"
+assert_not_contains "$(cat "$MOCK_BLOOD_LOG")" "test" "missing helper does not run blood test"
+ok "live CI missing FUSE helper fails as not-verified"
+
+ci_skip_logs="$TMP_ROOT/ci-skip-logs"
+ci_skip_mountinfo="$TMP_ROOT/ci-skip-mountinfo"
+SMOKE_CALL_LOG="$TMP_ROOT/ci-skip-smoke.log"
+MOCK_BLOOD_LOG="$TMP_ROOT/ci-skip-blood.log"
+MOCK_MOUNT_LOG="$TMP_ROOT/ci-skip-mount.log"
+CI_MOUNTINFO="$ci_skip_mountinfo"
+CI_DEV_FUSE=/dev/null
+CI_HELPER_PATH="$CI_HELPER"
+MOCK_BLOOD_TEST_SUMMARY="ok listed=0 picked=5 executed=5 passed=4 failed=0 skipped=1 refused=0"
+: > "$SMOKE_CALL_LOG"
+: > "$MOCK_BLOOD_LOG"
+: > "$MOCK_MOUNT_LOG"
+: > "$ci_skip_mountinfo"
+set +u
+output=$(run_live_ci "$ci_skip_logs" "$CI_STATUS_OK" 2>&1)
+status=$?
+set -u
+MOCK_BLOOD_TEST_SUMMARY=""
+if [ "$status" -eq 0 ]; then
+    fail "live CI skipped blood test must not pass"
+fi
+assert_contains "$(cat "$ci_skip_logs/metadata.txt")" "outcome=not-verified" "skipped live test outcome"
+assert_contains "$(cat "$ci_skip_logs/results.tsv")" $'root-live-tests\tblood test --no-color --tag live --skip-tag live-unprivileged\tnot-verified' "skipped live test row is not pass"
+ok "live CI treats skipped live tests as not-verified, never pass"
+
+ci_smoke_logs="$TMP_ROOT/ci-smokefail-logs"
+ci_smoke_mountinfo="$TMP_ROOT/ci-smokefail-mountinfo"
+SMOKE_CALL_LOG="$TMP_ROOT/ci-smokefail-smoke.log"
+MOCK_BLOOD_LOG="$TMP_ROOT/ci-smokefail-blood.log"
+MOCK_MOUNT_LOG="$TMP_ROOT/ci-smokefail-mount.log"
+CI_MOUNTINFO="$ci_smoke_mountinfo"
+CI_DEV_FUSE=/dev/null
+CI_HELPER_PATH="$CI_HELPER"
+SMOKE_FAIL_MATCH="--direct-io"
+: > "$SMOKE_CALL_LOG"
+: > "$MOCK_BLOOD_LOG"
+: > "$MOCK_MOUNT_LOG"
+: > "$ci_smoke_mountinfo"
+set +u
+output=$(run_live_ci "$ci_smoke_logs" "$CI_STATUS_OK" 2>&1)
+status=$?
+set -u
+SMOKE_FAIL_MATCH=""
+if [ "$status" -eq 0 ]; then
+    fail "live CI failed smoke command must fail"
+fi
+assert_contains "$(cat "$ci_smoke_logs/metadata.txt")" "outcome=fail" "failed smoke outcome"
+assert_contains "$(cat "$ci_smoke_logs/results.tsv")" $'simple-direct-io\tbash examples/simple/smoke.sh --direct-io\tfail\t7' "failed smoke row"
+ok "live CI smoke failure is recorded as failure"
+
+ci_wrong_logs="$TMP_ROOT/ci-wrongmachine-logs"
+ci_wrong_mountinfo="$TMP_ROOT/ci-wrongmachine-mountinfo"
+SMOKE_CALL_LOG="$TMP_ROOT/ci-wrong-smoke.log"
+MOCK_BLOOD_LOG="$TMP_ROOT/ci-wrong-blood.log"
+MOCK_MOUNT_LOG="$TMP_ROOT/ci-wrong-mount.log"
+CI_MOUNTINFO="$ci_wrong_mountinfo"
+CI_DEV_FUSE=/dev/null
+CI_HELPER_PATH="$CI_HELPER"
+CI_EXPECTED_MACHINE=aarch64
+CI_EXPECTED_TARGET=linux-arm64
+: > "$SMOKE_CALL_LOG"
+: > "$MOCK_BLOOD_LOG"
+: > "$MOCK_MOUNT_LOG"
+: > "$ci_wrong_mountinfo"
+set +u
+output=$(run_live_ci "$ci_wrong_logs" "$CI_STATUS_OK" 2>&1)
+status=$?
+set -u
+CI_EXPECTED_MACHINE=x86_64
+CI_EXPECTED_TARGET=linux-x64
+if [ "$status" -eq 0 ]; then
+    fail "live CI wrong native machine must fail"
+fi
+assert_contains "$(cat "$ci_wrong_logs/metadata.txt")" "machine_check=failed" "wrong machine metadata"
+assert_contains "$(cat "$ci_wrong_logs/metadata.txt")" "target_check=failed" "wrong target metadata"
+assert_not_contains "$(cat "$MOCK_BLOOD_LOG")" "test" "wrong machine does not run blood test"
+ok "live CI rejects a non-native machine/target mismatch"
+
+WORKFLOW="$REPO_ROOT/.github/workflows/live-linux.yml"
+assert_file "$WORKFLOW"
+if grep -Eq '^[[:space:]]*pull_request:' "$WORKFLOW"; then
+    fail "live workflow must not run on pull_request"
+fi
+if grep -Eq 'secrets\.' "$WORKFLOW"; then
+    fail "live workflow must not reference secrets"
+fi
+assert_contains "$(cat "$WORKFLOW")" "workflow_dispatch:" "live workflow dispatch trigger"
+assert_contains "$(cat "$WORKFLOW")" "- task/parity-integration" "live workflow integration-branch trigger"
+assert_contains "$(cat "$WORKFLOW")" "ubuntu-24.04-arm" "live workflow arm64 runner"
+assert_contains "$(cat "$WORKFLOW")" "22bc7b4896607dfc0d69dab91db54416b94367b81646e77d12054f682866ec9a" "live workflow x64 Blood checksum"
+assert_contains "$(cat "$WORKFLOW")" "d91624e00ac7560d213b17b6e0e44bd147710971a15a4fbd6985bf6efb506d7e" "live workflow arm64 Blood checksum"
+assert_contains "$(cat "$WORKFLOW")" "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1" "live workflow checkout pin"
+assert_contains "$(cat "$WORKFLOW")" "sudo -n env" "live workflow privileged root lane"
+ok "live workflow is dispatch/integration-branch scoped, pinned, and secret-free"
+
 # --- help and preparation script checks ------------------------------------
 
-for script in "$LIVE_DIR/prepare-suites.sh" "$LIVE_DIR/run-pjdfstest.sh" "$LIVE_DIR/run-xfstests.sh"; do
+for script in "$LIVE_DIR/prepare-suites.sh" "$LIVE_DIR/run-pjdfstest.sh" "$LIVE_DIR/run-xfstests.sh" "$LIVE_DIR/run-live-ci.sh"; do
     "$script" --help >/dev/null || fail "--help failed for $script"
 done
 ok "runners expose help text"
