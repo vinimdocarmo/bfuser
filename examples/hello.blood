@@ -1,0 +1,215 @@
+namespace bfuser.examples.hello
+
+const HELLO_TXT_CONTENT: str = "Hello World!\n"
+const BLOCK_SIZE: u32 = 512
+const TTL: bfuser.filesystem.CacheTime = bfuser.filesystem.CacheTime { seconds: 1 }
+const ZERO_TTL: bfuser.filesystem.CacheTime = bfuser.filesystem.CacheTime { seconds: 0 }
+
+/// Per-session-worker request counts backing the upstream `stats-per-thread` file.
+pub struct HelloState {
+    requests_per_thread: Vec<u64>,
+    next_thread_index: u64 = 0,
+    thread_slots: Map<u64, u64> = Map.new(),
+}
+
+pub fn HelloState.new(workers: u64) -> HelloState {
+    let counts: Vec<u64> = []
+    for _ in 0..workers {
+        counts.push(0)
+    }
+    HelloState { requests_per_thread: counts }
+}
+
+priv fn bytes_eq(data: [u8], text: str) -> bool {
+    if data.len() != text.len() {
+        return false
+    }
+    for i in 0..data.len() {
+        if data[i] != text.byte(i) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn count_request(mut state: HelloState) {
+    let thread_id = std.perf.thread_id()
+    let slot: u64 = match state.thread_slots.lookup(thread_id) {
+        .Some(index) => index,
+        .None => {
+            let index = state.next_thread_index
+            state.next_thread_index += 1
+            state.thread_slots.insert(thread_id, index)
+            index
+        },
+    }
+    if slot < state.requests_per_thread.len() {
+        state.requests_per_thread[slot] += 1
+    }
+}
+
+priv fn stats_content(state: view HelloState) -> str {
+    let content = ""
+    for count in state.requests_per_thread {
+        std.text.push_u64_pad_start(mut content, count, 20, std.text.Char(48))
+        content.push("\n")
+    }
+    content
+}
+
+priv fn base_attr(ino: u64, size: u64, blocks: u64, kind: bfuser.values.FileType, perm: u32, nlink: u32) -> bfuser.values.FileAttr {
+    bfuser.values.FileAttr {
+        ino: bfuser.values.INodeNo { value: ino },
+        size,
+        blocks,
+        atime: bfuser.values.Timestamp.EPOCH,
+        mtime: bfuser.values.Timestamp.EPOCH,
+        ctime: bfuser.values.Timestamp.EPOCH,
+        crtime: bfuser.values.Timestamp.EPOCH,
+        kind,
+        perm: bfuser.flags.Mode.permissions_of(perm),
+        nlink,
+        uid: 501,
+        gid: 20,
+        rdev: 0,
+        blksize: BLOCK_SIZE,
+        flags: 0,
+    }
+}
+
+priv fn dir_attr() -> bfuser.values.FileAttr {
+    base_attr(1, 0, 0, .Directory, 0o755, 2)
+}
+
+priv fn txt_attr() -> bfuser.values.FileAttr {
+    base_attr(2, 13, 1, .RegularFile, 0o644, 1)
+}
+
+priv fn stats_attr(size: u64) -> bfuser.values.FileAttr {
+    base_attr(3, size, 0, .RegularFile, 0o444, 1)
+}
+
+priv fn entry_reply(attr: bfuser.values.FileAttr, ttl: bfuser.filesystem.CacheTime) -> bfuser.filesystem.EntryReply {
+    bfuser.filesystem.EntryReply {
+        attr: attr.clone(),
+        generation: bfuser.values.Generation { value: 0 },
+        entry_ttl: ttl,
+        attr_ttl: ttl,
+    }
+}
+
+priv fn attr_reply(attr: bfuser.values.FileAttr, ttl: bfuser.filesystem.CacheTime) -> bfuser.filesystem.AttrReply {
+    bfuser.filesystem.AttrReply { attr: attr.clone(), ttl }
+}
+
+priv fn lookup(mut state: HelloState, parent: bfuser.values.INodeNo, name: [u8]) -> bfuser.filesystem.EntryReply fails { bfuser.errno.Errno } {
+    count_request(mut state)
+    if parent.value != 1 {
+        fail bfuser.errno.Errno.ENOENT
+    }
+    if bytes_eq(name, "hello.txt") {
+        return entry_reply(txt_attr(), TTL)
+    }
+    if bytes_eq(name, "stats-per-thread") {
+        let size = stats_content(state).len()
+        return entry_reply(stats_attr(size), ZERO_TTL)
+    }
+    fail bfuser.errno.Errno.ENOENT
+}
+
+priv fn getattr(mut state: HelloState, ino: bfuser.values.INodeNo) -> bfuser.filesystem.AttrReply fails { bfuser.errno.Errno } {
+    count_request(mut state)
+    match ino.value {
+        1 => attr_reply(dir_attr(), TTL),
+        2 => attr_reply(txt_attr(), TTL),
+        3 => {
+            let size = stats_content(state).len()
+            attr_reply(stats_attr(size), ZERO_TTL)
+        },
+        _ => fail bfuser.errno.Errno.ENOENT,
+    }
+}
+
+priv fn read_range(bytes: view Vec<u8>, offset: u64, size: u32) -> Vec<u8> {
+    let len = bytes.len()
+    let start = if offset > len { len } else { offset }
+    let end = start + size.to_u64()
+    if end > len {
+        end = len
+    }
+    bytes.view_of()[start..end].to_vec()
+}
+
+priv fn read(mut state: HelloState, ino: bfuser.values.INodeNo, offset: u64, size: u32) -> bfuser.filesystem.DataReply fails { bfuser.errno.Errno } {
+    count_request(mut state)
+    if ino.value == 2 {
+        let bytes = std.bytes.of_str(HELLO_TXT_CONTENT)
+        return .Bytes(read_range(bytes, offset, size))
+    }
+    if ino.value == 3 {
+        let content = stats_content(state)
+        let bytes = std.bytes.of_str(content)
+        return .Bytes(read_range(bytes, offset, size))
+    }
+    fail bfuser.errno.Errno.ENOENT
+}
+
+priv fn push_entry(mut entries: Vec<bfuser.filesystem.DirectoryEntry>, ino: u64, kind: bfuser.values.FileType, name: str, cookie: u64) {
+    entries.push(bfuser.filesystem.DirectoryEntry {
+        ino: bfuser.values.INodeNo { value: ino },
+        kind,
+        name: std.bytes.of_str(name),
+        next_cookie: bfuser.filesystem.DirectoryCookie { value: cookie },
+    })
+}
+
+priv fn readdir(mut state: HelloState, dir: bfuser.filesystem.DirectoryPosition) -> bfuser.filesystem.DirectoryReply fails { bfuser.errno.Errno } {
+    count_request(mut state)
+    if dir.ino.value != 1 {
+        fail bfuser.errno.Errno.ENOENT
+    }
+    let entries: Vec<bfuser.filesystem.DirectoryEntry> = []
+    let cookie = dir.cookie.value
+    if cookie < 1 {
+        push_entry(mut entries, 1, .Directory, ".", 1)
+    }
+    if cookie < 2 {
+        push_entry(mut entries, 1, .Directory, "..", 2)
+    }
+    if cookie < 3 {
+        push_entry(mut entries, 2, .RegularFile, "hello.txt", 3)
+    }
+    if cookie < 4 {
+        push_entry(mut entries, 3, .RegularFile, "stats-per-thread", 4)
+    }
+    bfuser.filesystem.DirectoryReply { entries }
+}
+
+/// The upstream hello filesystem with per-worker request statistics.
+pub layer Filesystem.Hello(move state: Shared<Mutex<HelloState>>): bfuser.filesystem.Filesystem {
+    fn lookup(_req: bfuser.filesystem.RequestContext, parent: bfuser.values.INodeNo, name: [u8]) -> bfuser.filesystem.EntryReply fails { bfuser.errno.Errno } {
+        Shared.with_mutex(state, { mut s => lookup(mut s, parent, name)? })
+    }
+
+    fn getattr(_req: bfuser.filesystem.RequestContext, ino: bfuser.values.INodeNo, _handle: Option<bfuser.values.FileHandle>) -> bfuser.filesystem.AttrReply fails { bfuser.errno.Errno } {
+        Shared.with_mutex(state, { mut s => getattr(mut s, ino)? })
+    }
+
+    fn open(_req: bfuser.filesystem.RequestContext, ino: bfuser.values.INodeNo, _flags: bfuser.flags.OpenFlags, _kill_suid_gid: bool) -> bfuser.filesystem.OpenReply fails { bfuser.errno.Errno } {
+        Shared.with_mutex(state, { mut s => count_request(mut s) })
+        let reply_flags = if ino.value == 3 {
+            bfuser.flags.FopenFlags.FOPEN_DIRECT_IO
+        } else {
+            bfuser.flags.FopenFlags.empty()
+        }
+        bfuser.filesystem.OpenReply.ordinary(bfuser.values.FileHandle.STATELESS, reply_flags)?
+    }
+
+    fn read(_req: bfuser.filesystem.RequestContext, file: bfuser.filesystem.FilePosition, size: u32, _flags: bfuser.flags.OpenFlags, _lock_owner: Option<bfuser.values.LockOwner>) -> bfuser.filesystem.DataReply fails { bfuser.errno.Errno } {
+        Shared.with_mutex(state, { mut s => read(mut s, file.ino, file.offset, size)? })
+    }
+
+    fn readdir(_req: bfuser.filesystem.RequestContext, dir: bfuser.filesystem.DirectoryPosition, _size: u32) -> bfuser.filesystem.DirectoryReply fails { bfuser.errno.Errno } {
+        Shared.with_mutex(state, { mut s => readdir(mut s, dir)? })
+    }
+}
