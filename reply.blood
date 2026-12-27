@@ -190,6 +190,14 @@ pub fn ReplyOutbox.new() -> ReplyOutbox {
     }
 }
 
+/// Additional outbox handle over the same completion queue for another session worker.
+pub fn ReplyOutbox.share(outbox: ReplyOutbox) -> ReplyOutbox {
+    ReplyOutbox {
+        messages: outbox.messages.share(),
+        pending: outbox.pending.share(),
+    }
+}
+
 /// Bind a fresh reply token to a request. The token must be completed, failed, or
 /// abandoned exactly once; moving it to deferred work is safe.
 pub fn ReplyOutbox.reply<T>(outbox: ReplyOutbox, id: bfuser.values.RequestId) -> Reply<T> {

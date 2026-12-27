@@ -157,18 +157,26 @@ read state lock, so it can run while the worker is blocked reading. It returns
 `MountOwner.unmount` fallback, stops and joins the worker once, unmounts only if still
 attached, and closes the connection once. `BackgroundServeResult` and
 `BackgroundMountResult` return the body value, session outcome, and unmount outcome.
-Remaining gaps are explicit: real `n_threads > 1` shared-FD or cloned-FD workers are not
-implemented or claimed by the mount/serve entrypoints, and the session scheduler does not
-spawn multiple workers. The transport now allows a send to run while another task blocks
-in receive, and a shared `LinuxConnection`/`Connection.Linux` can serve concurrent sends
-with serialized writes and serialized reads over one descriptor; cloned descriptors from
-`LinuxConnection.clone_fd` each get independent read/write lanes but still need a
-multi-worker session owner. Multiple workers sharing one `Connection` still serialize
-receives (and share its partial-read buffer), so one blocked shared-FD receive prevents a
-second receive, though not a send. Detached background handles do not exist in Blood
-0.0.23, so the API stays scope-bound; helper fallback during an in-body background unmount
-is deferred to final cleanup; and a non-timed legacy `Connection` cannot observe an idle
-stop request.
+
+`Session.with_background_workers` runs several scoped sync session workers over one
+session state, reply outbox, and interrupt tracker. INIT still runs once synchronously
+before the workers start; callbacks may execute concurrently on the scoped tasks, replies
+may complete or flush from any worker or deferred caller, and interrupt tracking is shared
+across workers. Each worker decrements the shared worker count on exit; while a destroy
+request waits for active callbacks, idle workers keep receiving interrupts, and the last
+worker runs the one-shot destroy/finish/flush. `SessionInterrupt.Live` keys its active
+request and cancellation state by `std.tasks.job_id()` per worker task, so concurrent async
+session-thread workers cannot overwrite each other's current request; `cancel` and
+`cancel_all` still scan every worker's active entries, and `finish` removes only the
+calling task's entry.
+
+The Linux entrypoints still reject `n_threads > 1` and `clone_fd` with `ENOTSUP`. A shared
+transport serializes receives and shares its partial-read buffer, but it can send while
+another task is blocked receiving. Cloned descriptors have independent read/write lanes;
+they are not yet wired to the scheduler. Blood 0.0.23 requires shareable state for scoped
+workers and does not provide detached task handles. An in-body unmount that needs helper
+fallback defers it to final cleanup. A legacy connection without timed receive cannot
+observe an idle stop request.
 
 `bfuser.filesystem.Filesystem` is a Blood service. A filesystem layer can override a
 subset of its methods, including methods that need host capabilities. Use
