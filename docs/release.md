@@ -41,7 +41,7 @@ Dep {
         url: "https://github.com/vinimdocarmo/bfuser.git"
         // exactly one of: tag: "vX.Y.Z" or rev: "<40-lower-hex>"
     }
-    caps: [.Env, .Fs, .Process, .Stdio]
+    caps: [.Clock, .Env, .Fs, .Process, .Scheduler, .Stdio]
     allow_ffi: true
 }
 ```
@@ -74,7 +74,7 @@ Check `package.lock` after locking or fetching a consumer. It must contain:
 | `version` | The `version` in the bfuser package manifest |
 | `commit` | 40-character lowercase SHA-1 that matches the tag or pinned commit |
 | `hash` | `blake3:` followed by a 64-character lowercase hex digest |
-| `caps` | `[.Env, .Fs, .Process, .Stdio]`, the only capabilities this consumer call path reaches |
+| `caps` | `[.Clock, .Env, .Fs, .Process, .Scheduler, .Stdio]` for the fetched definitions Blood checks |
 | `allow_ffi` | `true` for the FFI dependency |
 | `path` | The package subdirectory when the package is not at the repository root |
 
@@ -128,12 +128,9 @@ services at the root:
 - Set `allow_ffi: true` on the bfuser `Dep`. Blood requires this for external
   FFI dependencies, including indirect ones. With `allow_ffi`, a `main` or test
   can `provide` a direct dependency's service without holding `ffi`.
-- Grant only the capabilities the fixture's call path reaches. The landed
-  bfuser manifest has no `caps` restriction, and its `MountHelperHost.Live`
-  and session/entrypoint path need `.Env`, `.Fs`, `.Process`, and `.Stdio`.
-  The fixture's `Dep` therefore uses `caps: [.Env, .Fs, .Process, .Stdio]`
-  and no others; `blood check` rejects the package if any listed capability is
-  removed.
+- Grant `.Env`, `.Fs`, `.Process`, and `.Stdio` for the fixture's mount-helper
+  and session path. Blood also checks fetched bfuser definitions outside that
+  call path: background serving needs `.Scheduler`, and examples need `.Clock`.
 - Root-provide the exported `extern service` tokens and production layers:
   `std.sys.Host`, `std.os.Libc`, `bfuser.linux.NativeMountSyscalls`,
   `bfuser.linux.NativeWritevSys`, `bfuser.linux.NativeProcessIdentity`,
