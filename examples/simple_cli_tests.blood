@@ -1,0 +1,122 @@
+namespace bfuser.examples.simple_cli
+
+priv fn args_of(values: [str]) -> Vec<str> {
+    let args: Vec<str> = []
+    for value in values {
+        args.push(value.clone())
+    }
+    args
+}
+
+test "simple CLI parses mount point, direct-io, async, auto-unmount, and options" {
+    let args = args_of([
+        "--mount-point",
+        "/mnt/simple",
+        "--direct-io",
+        "--async",
+        "--auto-unmount",
+        "--n-threads",
+        "1",
+        "-o",
+        "noatime",
+        "--option=fsname=ignored",
+    ])
+    let parsed = parse(args.view_of())
+    let .Serve(serve) = move parsed else {
+        assert false
+        return
+    };
+    assert serve.mountpoint == "/mnt/simple"
+    assert serve.direct_io
+    assert serve.async_mode
+    assert serve.auto_unmount
+    assert serve.options.len() == 2
+    assert serve.options[0] == "noatime"
+    assert serve.options[1] == "fsname=ignored"
+}
+
+test "simple CLI accepts a positional mount point and equals form" {
+    let positional = parse(args_of(["/mnt/one"]).view_of())
+    let .Serve(one) = move positional else {
+        assert false
+        return
+    };
+    assert one.mountpoint == "/mnt/one"
+    assert !one.direct_io
+    assert !one.async_mode
+
+    let equals = parse(args_of(["--mount-point=/mnt/two", "--n-threads=1"]).view_of())
+    let .Serve(two) = move equals else {
+        assert false
+        return
+    };
+    assert two.mountpoint == "/mnt/two"
+    assert two.options.len() == 0
+}
+
+test "simple CLI reports help and rejects missing or duplicate mount points" {
+    match parse(args_of(["--help"]).view_of()) {
+        .Help => (),
+        _ => assert false,
+    }
+    match parse(args_of([]).view_of()) {
+        .Error(message) => assert message == "missing mount point",
+        _ => assert false,
+    }
+    match parse(args_of(["/mnt/one", "/mnt/two"]).view_of()) {
+        .Error(message) => assert message == "mount point given more than once",
+        _ => assert false,
+    }
+    match parse(args_of(["--mount-point"]).view_of()) {
+        .Error(message) => assert message == "--mount-point requires a directory",
+        _ => assert false,
+    }
+}
+
+test "simple CLI rejects unsupported upstream flags instead of ignoring them" {
+    let data_dir = parse(args_of(["/mnt", "--data-dir", "/tmp/data"]).view_of())
+    match move data_dir {
+        .Error(message) => assert message.starts_with("--data-dir is not supported"),
+        _ => assert false,
+    }
+    let fsck = parse(args_of(["/mnt", "--fsck"]).view_of())
+    match move fsck {
+        .Error(message) => assert message.starts_with("--fsck is not supported"),
+        _ => assert false,
+    }
+    let suid = parse(args_of(["/mnt", "--suid"]).view_of())
+    match move suid {
+        .Error(message) => assert message.starts_with("--suid is not supported"),
+        _ => assert false,
+    }
+    let dev = parse(args_of(["/mnt", "--dev"]).view_of())
+    match move dev {
+        .Error(message) => assert message.starts_with("--dev is not supported"),
+        _ => assert false,
+    }
+    let idmap = parse(args_of(["/mnt", "--idmap"]).view_of())
+    match move idmap {
+        .Error(message) => assert message.starts_with("--idmap is not supported"),
+        _ => assert false,
+    }
+    let acl = parse(args_of(["/mnt", "--posix-acl"]).view_of())
+    match move acl {
+        .Error(message) => assert message.starts_with("--posix-acl is not supported"),
+        _ => assert false,
+    }
+    let workers = parse(args_of(["/mnt", "--n-threads", "2"]).view_of())
+    match move workers {
+        .Error(message) => assert message == "--n-threads supports only one worker",
+        _ => assert false,
+    }
+    let clone = parse(args_of(["/mnt", "--clone-fd"]).view_of())
+    match move clone {
+        .Error(message) => assert message.starts_with("--clone-fd is not supported"),
+        _ => assert false,
+    }
+    let unknown = parse(args_of(["/mnt", "--bogus"]).view_of())
+    match move unknown {
+        .Error(message) => assert message == "unsupported option: --bogus",
+        _ => assert false,
+    }
+}

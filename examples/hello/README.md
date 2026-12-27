@@ -2,8 +2,9 @@
 
 `bfuser_example_hello` is a workspace package member that serves the
 `bfuser.examples.hello.Filesystem.Hello` callback layer through the synchronous
-Linux mount entrypoint. It mounts with `FsName("hello")`, `ReadOnly`, the
-default `Owner` ACL, one session worker, and a shared descriptor.
+or session-thread async Linux mount entrypoint. It mounts with `FsName("hello")`,
+`ReadOnly`, the default `Owner` ACL, one session worker, and a shared
+descriptor.
 
 ## Build and run
 
@@ -14,7 +15,23 @@ privileges:
 blood build bfuser_example_hello.main -o /tmp/bfuser-example-hello
 mkdir -p /tmp/bfuser-hello-mnt
 /tmp/bfuser-example-hello --mount-point /tmp/bfuser-hello-mnt
+# or: /tmp/bfuser-example-hello /tmp/bfuser-hello-mnt
 ```
+
+`--async` serves the same filesystem through `SyncFilesystem.SessionThread`
+with `SessionInterrupt.Live`, covering the session-thread async selection. No
+Tokio-owned runtime mode is provided.
+
+Supported common flags:
+
+- `--mount-point DIR` or positional `DIR`
+- `--async` selects the session-thread async adapter
+- `--auto-unmount` uses the Linux mount helper and sets the `All` ACL unless
+  `--allow-root` selects `RootAndOwner`
+- `--allow-root` selects the `RootAndOwner` ACL
+- `--n-threads 1` (one worker only; other counts are rejected)
+- `-o OPTION` / `--option OPTION` passes `MountOption.Custom`
+- `-h` / `--help`
 
 The program serves until the mount is unmounted independently:
 
@@ -35,6 +52,8 @@ server exits cleanly and no mount remains:
 
 ```sh
 examples/hello/smoke.sh
+examples/hello/smoke.sh --async
+examples/hello/smoke.sh --auto-unmount --allow-root
 ```
 
 It needs Linux, `/dev/fuse`, and either direct mount permission or a working

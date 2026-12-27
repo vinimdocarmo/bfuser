@@ -12,9 +12,12 @@ which encode through `bfuser.protocol.encode_notification` and hand frames to a
 caller-supplied transport callback.
 
 The runnable `hello` package at [`examples/hello`](hello/README.md) serves the
-existing `Filesystem.Hello` layer through the synchronous Linux entrypoint and
-includes a live smoke script exercised on Linux arm64. Other runnable entry
-points, async selection, and broader live verification remain pending.
+existing `Filesystem.Hello` layer through the synchronous or session-thread
+async Linux entrypoint and includes live smoke scripts. The runnable
+[`simple`](simple/README.md) and [`null`](null/README.md) packages serve their
+existing callback layers with live smoke scripts. They share the verified Linux
+mount entrypoint; effect entry points and backing workflows remain pending, and
+the in-memory `simple` package is not the pinned xfstests `--data-dir` fixture.
 
 ## Verify mount-free
 
@@ -39,9 +42,9 @@ blood test examples/notify_inval_entry_tests.blood
 
 | Upstream example | Blood workflow | Verified mount-free | Pending |
 | --- | --- | --- | --- |
-| `hello.rs` | `examples/hello.blood` `Filesystem.Hello` with `HelloState`; runnable package `examples/hello` | `lookup`, `getattr`, `open`, `read`, and `readdir` observable replies; `hello.txt` and `stats-per-thread`; zero-padded per-worker counts; resume cookies; untouched callbacks keep defaults; synchronous mount entry point with `FsName("hello")`, `ReadOnly`, effective-UID session ownership, and independent unmount cleanup (live smoke script) | Session-thread async selection (#4, #5) and full x64/arm64 live CI evidence (#14). |
-| `null.rs` | `examples/null.blood` `Filesystem.Null` | Default `ENOSYS`, `EPERM`, stateless open/opendir, release/forget, and `statfs` outcomes | Runnable mount entry point and async selection wait on #4 and #5. Live mount evidence waits on #14. |
-| `simple.rs` | `examples/simple.blood` `Filesystem.Simple` with `SimpleState` | In-memory basic workflows: `lookup`, `getattr`, `setattr` for mode/owner/size/times, `access`, `create`, `mkdir`, `open`, `opendir`, `read`, `write`, `release`, `releasedir`, `readdir` with cookies, `statfs`, `unlink`, `rmdir`, and ordinary/`RENAME_NOREPLACE` `rename`; `SimpleState.new_with(true)` exercises the `--direct-io` open/opendir reply flag; unsupported callbacks stay explicit defaults | Backing `data_dir` persistence, symlink/link/mknod/tmpfile extended workflows (#9, #10, #11), xattr/locks/extended callbacks (#11), `--auto-unmount` (#6), mount-option wiring and `--n-threads`/async selection (#4, #5), and live mounting (#14). |
+| `hello.rs` | `examples/hello.blood` `Filesystem.Hello` with `HelloState`; runnable package `examples/hello` | `lookup`, `getattr`, `open`, `read`, and `readdir` observable replies; `hello.txt` and `stats-per-thread`; zero-padded per-worker counts; resume cookies; untouched callbacks keep defaults; synchronous and session-thread async (`--async`) mount entrypoints with `FsName("hello")`, `ReadOnly`, effective-UID session ownership, common mount flags, and independent unmount cleanup (live smoke scripts) | Separate `async_hello` package and Tokio-owned runtime; full x64/arm64 live CI evidence (#14). |
+| `null.rs` | `examples/null.blood` `Filesystem.Null`; runnable package `examples/null` | Default `ENOSYS`, `EPERM`, stateless open/opendir, release/forget, and `statfs` outcomes; common-flag synchronous mount entry point and mount smoke (mount appears, default lookup refused, external unmount) | Full x64/arm64 live CI evidence (#14). |
+| `simple.rs` | `examples/simple.blood` `Filesystem.Simple` with `SimpleState`; runnable package `examples/simple` | In-memory basic workflows: `lookup`, `getattr`, `setattr` for mode/owner/size/times, `access`, `create`, `mkdir`, `open`, `opendir`, `read`, `write`, `release`, `releasedir`, `readdir` with cookies, `statfs`, `unlink`, `rmdir`, and ordinary/`RENAME_NOREPLACE` `rename`; `SimpleState.new_with(true)` exercises the `--direct-io` open/opendir reply flag; synchronous and session-thread async (`--async`) entrypoints, `--auto-unmount`, `--n-threads 1`, and custom `-o` options with live regular-file smoke; unsupported callbacks stay explicit defaults | Backing `--data-dir` persistence and pinned xfstests/pjdfstest fixture compatibility; symlink/link/mknod/tmpfile, xattr/ACL, lock, bmap, ioctl, poll, fallocate, lseek, copy_file_range, syncfs, readdirplus, and statx callbacks; `--suid`/`--dev`/`--idmap`/`--posix-acl`; multi-worker and Tokio modes; live x64/arm64 suite evidence (#14). |
 | `ioctl.rs` | `examples/ioctl.blood` `Filesystem.Fioc` with `FiocState` and `FIOC_GET_SIZE`/`FIOC_SET_SIZE` | `lookup`, `getattr`, `read`, `readdir`, and restricted `ioctl` replies: get size returns the 8-byte little-endian content length, set size replaces content with zeros, undersized `out_size`, short input, unknown commands, and non-file inodes return `EINVAL`; fixed `blocks = 1` and zero attr size match upstream | Runnable mount entry, FUSE 7.11+ (the 7.47 targets satisfy it), restricted-only session delivery and mount options wait on #4 and #5. Live mount evidence waits on #14. |
 | `poll.rs` | `examples/poll.blood` `Filesystem.Poll` with `PollState` and `produce` | Sixteen `0`-`F` files, zero TTLs, cookie resume, single-open `EBUSY`, read-only `EACCES`, `FOPEN_DIRECT_IO`/`FOPEN_NONSEEKABLE`, draining reads, poll readiness, `PollHandle` storage, and producer ticks that send encoded `Notification.Poll` frames through `Notifier.poll`'s send seam | Runnable producer loop, `RO`/`FsName("fsel")` mount config, and the session notifier handle wait on #4 and #5. Live mount evidence waits on #14. |
 | `poll_client.rs` | `examples/poll_client.blood` `selector` and `format_line` | Upstream file selectors and per-iteration ready/idle output formatting, including minimum two-digit read widths | Opening the sixteen files, setting `O_NONBLOCK`, `poll(2)`ing fds, reading from a real mount, and the 16-iteration client loop need a runnable mount entry and workspace program member (#4, #5). Live evidence waits on #14. |
@@ -55,12 +58,13 @@ follows. Unsupported options are not converted into no-ops.
 
 | Upstream option | Current status |
 | --- | --- |
-| `--direct-io` | `SimpleState.new_with(true)` sets `FOPEN_DIRECT_IO` on file and directory open replies. |
-| `--data-dir` | Not ported; this slice keeps an in-memory tree with a deterministic logical timestamp clock instead of wall time. |
-| `--n-threads`, `--async` | Wait on session core and session-thread async selection (#4). Tokio-only modes are out of scope. |
-| `--auto-unmount` | Waits on mount-helper support (#6). |
-| `--fsck` | Not ported; the upstream flag is accepted by the CLI but this callback slice adds no consistency checker. |
-| `--suid`, `--dev`, `--idmap`, `--posix-acl`, `-o/--option` | Mount option validation exists, but wiring these options to session negotiation and mount modes waits on #4, #5, and #6. |
+| `--direct-io` | Wired in `examples/simple`: `SimpleState.new_with(true)` sets `FOPEN_DIRECT_IO` on file and directory open replies; live smoke accepts it. |
+| `--data-dir` | Rejected by the CLI: this layer keeps an in-memory tree and has no persistent `inodes`/`contents` backing store. |
+| `--n-threads`, `--async` | `--n-threads 1` is accepted; other counts and `--clone-fd` are rejected. `--async` selects `SyncFilesystem.SessionThread` with `SessionInterrupt.Live`; Tokio-only modes are out of scope. |
+| `--auto-unmount` | Wired through the Linux mount helper with the `All` ACL as upstream simple does; live smoke accepts it as root. |
+| `--fsck` | Rejected by the CLI; no consistency checker is implemented. |
+| `--suid`, `--dev`, `--idmap`, `--posix-acl` | Rejected by the CLI: the in-memory layer lacks setuid creation/privilege negotiation, device-node mknod, idmap capability handling, and POSIX ACL/xattr support. |
+| `-o/--option` | Passed through as `MountOption.Custom` and validated by the Linux mount layer; live smoke accepts `-o default_permissions`. |
 
 ### `ioctl`, `poll`, and notification scope
 
@@ -88,9 +92,12 @@ notifier, mount, or backing seams, and no silent no-op effects are provided.
 
 | Upstream workflow | Blocker |
 | --- | --- |
-| `async_hello` | Session-thread async adapter and selection (#4). |
+| `async_hello` | No separate package: `examples/hello --async` selects the session-thread async adapter; Tokio-owned runtimes remain excluded. |
 | Runnable entry points for `ioctl`, `poll` + `poll_client`, `notify_inval_inode`, `notify_inval_entry` | Public mount startup and foreground session/notifier handles (#4, #5). `poll_client` also needs Linux fd open, `O_NONBLOCK`, `poll(2)`, and read client calls behind the formatting logic. Live observation waits on #14. |
 | `passthrough`, `passthrough_fork` | Backing-ID registration and Linux backing operations (#8), plus session/mount lifecycle (#4, #5). |
 
 Runnable programs use their own workspace example package member because
-examples are programs rather than library modules.
+examples are programs rather than library modules. The pinned #14
+`fuser --data-dir ...` and xfstests fixture contracts are not yet satisfied by
+the in-memory `examples/simple`; see [`examples/simple/README.md`](simple/README.md)
+for the exact remaining compatibility.

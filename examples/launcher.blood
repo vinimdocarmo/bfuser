@@ -1,0 +1,39 @@
+namespace bfuser.examples.launcher
+
+/// Write help text to stdout and ignore a closed standard output.
+pub fn print_stdout(text: str) needs { std.sys.Stdio } {
+    let result: Result<(), std.sys.IoError> = try {
+        std.sys.Stdio.write_out(std.bytes.of_str("$text\n"))?
+    }
+    match result {
+        .Ok(_) => (),
+        .Err(_) => (),
+    }
+}
+
+/// Report an argument error with the program prefix and usage, returning exit code 2.
+pub fn usage_error(program: str, message: str, usage: str) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("$program: $message")
+    std.sys.Stdio.eprintln(usage)
+    2
+}
+
+/// Report one mount/serve failure with the program prefix, returning exit code 1.
+pub fn serve_error(program: str, error: bfuser.linux.ServeError) -> u8 needs { std.sys.Stdio } {
+    match error {
+        .Mount(errno) => std.sys.Stdio.eprintln(
+            "$program: mount failed with errno ${errno.code()}",
+        ),
+        .UnsupportedConfig(errno) => std.sys.Stdio.eprintln(
+            "$program: unsupported config errno ${errno.code()}",
+        ),
+        .InitOptions(errno) => std.sys.Stdio.eprintln(
+            "$program: init options failed with errno ${errno.code()}",
+        ),
+        .Session(_) => std.sys.Stdio.eprintln("$program: session failed"),
+        .Unmount(errno) => std.sys.Stdio.eprintln(
+            "$program: unmount failed with errno ${errno.code()}",
+        ),
+    }
+    1
+}

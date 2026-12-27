@@ -1,0 +1,135 @@
+namespace bfuser_example_simple
+
+priv const SESSION_ID: u64 = 1
+
+priv fn fuse_allow_other_enabled() -> bool needs { std.sys.Fs } {
+    let content: str = try {
+        std.sys.Fs.read_text("/etc/fuse.conf")?
+    } catch {
+        std.sys.IoError { .. } => return false,
+        std.Malformed { .. } => return false,
+    };
+    for line in content.lines() {
+        if line.trim_start().starts_with("user_allow_other") {
+            return true
+        }
+    }
+    false
+}
+
+priv fn config_from(args: view bfuser.examples.simple_cli.SimpleArgs) -> bfuser.linux.Config needs { std.sys.Fs } {
+    let mount_options: Vec<bfuser.linux.MountOption> = []
+    mount_options.push(.FsName("fuser"))
+    if args.auto_unmount {
+        mount_options.push(.AutoUnmount)
+    }
+    for option in args.options {
+        mount_options.push(.Custom(option.clone()))
+    }
+    let acl: bfuser.linux.SessionAcl = if fuse_allow_other_enabled() { .All } else { .Owner }
+    if args.auto_unmount {
+        acl = .All
+    }
+    bfuser.linux.Config {
+        mount_options,
+        acl,
+        n_threads: .None,
+        clone_fd: false,
+    }
+}
+
+priv fn serve_run(move args: bfuser.examples.simple_cli.SimpleArgs) -> u8 needs {
+    bfuser.linux.Kernel,
+    bfuser.linux.MountHelperHost,
+    bfuser.linux.ProcessIdentity,
+    bfuser.session.SyncFilesystem,
+    std.sys.Fs,
+    std.sys.Stdio,
+} {
+    let mountpoint = args.mountpoint.clone()
+    let config = config_from(args)
+    let outcome: Result<bfuser.linux.ServeOutcome, bfuser.linux.ServeError> =
+        try { bfuser.linux.mount_and_serve(mountpoint, config, SESSION_ID)? }
+    match move outcome {
+        .Ok(_) => 0,
+        .Err(error) => bfuser.examples.launcher.serve_error(
+            "bfuser-example-simple",
+            error,
+        ),
+    }
+}
+
+priv fn serve_sync(move args: bfuser.examples.simple_cli.SimpleArgs) -> u8 needs {
+    bfuser.linux.Kernel,
+    bfuser.linux.MountHelperHost,
+    bfuser.linux.ProcessIdentity,
+    std.sys.Fs,
+    std.sys.Stdio,
+} {
+    let state = std.sync.Shared.new_mutex(
+        bfuser.examples.simple.SimpleState.new_with(args.direct_io),
+    )
+    defer std.sync.Shared.release_mutex(move state)
+    provide {
+        bfuser.examples.simple.Filesystem.Simple(std.sync.Shared.share(state)),
+        bfuser.session.SyncFilesystem.Adapter,
+    } {
+        serve_run(move args)
+    }
+}
+
+priv fn serve_async(move args: bfuser.examples.simple_cli.SimpleArgs) -> u8 needs {
+    bfuser.linux.Kernel,
+    bfuser.linux.MountHelperHost,
+    bfuser.linux.ProcessIdentity,
+    std.sys.Fs,
+    std.sys.Stdio,
+} {
+    let state = std.sync.Shared.new_mutex(
+        bfuser.examples.simple.SimpleState.new_with(args.direct_io),
+    )
+    defer std.sync.Shared.release_mutex(move state)
+    let control = bfuser.session.SessionInterrupt.new_state()
+    defer bfuser.session.SessionInterrupt.release_state(move control)
+    provide {
+        bfuser.examples.simple.Filesystem.Simple(std.sync.Shared.share(state)),
+        bfuser.session.SessionInterrupt.Live(std.sync.Shared.share(control)),
+        bfuser.session.SyncFilesystem.SessionThread,
+    } {
+        serve_run(move args)
+    }
+}
+
+pub fn main() -> u8 {
+    provide {
+        std.sys.Host,
+        std.os.Libc,
+        bfuser.linux.NativeMountSyscalls,
+        bfuser.linux.NativeWritevSys,
+        bfuser.linux.NativeProcessIdentity,
+        bfuser.mount_helper.Native,
+        bfuser.linux.MountSyscalls.Native,
+        bfuser.linux.Kernel.Libc,
+        bfuser.linux.MountHelperHost.Live,
+        bfuser.linux.ProcessIdentity.Native,
+    } {
+        let raw_args = std.os.args()
+        let cli = bfuser.examples.simple_cli.parse(raw_args.view_of())
+        match move cli {
+            .Help => {
+                bfuser.examples.launcher.print_stdout(bfuser.examples.simple_cli.USAGE)
+                0
+            },
+            .Error(message) => bfuser.examples.launcher.usage_error(
+                "bfuser-example-simple",
+                message,
+                bfuser.examples.simple_cli.USAGE,
+            ),
+            .Serve(args) => if args.async_mode {
+                serve_async(move args)
+            } else {
+                serve_sync(move args)
+            },
+        }
+    }
+}
