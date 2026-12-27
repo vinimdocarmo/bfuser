@@ -27,7 +27,7 @@ column names types in `bfuser.filesystem` unless stated otherwise. The default i
 
 | Operations | Successful result | Default and contract |
 | --- | --- | --- |
-| `init`, `destroy` | `()` | No-op. `init` receives `KernelConfig` before the session serves requests. |
+| `init`, `destroy` | `()` | No-op. `init` receives `KernelConfig` before the session serves requests. On failure, `InitError` preserves the mounter's I/O error and the optional native errno. The wire uses `EIO` if no native code was supplied. |
 | `forget`, `batch_forget` | No reply | `forget` does nothing. `batch_forget` calls `forget` with each `Forget`. |
 | `interrupt` | `()` | `ENOSYS` disables interrupts. A handler can return `EAGAIN` to ask the session to retry. The original request keeps its own result. |
 | `lookup` | `EntryReply` | The inode generation and the separate name and attribute cache lifetimes travel with the attributes. |
@@ -39,11 +39,11 @@ column names types in `bfuser.filesystem` unless stated otherwise. The default i
 | `unlink`, `rmdir`, `rename` | `()` | `rename` takes caller flags and receives creation ownership only for a whiteout. Unhandled rename flags should return `EINVAL`. |
 | `create`, `tmpfile` | `CreateReply` | Entry plus open reply. The kernel can fall back to `mknod` and `open` for `create`. `ENOSYS` on `tmpfile` makes future `O_TMPFILE` calls fail with `EOPNOTSUPP`. |
 | `open`, `opendir` | `OpenReply` | Handle zero and empty reply flags. The kernel can suppress later opens after `ENOSYS` if the corresponding no-open capability is negotiated. |
-| `read` | `DataReply` | A byte vector or a sequence of byte vectors. The request names the handle, offset, maximum size, open flags, and optional lock owner. |
-| `write` | `WriteReply` | 32-bit count. The request includes write flags separately from open flags. |
+| `read` | `DataReply` | A byte vector or a sequence of byte vectors. Cached reads should fill the request except at EOF or on error. Direct I/O can return a short count. |
+| `write` | `WriteReply` | 32-bit count. The request includes write flags separately from open flags. With `FUSE_ASYNC_DIO`, a short direct write submitted through AIO or io_uring, or a short write to an `O_DIRECT` file, fails with `EIO`. |
 | `flush`, `fsync`, `fsyncdir` | `()` | Flush may run repeatedly for duplicated descriptors. `fsync` and `fsyncdir` carry the data-only choice. |
 | `release`, `releasedir` | `()` | Success. Release is the final callback for a handle. File release errors do not reach `close` or `munmap`. |
-| `readdir`, `readdirplus` | `DirectoryReply`, `DirectoryPlusReply` | Offsets are opaque resume cookies. The request supplies a byte limit. [#3][protocol] implements serialized bounds, including headers and alignment. `DirectoryPlusEntry.WithoutAttr` does not add a lookup or populate the inode cache. |
+| `readdir`, `readdirplus` | `DirectoryReply`, `DirectoryPlusReply` | `DirectoryCookie` is an opaque resume token. The request supplies a byte limit. [#3][protocol] implements serialized bounds, including headers and alignment. An attributed entry that fits counts as a lookup except for `.` and `..`. `DirectoryPlusEntry.WithoutAttr` does not add a lookup or populate the inode cache. |
 | `statfs` | `StatfsReply` | Empty counts, block size 512, name limit 255, and fragment size zero. |
 | `access` | `()` | Takes an access mask. The kernel performs checks instead when `DefaultPermissions` applies. |
 | `setxattr`, `removexattr` | `()` | `setxattr` carries Linux's ACL-related `kill_sgid` bit. There is no macOS resource fork position. A missing attribute uses `Errno.NO_XATTR`. |
@@ -70,10 +70,10 @@ and forget never sends a reply. Tokio runtime modes are outside the contract.
 | Upstream capability | Blood API |
 | --- | --- |
 | Request, inode, generation, file handle, and lock owner IDs | `bfuser.values.RequestId`, `INodeNo`, `Generation`, `FileHandle`, `LockOwner`. Root has inode number 1. |
-| Credentials, creation ownership, and security labels | `bfuser.filesystem.Request`, `bfuser.values.Owner`, `bfuser.filesystem.SecurityContext`. Request UID and GID can be absent, independently of creation ownership. Labels use byte names and values. |
+| Credentials, creation ownership, and security labels | `bfuser.filesystem.RequestContext`, `bfuser.values.Owner`, `bfuser.filesystem.SecurityContext`. Caller UID and GID can be absent, independently of creation ownership. Labels use byte names and values. |
 | Metadata, partial updates, and Unix times | `bfuser.values.FileType`, `FileAttr`, `StatxAttr`, `SetAttr`, `TimeOrNow`, `Timestamp`. `FileAttr.blocks` counts allocated 512-byte blocks. `StatxAttr` carries optional birth time separately. Filesystem authors construct `FileAttr` explicitly. Blood's portable `std.sys.Stat` lacks fields such as UID and allocated blocks, so there is no automatic conversion from it. |
 | Linux mode, caller flags, reply flags, and capability flags | `bfuser.flags` has separate types for each flag domain, including `OpenFlags`, `FopenFlags`, and `InitFlags`. Exposing a bit does not mean a session requests it from the kernel. |
-| Native errors and I/O conversion | `bfuser.errno.Errno` preserves positive Linux codes and uses `EIO` for invalid numeric values. Recognized I/O kinds map to their native equivalents, including `ENOTSUP` for unsupported I/O. |
+| Native errors and I/O conversion | `bfuser.errno.Errno.from_i32` preserves positive Linux codes and uses `EIO` for invalid numeric values. `from_io_parts` prefers a raw code and otherwise maps portable kinds, including `ENOTSUP` for unsupported I/O. `from_io_error` can recover only what Blood's `std.sys.IoError` retains. For example, Blood can collapse `EPERM` and `EACCES` to `.Denied`. |
 | Seven upstream serializable types | Use `std.json.encode` and `std.json.decode<T>` for `FileType`, `FileAttr`, `RequestId`, `INodeNo`, `FileHandle`, `LockOwner`, and `Version`. Blood-native JSON is independent of FUSE frames and Rust Serde. |
 
 ## Session and Linux adapter capabilities

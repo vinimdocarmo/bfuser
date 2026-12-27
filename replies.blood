@@ -141,13 +141,13 @@ pub struct DirectoryEntry {
     pub ino: bfuser.values.INodeNo,
     pub kind: bfuser.values.FileType,
     pub name: Vec<u8>,
-    pub next_offset: u64,
+    pub next_cookie: DirectoryCookie,
 }
 
 /// An unattributed entry does not add a lookup or populate the inode cache.
 pub enum DirectoryPlusEntry {
     WithoutAttr(DirectoryEntry),
-    WithAttr { name: Vec<u8>, next_offset: u64, entry: EntryReply },
+    WithAttr { name: Vec<u8>, next_cookie: DirectoryCookie, entry: EntryReply },
 }
 
 pub struct DirectoryReply {

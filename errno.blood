@@ -201,8 +201,8 @@ pub fn Errno.from_io_parts(raw: Option<i32>, kind: IoKind) -> Errno {
     }
 }
 
-/// Convert an I/O error from Blood's system services. Any raw code must come
-/// from Linux, whose errno numbers are also used by the FUSE protocol.
+/// Convert an I/O error from Blood's system services. Blood may collapse native
+/// codes into one kind. Use `from_i32` when you have the exact Linux code.
 pub fn Errno.from_io_error(error: std.sys.IoError) -> Errno {
     match error.kind {
         .NotFound => Errno.ENOENT,

@@ -2,7 +2,7 @@ namespace bfuser.filesystem
 
 /// Caller IDs can be hidden on an idmapped mount. Creation ownership travels separately.
 @derive(Copy, Eq)
-pub struct Request {
+pub struct RequestContext {
     pub id: bfuser.values.RequestId,
     pub uid: Option<u32> = .None,
     pub gid: Option<u32> = .None,
@@ -42,6 +42,19 @@ pub struct FilePosition {
     pub offset: u64,
 }
 
+/// An opaque directory resume token. Zero starts a listing.
+@derive(Copy, Eq)
+pub struct DirectoryCookie {
+    pub value: u64,
+}
+
+@derive(Copy, Eq)
+pub struct DirectoryPosition {
+    pub ino: bfuser.values.INodeNo,
+    pub handle: bfuser.values.FileHandle,
+    pub cookie: DirectoryCookie,
+}
+
 @derive(Copy, Eq)
 pub struct LockRange {
     pub start: u64,
@@ -72,163 +85,173 @@ pub struct KernelConfig {
     pub request_timeout_seconds: u16,
 }
 
+/// The session returns the original error to the mounter.
+pub struct InitError {
+    pub error: std.sys.IoError,
+    pub native_errno: Option<bfuser.errno.Errno> = .None,
+}
+
+pub fn InitError.wire_errno(error: InitError) -> bfuser.errno.Errno {
+    error.native_errno ?? bfuser.errno.Errno.EIO
+}
+
 /// Typed Linux filesystem callbacks. A layer can override any subset of the operations.
 /// Names and symlink targets are Unix bytes. A callback that keeps borrowed request data
 /// after returning must make an owned copy.
 pub service Filesystem {
-    fn init(_req: Request, mut _config: KernelConfig) -> () fails { bfuser.errno.Errno } {}
+    fn init(_req: RequestContext, mut _config: KernelConfig) -> () fails { InitError } {}
 
     fn destroy() -> () {}
 
     /// ENOSYS tells the session to disable further interrupt delivery.
-    fn interrupt(_req: Request, _target: bfuser.values.RequestId) -> () fails { bfuser.errno.Errno } {
+    fn interrupt(_req: RequestContext, _target: bfuser.values.RequestId) -> () fails { bfuser.errno.Errno } {
         fail bfuser.errno.Errno.ENOSYS
     }
 
     /// There is no reply to a forget.
-    fn forget(_req: Request, _node: Forget) -> () {}
+    fn forget(_req: RequestContext, _node: Forget) -> () {}
 
     /// There is no reply to a batch forget.
-    fn batch_forget(req: Request, nodes: [Forget]) -> () {
+    fn batch_forget(req: RequestContext, nodes: [Forget]) -> () {
         for node in nodes {
             Filesystem.forget(req, node)
         }
     }
 
-    fn lookup(_req: Request, _parent: bfuser.values.INodeNo, _name: [u8]) -> EntryReply fails { bfuser.errno.Errno } {
+    fn lookup(_req: RequestContext, _parent: bfuser.values.INodeNo, _name: [u8]) -> EntryReply fails { bfuser.errno.Errno } {
         fail bfuser.errno.Errno.ENOSYS
     }
 
-    fn getattr(_req: Request, _ino: bfuser.values.INodeNo, _handle: Option<bfuser.values.FileHandle>) -> AttrReply fails { bfuser.errno.Errno } {
+    fn getattr(_req: RequestContext, _ino: bfuser.values.INodeNo, _handle: Option<bfuser.values.FileHandle>) -> AttrReply fails { bfuser.errno.Errno } {
         fail bfuser.errno.Errno.ENOSYS
     }
 
-    fn statx(_req: Request, _ino: bfuser.values.INodeNo, _handle: Option<bfuser.values.FileHandle>, _mask: bfuser.flags.StatxMask) -> StatxReply fails { bfuser.errno.Errno } {
+    fn statx(_req: RequestContext, _ino: bfuser.values.INodeNo, _handle: Option<bfuser.values.FileHandle>, _mask: bfuser.flags.StatxMask) -> StatxReply fails { bfuser.errno.Errno } {
         fail bfuser.errno.Errno.ENOSYS
     }
 
-    fn setattr(_req: Request, _ino: bfuser.values.INodeNo, _handle: Option<bfuser.values.FileHandle>, _changes: bfuser.values.SetAttr, _kill_suid_gid: bool) -> AttrReply fails { bfuser.errno.Errno } {
+    fn setattr(_req: RequestContext, _ino: bfuser.values.INodeNo, _handle: Option<bfuser.values.FileHandle>, _changes: bfuser.values.SetAttr, _kill_suid_gid: bool) -> AttrReply fails { bfuser.errno.Errno } {
         fail bfuser.errno.Errno.ENOSYS
     }
 
-    fn readlink(_req: Request, _ino: bfuser.values.INodeNo) -> DataReply fails { bfuser.errno.Errno } {
+    fn readlink(_req: RequestContext, _ino: bfuser.values.INodeNo) -> DataReply fails { bfuser.errno.Errno } {
         fail bfuser.errno.Errno.ENOSYS
     }
 
-    fn mknod(_req: Request, _creation: Creation, _name: [u8], _kind: bfuser.values.FileType, _rdev: u32) -> EntryReply fails { bfuser.errno.Errno } {
+    fn mknod(_req: RequestContext, _creation: Creation, _name: [u8], _kind: bfuser.values.FileType, _rdev: u32) -> EntryReply fails { bfuser.errno.Errno } {
         fail bfuser.errno.Errno.ENOSYS
     }
 
-    fn mkdir(_req: Request, _creation: Creation, _name: [u8]) -> EntryReply fails { bfuser.errno.Errno } {
+    fn mkdir(_req: RequestContext, _creation: Creation, _name: [u8]) -> EntryReply fails { bfuser.errno.Errno } {
         fail bfuser.errno.Errno.ENOSYS
     }
 
-    fn unlink(_req: Request, _parent: bfuser.values.INodeNo, _name: [u8]) -> () fails { bfuser.errno.Errno } {
+    fn unlink(_req: RequestContext, _parent: bfuser.values.INodeNo, _name: [u8]) -> () fails { bfuser.errno.Errno } {
         fail bfuser.errno.Errno.ENOSYS
     }
 
-    fn rmdir(_req: Request, _parent: bfuser.values.INodeNo, _name: [u8]) -> () fails { bfuser.errno.Errno } {
+    fn rmdir(_req: RequestContext, _parent: bfuser.values.INodeNo, _name: [u8]) -> () fails { bfuser.errno.Errno } {
         fail bfuser.errno.Errno.ENOSYS
     }
 
-    fn symlink(_req: Request, _parent: bfuser.values.INodeNo, _name: [u8], _target: [u8], _owner: bfuser.values.Owner, _security_contexts: [SecurityContext]) -> EntryReply fails { bfuser.errno.Errno } {
+    fn symlink(_req: RequestContext, _parent: bfuser.values.INodeNo, _name: [u8], _target: [u8], _owner: bfuser.values.Owner, _security_contexts: [SecurityContext]) -> EntryReply fails { bfuser.errno.Errno } {
         fail bfuser.errno.Errno.EPERM
     }
 
     /// Whiteout creation is the only rename that carries an owner.
-    fn rename(_req: Request, _parent: bfuser.values.INodeNo, _name: [u8], _new_parent: bfuser.values.INodeNo, _new_name: [u8], _flags: bfuser.flags.RenameFlags, _owner: Option<bfuser.values.Owner>) -> () fails { bfuser.errno.Errno } {
+    fn rename(_req: RequestContext, _parent: bfuser.values.INodeNo, _name: [u8], _new_parent: bfuser.values.INodeNo, _new_name: [u8], _flags: bfuser.flags.RenameFlags, _owner: Option<bfuser.values.Owner>) -> () fails { bfuser.errno.Errno } {
         fail bfuser.errno.Errno.ENOSYS
     }
 
-    fn link(_req: Request, _ino: bfuser.values.INodeNo, _new_parent: bfuser.values.INodeNo, _new_name: [u8]) -> EntryReply fails { bfuser.errno.Errno } {
+    fn link(_req: RequestContext, _ino: bfuser.values.INodeNo, _new_parent: bfuser.values.INodeNo, _new_name: [u8]) -> EntryReply fails { bfuser.errno.Errno } {
         fail bfuser.errno.Errno.EPERM
     }
 
-    fn create(_req: Request, _creation: Creation, _name: [u8], _flags: bfuser.flags.OpenFlags, _kill_suid_gid: bool) -> CreateReply fails { bfuser.errno.Errno } {
+    fn create(_req: RequestContext, _creation: Creation, _name: [u8], _flags: bfuser.flags.OpenFlags, _kill_suid_gid: bool) -> CreateReply fails { bfuser.errno.Errno } {
         fail bfuser.errno.Errno.ENOSYS
     }
 
-    fn tmpfile(_req: Request, _creation: Creation, _flags: bfuser.flags.OpenFlags, _kill_suid_gid: bool) -> CreateReply fails { bfuser.errno.Errno } {
+    fn tmpfile(_req: RequestContext, _creation: Creation, _flags: bfuser.flags.OpenFlags, _kill_suid_gid: bool) -> CreateReply fails { bfuser.errno.Errno } {
         fail bfuser.errno.Errno.ENOSYS
     }
 
-    fn open(_req: Request, _ino: bfuser.values.INodeNo, _flags: bfuser.flags.OpenFlags, _kill_suid_gid: bool) -> OpenReply fails { bfuser.errno.Errno } {
+    fn open(_req: RequestContext, _ino: bfuser.values.INodeNo, _flags: bfuser.flags.OpenFlags, _kill_suid_gid: bool) -> OpenReply fails { bfuser.errno.Errno } {
         OpenReply.STATELESS
     }
 
-    fn read(_req: Request, _file: FilePosition, _size: u32, _flags: bfuser.flags.OpenFlags, _lock_owner: Option<bfuser.values.LockOwner>) -> DataReply fails { bfuser.errno.Errno } {
+    fn read(_req: RequestContext, _file: FilePosition, _size: u32, _flags: bfuser.flags.OpenFlags, _lock_owner: Option<bfuser.values.LockOwner>) -> DataReply fails { bfuser.errno.Errno } {
         fail bfuser.errno.Errno.ENOSYS
     }
 
-    fn write(_req: Request, _file: FilePosition, _data: [u8], _write_flags: bfuser.flags.WriteFlags, _flags: bfuser.flags.OpenFlags, _lock_owner: Option<bfuser.values.LockOwner>) -> WriteReply fails { bfuser.errno.Errno } {
+    fn write(_req: RequestContext, _file: FilePosition, _data: [u8], _write_flags: bfuser.flags.WriteFlags, _flags: bfuser.flags.OpenFlags, _lock_owner: Option<bfuser.values.LockOwner>) -> WriteReply fails { bfuser.errno.Errno } {
         fail bfuser.errno.Errno.ENOSYS
     }
 
     /// Flush may run more than once for the same handle. It is separate from fsync.
-    fn flush(_req: Request, _ino: bfuser.values.INodeNo, _handle: bfuser.values.FileHandle, _lock_owner: bfuser.values.LockOwner) -> () fails { bfuser.errno.Errno } {
+    fn flush(_req: RequestContext, _ino: bfuser.values.INodeNo, _handle: bfuser.values.FileHandle, _lock_owner: bfuser.values.LockOwner) -> () fails { bfuser.errno.Errno } {
         fail bfuser.errno.Errno.ENOSYS
     }
 
-    fn release(_req: Request, _ino: bfuser.values.INodeNo, _handle: bfuser.values.FileHandle, _flags: bfuser.flags.OpenFlags, _lock_owner: Option<bfuser.values.LockOwner>, _flush: bool) -> () fails { bfuser.errno.Errno } {}
+    fn release(_req: RequestContext, _ino: bfuser.values.INodeNo, _handle: bfuser.values.FileHandle, _flags: bfuser.flags.OpenFlags, _lock_owner: Option<bfuser.values.LockOwner>, _flush: bool) -> () fails { bfuser.errno.Errno } {}
 
-    fn fsync(_req: Request, _ino: bfuser.values.INodeNo, _handle: bfuser.values.FileHandle, _datasync: bool) -> () fails { bfuser.errno.Errno } {
+    fn fsync(_req: RequestContext, _ino: bfuser.values.INodeNo, _handle: bfuser.values.FileHandle, _datasync: bool) -> () fails { bfuser.errno.Errno } {
         fail bfuser.errno.Errno.ENOSYS
     }
 
-    fn opendir(_req: Request, _ino: bfuser.values.INodeNo, _flags: bfuser.flags.OpenFlags) -> OpenReply fails { bfuser.errno.Errno } {
+    fn opendir(_req: RequestContext, _ino: bfuser.values.INodeNo, _flags: bfuser.flags.OpenFlags) -> OpenReply fails { bfuser.errno.Errno } {
         OpenReply.STATELESS
     }
 
-    /// The offset is an opaque resume cookie; size is the limit in serialized bytes.
-    fn readdir(_req: Request, _dir: FilePosition, _size: u32) -> DirectoryReply fails { bfuser.errno.Errno } {
+    /// The size is the limit in serialized bytes.
+    fn readdir(_req: RequestContext, _dir: DirectoryPosition, _size: u32) -> DirectoryReply fails { bfuser.errno.Errno } {
         fail bfuser.errno.Errno.ENOSYS
     }
 
-    fn readdirplus(_req: Request, _dir: FilePosition, _size: u32) -> DirectoryPlusReply fails { bfuser.errno.Errno } {
+    fn readdirplus(_req: RequestContext, _dir: DirectoryPosition, _size: u32) -> DirectoryPlusReply fails { bfuser.errno.Errno } {
         fail bfuser.errno.Errno.ENOSYS
     }
 
-    fn releasedir(_req: Request, _ino: bfuser.values.INodeNo, _handle: bfuser.values.FileHandle, _flags: bfuser.flags.OpenFlags) -> () fails { bfuser.errno.Errno } {}
+    fn releasedir(_req: RequestContext, _ino: bfuser.values.INodeNo, _handle: bfuser.values.FileHandle, _flags: bfuser.flags.OpenFlags) -> () fails { bfuser.errno.Errno } {}
 
-    fn fsyncdir(_req: Request, _ino: bfuser.values.INodeNo, _handle: bfuser.values.FileHandle, _datasync: bool) -> () fails { bfuser.errno.Errno } {
+    fn fsyncdir(_req: RequestContext, _ino: bfuser.values.INodeNo, _handle: bfuser.values.FileHandle, _datasync: bool) -> () fails { bfuser.errno.Errno } {
         fail bfuser.errno.Errno.ENOSYS
     }
 
-    fn statfs(_req: Request, _ino: bfuser.values.INodeNo) -> StatfsReply fails { bfuser.errno.Errno } {
+    fn statfs(_req: RequestContext, _ino: bfuser.values.INodeNo) -> StatfsReply fails { bfuser.errno.Errno } {
         StatfsReply {}
     }
 
-    fn access(_req: Request, _ino: bfuser.values.INodeNo, _mask: bfuser.flags.AccessFlags) -> () fails { bfuser.errno.Errno } {
+    fn access(_req: RequestContext, _ino: bfuser.values.INodeNo, _mask: bfuser.flags.AccessFlags) -> () fails { bfuser.errno.Errno } {
         fail bfuser.errno.Errno.ENOSYS
     }
 
-    fn setxattr(_req: Request, _ino: bfuser.values.INodeNo, _name: [u8], _value: [u8], _flags: bfuser.flags.XattrFlags, _kill_sgid: bool) -> () fails { bfuser.errno.Errno } {
+    fn setxattr(_req: RequestContext, _ino: bfuser.values.INodeNo, _name: [u8], _value: [u8], _flags: bfuser.flags.XattrFlags, _kill_sgid: bool) -> () fails { bfuser.errno.Errno } {
         fail bfuser.errno.Errno.ENOSYS
     }
 
     /// Size zero queries the value's length. An undersized buffer gets ERANGE.
-    fn getxattr(_req: Request, _ino: bfuser.values.INodeNo, _name: [u8], _size: u32) -> XattrReply fails { bfuser.errno.Errno } {
+    fn getxattr(_req: RequestContext, _ino: bfuser.values.INodeNo, _name: [u8], _size: u32) -> XattrReply fails { bfuser.errno.Errno } {
         fail bfuser.errno.Errno.ENOSYS
     }
 
     /// Same size contract as getxattr, with a NUL-separated name list.
-    fn listxattr(_req: Request, _ino: bfuser.values.INodeNo, _size: u32) -> XattrReply fails { bfuser.errno.Errno } {
+    fn listxattr(_req: RequestContext, _ino: bfuser.values.INodeNo, _size: u32) -> XattrReply fails { bfuser.errno.Errno } {
         fail bfuser.errno.Errno.ENOSYS
     }
 
-    fn removexattr(_req: Request, _ino: bfuser.values.INodeNo, _name: [u8]) -> () fails { bfuser.errno.Errno } {
+    fn removexattr(_req: RequestContext, _ino: bfuser.values.INodeNo, _name: [u8]) -> () fails { bfuser.errno.Errno } {
         fail bfuser.errno.Errno.ENOSYS
     }
 
-    fn getlk(_req: Request, _ino: bfuser.values.INodeNo, _handle: bfuser.values.FileHandle, _owner: bfuser.values.LockOwner, _range: LockRange, _lock_type: bfuser.flags.LockType) -> LockReply fails { bfuser.errno.Errno } {
+    fn getlk(_req: RequestContext, _ino: bfuser.values.INodeNo, _handle: bfuser.values.FileHandle, _owner: bfuser.values.LockOwner, _range: LockRange, _lock_type: bfuser.flags.LockType) -> LockReply fails { bfuser.errno.Errno } {
         fail bfuser.errno.Errno.ENOSYS
     }
 
-    fn setlk(_req: Request, _ino: bfuser.values.INodeNo, _handle: bfuser.values.FileHandle, _lock: SetLock) -> () fails { bfuser.errno.Errno } {
+    fn setlk(_req: RequestContext, _ino: bfuser.values.INodeNo, _handle: bfuser.values.FileHandle, _lock: SetLock) -> () fails { bfuser.errno.Errno } {
         fail bfuser.errno.Errno.ENOSYS
     }
 
-    fn flock(req: Request, ino: bfuser.values.INodeNo, handle: bfuser.values.FileHandle, owner: bfuser.values.LockOwner, lock_type: bfuser.flags.LockType, pid: u32, wait: bool) -> () fails { bfuser.errno.Errno } {
+    fn flock(req: RequestContext, ino: bfuser.values.INodeNo, handle: bfuser.values.FileHandle, owner: bfuser.values.LockOwner, lock_type: bfuser.flags.LockType, pid: u32, wait: bool) -> () fails { bfuser.errno.Errno } {
         Filesystem.setlk(req, ino, handle, SetLock {
             owner,
             range: LockRange { start: 0, end: std.i64.MAX.to_u64() },
@@ -238,32 +261,32 @@ pub service Filesystem {
         })?
     }
 
-    fn bmap(_req: Request, _ino: bfuser.values.INodeNo, _block_size: u32, _index: u64) -> BlockReply fails { bfuser.errno.Errno } {
+    fn bmap(_req: RequestContext, _ino: bfuser.values.INodeNo, _block_size: u32, _index: u64) -> BlockReply fails { bfuser.errno.Errno } {
         fail bfuser.errno.Errno.ENOSYS
     }
 
     /// Only restricted ioctl is delivered. The response data must fit out_size.
-    fn ioctl(_req: Request, _ino: bfuser.values.INodeNo, _handle: bfuser.values.FileHandle, _flags: bfuser.flags.IoctlFlags, _cmd: u32, _input: [u8], _out_size: u32) -> IoctlReply fails { bfuser.errno.Errno } {
+    fn ioctl(_req: RequestContext, _ino: bfuser.values.INodeNo, _handle: bfuser.values.FileHandle, _flags: bfuser.flags.IoctlFlags, _cmd: u32, _input: [u8], _out_size: u32) -> IoctlReply fails { bfuser.errno.Errno } {
         fail bfuser.errno.Errno.ENOSYS
     }
 
-    fn poll(_req: Request, _ino: bfuser.values.INodeNo, _handle: bfuser.values.FileHandle, _events: bfuser.flags.PollEvents, _wake_handle: Option<PollHandle>) -> bfuser.flags.PollEvents fails { bfuser.errno.Errno } {
+    fn poll(_req: RequestContext, _ino: bfuser.values.INodeNo, _handle: bfuser.values.FileHandle, _events: bfuser.flags.PollEvents, _wake_handle: Option<PollHandle>) -> bfuser.flags.PollEvents fails { bfuser.errno.Errno } {
         fail bfuser.errno.Errno.ENOSYS
     }
 
-    fn fallocate(_req: Request, _file: FilePosition, _length: u64, _mode: bfuser.flags.FallocateFlags) -> () fails { bfuser.errno.Errno } {
+    fn fallocate(_req: RequestContext, _file: FilePosition, _length: u64, _mode: bfuser.flags.FallocateFlags) -> () fails { bfuser.errno.Errno } {
         fail bfuser.errno.Errno.ENOSYS
     }
 
-    fn lseek(_req: Request, _file: FilePosition, _whence: bfuser.flags.Whence) -> SeekReply fails { bfuser.errno.Errno } {
+    fn lseek(_req: RequestContext, _file: FilePosition, _whence: bfuser.flags.Whence) -> SeekReply fails { bfuser.errno.Errno } {
         fail bfuser.errno.Errno.ENOSYS
     }
 
-    fn copy_file_range(_req: Request, _source: FilePosition, _destination: FilePosition, _length: u64, _flags: bfuser.flags.CopyFileRangeFlags) -> CopyReply fails { bfuser.errno.Errno } {
+    fn copy_file_range(_req: RequestContext, _source: FilePosition, _destination: FilePosition, _length: u64, _flags: bfuser.flags.CopyFileRangeFlags) -> CopyReply fails { bfuser.errno.Errno } {
         fail bfuser.errno.Errno.ENOSYS
     }
 
-    fn syncfs(_req: Request, _ino: bfuser.values.INodeNo) -> () fails { bfuser.errno.Errno } {
+    fn syncfs(_req: RequestContext, _ino: bfuser.values.INodeNo) -> () fails { bfuser.errno.Errno } {
         fail bfuser.errno.Errno.ENOSYS
     }
 }

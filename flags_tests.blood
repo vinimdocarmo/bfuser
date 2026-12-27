@@ -7,6 +7,11 @@ test "Linux permission masks exclude the inode type" {
     assert !mode.contains(bfuser.flags.Mode.S_ISGID)
 }
 
+test "native JSON rejects file type bits in a permission mask" {
+    let mode = try std.json.decode<bfuser.flags.Mode>("{\"bits\":33188}")
+    assert mode.is_err()
+}
+
 test "Linux open request access mode ignores the other bits" {
     let read = bfuser.flags.OpenFlags { bits: 0x800 }
     let write = bfuser.flags.OpenFlags { bits: 0x801 }
@@ -28,16 +33,11 @@ test "open replies use their own wire bits" {
     assert bfuser.flags.FopenFlags.empty().bits == 0
 }
 
-test "Linux statx request flags and attribute properties preserve their bits" {
-    let request = bfuser.flags.StatxFlags.FORCE_SYNC.union(bfuser.flags.StatxFlags.NO_AUTOMOUNT)
-    assert request.bits == 0x2800
-    let properties = bfuser.flags.StatxAttributes.IMMUTABLE.union(bfuser.flags.StatxAttributes.APPEND)
-    assert properties.bits == 0x30
-}
-
 test "Linux operation flags keep the documented wire values" {
-    assert bfuser.flags.AccessFlags.F_OK.bits == 0
-    assert bfuser.flags.AccessFlags.R_OK.union(bfuser.flags.AccessFlags.X_OK).bits == 5
+    assert bfuser.flags.AccessFlags.F_OK.is_empty()
+    let access = bfuser.flags.AccessFlags.R_OK.union(bfuser.flags.AccessFlags.X_OK)
+    assert !access.is_empty()
+    assert access.bits == 5
     assert bfuser.flags.RenameFlags.RENAME_WHITEOUT.bits == 4
     assert bfuser.flags.WriteFlags.FUSE_WRITE_CACHE.bits == 1
     assert bfuser.flags.WriteFlags.FUSE_WRITE_KILL_SUIDGID.bits == 4
@@ -45,6 +45,7 @@ test "Linux operation flags keep the documented wire values" {
     assert bfuser.flags.FallocateFlags.FALLOC_FL_ZERO_RANGE.bits == 0x10
     assert bfuser.flags.XattrFlags.XATTR_CREATE.bits == 1
     assert bfuser.flags.XattrFlags.XATTR_REPLACE.bits == 2
+    assert bfuser.flags.PollFlags.FUSE_POLL_SCHEDULE_NOTIFY.bits == 1
     assert bfuser.flags.PollEvents.POLLIN.union(bfuser.flags.PollEvents.POLLHUP).bits == 0x11
     assert bfuser.flags.IoctlFlags.FUSE_IOCTL_UNRESTRICTED.bits == 2
     assert bfuser.flags.CopyFileRangeFlags.empty().bits == 0

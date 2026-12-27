@@ -1,6 +1,6 @@
 namespace bfuser.filesystem
 
-priv const REQUEST: Request = Request { id: bfuser.values.RequestId { value: 1 }, pid: 7 }
+priv const REQUEST: RequestContext = RequestContext { id: bfuser.values.RequestId { value: 1 }, pid: 7 }
 priv const INO: bfuser.values.INodeNo = bfuser.values.INodeNo.ROOT
 
 test "a stateless filesystem can open and release a file or directory" {
@@ -69,7 +69,7 @@ test "default statfs reports empty counts with the upstream units" {
 }
 
 priv layer LockCheck: Filesystem {
-    fn setlk(req: Request, ino: bfuser.values.INodeNo, handle: bfuser.values.FileHandle, lock: SetLock) -> () fails { bfuser.errno.Errno } {
+    fn setlk(req: RequestContext, ino: bfuser.values.INodeNo, handle: bfuser.values.FileHandle, lock: SetLock) -> () fails { bfuser.errno.Errno } {
         assert req == REQUEST
         assert ino == INO
         assert handle.value == 19
@@ -93,7 +93,7 @@ test "default flock forwards a whole-file lock and propagates the setlk outcome"
 }
 
 priv layer RecordForgets: Filesystem needs { std.sys.Fs } {
-    fn forget(req: Request, node: Forget) -> () {
+    fn forget(req: RequestContext, node: Forget) -> () {
         assert req == REQUEST
         let ino = node.ino.value
         let count = node.lookups
@@ -116,7 +116,7 @@ test "default batch forget delivers each lookup count to the filesystem" {
 }
 
 priv layer EchoTarget: Filesystem {
-    fn symlink(_req: Request, _parent: bfuser.values.INodeNo, name: [u8], target: [u8], _owner: bfuser.values.Owner, _labels: [SecurityContext]) -> EntryReply fails { bfuser.errno.Errno } {
+    fn symlink(_req: RequestContext, _parent: bfuser.values.INodeNo, name: [u8], target: [u8], _owner: bfuser.values.Owner, _labels: [SecurityContext]) -> EntryReply fails { bfuser.errno.Errno } {
         assert name[0] == 255
         assert target[1] == 254
         fail bfuser.errno.Errno.EEXIST
@@ -132,6 +132,17 @@ test "names and symlink targets keep non-UTF-8 bytes through callback dispatch" 
         let result = try Filesystem.symlink(REQUEST, INO, name, target, owner, labels)
         assert result.err() == .Some(bfuser.errno.Errno.EEXIST)
     }
+}
+
+test "INIT keeps the mounter error separate from the wire errno" {
+    let original = std.sys.IoError { path: "backing directory", kind: .Denied }
+    let without_errno = InitError { error: original.clone() }
+    assert without_errno.error == original
+    assert without_errno.wire_errno().code() == 5
+
+    let with_errno = InitError { error: original.clone(), native_errno: .Some(bfuser.errno.Errno.EPERM) }
+    assert with_errno.error == original
+    assert with_errno.wire_errno().code() == 1
 }
 
 test "xattr reply can report a size, return raw bytes, or refuse a short buffer" {

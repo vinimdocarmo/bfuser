@@ -4,7 +4,9 @@ namespace bfuser.flags
 
 /// Permission and special mode bits, separate from the file type.
 @derive(Copy, Eq, std.Json)
-pub struct Mode { pub bits: u16 }
+pub struct Mode { pub bits: Mode.Bits }
+
+pub type Mode.Bits = u16 where self <= 0o7777
 
 pub const Mode.S_ISUID: Mode = Mode { bits: 0o4000 }
 pub const Mode.S_ISGID: Mode = Mode { bits: 0o2000 }
@@ -23,12 +25,14 @@ pub const Mode.S_IWOTH: Mode = Mode { bits: 0o0002 }
 pub const Mode.S_IXOTH: Mode = Mode { bits: 0o0001 }
 
 pub fn Mode.permissions_of(raw_mode: u32) -> Mode {
-    Mode { bits: (raw_mode & 0o7777).to_u16() }
+    Mode { bits: Mode.Bits((raw_mode & 0o7777).to_u16()) }
 }
 
 pub fn Mode.empty() -> Mode { Mode { bits: 0 } }
 pub fn Mode.contains(value: Mode, other: Mode) -> bool { (value.bits & other.bits) == other.bits }
-pub fn Mode.union(value: Mode, other: Mode) -> Mode { Mode { bits: value.bits | other.bits } }
+pub fn Mode.union(value: Mode, other: Mode) -> Mode {
+    Mode { bits: Mode.Bits(value.bits | other.bits) }
+}
 
 /// The fields requested or supplied with statx.
 @derive(Copy, Eq)
@@ -69,23 +73,6 @@ pub const StatxAttributes.DAX: StatxAttributes = StatxAttributes { bits: 1 << 21
 pub fn StatxAttributes.empty() -> StatxAttributes { StatxAttributes { bits: 0 } }
 pub fn StatxAttributes.contains(value: StatxAttributes, other: StatxAttributes) -> bool { (value.bits & other.bits) == other.bits }
 pub fn StatxAttributes.union(value: StatxAttributes, other: StatxAttributes) -> StatxAttributes { StatxAttributes { bits: value.bits | other.bits } }
-
-/// Linux statx request flags (`sx_flags`). The pinned upstream callback only
-/// exposes the request's field mask, not these flags.
-@derive(Copy, Eq)
-pub struct StatxFlags { pub bits: u32 }
-
-pub const StatxFlags.SYMLINK_NOFOLLOW: StatxFlags = StatxFlags { bits: 0x0100 }
-pub const StatxFlags.NO_AUTOMOUNT: StatxFlags = StatxFlags { bits: 0x0800 }
-pub const StatxFlags.EMPTY_PATH: StatxFlags = StatxFlags { bits: 0x1000 }
-pub const StatxFlags.SYNC_AS_STAT: StatxFlags = StatxFlags { bits: 0 }
-pub const StatxFlags.FORCE_SYNC: StatxFlags = StatxFlags { bits: 0x2000 }
-pub const StatxFlags.DONT_SYNC: StatxFlags = StatxFlags { bits: 0x4000 }
-pub const StatxFlags.SYNC_TYPE: StatxFlags = StatxFlags { bits: 0x6000 }
-
-pub fn StatxFlags.empty() -> StatxFlags { StatxFlags { bits: 0 } }
-pub fn StatxFlags.contains(value: StatxFlags, other: StatxFlags) -> bool { (value.bits & other.bits) == other.bits }
-pub fn StatxFlags.union(value: StatxFlags, other: StatxFlags) -> StatxFlags { StatxFlags { bits: value.bits | other.bits } }
 
 @derive(Copy, Eq)
 pub enum OpenAccMode { ReadOnly, WriteOnly, ReadWrite }
@@ -129,6 +116,7 @@ pub const AccessFlags.W_OK: AccessFlags = AccessFlags { bits: 2 }
 pub const AccessFlags.X_OK: AccessFlags = AccessFlags { bits: 1 }
 
 pub fn AccessFlags.empty() -> AccessFlags { AccessFlags { bits: 0 } }
+pub fn AccessFlags.is_empty(value: AccessFlags) -> bool { value.bits == 0 }
 pub fn AccessFlags.contains(value: AccessFlags, other: AccessFlags) -> bool { (value.bits & other.bits) == other.bits }
 pub fn AccessFlags.union(value: AccessFlags, other: AccessFlags) -> AccessFlags { AccessFlags { bits: value.bits | other.bits } }
 
