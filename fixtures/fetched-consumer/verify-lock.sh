@@ -9,17 +9,13 @@ DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
 
 usage() {
     cat >&2 <<'EOF'
-usage: verify-lock.sh --tag vX.Y.Z | --rev <40-lower-hex> [--local-fixture-url FILE_URL]
-
---local-fixture-url is only for disposable local file:// fixture validation and
-never counts as canonical release evidence.
+usage: verify-lock.sh --tag vX.Y.Z | --rev <40-lower-hex>
 EOF
 }
 
 selector_kind=""
 selector_value=""
 expected_url="$CANONICAL_URL"
-local_fixture=0
 
 while [ "$#" -gt 0 ]; do
     case "$1" in
@@ -35,19 +31,6 @@ while [ "$#" -gt 0 ]; do
             [ -z "$selector_kind" ] || { echo "verify-lock.sh: choose either --tag or --rev, not both" >&2; exit 2; }
             selector_kind=rev
             selector_value=$2
-            shift 2
-            ;;
-        --local-fixture-url)
-            [ "$#" -ge 2 ] || { usage; exit 2; }
-            case "$2" in
-                file://*) ;;
-                *)
-                    echo "verify-lock.sh: --local-fixture-url must start with file://" >&2
-                    exit 2
-                    ;;
-            esac
-            expected_url=$2
-            local_fixture=1
             shift 2
             ;;
         -h|--help)
@@ -95,10 +78,6 @@ fail() {
 command -v blood >/dev/null 2>&1 || fail "blood is not on PATH"
 command -v git >/dev/null 2>&1 || fail "git is not on PATH"
 
-if [ "$local_fixture" -eq 1 ]; then
-    echo "verify-lock.sh: LOCAL NON-RELEASE FIXTURE MODE ($expected_url)" >&2
-fi
-
 manifest_url="$(awk '
     /^[[:space:]]*url:[[:space:]]*"/ {
         line=$0
@@ -119,6 +98,9 @@ else
     if grep -qE '^[[:space:]]+tag:[[:space:]]*"' package.blood; then
         fail "manifest must not also contain tag"
     fi
+fi
+if grep -qE '^[[:space:]]+path:[[:space:]]*"' package.blood; then
+    fail "manifest must not contain a path override"
 fi
 
 lock_count="$(grep -c 'LockedDep {' package.lock || true)"
@@ -162,9 +144,13 @@ allow_ffi="$(lock_field allow_ffi)"
 ref_present="$(grep -cE '^[[:space:]]+ref:' package.lock || true)"
 if [ "$selector_kind" = "tag" ]; then
     [ "$ref" = "refs/tags/$selector_value" ] || fail "lock ref is '$ref', expected 'refs/tags/$selector_value'"
+    [ "$version" = "${selector_value#v}" ] || fail "lock version '$version' does not match tag $selector_value"
 else
     [ "$ref_present" -eq 0 ] || fail "commit pin lock must not have a ref field"
     [ "$commit" = "$selector_value" ] || fail "lock commit '$commit' does not match pinned rev '$selector_value'"
+fi
+if grep -qE '^[[:space:]]+path:' package.lock; then
+    fail "lock must not contain a path override"
 fi
 
 if [ "$selector_kind" = "tag" ]; then

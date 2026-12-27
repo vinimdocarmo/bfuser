@@ -93,19 +93,21 @@ else
 fi
 
 dest_real="$(cd "$dest" && pwd -P)"
-repo_root="$(git -C "$SCRIPT_DIR" rev-parse --show-toplevel 2>/dev/null || true)"
-if [ -n "$repo_root" ]; then
-    repo_real="$(cd "$repo_root" && pwd -P)"
-    case "$dest_real/" in
-        "$repo_real"/*)
-            echo "materialize.sh: destination must be outside the bfuser checkout: $dest_real" >&2
-            if [ "$new_dest" -eq 1 ]; then
-                rmdir "$dest_real" 2>/dev/null || true
-            fi
-            exit 1
-            ;;
-    esac
-fi
+check_dir="$dest_real"
+while :; do
+    if [ -f "$check_dir/package.blood" ] && grep -qE '^[[:space:]]*name:[[:space:]]*"bfuser"[[:space:]]*$' "$check_dir/package.blood"; then
+        echo "materialize.sh: destination must be outside every bfuser checkout: $dest_real" >&2
+        if [ "$new_dest" -eq 1 ]; then
+            rmdir "$dest_real" 2>/dev/null || true
+        fi
+        exit 1
+    fi
+    parent="$(dirname "$check_dir")"
+    if [ "$parent" = "$check_dir" ]; then
+        break
+    fi
+    check_dir="$parent"
+done
 
 cp "$SCRIPT_DIR/main.blood.template" "$dest_real/main.blood"
 cp "$SCRIPT_DIR/smoke.sh" "$dest_real/smoke.sh"

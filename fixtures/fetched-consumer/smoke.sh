@@ -1,30 +1,13 @@
 #!/usr/bin/env bash
-# Build and run the standalone fetched consumer. Default mode requires a real
-# mount (Linux, /dev/fuse, direct mount permission or a working helper).
-# --protocol-only runs the built protocol check and is not release mount evidence.
+# Build and run the standalone fetched consumer with an isolated package cache.
+# Requires Linux, /dev/fuse, and direct mount permission or a working helper.
 set -euo pipefail
 
 DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
-protocol_only=0
-
-while [ "$#" -gt 0 ]; do
-    case "$1" in
-        --protocol-only)
-            protocol_only=1
-            shift
-            ;;
-        -h|--help)
-            echo "usage: smoke.sh [--protocol-only]" >&2
-            exit 0
-            ;;
-        *)
-            echo "smoke.sh: unknown argument: $1" >&2
-            echo "usage: smoke.sh [--protocol-only]" >&2
-            exit 2
-            ;;
-    esac
-done
-
+if [ "$#" -gt 0 ]; then
+    echo "usage: smoke.sh" >&2
+    exit 2
+fi
 if ! command -v blood >/dev/null 2>&1; then
     echo "smoke.sh: blood is not on PATH" >&2
     exit 1
@@ -32,11 +15,13 @@ fi
 
 TMP_ROOT="$(mktemp -d "${TMPDIR:-/tmp}/bfuser-fetched-consumer-smoke.XXXXXX")"
 TMP_ROOT="$(cd "$TMP_ROOT" && pwd -P)"
+CACHE="$(mktemp -d "${TMPDIR:-/tmp}/bfuser-fetched-consumer-cache.XXXXXX")"
 BIN="$TMP_ROOT/bfuser-fetched-consumer"
 MNT="$TMP_ROOT/mnt"
 OUT="$TMP_ROOT/server.out"
 ERR="$TMP_ROOT/server.err"
 SERVER_PID=""
+export BLOOD_PKG_CACHE="$CACHE"
 
 mountinfo_escape() {
     local value=$1
@@ -68,6 +53,7 @@ unmount_mount() {
 
 cleanup() {
     rc=$?
+    rm -rf "$CACHE"
     if [ -n "$SERVER_PID" ] && kill -0 "$SERVER_PID" 2>/dev/null; then
         unmount_mount 2>/dev/null || true
         kill "$SERVER_PID" 2>/dev/null || true
@@ -93,11 +79,6 @@ blood build bfuser_fetched_consumer.main -o "$BIN"
 echo "smoke.sh: running protocol check" >&2
 "$BIN" protocol
 echo "smoke.sh: protocol check passed" >&2
-
-if [ "$protocol_only" -eq 1 ]; then
-    echo "smoke.sh: mount check skipped by --protocol-only (not release evidence)" >&2
-    exit 0
-fi
 
 if [ "$(uname -s)" != "Linux" ]; then
     echo "smoke.sh: mount check unavailable: requires Linux" >&2

@@ -94,15 +94,17 @@ blood pkg info bfuser
 ```
 
 Keep `BLOOD_PKG_CACHE` set for `blood check`, `blood test`, and `blood build`;
-`smoke.sh` runs `blood pkg fetch`, `blood check`, and the consumer build itself.
+`smoke.sh` creates and exports an isolated fresh `BLOOD_PKG_CACHE` for
+`blood pkg fetch`, `blood check`, and the consumer build itself.
 `blood pkg fetch` rejects a lock whose commit does not match its tag and
 rejects a content hash mismatch. `blood --frozen pkg lock` refuses to fetch or
 update and requires the provenance receipt written by the preceding fetch in
 the same cache. Do not use plain `blood pkg lock` as a verification step. It
 rewrites a tampered lock with fresh resolved values. The verifier also confirms
 `--frozen pkg lock` leaves `package.lock` byte-identical, resolves tag pins
-with `git ls-remote`, and matches `pkg info` against the locked version, commit,
-and hash.
+with `git ls-remote`, requires a tag pin's lock `version` to match `X.Y.Z`, and
+matches `pkg info` against the locked version, commit, and hash. It rejects any
+manifest or lock `path` override and the opposite pin selector.
 
 Compare `commit` with the canonical repository before publishing evidence:
 
@@ -165,12 +167,14 @@ canonical anonymous lock/evidence.
    in the materialized consumer, then verify it with `./verify-lock.sh` using a
    fresh `BLOOD_PKG_CACHE`. While the canonical repository is private, anonymous
    fetch fails and the check stays blocked. Do not fabricate a lock.
-4. Run `blood check`, `blood test`, `blood build <entry>`, and the protocol and
-   real-mount checks through the consumer's normal build on GNU/Linux x86-64 and
-   arm64. Let Blood build any C wrapper from the fetched package. Record the
-   kernel, FUSE ABI, mount mode, privilege, helper, `/dev/fuse`, worker, and
-   descriptor metadata required by the parity matrix. Record emulated x86-64 as
-   emulated, not as native hardware.
+4. Run `blood check`, any consumer `blood test` files, `blood build <entry>`,
+   and the protocol and real-mount checks through the consumer's normal build on
+   GNU/Linux x86-64 and arm64. `smoke.sh` performs the fetch, check, build,
+   protocol, and real-mount checks for this fixture with an isolated fresh cache.
+   Let Blood build any C wrapper from the fetched package. Record the kernel,
+   FUSE ABI, mount mode, privilege, helper, `/dev/fuse`, worker, and descriptor
+   metadata required by the parity matrix. Record emulated x86-64 as emulated,
+   not as native hardware.
 5. Before tagging, run the commit-pin consumer on x86-64 and arm64. After the
    canonical tag exists, run an independent tag-pin consumer and an independent
    commit-pin consumer on both architectures. Record the selector, manifest
@@ -229,9 +233,9 @@ The standalone fixture is committed under `fixtures/fetched-consumer/`:
   protocol check over `bfuser.protocol` and the real-mount check over
   `bfuser.linux.mount_and_serve` with a consumer-owned read-only filesystem
   layer.
-- `lock.sh`, `verify-lock.sh`, and `smoke.sh` provide lock generation, fresh-cache
-  lock/commit/hash verification, and the normal-build protocol plus real-mount
-  smoke.
+- `lock.sh`, `verify-lock.sh`, and `smoke.sh` provide lock generation,
+  fresh-cache lock/commit/hash verification, and the normal-build protocol plus
+  real-mount smoke with an isolated fresh package cache.
 
 Still pending before canonical release evidence can be recorded:
 
