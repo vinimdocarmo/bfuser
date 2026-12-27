@@ -13,7 +13,11 @@ examples, while the runnable packages send notifications through the session
 
 The runnable `hello` package at [`examples/hello`](hello/README.md) serves the
 existing `Filesystem.Hello` layer through the synchronous or session-thread
-async Linux entrypoint and includes live smoke scripts. The runnable
+async Linux entrypoint and includes live smoke scripts. The dedicated
+[`async_hello`](async_hello/README.md) package serves the same Hello callback
+layer only through `SyncFilesystem.SessionThread` with `SessionInterrupt.Live`
+and shares its launcher logic with `hello`; Tokio-owned runtimes are excluded.
+The runnable
 [`simple`](simple/README.md) and [`null`](null/README.md) packages serve their
 existing callback layers with live smoke scripts. The effect packages
 [`ioctl`](ioctl/README.md), [`poll`](poll/README.md),
@@ -48,6 +52,8 @@ blood test examples/poll_client_tests.blood
 blood test examples/notify_inval_inode_tests.blood
 blood test examples/notify_inval_entry_tests.blood
 blood test examples/hello_cli_tests.blood
+blood test examples/async_hello_cli_tests.blood
+blood test examples/hello_launcher_tests.blood
 blood test examples/null_cli_tests.blood
 blood test examples/simple_cli_tests.blood
 blood test examples/ioctl_cli_tests.blood
@@ -63,7 +69,8 @@ blood test examples/passthrough_fork_tests.blood
 
 | Upstream example | Blood workflow | Verified mount-free | Pending |
 | --- | --- | --- | --- |
-| `hello.rs` | `examples/hello.blood` `Filesystem.Hello` with `HelloState`; runnable package `examples/hello` | Basic lookup, attribute, read, and directory replies; `hello.txt` and `stats-per-thread`; sync and session-thread async (`--async`) mount entrypoints with `FsName("hello")`, `ReadOnly`, effective-UID ownership, positive `--n-threads N`, `--clone-fd`, foreground single-worker or scoped shared/cloned background workers, and independent unmount cleanup. | Separate `async_hello` package and Tokio-owned runtime; full suite coverage (#14). |
+| `hello.rs` | `examples/hello.blood` `Filesystem.Hello` with `HelloState`; runnable package `examples/hello` | Basic lookup, attribute, read, and directory replies; `hello.txt` and `stats-per-thread`; sync and session-thread async (`--async`) mount entrypoints with `FsName("hello")`, `ReadOnly`, effective-UID ownership, positive `--n-threads N`, `--clone-fd`, foreground single-worker or scoped shared/cloned background workers, and independent unmount cleanup. | Tokio-owned runtime mode; full suite coverage (#14). |
+| `async_hello.rs` | `examples/hello.blood` `Filesystem.Hello` with `HelloState`; runnable package `examples/async_hello`; shared launcher `examples/hello_launcher.blood` | Dedicated workspace member always serves through `SyncFilesystem.SessionThread` with `SessionInterrupt.Live` (never the sync adapter or Tokio), supporting positional or `--mount-point` paths, `--auto-unmount`, `--allow-root`, positive `--n-threads N`, `--clone-fd`, custom `-o/--option`, foreground single-worker and scoped shared/cloned workers, `hello.txt` and per-worker `stats-per-thread`, and its own live smoke script. | Live CI integration for the separate package and full suite coverage (#14). |
 | `null.rs` | `examples/null.blood` `Filesystem.Null`; runnable package `examples/null` | Default `ENOSYS`, `EPERM`, stateless open/opendir, release/forget, and `statfs` outcomes; foreground single-worker and scoped shared/cloned background workers (`--n-threads N`, `--clone-fd`), with mount and cleanup smoke. | Full suite coverage (#14). |
 | `simple.rs` | [`examples/simple`](simple/README.md), `Filesystem.Simple` and `Filesystem.PersistentSimple` | Basic file and directory operations, raw-byte symlinks, hard links sharing inode data and `nlink` across directories, resumable directory listings, and ordinary or `RENAME_NOREPLACE` rename. Launchers support `--data-dir` with exclusive locking and atomic version 2 snapshots including symlinks and hard links, sync or session-thread async, `--n-threads N`, `--clone-fd`, `--suid`, `--dev`, direct I/O, AutoUnmount, and custom options. | Remaining extended POSIX callbacks, `--idmap`/`--posix-acl`, `--fsck`, verbosity, and full pinned-suite compatibility (#14). |
 | `ioctl.rs` | `examples/ioctl.blood` `Filesystem.Fioc` with `FiocState` and `FIOC_GET_SIZE`/`FIOC_SET_SIZE`; runnable package `examples/ioctl` | `lookup`, `getattr`, `read`, `readdir`, and restricted `ioctl` replies: get size returns the 8-byte little-endian content length, set size replaces content with zeros, undersized `out_size`, short input, unknown commands, and non-file inodes return `EINVAL`; fixed `blocks = 1` and zero attr size match upstream; common-flag synchronous mount entry and live smoke with disposable C client: GET_SIZE/SET_SIZE grow/shrink, fixed zero attr size/read EOF, unknown/non-file EINVAL, external unmount, `--auto-unmount` | Unrestricted-ioctl `ENOSYS` pre-dispatch fault and x86-64 live CI evidence (#14). |
@@ -113,9 +120,10 @@ follows. Unsupported options are not converted into no-ops.
 
 ## Pending, not stubbed
 
-The dedicated `async_hello` package is not added yet: `examples/hello --async`
-selects the session-thread async adapter; Tokio-owned runtimes remain excluded.
-No upstream workflow is represented by a fake or no-op effect.
+All in-scope upstream example workflows have a runnable Blood package or
+explicit author surface. Tokio-owned runtime modes remain excluded, and
+`async_hello` is a separate session-thread package. Unsupported example flags
+fail instead of becoming no-ops.
 
 Runnable programs use their own workspace example package member because
 examples are programs rather than library modules. The pinned #14

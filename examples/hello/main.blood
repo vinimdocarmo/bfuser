@@ -1,121 +1,5 @@
 namespace bfuser_example_hello
 
-priv const SESSION_ID: u64 = 1
-
-priv fn config_from(args: view bfuser.examples.hello_cli.HelloArgs) -> bfuser.linux.Config {
-    let mount_options: Vec<bfuser.linux.MountOption> = []
-    mount_options.push(.FsName("hello"))
-    mount_options.push(.ReadOnly)
-    if args.auto_unmount {
-        mount_options.push(.AutoUnmount)
-    }
-    for option in args.options {
-        mount_options.push(.Custom(option.clone()))
-    }
-    let acl: bfuser.linux.SessionAcl = if args.allow_root { .RootAndOwner } else { .Owner }
-    if args.auto_unmount && !args.allow_root {
-        acl = .All
-    }
-    bfuser.linux.Config {
-        mount_options,
-        acl,
-        n_threads: .Some(args.n_threads),
-        clone_fd: args.clone_fd,
-    }
-}
-
-priv fn serve_run(
-    move args: bfuser.examples.hello_cli.HelloArgs,
-    move stop: std.sync.Shared<std.sync.WaitFlag>,
-) -> u8 needs {
-    bfuser.linux.Kernel,
-    bfuser.linux.MountHelperHost,
-    bfuser.linux.ProcessIdentity,
-    bfuser.session.SyncFilesystem,
-    std.sys.Stdio,
-    std.tasks.Tasks,
-} {
-    defer std.sync.Shared.release(move stop)
-    let mountpoint = args.mountpoint.clone()
-    let background = args.n_threads > 1u64 || args.clone_fd
-    let config = config_from(args)
-    if background {
-        let result: Result<bfuser.linux.BackgroundMountResult<bool>, bfuser.linux.ServeError> =
-            try {
-                bfuser.linux.mount_and_serve_background(
-                    mountpoint,
-                    config,
-                    SESSION_ID,
-                    |_session_control, _mount_control| {
-                        std.sync.Shared.with(stop, { flag => std.sync.WaitFlag.wait_cancel(flag, .None) })
-                    },
-                )?
-            };
-        return match move result {
-            .Ok(background) => bfuser.examples.launcher.background_status(
-                "bfuser-example-hello",
-                background,
-            ),
-            .Err(error) => bfuser.examples.launcher.serve_error(
-                "bfuser-example-hello",
-                error,
-            ),
-        }
-    }
-    let outcome: Result<bfuser.linux.ServeOutcome, bfuser.linux.ServeError> =
-        try { bfuser.linux.mount_and_serve(mountpoint, config, SESSION_ID)? }
-    match move outcome {
-        .Ok(_) => 0,
-        .Err(error) => bfuser.examples.launcher.serve_error(
-            "bfuser-example-hello",
-            error,
-        ),
-    }
-}
-
-priv fn serve_sync(move args: bfuser.examples.hello_cli.HelloArgs) -> u8 needs {
-    bfuser.linux.Kernel,
-    bfuser.linux.MountHelperHost,
-    bfuser.linux.ProcessIdentity,
-    std.sys.Stdio,
-    std.tasks.Tasks,
-} {
-    let state = std.sync.Shared.new_mutex(bfuser.examples.hello.HelloState.new(args.n_threads))
-    defer std.sync.Shared.release_mutex(move state)
-    let stop = std.sync.Shared.new(std.sync.WaitFlag.new())
-    defer std.sync.Shared.release(move stop)
-    provide {
-        bfuser.examples.hello.Filesystem.Hello(std.sync.Shared.share(state)),
-        bfuser.examples.launcher.Filesystem.StopSignal(std.sync.Shared.share(stop)),
-        bfuser.session.SyncFilesystem.Adapter,
-    } {
-        serve_run(move args, std.sync.Shared.share(stop))
-    }
-}
-
-priv fn serve_async(move args: bfuser.examples.hello_cli.HelloArgs) -> u8 needs {
-    bfuser.linux.Kernel,
-    bfuser.linux.MountHelperHost,
-    bfuser.linux.ProcessIdentity,
-    std.sys.Stdio,
-    std.tasks.Tasks,
-} {
-    let state = std.sync.Shared.new_mutex(bfuser.examples.hello.HelloState.new(args.n_threads))
-    defer std.sync.Shared.release_mutex(move state)
-    let control = bfuser.session.SessionInterrupt.new_state()
-    defer bfuser.session.SessionInterrupt.release_state(move control)
-    let stop = std.sync.Shared.new(std.sync.WaitFlag.new())
-    defer std.sync.Shared.release(move stop)
-    provide {
-        bfuser.examples.hello.Filesystem.Hello(std.sync.Shared.share(state)),
-        bfuser.examples.launcher.Filesystem.StopSignal(std.sync.Shared.share(stop)),
-        bfuser.session.SessionInterrupt.Live(std.sync.Shared.share(control)),
-        bfuser.session.SyncFilesystem.SessionThread,
-    } {
-        serve_run(move args, std.sync.Shared.share(stop))
-    }
-}
-
 pub fn main() -> u8 {
     provide {
         std.sys.Host,
@@ -138,14 +22,17 @@ pub fn main() -> u8 {
                 0
             },
             .Error(message) => bfuser.examples.launcher.usage_error(
-                "bfuser-example-hello",
+                bfuser.examples.hello_launcher.PROGRAM_HELLO,
                 message,
                 bfuser.examples.hello_cli.USAGE,
             ),
             .Serve(args) => if args.async_mode {
-                serve_async(move args)
+                bfuser.examples.hello_launcher.serve_session_thread(
+                    bfuser.examples.hello_launcher.PROGRAM_HELLO,
+                    move args,
+                )
             } else {
-                serve_sync(move args)
+                bfuser.examples.hello_launcher.serve_sync(move args)
             },
         }
     }
