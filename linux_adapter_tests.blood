@@ -1,0 +1,859 @@
+namespace bfuser.linux
+
+@derive(Eq, Show)
+enum FakeReadStep {
+    Chunk(Vec<u8>),
+    Err(i32),
+    Eof,
+}
+
+@derive(Copy, Eq, Show)
+enum FakePollStep {
+    Events(i16),
+    Err(i32),
+}
+
+@derive(Eq, Show)
+enum FakeCall {
+    Open { path: str, flags: i32, mode: u32 },
+    Close { fd: i32 },
+    Read { fd: i32, max: u64 },
+    Fstat { fd: i32 },
+    Poll { fd: i32, timeout_ms: i32 },
+    IoctlClone { target: i32, source: i32 },
+    Mount {
+        source: Option<str>,
+        target: str,
+        fstype: str,
+        flags: u64,
+        data: Option<str>,
+    },
+    Umount2 { target: str, flags: i32 },
+}
+
+struct FakeWritev {
+    fd: i32,
+    segments: Vec<Vec<u8>>,
+    total: u64,
+}
+
+struct FakeState {
+    calls: Vec<FakeCall> = [],
+    write_calls: Vec<FakeWritev> = [],
+    next_fd: i32 = 10,
+    open_script: Vec<i32> = [],
+    open_index: u64 = 0,
+    close_errno: i32 = 0,
+    read_script: Vec<FakeReadStep> = [],
+    read_index: u64 = 0,
+    fstat_mode: u32 = 0o40755,
+    fstat_errno: i32 = 0,
+    poll_script: Vec<FakePollStep> = [],
+    poll_index: u64 = 0,
+    ioctl_clone_errno: i32 = 0,
+    uid: u32 = 1000,
+    gid: u32 = 2000,
+    mount_errno: i32 = 0,
+    umount2_script: Vec<i32> = [],
+    umount2_index: u64 = 0,
+    writev_errno: i32 = 0,
+}
+
+priv layer Kernel.Fake(move state: Shared<Mutex<FakeState>>): Kernel {
+    fn open(path: str, flags: i32, mode: u32) -> i32 fails { std.os.Errno } {
+        let outcome: Result<i32, i32> = Shared.with_mutex(state, { mut s => {
+            s.calls.push(.Open { path: path.clone(), flags, mode })
+            let scripted = s.open_script.get_cloned(s.open_index)
+            let code = match scripted {
+                .Some(value) => {
+                    s.open_index += 1
+                    value
+                },
+                .None => 0,
+            }
+            if code != 0 {
+                .Err(code)
+            } else {
+                let fd = s.next_fd
+                s.next_fd += 1
+                .Ok(fd)
+            }
+        } })
+        match outcome {
+            .Ok(fd) => fd,
+            .Err(code) => fail std.os.Errno { code },
+        }
+    }
+
+    fn close(fd: i32) -> () fails { std.os.Errno } {
+        let code: i32 = Shared.with_mutex(state, { mut s => {
+            s.calls.push(.Close { fd })
+            s.close_errno
+        } })
+        if code != 0 {
+            fail std.os.Errno { code }
+        }
+        ()
+    }
+
+    fn read(fd: i32, mut buf: [u8]) -> u64 fails { std.os.Errno } {
+        let step: FakeReadStep = Shared.with_mutex(state, { mut s => {
+            s.calls.push(.Read { fd, max: buf.len() })
+            let scripted = s.read_script.get_cloned(s.read_index)
+            let next = match scripted {
+                .Some(value) => value,
+                .None => FakeReadStep.Eof,
+            }
+            s.read_index += 1
+            next
+        } })
+        match step {
+            .Err(code) => fail std.os.Errno { code },
+            .Eof => 0,
+            .Chunk(chunk) => {
+                if chunk.len() > buf.len() {
+                    fail std.os.Errno { code: 22 }
+                }
+                for i in 0..chunk.len() {
+                    buf[i] = chunk[i]
+                }
+                chunk.len()
+            },
+        }
+    }
+
+    fn writev(fd: i32, parts: [[u8]]) -> u64 fails { std.os.Errno } {
+        let outcome: Result<u64, i32> = Shared.with_mutex(state, { mut s => {
+            let segments: Vec<Vec<u8>> = []
+            let total: u64 = 0
+            for part in parts {
+                let segment: Vec<u8> = []
+                segment.push_bytes(part)
+                let length = segment.len()
+                segments.push(move segment)
+                total += length
+            }
+            s.write_calls.push(FakeWritev { fd, segments, total })
+            if s.writev_errno != 0 {
+                .Err(s.writev_errno)
+            } else {
+                .Ok(total)
+            }
+        } })
+        match outcome {
+            .Ok(total) => total,
+            .Err(code) => fail std.os.Errno { code },
+        }
+    }
+
+    fn fstat_mode(fd: i32) -> u32 fails { std.os.Errno } {
+        let outcome: Result<u32, i32> = Shared.with_mutex(state, { mut s => {
+            s.calls.push(.Fstat { fd })
+            if s.fstat_errno != 0 {
+                .Err(s.fstat_errno)
+            } else {
+                .Ok(s.fstat_mode)
+            }
+        } })
+        match outcome {
+            .Ok(mode) => mode,
+            .Err(code) => fail std.os.Errno { code },
+        }
+    }
+
+    fn poll_events(fd: i32, timeout_ms: i32) -> i16 fails { std.os.Errno } {
+        let step: FakePollStep = Shared.with_mutex(state, { mut s => {
+            s.calls.push(.Poll { fd, timeout_ms })
+            let scripted = s.poll_script.get_cloned(s.poll_index)
+            let next = match scripted {
+                .Some(value) => value,
+                .None => FakePollStep.Events(0),
+            }
+            s.poll_index += 1
+            next
+        } })
+        match step {
+            .Events(events) => events,
+            .Err(code) => fail std.os.Errno { code },
+        }
+    }
+
+    fn ioctl_clone(target_fd: i32, source_fd: i32) -> () fails { std.os.Errno } {
+        let code: i32 = Shared.with_mutex(state, { mut s => {
+            s.calls.push(.IoctlClone { target: target_fd, source: source_fd })
+            s.ioctl_clone_errno
+        } })
+        if code != 0 {
+            fail std.os.Errno { code }
+        }
+        ()
+    }
+
+    fn getuid() -> u32 {
+        Shared.with_mutex(state, { s => s.uid })
+    }
+
+    fn getgid() -> u32 {
+        Shared.with_mutex(state, { s => s.gid })
+    }
+
+    fn mount(
+        source: Option<str>,
+        target: str,
+        fstype: str,
+        flags: u64,
+        data: Option<str>,
+    ) -> () fails { std.os.Errno } {
+        let code: i32 = Shared.with_mutex(state, { mut s => {
+            let source_copy = match source {
+                .Some(value) => Option.Some(value.clone()),
+                .None => Option<str>.None,
+            }
+            let data_copy = match data {
+                .Some(value) => Option.Some(value.clone()),
+                .None => Option<str>.None,
+            }
+            s.calls.push(.Mount {
+                source: source_copy,
+                target: target.clone(),
+                fstype: fstype.clone(),
+                flags,
+                data: data_copy,
+            })
+            s.mount_errno
+        } })
+        if code != 0 {
+            fail std.os.Errno { code }
+        }
+        ()
+    }
+
+    fn umount2(target: str, flags: i32) -> () fails { std.os.Errno } {
+        let code: i32 = Shared.with_mutex(state, { mut s => {
+            s.calls.push(.Umount2 { target: target.clone(), flags })
+            let scripted = s.umount2_script.get_cloned(s.umount2_index)
+            let next = match scripted {
+                .Some(value) => value,
+                .None => 0,
+            }
+            s.umount2_index += 1
+            next
+        } })
+        if code != 0 {
+            fail std.os.Errno { code }
+        }
+        ()
+    }
+}
+
+fn copied_bytes(bytes: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    out.push_bytes(bytes)
+    out
+}
+
+fn fake_request_frame(body: Vec<u8>) -> Vec<u8> {
+    let frame: Vec<u8> = []
+    let total = (FUSE_IN_HEADER_BYTES + body.len()).to_u32()
+    frame.push_u32_le(total)
+    frame.push_u32_le(1)
+    frame.push_u64_le(7)
+    frame.push_u64_le(1)
+    frame.push_u32_le(0)
+    frame.push_u32_le(0)
+    frame.push_u32_le(0)
+    frame.push_u16_le(0)
+    frame.push_u16_le(0)
+    frame.push_bytes(body.view_of())
+    frame
+}
+
+fn push_read(state: view Shared<Mutex<FakeState>>, step: FakeReadStep) -> () {
+    Shared.with_mutex(state, { mut s => s.read_script.push(step.clone()) })
+}
+
+fn push_poll(state: view Shared<Mutex<FakeState>>, step: FakePollStep) -> () {
+    Shared.with_mutex(state, { mut s => s.poll_script.push(step) })
+}
+
+fn push_open(state: view Shared<Mutex<FakeState>>, code: i32) -> () {
+    Shared.with_mutex(state, { mut s => s.open_script.push(code) })
+}
+
+fn push_umount2(state: view Shared<Mutex<FakeState>>, code: i32) -> () {
+    Shared.with_mutex(state, { mut s => s.umount2_script.push(code) })
+}
+
+fn fake_calls(state: view Shared<Mutex<FakeState>>) -> Vec<FakeCall> {
+    Shared.with_mutex(state, { s => s.calls.clone() })
+}
+
+fn fake_writes(state: view Shared<Mutex<FakeState>>) -> Vec<FakeWritev> {
+    Shared.with_mutex(state, { s => s.write_calls.clone() })
+}
+
+fn fake_config(move options: Vec<MountOption>, acl: SessionAcl) -> Config {
+    Config {
+        mount_options: options,
+        acl,
+        n_threads: .None,
+        clone_fd: false,
+    }
+}
+
+test "connection reads complete frames across partial stream reads and buffered leftovers" {
+    let state = Shared.new_mutex(FakeState {})
+    defer Shared.release_mutex(move state)
+    let first = fake_request_frame([1, 2, 3])
+    let second = fake_request_frame([9])
+    let combined = first.clone()
+    combined.push_bytes(second.view_of())
+    push_read(state, .Chunk(combined))
+    provide { Kernel.Fake(Shared.share(state)) } {
+        let connection = LinuxConnection.from_external_fd_with_limit(5, 128)
+        let first_event = connection.read_request()?
+        match first_event {
+            .Request(bytes) => assert bytes == first,
+            _ => assert false,
+        }
+        let second_event = connection.read_request()?
+        match second_event {
+            .Request(bytes) => assert bytes == second,
+            _ => assert false,
+        }
+        let third_event = connection.read_request()?
+        match third_event {
+            .EndOfStream => (),
+            _ => assert false,
+        }
+        connection.close()
+    }
+    let calls = fake_calls(state)
+    assert calls.len() == 3
+    match calls[0] {
+        .Read { fd, max } => {
+            assert fd == 5
+            assert max == 128
+        },
+        _ => assert false,
+    }
+}
+
+test "connection accumulates a header split across reads" {
+    let state = Shared.new_mutex(FakeState {})
+    defer Shared.release_mutex(move state)
+    let frame = fake_request_frame([4, 5])
+    push_read(state, .Chunk(copied_bytes(frame.view_range(0, 8))))
+    push_read(state, .Chunk(copied_bytes(frame.view_range(8, 40))))
+    push_read(state, .Chunk(copied_bytes(frame.view_range(40, frame.len()))))
+    provide { Kernel.Fake(Shared.share(state)) } {
+        let connection = LinuxConnection.from_external_fd_with_limit(6, 128)
+        let event = connection.read_request()?
+        match event {
+            .Request(bytes) => assert bytes == frame,
+            _ => assert false,
+        }
+        connection.close()
+    }
+    assert fake_calls(state).len() == 4
+}
+
+test "connection retries transient read errors and reports EOF and disconnect" {
+    let state = Shared.new_mutex(FakeState {})
+    defer Shared.release_mutex(move state)
+    let frame = fake_request_frame([7])
+    push_read(state, .Err(std.os.EINTR))
+    push_read(state, .Err(std.os.ENOENT))
+    push_read(state, .Err(std.os.EAGAIN))
+    push_read(state, .Chunk(frame.clone()))
+    push_read(state, .Eof)
+    push_read(state, .Err(bfuser.errno.Errno.ENODEV.code()))
+    push_read(state, .Err(bfuser.errno.Errno.ECONNABORTED.code()))
+    provide { Kernel.Fake(Shared.share(state)) } {
+        let connection = LinuxConnection.from_external_fd_with_limit(7, 128)
+        let event = connection.read_request()?
+        match event {
+            .Request(bytes) => assert bytes == frame,
+            _ => assert false,
+        }
+        let eof = connection.read_request()?
+        match eof {
+            .EndOfStream => (),
+            _ => assert false,
+        }
+        let disconnected = connection.read_request()?
+        match disconnected {
+            .Disconnected => (),
+            _ => assert false,
+        }
+        let aborted = connection.read_request()?
+        match aborted {
+            .Disconnected => (),
+            _ => assert false,
+        }
+        connection.close()
+    }
+    assert fake_calls(state).len() == 8
+}
+
+test "connection maps fatal read errors and rejects malformed or oversized frames" {
+    let state = Shared.new_mutex(FakeState {})
+    defer Shared.release_mutex(move state)
+    push_read(state, .Err(bfuser.errno.Errno.EACCES.code()))
+    push_read(state, .Chunk([10u8, 0, 0, 0]))
+    push_read(state, .Chunk([65u8, 0, 0, 0]))
+    push_read(state, .Chunk([40u8, 0, 0, 0, 1, 2]))
+    push_read(state, .Eof)
+    provide { Kernel.Fake(Shared.share(state)) } {
+        let connection = LinuxConnection.from_external_fd_with_limit(8, 64)
+        let denied = try connection.read_request()
+        assert denied.err() == .Some(bfuser.errno.Errno.EACCES)
+        let short = try connection.read_request()
+        assert short.err() == .Some(bfuser.errno.Errno.EIO)
+        let large = try connection.read_request()
+        assert large.err() == .Some(bfuser.errno.Errno.EIO)
+        let truncated = try connection.read_request()
+        assert truncated.err() == .Some(bfuser.errno.Errno.EIO)
+        connection.close()
+    }
+}
+
+test "connection writes replies with one vectored call and maps write errors" {
+    let state = Shared.new_mutex(FakeState {})
+    defer Shared.release_mutex(move state)
+    provide { Kernel.Fake(Shared.share(state)) } {
+        let connection = LinuxConnection.from_external_fd_with_limit(9, 128)
+        let header: [u8] = [1, 2]
+        let body: [u8] = [3]
+        let tail: [u8] = [4, 5, 6]
+        let parts: [[u8]] = [header, body, tail]
+        let written = connection.write_reply(parts)?
+        assert written == 6
+        Shared.with_mutex(state, { mut s => s.writev_errno = bfuser.errno.Errno.EPIPE.code() })
+        let broken = try connection.write_reply(parts)
+        assert broken.err() == .Some(bfuser.errno.Errno.EPIPE)
+        connection.close()
+    }
+    let writes = fake_writes(state)
+    assert writes.len() == 2
+    assert writes[0].fd == 9
+    assert writes[0].total == 6
+    assert writes[0].segments.len() == 3
+    assert writes[0].segments[0] == [1, 2]
+    assert writes[0].segments[1] == [3]
+    assert writes[0].segments[2] == [4, 5, 6]
+}
+
+test "connection liveness retries EINTR and distinguishes POLLERR from a live detached device" {
+    let state = Shared.new_mutex(FakeState {})
+    defer Shared.release_mutex(move state)
+    push_poll(state, .Events(0))
+    push_poll(state, .Events(std.os.POLLERR))
+    push_poll(state, .Events(std.os.POLLIN | std.os.POLLERR))
+    push_poll(state, .Events(std.os.POLLIN))
+    push_poll(state, .Err(std.os.EINTR))
+    push_poll(state, .Events(0))
+    push_poll(state, .Err(std.os.EBADF))
+    provide { Kernel.Fake(Shared.share(state)) } {
+        let connection = LinuxConnection.from_external_fd_with_limit(11, 128)
+        assert connection.is_alive()
+        assert !connection.is_alive()
+        assert !connection.is_alive()
+        assert connection.is_alive()
+        assert connection.is_alive()
+        assert !connection.is_alive()
+        connection.close()
+    }
+    let calls = fake_calls(state)
+    assert calls.len() == 8
+    match calls[0] {
+        .Poll { fd, timeout_ms } => {
+            assert fd == 11
+            assert timeout_ms == 0
+        },
+        _ => assert false,
+    }
+}
+
+test "connection clone uses FUSE_DEV_IOC_CLONE and closes a failed clone" {
+    let state = Shared.new_mutex(FakeState { next_fd: 11 })
+    defer Shared.release_mutex(move state)
+    provide { Kernel.Fake(Shared.share(state)) } {
+        let original = LinuxConnection.from_external_fd_with_limit(10, 128)
+        let cloned = original.clone_fd()?
+        assert cloned.raw_fd() == 11
+        cloned.close()
+
+        Shared.with_mutex(state, { mut s => s.ioctl_clone_errno = bfuser.errno.Errno.EINVAL.code() })
+        let failed = try original.clone_fd()
+        assert failed.err() == .Some(bfuser.errno.Errno.EINVAL)
+
+        Shared.with_mutex(state, { mut s => { s.ioctl_clone_errno = 0; s.open_script.push(bfuser.errno.Errno.ENOENT.code()) } })
+        let unavailable = try original.clone_fd()
+        assert unavailable.err() == .Some(bfuser.errno.Errno.ENOENT)
+        original.close()
+    }
+    let calls = fake_calls(state)
+    assert calls.len() == 8
+    assert calls[0] == FakeCall.Open { path: FUSE_DEVICE_PATH.clone(), flags: O_RDWR | O_CLOEXEC, mode: 0 }
+    assert calls[1] == FakeCall.IoctlClone { target: 11, source: 10 }
+    assert calls[2] == FakeCall.Close { fd: 11 }
+    assert calls[3] == FakeCall.Open { path: FUSE_DEVICE_PATH.clone(), flags: O_RDWR | O_CLOEXEC, mode: 0 }
+    assert calls[4] == FakeCall.IoctlClone { target: 12, source: 10 }
+    assert calls[5] == FakeCall.Close { fd: 12 }
+    assert calls[6] == FakeCall.Open { path: FUSE_DEVICE_PATH.clone(), flags: O_RDWR | O_CLOEXEC, mode: 0 }
+    assert calls[7] == FakeCall.Close { fd: 10 }
+}
+
+test "external fd connection owns its descriptor and never unmounts" {
+    let state = Shared.new_mutex(FakeState {})
+    defer Shared.release_mutex(move state)
+    push_read(state, .Eof)
+    provide { Kernel.Fake(Shared.share(state)) } {
+        let connection = LinuxConnection.from_external_fd_with_limit(42, 128)
+        let event = connection.read_request()?
+        match event {
+            .EndOfStream => (),
+            _ => assert false,
+        }
+        let header: [u8] = [1]
+        let _ = connection.write_reply([header])?
+        assert connection.is_alive()
+        connection.close()
+    }
+    let calls = fake_calls(state)
+    assert calls.len() == 3
+    for call in calls {
+        match call {
+            .Mount { .. } | .Umount2 { .. } => assert false,
+            _ => (),
+        }
+    }
+    match calls[2] {
+        .Close { fd } => assert fd == 42,
+        _ => assert false,
+    }
+}
+
+test "direct mount builds kernel options flags source and ACL" {
+    let options: Vec<MountOption> = []
+    options.push(.FsName("src,name"))
+    options.push(.Subtype("typ"))
+    options.push(.Custom("custom=1"))
+    options.push(.DefaultPermissions)
+    options.push(.Dev)
+    options.push(.NoSuid)
+    options.push(.ReadOnly)
+    options.push(.NoExec)
+    options.push(.NoAtime)
+    options.push(.Sync)
+    options.push(.DirSync)
+    let config = fake_config(options, .All)
+    let state = Shared.new_mutex(FakeState { next_fd: 10, fstat_mode: 0o40755, uid: 1000, gid: 2000 })
+    defer Shared.release_mutex(move state)
+    provide { Kernel.Fake(Shared.share(state)) } {
+        let result = mount_direct("/mnt/test", config)?
+        match result {
+            .Mounted { connection, owner } => {
+                assert connection.raw_fd() == 11
+                assert owner.mountpoint() == "/mnt/test"
+                assert owner.is_attached()
+                let outcome = owner.try_unmount(connection)?
+                assert outcome == .Detached
+                assert !owner.is_attached()
+                let again = owner.try_unmount(connection)?
+                assert again == .AlreadyDetached
+                assert connection.is_alive()
+                connection.close()
+            },
+            .Fallback(_) => assert false,
+        }
+    }
+    let calls = fake_calls(state)
+    assert calls.len() == 9
+    assert calls[0] == FakeCall.Open { path: "/mnt/test", flags: O_RDONLY | O_CLOEXEC, mode: 0 }
+    assert calls[1] == FakeCall.Fstat { fd: 10 }
+    assert calls[2] == FakeCall.Close { fd: 10 }
+    assert calls[3] == FakeCall.Open { path: FUSE_DEVICE_PATH.clone(), flags: O_RDWR | O_CLOEXEC, mode: 0 }
+    assert calls[4] == FakeCall.Mount {
+        source: Option.Some("src,name"),
+        target: "/mnt/test",
+        fstype: "fuse.typ",
+        flags: 1179,
+        data: Option.Some("fd=11,rootmode=40755,user_id=1000,group_id=2000,custom=1,default_permissions,allow_other"),
+    }
+    assert calls[5] == FakeCall.Poll { fd: 11, timeout_ms: 0 }
+    assert calls[6] == FakeCall.Umount2 { target: "/mnt/test", flags: MNT_DETACH }
+    assert calls[7] == FakeCall.Poll { fd: 11, timeout_ms: 0 }
+    assert calls[8] == FakeCall.Close { fd: 11 }
+}
+
+test "direct mount defaults to nodev nosuid owner ACL and /dev/fuse source" {
+    let config = fake_config([], .Owner)
+    let state = Shared.new_mutex(FakeState { next_fd: 10, fstat_mode: 0o40700, uid: 12, gid: 34 })
+    defer Shared.release_mutex(move state)
+    provide { Kernel.Fake(Shared.share(state)) } {
+        let result = mount_direct("/mnt/default", config)?
+        match result {
+            .Mounted { connection, owner } => {
+                assert owner.is_attached()
+                connection.close()
+            },
+            .Fallback(_) => assert false,
+        }
+    }
+    let calls = fake_calls(state)
+    assert calls.len() == 6
+    assert calls[1] == FakeCall.Fstat { fd: 10 }
+    assert calls[4] == FakeCall.Mount {
+        source: Option.Some("/dev/fuse"),
+        target: "/mnt/default",
+        fstype: "fuse",
+        flags: 6,
+        data: Option.Some("fd=11,rootmode=40700,user_id=12,group_id=34"),
+    }
+    assert calls[5] == FakeCall.Close { fd: 11 }
+}
+
+test "direct mount subtype supplies source and root-and-owner mounts allow_other" {
+    let options: Vec<MountOption> = []
+    options.push(.Subtype("sub"))
+    let config = fake_config(options, .RootAndOwner)
+    let state = Shared.new_mutex(FakeState { next_fd: 10 })
+    defer Shared.release_mutex(move state)
+    provide { Kernel.Fake(Shared.share(state)) } {
+        let result = mount_direct("/mnt/sub", config)?
+        match result {
+            .Mounted { connection, owner } => {
+                assert owner.mountpoint() == "/mnt/sub"
+                connection.close()
+            },
+            .Fallback(_) => assert false,
+        }
+    }
+    let calls = fake_calls(state)
+    assert calls.len() == 6
+    assert calls[4] == FakeCall.Mount {
+        source: Option.Some("sub"),
+        target: "/mnt/sub",
+        fstype: "fuse.sub",
+        flags: 6,
+        data: Option.Some("fd=11,rootmode=40755,user_id=1000,group_id=2000,allow_other"),
+    }
+}
+
+test "mount validation and AutoUnmount fallback happen before syscalls" {
+    let state = Shared.new_mutex(FakeState {})
+    defer Shared.release_mutex(move state)
+    provide { Kernel.Fake(Shared.share(state)) } {
+        let conflict_options: Vec<MountOption> = []
+        conflict_options.push(.Suid)
+        conflict_options.push(.NoSuid)
+        let conflict = try mount_direct("/mnt", fake_config(conflict_options, .Owner))
+        assert conflict.err() == .Some(bfuser.errno.Errno.EINVAL)
+
+        let value_options: Vec<MountOption> = []
+        value_options.push(.Subtype("bad,value"))
+        let invalid = try mount_direct("/mnt", fake_config(value_options, .Owner))
+        assert invalid.err() == .Some(bfuser.errno.Errno.EINVAL)
+
+        let nul = try mount_direct("/mnt\0bad", fake_config([], .Owner))
+        assert nul.err() == .Some(bfuser.errno.Errno.EINVAL)
+
+        let auto_options: Vec<MountOption> = []
+        auto_options.push(.AutoUnmount)
+        let automatic = mount_direct("/mnt", fake_config(auto_options, .Owner))?
+        match automatic {
+            .Fallback(reason) => assert reason == .AutoUnmount,
+            _ => assert false,
+        }
+    }
+    assert fake_calls(state).len() == 0
+}
+
+test "direct mount failure paths close opened descriptors" {
+    let open_state = Shared.new_mutex(FakeState {})
+    defer Shared.release_mutex(move open_state)
+    push_open(open_state, bfuser.errno.Errno.ENOENT.code())
+    provide { Kernel.Fake(Shared.share(open_state)) } {
+        let result = try mount_direct("/missing", fake_config([], .Owner))
+        assert result.err() == .Some(bfuser.errno.Errno.ENOENT)
+    }
+    let open_calls = fake_calls(open_state)
+    assert open_calls.len() == 1
+    assert open_calls[0] == FakeCall.Open { path: "/missing", flags: O_RDONLY | O_CLOEXEC, mode: 0 }
+
+    let stat_state = Shared.new_mutex(FakeState { fstat_errno: bfuser.errno.Errno.EACCES.code() })
+    defer Shared.release_mutex(move stat_state)
+    provide { Kernel.Fake(Shared.share(stat_state)) } {
+        let result = try mount_direct("/mnt", fake_config([], .Owner))
+        assert result.err() == .Some(bfuser.errno.Errno.EACCES)
+    }
+    let stat_calls = fake_calls(stat_state)
+    assert stat_calls.len() == 3
+    assert stat_calls[2] == FakeCall.Close { fd: 10 }
+
+    let device_state = Shared.new_mutex(FakeState {})
+    defer Shared.release_mutex(move device_state)
+    push_open(device_state, 0)
+    push_open(device_state, bfuser.errno.Errno.EACCES.code())
+    provide { Kernel.Fake(Shared.share(device_state)) } {
+        let result = try mount_direct("/mnt", fake_config([], .Owner))
+        assert result.err() == .Some(bfuser.errno.Errno.EACCES)
+    }
+    let device_calls = fake_calls(device_state)
+    assert device_calls.len() == 4
+    assert device_calls[2] == FakeCall.Close { fd: 10 }
+    assert device_calls[3] == FakeCall.Open { path: FUSE_DEVICE_PATH.clone(), flags: O_RDWR | O_CLOEXEC, mode: 0 }
+
+    let conflict_state = Shared.new_mutex(FakeState { next_fd: 1 })
+    defer Shared.release_mutex(move conflict_state)
+    provide { Kernel.Fake(Shared.share(conflict_state)) } {
+        let result = try mount_direct("/mnt", fake_config([], .Owner))
+        assert result.err() == .Some(bfuser.errno.Errno.EIO)
+    }
+    let conflict_calls = fake_calls(conflict_state)
+    assert conflict_calls.len() == 5
+    assert conflict_calls[2] == FakeCall.Close { fd: 1 }
+    assert conflict_calls[4] == FakeCall.Close { fd: 2 }
+}
+
+test "direct mount EPERM falls back and other mount errors close the device" {
+    let denied_state = Shared.new_mutex(FakeState { mount_errno: bfuser.errno.Errno.EPERM.code() })
+    defer Shared.release_mutex(move denied_state)
+    provide { Kernel.Fake(Shared.share(denied_state)) } {
+        let result = mount_direct("/mnt/denied", fake_config([], .Owner))?
+        match result {
+            .Fallback(reason) => assert reason == .PermissionDenied,
+            _ => assert false,
+        }
+    }
+    let denied_calls = fake_calls(denied_state)
+    assert denied_calls.len() == 6
+    assert denied_calls[4] == FakeCall.Mount {
+        source: Option.Some("/dev/fuse"),
+        target: "/mnt/denied",
+        fstype: "fuse",
+        flags: 6,
+        data: Option.Some("fd=11,rootmode=40755,user_id=1000,group_id=2000"),
+    }
+    assert denied_calls[5] == FakeCall.Close { fd: 11 }
+
+    let broken_state = Shared.new_mutex(FakeState { mount_errno: bfuser.errno.Errno.EIO.code() })
+    defer Shared.release_mutex(move broken_state)
+    provide { Kernel.Fake(Shared.share(broken_state)) } {
+        let result = try mount_direct("/mnt/broken", fake_config([], .Owner))
+        assert result.err() == .Some(bfuser.errno.Errno.EIO)
+    }
+    let broken_calls = fake_calls(broken_state)
+    assert broken_calls.len() == 6
+    assert broken_calls[5] == FakeCall.Close { fd: 11 }
+}
+
+test "unmount skips the syscall when the connection is dead" {
+    let state = Shared.new_mutex(FakeState {})
+    defer Shared.release_mutex(move state)
+    push_poll(state, .Events(std.os.POLLERR))
+    provide { Kernel.Fake(Shared.share(state)) } {
+        let result = mount_direct("/mnt/dead", fake_config([], .Owner))?
+        match result {
+            .Mounted { connection, owner } => {
+                let outcome = owner.try_unmount(connection)?
+                assert outcome == .ConnectionGone
+                assert !owner.is_attached()
+                let again = owner.try_unmount(connection)?
+                assert again == .AlreadyDetached
+                connection.close()
+            },
+            .Fallback(_) => assert false,
+        }
+    }
+    let calls = fake_calls(state)
+    assert calls.len() == 7
+    for call in calls {
+        match call {
+            .Umount2 { .. } => assert false,
+            _ => (),
+        }
+    }
+    assert calls[5] == FakeCall.Poll { fd: 11, timeout_ms: 0 }
+    assert calls[6] == FakeCall.Close { fd: 11 }
+}
+
+test "unmount EPERM requires a helper and leaves the mount retryable" {
+    let state = Shared.new_mutex(FakeState {})
+    defer Shared.release_mutex(move state)
+    push_umount2(state, bfuser.errno.Errno.EPERM.code())
+    push_umount2(state, 0)
+    provide { Kernel.Fake(Shared.share(state)) } {
+        let result = mount_direct("/mnt/helper", fake_config([], .Owner))?
+        match result {
+            .Mounted { connection, owner } => {
+                let first = owner.try_unmount(connection)?
+                assert first == .HelperRequired
+                assert owner.is_attached()
+                let second = owner.try_unmount(connection)?
+                assert second == .Detached
+                assert !owner.is_attached()
+                connection.close()
+            },
+            .Fallback(_) => assert false,
+        }
+    }
+    let calls = fake_calls(state)
+    assert calls.len() == 10
+    assert calls[6] == FakeCall.Umount2 { target: "/mnt/helper", flags: MNT_DETACH }
+    assert calls[8] == FakeCall.Umount2 { target: "/mnt/helper", flags: MNT_DETACH }
+    assert calls[9] == FakeCall.Close { fd: 11 }
+}
+
+test "unmount other errors preserve attachment for a later retry" {
+    let state = Shared.new_mutex(FakeState {})
+    defer Shared.release_mutex(move state)
+    push_umount2(state, bfuser.errno.Errno.EBUSY.code())
+    push_umount2(state, 0)
+    provide { Kernel.Fake(Shared.share(state)) } {
+        let result = mount_direct("/mnt/retry", fake_config([], .Owner))?
+        match result {
+            .Mounted { connection, owner } => {
+                let first = try owner.try_unmount(connection)
+                assert first.err() == .Some(bfuser.errno.Errno.EBUSY)
+                assert owner.is_attached()
+                let second = owner.try_unmount(connection)?
+                assert second == .Detached
+                connection.close()
+            },
+            .Fallback(_) => assert false,
+        }
+    }
+    let calls = fake_calls(state)
+    assert calls.len() == 10
+    assert calls[6] == FakeCall.Umount2 { target: "/mnt/retry", flags: MNT_DETACH }
+    assert calls[8] == FakeCall.Umount2 { target: "/mnt/retry", flags: MNT_DETACH }
+}
+
+test "helper unmount can mark the direct mount owner detached" {
+    let state = Shared.new_mutex(FakeState {})
+    defer Shared.release_mutex(move state)
+    provide { Kernel.Fake(Shared.share(state)) } {
+        let result = mount_direct("/mnt/record", fake_config([], .Owner))?
+        match result {
+            .Mounted { connection, owner } => {
+                owner.record_detached()
+                assert !owner.is_attached()
+                let outcome = owner.try_unmount(connection)?
+                assert outcome == .AlreadyDetached
+                connection.close()
+            },
+            .Fallback(_) => assert false,
+        }
+    }
+    let calls = fake_calls(state)
+    assert calls.len() == 6
+    for call in calls {
+        match call {
+            .Poll { .. } | .Umount2 { .. } => assert false,
+            _ => (),
+        }
+    }
+}

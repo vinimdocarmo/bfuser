@@ -1,0 +1,138 @@
+namespace bfuser.linux
+
+fn config_with(move options: Vec<MountOption>) -> Config {
+    Config {
+        mount_options: options,
+        acl: .Owner,
+        n_threads: .None,
+        clone_fd: false,
+    }
+}
+
+fn conflict_rejected(move first: MountOption, move second: MountOption) -> bool {
+    let options: Vec<MountOption> = []
+    options.push(first)
+    options.push(second)
+    let result = try check_option_conflicts(config_with(options))
+    result.err() == .Some(bfuser.errno.Errno.EINVAL)
+}
+
+fn value_rejected(move option: MountOption) -> bool {
+    let options: Vec<MountOption> = []
+    options.push(option)
+    let result = try check_option_values(options)
+    result.err() == .Some(bfuser.errno.Errno.EINVAL)
+}
+
+test "mount option conflicts are rejected in both directions" {
+    assert conflict_rejected(.Dev, .NoDev)
+    assert conflict_rejected(.NoDev, .Dev)
+    assert conflict_rejected(.Suid, .NoSuid)
+    assert conflict_rejected(.NoSuid, .Suid)
+    assert conflict_rejected(.ReadOnly, .ReadWrite)
+    assert conflict_rejected(.ReadWrite, .ReadOnly)
+    assert conflict_rejected(.Exec, .NoExec)
+    assert conflict_rejected(.NoExec, .Exec)
+    assert conflict_rejected(.Atime, .NoAtime)
+    assert conflict_rejected(.NoAtime, .Atime)
+    assert conflict_rejected(.Sync, .Async)
+    assert conflict_rejected(.Async, .Sync)
+    assert !conflict_rejected(.Suid, .NoExec)
+    assert !conflict_rejected(.Suid, .Suid)
+    assert !conflict_rejected(.Dev, .ReadOnly)
+}
+
+test "mount option values reject NUL and list separators where required" {
+    assert value_rejected(.FsName("no\0name"))
+    assert !value_rejected(.FsName("comma,and\\backslash"))
+    assert value_rejected(.Subtype("no\0name"))
+    assert value_rejected(.Subtype("comma,injected"))
+    assert value_rejected(.Subtype("back\\slash"))
+    assert value_rejected(.Custom("no\0name"))
+    assert value_rejected(.Custom("comma,injected"))
+    assert value_rejected(.Custom("back\\slash"))
+    assert !value_rejected(.Subtype("plain"))
+    assert !value_rejected(.Custom("plain"))
+    assert !value_rejected(.ReadOnly)
+}
+
+test "mount option values reject every NUL, comma, and backslash byte" {
+    assert value_rejected(.FsName("prefix\0suffix"))
+    assert value_rejected(.Subtype("prefix,suffix"))
+    assert value_rejected(.Subtype("prefix\\suffix"))
+    assert value_rejected(.Custom("prefix,suffix"))
+    assert value_rejected(.Custom("prefix\\suffix"))
+}
+
+test "kernel option strings preserve the upstream spellings" {
+    assert option_to_string(.FsName("name")) == "fsname=name"
+    assert option_to_string(.Subtype("sub")) == "subtype=sub"
+    assert option_to_string(.Custom("custom=1")) == "custom=1"
+    assert option_to_string(.AutoUnmount) == "auto_unmount"
+    assert option_to_string(.DefaultPermissions) == "default_permissions"
+    assert option_to_string(.Dev) == "dev"
+    assert option_to_string(.NoDev) == "nodev"
+    assert option_to_string(.Suid) == "suid"
+    assert option_to_string(.NoSuid) == "nosuid"
+    assert option_to_string(.ReadOnly) == "ro"
+    assert option_to_string(.ReadWrite) == "rw"
+    assert option_to_string(.Exec) == "exec"
+    assert option_to_string(.NoExec) == "noexec"
+    assert option_to_string(.Atime) == "atime"
+    assert option_to_string(.NoAtime) == "noatime"
+    assert option_to_string(.DirSync) == "dirsync"
+    assert option_to_string(.Sync) == "sync"
+    assert option_to_string(.Async) == "async"
+}
+
+test "helper option strings escape fsname commas and backslashes" {
+    assert option_to_escaped_string(.FsName("foo,ro")) == "fsname=foo\\,ro"
+    assert option_to_escaped_string(.FsName("back\\slash")) == "fsname=back\\\\slash"
+    assert option_to_escaped_string(.FsName("\\123")) == "fsname=\\\\123"
+    assert option_to_escaped_string(.FsName("plain")) == "fsname=plain"
+    assert option_to_escaped_string(.Subtype("plain")) == "subtype=plain"
+    assert option_to_escaped_string(.ReadOnly) == "ro"
+}
+
+test "option groups and kernel flags match the direct mount path" {
+    assert option_group(.FsName("x")) == .Fusermount
+    assert option_group(.Subtype("x")) == .Fusermount
+    assert option_group(.AutoUnmount) == .Fusermount
+    assert option_group(.Custom("x")) == .KernelOption
+    assert option_group(.DefaultPermissions) == .KernelOption
+    assert option_group(.Dev) == .KernelFlag
+    assert option_group(.NoDev) == .KernelFlag
+    assert option_group(.Suid) == .KernelFlag
+    assert option_group(.NoSuid) == .KernelFlag
+    assert option_group(.ReadOnly) == .KernelFlag
+    assert option_group(.ReadWrite) == .KernelFlag
+    assert option_group(.Exec) == .KernelFlag
+    assert option_group(.NoExec) == .KernelFlag
+    assert option_group(.Atime) == .KernelFlag
+    assert option_group(.NoAtime) == .KernelFlag
+    assert option_group(.DirSync) == .KernelFlag
+    assert option_group(.Sync) == .KernelFlag
+    assert option_group(.Async) == .KernelFlag
+
+    assert (option_to_flag(.Dev) ?? 99) == 0
+    assert (option_to_flag(.NoDev) ?? 99) == MS_NODEV
+    assert (option_to_flag(.Suid) ?? 99) == 0
+    assert (option_to_flag(.NoSuid) ?? 99) == MS_NOSUID
+    assert (option_to_flag(.ReadWrite) ?? 99) == 0
+    assert (option_to_flag(.ReadOnly) ?? 99) == MS_RDONLY
+    assert (option_to_flag(.Exec) ?? 99) == 0
+    assert (option_to_flag(.NoExec) ?? 99) == MS_NOEXEC
+    assert (option_to_flag(.Atime) ?? 99) == 0
+    assert (option_to_flag(.NoAtime) ?? 99) == MS_NOATIME
+    assert (option_to_flag(.Async) ?? 99) == 0
+    assert (option_to_flag(.Sync) ?? 99) == MS_SYNCHRONOUS
+    assert (option_to_flag(.DirSync) ?? 99) == MS_DIRSYNC
+    let invalid = try option_to_flag(.FsName("name"))
+    assert invalid.err() == .Some(bfuser.errno.Errno.EINVAL)
+}
+
+test "session ACLs map only non-owner modes to allow_other" {
+    assert acl_mount_option(.Owner) is .None
+    assert acl_mount_option(.All) == .Some("allow_other")
+    assert acl_mount_option(.RootAndOwner) == .Some("allow_other")
+}

@@ -1,0 +1,142 @@
+namespace bfuser.linux
+
+/// The Linux kernel and libc interactions the adapter needs. Adapter tests provide a
+/// scripted layer; production code uses `Kernel.Libc`.
+pub service Kernel {
+    /// Opens a path with Linux `open(2)` flags and returns a raw descriptor.
+    fn open(path: str, flags: i32, mode: u32) -> i32 fails { std.os.Errno };
+
+    /// Closes a raw descriptor.
+    fn close(fd: i32) -> () fails { std.os.Errno };
+
+    /// Reads at most `buf.len()` bytes. A return of zero is end of file.
+    fn read(fd: i32, mut buf: [u8]) -> u64 fails { std.os.Errno };
+
+    /// Writes the supplied byte segments with one vectored `writev(2)` call.
+    fn writev(fd: i32, parts: [[u8]]) -> u64 fails { std.os.Errno };
+
+    /// Returns the full `st_mode` of an open descriptor, including file-type bits.
+    fn fstat_mode(fd: i32) -> u32 fails { std.os.Errno };
+
+    /// Polls a descriptor without blocking and returns its returned events. A descriptor
+    /// with no ready events returns zero.
+    fn poll_events(fd: i32, timeout_ms: i32) -> i16 fails { std.os.Errno };
+
+    /// Performs `FUSE_DEV_IOC_CLONE`: clones `source_fd` into the newly opened
+    /// `target_fd`.
+    fn ioctl_clone(target_fd: i32, source_fd: i32) -> () fails { std.os.Errno };
+
+    fn getuid() -> u32;
+    fn getgid() -> u32;
+
+    /// Calls Linux `mount(2)`. `source` and `data` are absent when the syscall takes
+    /// `NULL` for that argument.
+    fn mount(
+        source: Option<str>,
+        target: str,
+        fstype: str,
+        flags: u64,
+        data: Option<str>,
+    ) -> () fails { std.os.Errno };
+
+    /// Calls Linux `umount2(2)` with the supplied flags.
+    fn umount2(target: str, flags: i32) -> () fails { std.os.Errno };
+}
+
+/// Kernel calls missing from Blood's `std.os.Libc` service. Issue #6's manifest
+/// integration supplies the narrow direct FFI/C-backed layer; adapter tests replace the
+/// whole `Kernel` service instead.
+pub service MountSyscalls {
+    fn getuid() -> u32;
+    fn getgid() -> u32;
+    fn mount(
+        source: Option<str>,
+        target: str,
+        fstype: str,
+        flags: u64,
+        data: Option<str>,
+    ) -> () fails { std.os.Errno };
+    fn umount2(target: str, flags: i32) -> () fails { std.os.Errno };
+}
+
+/// Production Linux syscall implementation. Device I/O, liveness, and descriptor
+/// cloning use `std.os.Libc`; mount, unmount, and process IDs come from `MountSyscalls`.
+pub layer Kernel.Libc: Kernel needs { std.os.Libc, MountSyscalls } {
+    fn open(path: str, flags: i32, mode: u32) -> i32 fails { std.os.Errno } {
+        std.os.Libc.open(path, flags, mode)?
+    }
+
+    fn close(fd: i32) -> () fails { std.os.Errno } {
+        let owned = std.os.from_raw(fd)
+        std.os.close(move owned)?
+        ()
+    }
+
+    fn read(fd: i32, mut buf: [u8]) -> u64 fails { std.os.Errno } {
+        std.os.Libc.read(fd, mut buf)?.to_u64()
+    }
+
+    fn writev(fd: i32, parts: [[u8]]) -> u64 fails { std.os.Errno } {
+        // `std.os.Libc.writev` cannot receive a slice of borrowed slices from user code
+        // in Blood v0.0.23. One segment is written directly; more are coalesced so the
+        // FUSE device still receives one complete reply write.
+        let count = parts.len()
+        if count == 1 {
+            return std.os.Libc.write(fd, parts[0])?.to_u64()
+        }
+        let bytes: Vec<u8> = []
+        for part in parts {
+            bytes.push_bytes(part)
+        }
+        std.os.Libc.write(fd, bytes.view_of())?.to_u64()
+    }
+
+    fn fstat_mode(fd: i32) -> u32 fails { std.os.Errno } {
+        let stat = std.sys.stat_of(0, 0)
+        let rc = std.os.Libc.fstat(fd, mut stat)?
+        let _ = rc
+        std.sys.stat_mode(stat).to_u32()
+    }
+
+    fn poll_events(fd: i32, timeout_ms: i32) -> i16 fails { std.os.Errno } {
+        let batch = std.os.poll_batch(fd, 0)
+        let ready = std.os.Libc.poll(mut batch, std.ffi.CNfds.from_u64(1), timeout_ms)?
+        if ready > 0 {
+            batch.items[0].revents
+        } else {
+            0
+        }
+    }
+
+    fn ioctl_clone(target_fd: i32, source_fd: i32) -> () fails { std.os.Errno } {
+        let value = std.os.SockValue { bytes: [0; 128] }
+        value.put_u32_le(0, source_fd.to_u32())
+        let rc = std.os.Libc.ioctl(target_fd, 0x8004e500, mut value)?
+        let _ = rc
+        ()
+    }
+
+    fn getuid() -> u32 {
+        MountSyscalls.getuid()
+    }
+
+    fn getgid() -> u32 {
+        MountSyscalls.getgid()
+    }
+
+    fn mount(
+        source: Option<str>,
+        target: str,
+        fstype: str,
+        flags: u64,
+        data: Option<str>,
+    ) -> () fails { std.os.Errno } {
+        MountSyscalls.mount(source, target, fstype, flags, data)?
+        ()
+    }
+
+    fn umount2(target: str, flags: i32) -> () fails { std.os.Errno } {
+        MountSyscalls.umount2(target, flags)?
+        ()
+    }
+}

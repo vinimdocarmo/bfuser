@@ -1,0 +1,301 @@
+namespace bfuser.linux
+
+/// Why the direct mount owner handed the mount to the helper path owned by issue #6.
+@derive(Copy, Eq, Show)
+pub enum DirectMountFallback {
+    /// `MountOption.AutoUnmount` requires a helper.
+    AutoUnmount,
+    /// `mount(2)` returned `EPERM`; the unprivileged path retries with a helper.
+    PermissionDenied,
+}
+
+/// Direct mount owner state. A lazily detached mount is detached even while its kernel
+/// connection is still alive.
+@derive(Copy, Eq, Show)
+pub enum MountState {
+    Attached,
+    Detached,
+}
+
+/// Outcome of one unmount attempt at the mount boundary.
+@derive(Copy, Eq, Show)
+pub enum UnmountOutcome {
+    /// `umount2(MNT_DETACH)` detached the mount.
+    Detached,
+    /// This owner was already detached; no syscall was attempted.
+    AlreadyDetached,
+    /// The connection was already dead, so unmount by path was skipped.
+    ConnectionGone,
+    /// `umount2` returned `EPERM`; the mount is still attached and a helper must
+    /// complete the unmount. A later attempt can retry.
+    HelperRequired,
+}
+
+/// The result of attempting an fstab-independent direct mount.
+pub enum DirectMountResult {
+    Mounted {
+        connection: LinuxConnection,
+        owner: MountOwner,
+    },
+    Fallback(DirectMountFallback),
+}
+
+/// Owns the ability to detach one direct mount. External connections have none.
+pub struct MountOwner {
+    priv mountpoint: str,
+    priv state: MountState,
+}
+
+fn has_nul(value: str) -> bool {
+    for i in 0..value.len() {
+        if value.byte(i) == 0 {
+            return true
+        }
+    }
+    false
+}
+
+fn option_present(options: [MountOption], wanted: MountOption) -> bool {
+    for option in options {
+        if option == wanted {
+            return true
+        }
+    }
+    false
+}
+
+fn first_subtype(options: [MountOption]) -> Option<str> {
+    for option in options {
+        if option is .Subtype(value) {
+            return .Some(value.clone())
+        }
+    }
+    .None
+}
+
+fn first_fsname(options: [MountOption]) -> Option<str> {
+    for option in options {
+        if option is .FsName(value) {
+            return .Some(value.clone())
+        }
+    }
+    .None
+}
+
+fn octal(value: u32) -> str {
+    if value == 0 {
+        return "0"
+    }
+    let digits: Vec<u8> = []
+    let remaining = value
+    while remaining > 0 {
+        let digit = (remaining % 8).to_u8()
+        digits.push_byte('0' + digit)
+        remaining = remaining / 8
+    }
+    let text = std.bytes.Bytes.new()
+    for i in 0..digits.len() {
+        text.push_byte(digits[digits.len() - 1 - i])
+    }
+    text.to_str() ?? "0"
+}
+
+fn mapped(error: std.os.Errno) -> bfuser.errno.Errno {
+    bfuser.errno.Errno.from_i32(error.code)
+}
+
+fn close_quiet(fd: i32) needs { Kernel } {
+    let closed: bool = try {
+        Kernel.close(fd)?
+        true
+    } catch {
+        std.os.Errno { code } => {
+            let _ = code
+            false
+        }
+    };
+    let _ = closed
+    ()
+}
+
+fn open_mountpoint(mountpoint: str) -> i32 needs { Kernel } fails { bfuser.errno.Errno } {
+    let fd: i32 = try {
+        Kernel.open(mountpoint, O_RDONLY | O_CLOEXEC, 0)?
+    } catch {
+        e => fail mapped(e),
+    };
+    fd
+}
+
+fn mountpoint_mode(mountpoint: str) -> u32 needs { Kernel } fails { bfuser.errno.Errno } {
+    let fd = open_mountpoint(mountpoint)?
+    let mode: Option<u32> = try {
+        .Some(Kernel.fstat_mode(fd)?)
+    } catch {
+        e => {
+            close_quiet(fd)
+            fail mapped(e)
+        }
+    };
+    close_quiet(fd)
+    let .Some(value) = mode else {
+        fail bfuser.errno.Errno.EIO
+    };
+    value
+}
+
+fn direct_mount_flags(config: view Config) -> u64 fails { bfuser.errno.Errno } {
+    let flags: u64 = 0
+    // Linux defaults to nodev and nosuid. Explicit Dev or Suid clears the default.
+    if !option_present(config.mount_options, .Dev) {
+        flags |= MS_NODEV
+    }
+    if !option_present(config.mount_options, .Suid) {
+        flags |= MS_NOSUID
+    }
+    for option in config.mount_options {
+        if option_group(option) == .KernelFlag {
+            flags |= option_to_flag(option)?
+        }
+    }
+    flags
+}
+
+fn direct_mount_data(
+    config: view Config,
+    device_fd: i32,
+    rootmode: u32,
+    uid: u32,
+    gid: u32,
+) -> str {
+    let options = "fd=${device_fd},rootmode=${octal(rootmode)},user_id=${uid},group_id=${gid}"
+    for option in config.mount_options {
+        if option_group(option) == .KernelOption {
+            options = "$options,${option_to_string(option)}"
+        }
+    }
+    if acl_mount_option(config.acl) is .Some(acl) {
+        options = "$options,$acl"
+    }
+    options
+}
+
+/// Establish a direct mount without libfuse or an fstab entry. Mount establishment happens
+/// before any INIT exchange; the returned connection has not been handshaken.
+pub fn mount_direct(
+    mountpoint: str,
+    config: view Config,
+) -> DirectMountResult needs { Kernel } fails { bfuser.errno.Errno } {
+    validate_config(config)?
+    if has_nul(mountpoint) {
+        fail bfuser.errno.Errno.EINVAL
+    }
+    if option_present(config.mount_options, .AutoUnmount) {
+        return .Fallback(.AutoUnmount)
+    }
+
+    let rootmode = mountpoint_mode(mountpoint)?
+    let device_fd = open_fuse_device()?
+    if device_fd <= 2 {
+        close_quiet(device_fd)
+        fail bfuser.errno.Errno.EIO
+    }
+    let uid = Kernel.getuid()
+    let gid = Kernel.getgid()
+    let data = direct_mount_data(config, device_fd, rootmode, uid, gid)
+    let flags = direct_mount_flags(config)?
+
+    let subtype = first_subtype(config.mount_options)
+    let fsname = first_fsname(config.mount_options)
+    let source = match fsname {
+        .Some(name) => name,
+        .None => match subtype {
+            .Some(sub) => sub.clone(),
+            .None => FUSE_DEVICE_PATH.clone(),
+        },
+    }
+    let fstype = match subtype {
+        .Some(sub) => "fuse.$sub",
+        .None => "fuse",
+    }
+
+    let fallback: Option<DirectMountFallback> = try {
+        Kernel.mount(.Some(source.clone()), mountpoint, fstype, flags, .Some(data.clone()))?
+        .None
+    } catch {
+        std.os.Errno { code } => {
+            if code == bfuser.errno.Errno.EPERM.code() {
+                .Some(.PermissionDenied)
+            } else {
+                close_quiet(device_fd)
+                fail bfuser.errno.Errno.from_i32(code)
+            }
+        }
+    };
+    if fallback is .Some(reason) {
+        close_quiet(device_fd)
+        return .Fallback(reason)
+    }
+
+    let connection = LinuxConnection.from_external_fd(device_fd)
+    let owner = MountOwner {
+        mountpoint: mountpoint.clone(),
+        state: .Attached,
+    }
+    .Mounted { connection, owner }
+}
+
+pub fn MountOwner.mountpoint(owner: view MountOwner) -> str {
+    owner.mountpoint.clone()
+}
+
+pub fn MountOwner.is_attached(owner: MountOwner) -> bool {
+    match owner.state {
+        .Attached => true,
+        .Detached => false,
+    }
+}
+
+/// Marks the mount detached after a helper completed the unmount.
+pub fn MountOwner.record_detached(mut owner: MountOwner) -> () {
+    owner.state = .Detached
+    ()
+}
+
+/// Unmounts lazily when the connection is still alive. A failed unmount leaves the owner
+/// attached so the caller can retry; a dead connection skips unmount by path so an
+/// unrelated replacement mount is never touched.
+pub fn MountOwner.try_unmount(
+    mut owner: MountOwner,
+    connection: view LinuxConnection,
+) -> UnmountOutcome needs { Kernel } fails { bfuser.errno.Errno } {
+    if !owner.is_attached() {
+        return .AlreadyDetached
+    }
+    if !connection.is_alive() {
+        owner.state = .Detached
+        return .ConnectionGone
+    }
+    let umount: Option<bfuser.errno.Errno> = try {
+        Kernel.umount2(owner.mountpoint, MNT_DETACH)?
+        .None
+    } catch {
+        std.os.Errno { code } => .Some(bfuser.errno.Errno.from_i32(code)),
+    };
+    if umount is .Some(error) {
+        if error == bfuser.errno.Errno.EPERM {
+            return .HelperRequired
+        }
+        fail error
+    }
+    owner.state = .Detached
+    .Detached
+}
+
+/// Retryable unmount entry point alias for callers that coordinate final teardown.
+pub fn MountOwner.unmount(
+    mut owner: MountOwner,
+    connection: view LinuxConnection,
+) -> UnmountOutcome needs { Kernel } fails { bfuser.errno.Errno } {
+    owner.try_unmount(connection)?
+}
