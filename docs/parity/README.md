@@ -116,7 +116,7 @@ The following rows stay visible as excluded so no capability disappears silently
 
 D-arm64-20261227-a marks deterministic protocol cells `pass` in 51 protocol-document
 rows, 40 callback rows, and 5 session-and-mount rows. P-arm64-20261227-a marks live
-sync cells `pass` in protocol rows PR-53 and PR-54 and qualifies PR-51 live sync to the open-reply path on linux-arm64. E-arm64-20261227-a marks qualified live
+sync cells `pass` in protocol rows PR-53 and PR-54 and qualifies PR-51 live sync to the open-reply path on linux-arm64; P-arm64-20261227-b extends the live sync evidence to the create-reply path and create registration reuse. E-arm64-20261227-a marks qualified live
 sync and session-thread async cells `pass` for the supported hello/null/simple smoke paths, including PR-40, SM-04, SM-22, SM-26 (root helper mount), and the basic
 callback paths listed in that record. L-sync-arm64-20261227-a records the
 cached-entry refresh scenario only. The latest hosted records confirm qualified

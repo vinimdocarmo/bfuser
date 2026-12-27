@@ -1218,6 +1218,9 @@ priv fn push_entry_out(mut out: std.bytes.Bytes, entry: bfuser.filesystem.EntryR
     push_attr(mut out, entry.attr)
 }
 
+/// Linux `OPEN` and `CREATE` replies share `struct fuse_open_out`; from ABI 7.40 its
+/// trailing `backing_id` field carries the passthrough registration. `CREATE` prepends
+/// `struct fuse_entry_out` (128 bytes) before this 16-byte open record.
 priv fn push_open_out(mut out: std.bytes.Bytes, opened: bfuser.filesystem.OpenReply) {
     out.push_u64_le(opened.handle.value)
     match opened.mode() {

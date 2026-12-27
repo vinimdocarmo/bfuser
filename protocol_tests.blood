@@ -28,6 +28,15 @@ priv fn ttl(seconds: u64, nanoseconds: u32) -> bfuser.filesystem.CacheTime {
     bfuser.filesystem.CacheTime { seconds, nanoseconds: std.time.Nano(nanoseconds) }
 }
 
+priv fn sample_entry() -> bfuser.filesystem.EntryReply {
+    bfuser.filesystem.EntryReply {
+        attr: sample_attr(),
+        generation: bfuser.values.Generation { value: 0xaa },
+        entry_ttl: ttl(0x1111, 0),
+        attr_ttl: ttl(0x2222, 0),
+    }
+}
+
 test "empty and error replies use the output header" {
     let empty = bfuser.protocol.encode_empty(id(0xdeadbeef)).to_bytes()
     assert empty == [
@@ -1341,19 +1350,13 @@ test "idmap hides caller ids while preserving creation owner ids" {
 }
 
 test "create replies combine entry and open fields including backing ids" {
-    let attr = sample_attr()
     let opened = bfuser.filesystem.OpenReply.passthrough(
         bfuser.values.FileHandle { value: 0xbb },
         bfuser.flags.FopenFlags.FOPEN_DIRECT_IO,
         bfuser.filesystem.BackingId { raw: 0xcc },
     )
     let bytes = bfuser.protocol.encode_response(id(0xdeadbeef), .Create(bfuser.filesystem.CreateReply {
-        entry: bfuser.filesystem.EntryReply {
-            attr,
-            generation: bfuser.values.Generation { value: 0xaa },
-            entry_ttl: ttl(0x1111, 0),
-            attr_ttl: ttl(0x2222, 0),
-        },
+        entry: sample_entry(),
         opened,
     }))?.to_bytes()
     assert bytes.len() == 160
@@ -1365,6 +1368,41 @@ test "create replies combine entry and open fields including backing ids" {
     assert std.bytes.load_u64_le(bytes, 144) == 0xbb
     assert std.bytes.load_u32_le(bytes, 152) == 0x81
     assert std.bytes.load_u32_le(bytes, 156) == 0xcc
+
+    let via_helper = bfuser.protocol.encode_response(id(0xdeadbeef), .Create(
+        bfuser.filesystem.CreateReply.passthrough(
+            sample_entry(),
+            bfuser.values.FileHandle { value: 0xbb },
+            bfuser.flags.FopenFlags.FOPEN_DIRECT_IO,
+            bfuser.filesystem.BackingId { raw: 0xcc },
+        ),
+    ))?.to_bytes()
+    assert via_helper == bytes
+
+    let ordinary = bfuser.protocol.encode_response(id(3), .Create(
+        bfuser.filesystem.CreateReply.ordinary(
+            sample_entry(),
+            bfuser.values.FileHandle { value: 0xdd },
+            bfuser.flags.FopenFlags.FOPEN_DIRECT_IO,
+        )?,
+    ))?.to_bytes()
+    assert ordinary.len() == 160
+    assert std.bytes.load_u64_le(ordinary, 144) == 0xdd
+    assert std.bytes.load_u32_le(ordinary, 152) == 0x01
+    assert std.bytes.load_u32_le(ordinary, 156) == 0
+
+    let rejected = try bfuser.filesystem.CreateReply.ordinary(
+        sample_entry(),
+        bfuser.values.FileHandle { value: 0xdd },
+        bfuser.flags.FopenFlags.FOPEN_PASSTHROUGH,
+    )
+    assert rejected.err() == .Some(bfuser.errno.Errno.EINVAL)
+    let rejected_mixed = try bfuser.filesystem.CreateReply.ordinary(
+        sample_entry(),
+        bfuser.values.FileHandle { value: 0xdd },
+        bfuser.flags.FopenFlags.FOPEN_DIRECT_IO.union(bfuser.flags.FopenFlags.FOPEN_PASSTHROUGH),
+    )
+    assert rejected_mixed.err() == .Some(bfuser.errno.Errno.EINVAL)
 }
 
 test "structure sizing constants match the Linux FUSE ABI" {
