@@ -27,12 +27,50 @@ test "simple CLI parses mount point, direct-io, async, auto-unmount, and options
         return
     };
     assert serve.mountpoint == "/mnt/simple"
+    assert serve.data_dir.is_none()
     assert serve.direct_io
     assert serve.async_mode
     assert serve.auto_unmount
     assert serve.options.len() == 2
     assert serve.options[0] == "noatime"
     assert serve.options[1] == "fsname=ignored"
+}
+
+test "simple CLI parses --data-dir in both forms and keeps in-memory by default" {
+    let spaced = parse(args_of(["/mnt/one", "--data-dir", "/var/tmp/simple-data"]).view_of())
+    let .Serve(one) = move spaced else {
+        assert false
+        return
+    };
+    let .Some(data_dir) = one.data_dir else {
+        assert false
+        return
+    };
+    assert data_dir == "/var/tmp/simple-data"
+
+    let equals = parse(args_of(["--mount-point=/mnt/two", "--data-dir=/var/tmp/simple-equals"]).view_of())
+    let .Serve(two) = move equals else {
+        assert false
+        return
+    };
+    let .Some(equals_dir) = two.data_dir else {
+        assert false
+        return
+    };
+    assert equals_dir == "/var/tmp/simple-equals"
+
+    match parse(args_of(["/mnt", "--data-dir"]).view_of()) {
+        .Error(message) => assert message == "--data-dir requires a directory",
+        _ => assert false,
+    }
+    match parse(args_of(["/mnt", "--data-dir="]).view_of()) {
+        .Error(message) => assert message == "--data-dir requires a directory",
+        _ => assert false,
+    }
+    match parse(args_of(["/mnt", "--data-dir", "/one", "--data-dir=/two"]).view_of()) {
+        .Error(message) => assert message == "data directory given more than once",
+        _ => assert false,
+    }
 }
 
 test "simple CLI accepts a positional mount point and equals form" {
@@ -74,11 +112,6 @@ test "simple CLI reports help and rejects missing or duplicate mount points" {
 }
 
 test "simple CLI rejects unsupported upstream flags instead of ignoring them" {
-    let data_dir = parse(args_of(["/mnt", "--data-dir", "/tmp/data"]).view_of())
-    match move data_dir {
-        .Error(message) => assert message.starts_with("--data-dir is not supported"),
-        _ => assert false,
-    }
     let fsck = parse(args_of(["/mnt", "--fsck"]).view_of())
     match move fsck {
         .Error(message) => assert message.starts_with("--fsck is not supported"),

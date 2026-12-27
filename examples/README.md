@@ -16,8 +16,9 @@ existing `Filesystem.Hello` layer through the synchronous or session-thread
 async Linux entrypoint and includes live smoke scripts. The runnable
 [`simple`](simple/README.md) and [`null`](null/README.md) packages serve their
 existing callback layers with live smoke scripts. They share the verified Linux
-mount entrypoint; effect entry points and backing workflows remain pending, and
-the in-memory `simple` package is not the pinned xfstests `--data-dir` fixture.
+mount entrypoint; effect entry points remain pending, and the `simple` package
+is not the pinned xfstests fixture even though its `--data-dir` mode now
+persists a Blood-native tree across mounts.
 
 ## Verify mount-free
 
@@ -31,6 +32,7 @@ blood test --skip-tag live
 blood test examples/null_tests.blood
 blood test examples/hello_tests.blood
 blood test examples/simple_tests.blood
+blood test examples/simple_store_tests.blood
 blood test examples/ioctl_tests.blood
 blood test examples/poll_tests.blood
 blood test examples/poll_client_tests.blood
@@ -44,7 +46,7 @@ blood test examples/notify_inval_entry_tests.blood
 | --- | --- | --- | --- |
 | `hello.rs` | `examples/hello.blood` `Filesystem.Hello` with `HelloState`; runnable package `examples/hello` | `lookup`, `getattr`, `open`, `read`, and `readdir` observable replies; `hello.txt` and `stats-per-thread`; zero-padded per-worker counts; resume cookies; untouched callbacks keep defaults; synchronous and session-thread async (`--async`) mount entrypoints with `FsName("hello")`, `ReadOnly`, effective-UID session ownership, common mount flags, and independent unmount cleanup (live smoke scripts) | Separate `async_hello` package and Tokio-owned runtime; full x64/arm64 live CI evidence (#14). |
 | `null.rs` | `examples/null.blood` `Filesystem.Null`; runnable package `examples/null` | Default `ENOSYS`, `EPERM`, stateless open/opendir, release/forget, and `statfs` outcomes; common-flag synchronous mount entry point and mount smoke (mount appears, default lookup refused, external unmount) | Full x64/arm64 live CI evidence (#14). |
-| `simple.rs` | `examples/simple.blood` `Filesystem.Simple` with `SimpleState`; runnable package `examples/simple` | In-memory basic workflows: `lookup`, `getattr`, `setattr` for mode/owner/size/times, `access`, `create`, `mkdir`, `open`, `opendir`, `read`, `write`, `release`, `releasedir`, `readdir` with cookies, `statfs`, `unlink`, `rmdir`, and ordinary/`RENAME_NOREPLACE` `rename`; `SimpleState.new_with(true)` exercises the `--direct-io` open/opendir reply flag; synchronous and session-thread async (`--async`) entrypoints, `--auto-unmount`, `--n-threads 1`, and custom `-o` options with live regular-file smoke; unsupported callbacks stay explicit defaults | Backing `--data-dir` persistence and pinned xfstests/pjdfstest fixture compatibility; symlink/link/mknod/tmpfile, xattr/ACL, lock, bmap, ioctl, poll, fallocate, lseek, copy_file_range, syncfs, readdirplus, and statx callbacks; `--suid`/`--dev`/`--idmap`/`--posix-acl`; multi-worker and Tokio modes; live x64/arm64 suite evidence (#14). |
+| `simple.rs` | `examples/simple.blood` `Filesystem.Simple` with `SimpleState`; `examples/simple_store.blood` `Filesystem.PersistentSimple`; runnable package `examples/simple` | In-memory basic workflows: `lookup`, `getattr`, `setattr` for mode/owner/size/times, `access`, `create`, `mkdir`, `open`, `opendir`, `read`, `write`, `release`, `releasedir`, `readdir` with cookies, `statfs`, `unlink`, `rmdir`, and ordinary/`RENAME_NOREPLACE` `rename`; `SimpleState.new_with(true)` exercises the `--direct-io` open/opendir reply flag; `--data-dir` persists the same tree through atomic Blood-native JSON snapshots with stale-temp cleanup, corrupt-snapshot refusal, and unlinked-inode cleanup; synchronous and session-thread async (`--async`) entrypoints, `--auto-unmount`, `--n-threads 1`, and custom `-o` options with live regular-file and persistence smokes; unsupported callbacks stay explicit defaults | Pinned xfstests/pjdfstest fixture compatibility and Rust store encoding; symlink/link/mknod/tmpfile, xattr/ACL, lock, bmap, ioctl, poll, fallocate, lseek, copy_file_range, syncfs, readdirplus, and statx callbacks; `--suid`/`--dev`/`--idmap`/`--posix-acl`; verbosity flags; multi-worker and Tokio modes; live x64/arm64 suite evidence (#14). |
 | `ioctl.rs` | `examples/ioctl.blood` `Filesystem.Fioc` with `FiocState` and `FIOC_GET_SIZE`/`FIOC_SET_SIZE` | `lookup`, `getattr`, `read`, `readdir`, and restricted `ioctl` replies: get size returns the 8-byte little-endian content length, set size replaces content with zeros, undersized `out_size`, short input, unknown commands, and non-file inodes return `EINVAL`; fixed `blocks = 1` and zero attr size match upstream | Runnable mount entry, FUSE 7.11+ (the 7.47 targets satisfy it), restricted-only session delivery and mount options wait on #4 and #5. Live mount evidence waits on #14. |
 | `poll.rs` | `examples/poll.blood` `Filesystem.Poll` with `PollState` and `produce` | Sixteen `0`-`F` files, zero TTLs, cookie resume, single-open `EBUSY`, read-only `EACCES`, `FOPEN_DIRECT_IO`/`FOPEN_NONSEEKABLE`, draining reads, poll readiness, `PollHandle` storage, and producer ticks that send encoded `Notification.Poll` frames through `Notifier.poll`'s send seam | Runnable producer loop, `RO`/`FsName("fsel")` mount config, and the session notifier handle wait on #4 and #5. Live mount evidence waits on #14. |
 | `poll_client.rs` | `examples/poll_client.blood` `selector` and `format_line` | Upstream file selectors and per-iteration ready/idle output formatting, including minimum two-digit read widths | Opening the sixteen files, setting `O_NONBLOCK`, `poll(2)`ing fds, reading from a real mount, and the 16-iteration client loop need a runnable mount entry and workspace program member (#4, #5). Live evidence waits on #14. |
@@ -59,11 +61,11 @@ follows. Unsupported options are not converted into no-ops.
 | Upstream option | Current status |
 | --- | --- |
 | `--direct-io` | Wired in `examples/simple`: `SimpleState.new_with(true)` sets `FOPEN_DIRECT_IO` on file and directory open replies; live smoke accepts it. |
-| `--data-dir` | Rejected by the CLI: this layer keeps an in-memory tree and has no persistent `inodes`/`contents` backing store. |
+| `--data-dir` | Wired in `examples/simple`: `Filesystem.PersistentSimple` durably snapshots the same tree to `DIR/simple-state.json` and reloads it on the next mount; omitting the flag keeps the in-memory layer. The Blood-native format is not Rust `rmp-serde` compatible. |
 | `--n-threads`, `--async` | `--n-threads 1` is accepted; other counts and `--clone-fd` are rejected. `--async` selects `SyncFilesystem.SessionThread` with `SessionInterrupt.Live`; Tokio-only modes are out of scope. |
 | `--auto-unmount` | Wired through the Linux mount helper with the `All` ACL as upstream simple does; live smoke accepts it as root. |
-| `--fsck` | Rejected by the CLI; no consistency checker is implemented. |
-| `--suid`, `--dev`, `--idmap`, `--posix-acl` | Rejected by the CLI: the in-memory layer lacks setuid creation/privilege negotiation, device-node mknod, idmap capability handling, and POSIX ACL/xattr support. |
+| `--fsck` | Rejected by the CLI; no consistency checker is implemented beyond startup validation and stale-temp/unlinked-inode cleanup. |
+| `--suid`, `--dev`, `--idmap`, `--posix-acl` | Rejected by the CLI: the layer lacks setuid creation/privilege negotiation, device-node mknod, idmap capability handling, and POSIX ACL/xattr support. |
 | `-o/--option` | Passed through as `MountOption.Custom` and validated by the Linux mount layer; live smoke accepts `-o default_permissions`. |
 
 ### `ioctl`, `poll`, and notification scope
@@ -99,5 +101,7 @@ notifier, mount, or backing seams, and no silent no-op effects are provided.
 Runnable programs use their own workspace example package member because
 examples are programs rather than library modules. The pinned #14
 `fuser --data-dir ...` and xfstests fixture contracts are not yet satisfied by
-the in-memory `examples/simple`; see [`examples/simple/README.md`](simple/README.md)
-for the exact remaining compatibility.
+`examples/simple`; its `--data-dir` mode is a Blood-native persistent slice, not
+the upstream Rust store or extended POSIX fixture. See
+[`examples/simple/README.md`](simple/README.md) for the exact remaining
+compatibility.

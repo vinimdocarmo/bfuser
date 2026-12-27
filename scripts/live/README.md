@@ -148,12 +148,15 @@ touch a real mount.
 
 - Bind the fixture command to a bfuser example filesystem that can serve both
   variants and the upstream mount options (sync, idmap, ACL, auto-unmount).
-  The runnable `examples/simple` is currently an in-memory layer: it accepts
-  `--auto-unmount` and session-thread `--async` but rejects `--data-dir`,
-  `--suid`, `--dev`, `--idmap`, and `--posix-acl`, and lacks the extended
-  callbacks required by pjdfstest/xfstests. See `examples/simple/README.md`.
-- Add the live mount/helper tests, `simple` smoke, and backing-FD passthrough
-  checks from the pinned upstream tests once their example entry points exist.
+  The runnable `examples/simple` accepts `--data-dir`, `--auto-unmount`, and
+  session-thread `--async`, and persists its Blood-native runtime tree across
+  mounts, but it uses its own snapshot format rather than the upstream Rust
+  store and rejects `--suid`, `--dev`, `--idmap`, and `--posix-acl`. It also
+  lacks the extended callbacks required by pjdfstest/xfstests. See
+  `examples/simple/README.md`.
+- Add the live mount/helper tests, pinned upstream `simple` smoke (including its
+  verbosity flags), and backing-FD passthrough checks from the pinned upstream
+  tests once their example entry points exist.
 - Run real pjdfstest and xfstests suites on disposable Linux x86-64 and arm64
   environments with `/dev/fuse` and record kernel, ABI, privilege, mount mode,
   suite revisions, exclusions, and per-case outcomes in #13's matrix.

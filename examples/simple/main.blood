@@ -38,6 +38,18 @@ priv fn config_from(args: view bfuser.examples.simple_cli.SimpleArgs) -> bfuser.
     }
 }
 
+priv fn load_state(args: view bfuser.examples.simple_cli.SimpleArgs) -> bfuser.examples.simple.SimpleState needs { std.sys.Fs } fails { bfuser.examples.simple.SimpleStoreError } {
+    match args.data_dir {
+        .None => bfuser.examples.simple.SimpleState.new_with(args.direct_io),
+        .Some(data_dir) => bfuser.examples.simple.SimpleState.load_persistent(data_dir, args.direct_io)?,
+    }
+}
+
+priv fn store_error(error: bfuser.examples.simple.SimpleStoreError) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("bfuser-example-simple: ${bfuser.examples.simple.SimpleStoreError.message(error)}")
+    1
+}
+
 priv fn serve_run(move args: bfuser.examples.simple_cli.SimpleArgs) -> u8 needs {
     bfuser.linux.Kernel,
     bfuser.linux.MountHelperHost,
@@ -66,15 +78,28 @@ priv fn serve_sync(move args: bfuser.examples.simple_cli.SimpleArgs) -> u8 needs
     std.sys.Fs,
     std.sys.Stdio,
 } {
-    let state = std.sync.Shared.new_mutex(
-        bfuser.examples.simple.SimpleState.new_with(args.direct_io),
-    )
+    let loaded: Result<bfuser.examples.simple.SimpleState, bfuser.examples.simple.SimpleStoreError> =
+        try { load_state(args)? }
+    let initial = match move loaded {
+        .Ok(state) => state,
+        .Err(error) => return store_error(error),
+    };
+    let state = std.sync.Shared.new_mutex(initial)
     defer std.sync.Shared.release_mutex(move state)
-    provide {
-        bfuser.examples.simple.Filesystem.Simple(std.sync.Shared.share(state)),
-        bfuser.session.SyncFilesystem.Adapter,
-    } {
-        serve_run(move args)
+    let persistent = args.data_dir.clone()
+    match move persistent {
+        .Some(data_dir) => provide {
+            bfuser.examples.simple.Filesystem.PersistentSimple(std.sync.Shared.share(state), data_dir),
+            bfuser.session.SyncFilesystem.Adapter,
+        } {
+            serve_run(move args)
+        },
+        .None => provide {
+            bfuser.examples.simple.Filesystem.Simple(std.sync.Shared.share(state)),
+            bfuser.session.SyncFilesystem.Adapter,
+        } {
+            serve_run(move args)
+        },
     }
 }
 
@@ -85,18 +110,32 @@ priv fn serve_async(move args: bfuser.examples.simple_cli.SimpleArgs) -> u8 need
     std.sys.Fs,
     std.sys.Stdio,
 } {
-    let state = std.sync.Shared.new_mutex(
-        bfuser.examples.simple.SimpleState.new_with(args.direct_io),
-    )
+    let loaded: Result<bfuser.examples.simple.SimpleState, bfuser.examples.simple.SimpleStoreError> =
+        try { load_state(args)? }
+    let initial = match move loaded {
+        .Ok(state) => state,
+        .Err(error) => return store_error(error),
+    };
+    let state = std.sync.Shared.new_mutex(initial)
     defer std.sync.Shared.release_mutex(move state)
     let control = bfuser.session.SessionInterrupt.new_state()
     defer bfuser.session.SessionInterrupt.release_state(move control)
-    provide {
-        bfuser.examples.simple.Filesystem.Simple(std.sync.Shared.share(state)),
-        bfuser.session.SessionInterrupt.Live(std.sync.Shared.share(control)),
-        bfuser.session.SyncFilesystem.SessionThread,
-    } {
-        serve_run(move args)
+    let persistent = args.data_dir.clone()
+    match move persistent {
+        .Some(data_dir) => provide {
+            bfuser.examples.simple.Filesystem.PersistentSimple(std.sync.Shared.share(state), data_dir),
+            bfuser.session.SessionInterrupt.Live(std.sync.Shared.share(control)),
+            bfuser.session.SyncFilesystem.SessionThread,
+        } {
+            serve_run(move args)
+        },
+        .None => provide {
+            bfuser.examples.simple.Filesystem.Simple(std.sync.Shared.share(state)),
+            bfuser.session.SessionInterrupt.Live(std.sync.Shared.share(control)),
+            bfuser.session.SyncFilesystem.SessionThread,
+        } {
+            serve_run(move args)
+        },
     }
 }
 

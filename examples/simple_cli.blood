@@ -1,9 +1,10 @@
 namespace bfuser.examples.simple_cli
 
-pub const USAGE: str = "usage: bfuser-example-simple [--mount-point DIR | DIR] [--direct-io] [--async] [--auto-unmount] [--n-threads 1] [-o OPTION]"
+pub const USAGE: str = "usage: bfuser-example-simple [--mount-point DIR | DIR] [--data-dir DIR] [--direct-io] [--async] [--auto-unmount] [--n-threads 1] [-o OPTION]"
 
 pub struct SimpleArgs {
     pub mountpoint: str,
+    pub data_dir: Option<str>,
     pub direct_io: bool,
     pub async_mode: bool,
     pub auto_unmount: bool,
@@ -31,6 +32,7 @@ priv fn is_option(arg: str) -> bool {
 
 pub fn parse(args: [str]) -> SimpleCli {
     let mountpoint: Option<str> = .None
+    let data_dir: Option<str> = .None
     let direct_io = false
     let async_mode = false
     let auto_unmount = false
@@ -62,6 +64,29 @@ pub fn parse(args: [str]) -> SimpleCli {
                 return .Error("mount point given more than once")
             }
             mountpoint = .Some(value.clone())
+            index += 1
+        } else if arg == "--data-dir" {
+            if index + 1 >= args.len() {
+                return .Error("--data-dir requires a directory")
+            }
+            if data_dir is .Some(_) {
+                return .Error("data directory given more than once")
+            }
+            let value = args[index + 1]
+            if value.len() == 0 {
+                return .Error("--data-dir requires a directory")
+            }
+            data_dir = .Some(value.clone())
+            index += 2
+        } else if arg.starts_with("--data-dir=") {
+            let value = arg[11..]
+            if value.len() == 0 {
+                return .Error("--data-dir requires a directory")
+            }
+            if data_dir is .Some(_) {
+                return .Error("data directory given more than once")
+            }
+            data_dir = .Some(value.clone())
             index += 1
         } else if arg == "--direct-io" {
             direct_io = true
@@ -100,12 +125,10 @@ pub fn parse(args: [str]) -> SimpleCli {
             if value != 1 {
                 return .Error("--n-threads supports only one worker")
             }
-        } else if arg == "--data-dir" || arg.starts_with("--data-dir=") {
-            return .Error("--data-dir is not supported: the simple example keeps an in-memory tree instead of a persistent backing store")
         } else if arg == "--fsck" {
             return .Error("--fsck is not supported: the simple example has no consistency checker")
         } else if arg == "--suid" {
-            return .Error("--suid is not supported: the in-memory simple layer does not implement setuid support")
+            return .Error("--suid is not supported: the simple layer does not implement setuid support")
         } else if arg == "--dev" {
             return .Error("--dev is not supported: the simple layer does not implement device nodes")
         } else if arg == "--idmap" {
@@ -132,6 +155,7 @@ pub fn parse(args: [str]) -> SimpleCli {
     };
     .Serve(SimpleArgs {
         mountpoint,
+        data_dir,
         direct_io,
         async_mode,
         auto_unmount,
