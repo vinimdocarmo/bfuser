@@ -163,11 +163,13 @@ touch a real mount.
 
 - Bind the fixture command to a bfuser example filesystem that can serve both
   variants and the upstream mount options (sync, idmap, ACL, auto-unmount).
-  The runnable `examples/simple` accepts `--data-dir`, `--auto-unmount`, and
-  session-thread `--async`, and persists its Blood-native runtime tree across
-  mounts, but it uses its own snapshot format rather than the upstream Rust
-  store and rejects `--suid`, `--dev`, `--idmap`, and `--posix-acl`. It also
-  lacks the extended callbacks required by pjdfstest/xfstests. See
+  The runnable `examples/simple` accepts `--data-dir`, `--auto-unmount`,
+  session-thread `--async`, `--suid`, `--dev`, `--n-threads N`, and
+  `--clone-fd`, and persists its Blood-native runtime tree across mounts, but
+  it uses its own snapshot format rather than the upstream Rust store and
+  rejects `--idmap` and `--posix-acl` (and `--fsck`/verbosity). Its `--suid`
+  and `--dev` flags map mount options only; it also lacks the extended
+  callbacks and setuid/mknod behavior required by pjdfstest/xfstests. See
   `examples/simple/README.md`.
 - Complete the remaining pinned host/session, helper, `simple`, and passthrough
   cases. The supported hello/null/simple smoke slice is recorded in

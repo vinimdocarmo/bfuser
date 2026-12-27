@@ -68,17 +68,24 @@ collected. Before running any test it probes and records the actual environment:
 
 It then runs the root live-tagged tests with
 `blood test --no-color --show-output --tag live --skip-tag live-unprivileged`
-and the eleven verified example smoke and persistence commands:
+and the eighteen verified example smoke and persistence commands:
 
 ```sh
 bash examples/hello/smoke.sh
 bash examples/hello/smoke.sh --async
+bash examples/hello/smoke.sh --n-threads 2
+bash examples/hello/smoke.sh --n-threads 2 --clone-fd
 bash examples/hello/smoke.sh --auto-unmount --allow-root
 bash examples/null/smoke.sh
+bash examples/null/smoke.sh --n-threads 2
+bash examples/null/smoke.sh --n-threads 2 --clone-fd
 bash examples/null/smoke.sh --auto-unmount --allow-root
 bash examples/simple/smoke.sh
 bash examples/simple/smoke.sh --async
 bash examples/simple/smoke.sh --direct-io
+bash examples/simple/smoke.sh --n-threads 2
+bash examples/simple/smoke.sh --n-threads 2 --clone-fd
+bash examples/simple/smoke.sh --suid --dev
 bash examples/simple/smoke.sh --auto-unmount
 bash examples/simple/persistence_smoke.sh
 bash examples/simple/persistence_smoke.sh --async
@@ -101,12 +108,13 @@ summaries are parsed so `failed`, `refused`, or `skipped` cases and an empty or
 missing native selection fail or report `not-verified` instead of passing.
 
 The pinned `pjdfstest` and `fuse-xfstests` suites are intentionally not bound to
-this lane. The runnable `examples/simple` now persists a Blood-native snapshot
-across mounts for `--data-dir`, but rejects the fixture flags `--suid`, `--dev`,
-`--idmap`, and `--posix-acl` and lacks the extended callbacks those suites
-exercise; see [`examples/simple/README.md`](../examples/simple/README.md). Their
-status stays separate in `posix-suites.txt` as
-`not-run-fixture-incompatible`, not `pass`.
+this lane. The runnable `examples/simple` persists a Blood-native snapshot
+across mounts for `--data-dir`, maps `--suid` and `--dev` to mount options, and
+supports session-thread `--async` plus shared/cloned workers, but rejects the
+fixture flags `--idmap` and `--posix-acl` and lacks the extended callbacks and
+setuid/mknod behavior those suites exercise; see
+[`examples/simple/README.md`](../examples/simple/README.md). Their status stays
+separate in `posix-suites.txt` as `not-run-fixture-incompatible`, not `pass`.
 
 ## Runners and prerequisites
 

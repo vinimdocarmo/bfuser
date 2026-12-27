@@ -17,20 +17,49 @@ priv fn config_from(args: view bfuser.examples.null_cli.NullArgs) -> bfuser.linu
     bfuser.linux.Config {
         mount_options,
         acl,
-        n_threads: .None,
-        clone_fd: false,
+        n_threads: .Some(args.n_threads),
+        clone_fd: args.clone_fd,
     }
 }
 
-priv fn serve_run(move args: bfuser.examples.null_cli.NullArgs) -> u8 needs {
+priv fn serve_run(
+    move args: bfuser.examples.null_cli.NullArgs,
+    move stop: std.sync.Shared<std.sync.WaitFlag>,
+) -> u8 needs {
     bfuser.linux.Kernel,
     bfuser.linux.MountHelperHost,
     bfuser.linux.ProcessIdentity,
     bfuser.session.SyncFilesystem,
     std.sys.Stdio,
+    std.tasks.Tasks,
 } {
+    defer std.sync.Shared.release(move stop)
     let mountpoint = args.mountpoint.clone()
+    let background = args.n_threads > 1u64 || args.clone_fd
     let config = config_from(args)
+    if background {
+        let result: Result<bfuser.linux.BackgroundMountResult<bool>, bfuser.linux.ServeError> =
+            try {
+                bfuser.linux.mount_and_serve_background(
+                    mountpoint,
+                    config,
+                    SESSION_ID,
+                    |_session_control, _mount_control| {
+                        std.sync.Shared.with(stop, { flag => std.sync.WaitFlag.wait_cancel(flag, .None) })
+                    },
+                )?
+            };
+        return match move result {
+            .Ok(background) => bfuser.examples.launcher.background_status(
+                "bfuser-example-null",
+                background,
+            ),
+            .Err(error) => bfuser.examples.launcher.serve_error(
+                "bfuser-example-null",
+                error,
+            ),
+        }
+    }
     let outcome: Result<bfuser.linux.ServeOutcome, bfuser.linux.ServeError> =
         try { bfuser.linux.mount_and_serve(mountpoint, config, SESSION_ID)? }
     match move outcome {
@@ -43,6 +72,8 @@ priv fn serve_run(move args: bfuser.examples.null_cli.NullArgs) -> u8 needs {
 }
 
 pub fn main() -> u8 {
+    let stop = std.sync.Shared.new(std.sync.WaitFlag.new())
+    defer std.sync.Shared.release(move stop)
     provide {
         std.sys.Host,
         std.os.Libc,
@@ -54,7 +85,9 @@ pub fn main() -> u8 {
         bfuser.linux.Kernel.Libc,
         bfuser.linux.MountHelperHost.Live,
         bfuser.linux.ProcessIdentity.Native,
+        std.tasks.PoolTasks,
         bfuser.examples.null.Filesystem.Null,
+        bfuser.examples.launcher.Filesystem.StopSignal(std.sync.Shared.share(stop)),
         bfuser.session.SyncFilesystem.Adapter,
     } {
         let raw_args = std.os.args()
@@ -69,7 +102,7 @@ pub fn main() -> u8 {
                 message,
                 bfuser.examples.null_cli.USAGE,
             ),
-            .Serve(args) => serve_run(move args),
+            .Serve(args) => serve_run(move args, std.sync.Shared.share(stop)),
         }
     }
 }

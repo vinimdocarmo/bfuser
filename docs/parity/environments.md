@@ -92,27 +92,26 @@ mount environment lacks idmap, statx, tmpfile, or fusectl support. Each live cas
 records both the kernel-visible result and the filesystem callback or reply where
 that adds evidence.
 
-The pinned suites remain pending. A local Linux arm64 pjdfstest baseline exists
-at revision `1658f60`, before later hard-link and launcher changes: both sync
+The pinned suites remain pending. A local Linux arm64 pjdfstest baseline at
+revision `1658f60`, before hard-link and launcher changes, ran both sync
 ([PJDFS-sync-arm64-20261227-a](evidence/PJDFS-sync-arm64-20261227-a.md)) and
 session-thread `--async`
-([PJDFS-async-arm64-20261227-a](evidence/PJDFS-async-arm64-20261227-a.md)) ran
-all 205 files and 2,732 assertions through `run-pjdfstest.sh` with no upstream
-exclusions and no test edits, and each failed 268 assertions across 24 files
-(2,464 passed, 0 skipped, 0 not-run; exit status 1). They remain pending fixture
-compatibility and are not passes. The recorded failures included the then-missing
-hard links plus path-search, sticky-directory, ownership, and timestamp
-permission checks. At the latest hosted revision `9a9798c`, basic smoke,
-persistence, shared and cloned descriptor workers, and unprivileged helper
-fallback passed. Current fixture flags and compatibility are documented in
-`examples/simple/README.md`; unsupported effects are still not accepted.
-required by those suites: symlink, hard link, mknod, tmpfile, xattr and POSIX
-ACL operations, locks, bmap, ioctl, poll, fallocate, lseek, copy_file_range,
-syncfs, readdirplus, statx, and durable/backing-file semantics. The hosted live
-lane reports both suites as `not-run-fixture-incompatible` in `posix-suites.txt`.
-A full parity run against this fixture fails the remaining unsupported
-paths and cannot meet #14 acceptance; see [`examples/simple/README.md`](../../examples/simple/README.md)
-and the hosted live records below.
+([PJDFS-async-arm64-20261227-a](evidence/PJDFS-async-arm64-20261227-a.md)) over
+205 files and 2,732 assertions with no upstream exclusions or test edits. Each
+failed 268 assertions across 24 files (2,464 passed, 0 skipped, 0 not-run).
+Those failures are pending fixture compatibility, not parity passes. The
+recorded failures included the then-missing hard links plus path-search,
+sticky-directory, ownership, and timestamp permission checks. The current
+runnable launcher adds `--suid`/`--dev` mount options, positive `--n-threads N`,
+and `--clone-fd`, and the simple layer adds hard links. It still rejects
+`--idmap`/`--posix-acl` and lacks mknod, tmpfile, xattr/ACL operations, locks,
+bmap, ioctl, poll, fallocate, lseek, copy_file_range, syncfs, readdirplus,
+statx, setuid privilege negotiation, and complete durable/backing semantics.
+Pinned pjdfstest must be rerun after those changes. The hosted live lane reports
+both suites as `not-run-fixture-incompatible` in `posix-suites.txt`. A suite
+run against this fixture cannot yet meet #14 acceptance; see
+[`examples/simple/README.md`](../../examples/simple/README.md) and the hosted
+live records below.
 
 The first hosted live run `52107453646` did not record FUSE ABI or negotiated
 capability flags. The latest hosted run `52110121016` printed one observed ABI

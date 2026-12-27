@@ -14,7 +14,8 @@ test "null CLI parses common flags and rejects unsupported ones" {
         "--auto-unmount",
         "--allow-root",
         "--n-threads",
-        "1",
+        "3",
+        "--clone-fd",
         "-o",
         "noatime",
     ]).view_of())
@@ -25,6 +26,8 @@ test "null CLI parses common flags and rejects unsupported ones" {
     assert serve.mountpoint == "/mnt/null"
     assert serve.auto_unmount
     assert serve.allow_root
+    assert serve.n_threads == 3
+    assert serve.clone_fd
     assert serve.options.len() == 1
     assert serve.options[0] == "noatime"
 
@@ -36,12 +39,12 @@ test "null CLI parses common flags and rejects unsupported ones" {
         .Error(message) => assert message == "missing mount point",
         _ => assert false,
     }
-    match parse(args_of(["/mnt", "--clone-fd"]).view_of()) {
-        .Error(message) => assert message.starts_with("--clone-fd is not supported"),
+    match parse(args_of(["/mnt", "--n-threads", "0"]).view_of()) {
+        .Error(message) => assert message == "--n-threads requires at least one worker",
         _ => assert false,
     }
-    match parse(args_of(["/mnt", "--n-threads", "2"]).view_of()) {
-        .Error(message) => assert message == "--n-threads supports only one worker",
+    match parse(args_of(["/mnt", "--n-threads", "many"]).view_of()) {
+        .Error(message) => assert message == "--n-threads requires a positive integer",
         _ => assert false,
     }
     match parse(args_of(["/mnt", "--async"]).view_of()) {

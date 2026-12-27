@@ -90,6 +90,72 @@ if [ "$mounted" -ne 1 ]; then
     exit 1
 fi
 
+# Verify the selected mount-option effects and worker descriptor topology.
+expect_suid=0
+expect_dev=0
+n_threads=1
+clone_fd=0
+arg_index=1
+while [ "$arg_index" -le "$#" ]; do
+    arg="${!arg_index}"
+    case "$arg" in
+        --suid) expect_suid=1 ;;
+        --dev) expect_dev=1 ;;
+        --clone-fd) clone_fd=1 ;;
+        --n-threads)
+            arg_index=$((arg_index + 1))
+            n_threads="${!arg_index}"
+            ;;
+        --n-threads=*) n_threads="${arg#--n-threads=}" ;;
+    esac
+    arg_index=$((arg_index + 1))
+done
+escaped_mnt="$(mountinfo_escape "$MNT")"
+mount_options="$(awk -v p="$escaped_mnt" '$2 == p { print $4; exit }' /proc/self/mounts)"
+if [ -z "$mount_options" ]; then
+    echo "smoke: mount options were not observable for $MNT" >&2
+    exit 1
+fi
+case ",$mount_options," in
+    *,nosuid,*)
+        if [ "$expect_suid" -eq 1 ]; then
+            echo "smoke: --suid did not clear nosuid in $mount_options" >&2
+            exit 1
+        fi
+        ;;
+    *)
+        if [ "$expect_suid" -eq 0 ]; then
+            echo "smoke: default mount unexpectedly lacked nosuid in $mount_options" >&2
+            exit 1
+        fi
+        ;;
+esac
+case ",$mount_options," in
+    *,nodev,*)
+        if [ "$expect_dev" -eq 1 ]; then
+            echo "smoke: --dev did not clear nodev in $mount_options" >&2
+            exit 1
+        fi
+        ;;
+    *)
+        if [ "$expect_dev" -eq 0 ]; then
+            echo "smoke: default mount unexpectedly lacked nodev in $mount_options" >&2
+            exit 1
+        fi
+        ;;
+esac
+if [ "$clone_fd" -eq 1 ] && [ "$n_threads" -gt 1 ]; then
+    expected_fuse_fds="$n_threads"
+else
+    expected_fuse_fds=1
+fi
+fuse_fds="$(ls -l "/proc/$SERVER_PID/fd" 2>/dev/null | grep -c ' /dev/fuse$' || true)"
+if [ "$fuse_fds" -ne "$expected_fuse_fds" ]; then
+    echo "smoke: expected $expected_fuse_fds /dev/fuse descriptor(s), found $fuse_fds" >&2
+    ls -l "/proc/$SERVER_PID/fd" >&2 || true
+    exit 1
+fi
+
 # Touch files from the upstream simple smoke fixture.
 : > "$MNT/a"
 : > "$MNT/b"
@@ -151,4 +217,4 @@ if is_mounted; then
     echo "smoke: mount remained after external unmount" >&2
     exit 1
 fi
-echo "simple smoke passed: create, write, append, truncate, chmod, mkdir, rename, readdir, unlink, rmdir, external unmount"
+echo "simple smoke passed: mount flags, worker descriptors, create, write, append, truncate, chmod, mkdir, rename, readdir, unlink, rmdir, external unmount"

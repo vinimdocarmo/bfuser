@@ -354,7 +354,7 @@ meta connection_kind "owned mount through bfuser.linux.mount"
 meta suite_revisions "bfuser ${repo_revision} live-unprivileged helper test; pinned pjdfstest and fuse-xfstests not run"
 meta filters_and_exclusions "blood test --no-color --show-output --engine native --tag live-unprivileged; pinned POSIX suites excluded separately"
 meta posix_suites_status "not-run-fixture-incompatible"
-meta posix_suites_reason "examples/simple persists a Blood-native snapshot but rejects --suid/--dev/--idmap/--posix-acl and lacks extended callbacks; see examples/simple/README.md"
+meta posix_suites_reason "examples/simple persists a Blood-native snapshot and accepts --suid/--dev but rejects --idmap/--posix-acl and lacks extended callbacks; see examples/simple/README.md"
 meta command "$0 --log-dir $LOG_DIR"
 
 if [ "$PREREQ_OK" -ne 1 ]; then
