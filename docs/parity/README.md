@@ -22,9 +22,10 @@ It holds one row for each in-scope public capability from the
 Environment metadata for the recorded and future runs is defined in [Environments and evidence](environments.md).
 The ledger includes local pass records, hosted target pass records, the two
 pjdfstest baseline failures, the local arm64 and hosted x86-64/arm64 pjdfstest
-sync and session-thread async pass records that resolved those failures, and the
-two bounded fuse-xfstests baseline failures. Historical failed arm64 run
-`52109430119` is kept as a resolved test-race result, not a pass record.
+sync and session-thread async pass records that resolved those failures, and
+four bounded fuse-xfstests baseline failures (two at `06551c1`, two at
+`b461302`). Historical failed arm64 run `52109430119` is kept as a resolved
+test-race result, not a pass record.
 
 ## How to read the matrix
 
@@ -142,7 +143,15 @@ both x86-64 and arm64 with the same 205 files and 2,732 assertions
 [async](evidence/XFSTESTS-async-arm64-20261227-a.md)) timed out in the main
 auto phase, recorded a sync `generic/013` failure/OOM, and could not mount the
 rejected `--idmap`/`--posix-acl` phases; they are baseline failures pending
-compatibility, not passes. See [Environments and evidence](environments.md).
+compatibility, not passes. After the bounded write log and signal-preserving
+runner at `b461302`, bounded sync and async baselines
+([sync b](evidence/XFSTESTS-sync-arm64-20261227-b.md),
+[async b](evidence/XFSTESTS-async-arm64-20261227-b.md)) made heavy tests fast
+but still timed out in the main phase with `persistent simple store is already
+locked` remount races, permission mismatches (`generic/125`/`126`), and repeated
+fuser OOM-kill / `_check_dmesg` cascades; their partial result trees and
+terminated metadata were preserved, `--idmap`/`--posix-acl` remain rejected, and
+neither run is a pass. See [Environments and evidence](environments.md).
 
 [E-arm64-20261227-b](evidence/E-arm64-20261227-b.md) adds arm64 live example
 evidence for restricted ioctl, poll wakeup, inode invalidation/store, and entry

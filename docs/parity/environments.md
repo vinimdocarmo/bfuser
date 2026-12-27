@@ -145,6 +145,33 @@ the ACL/idmap cases passing. Preparation root cause was missing
 prerequisites and cleans stale configure state. No exclusions or tests were
 edited or weakened, and no phase or matrix cell is marked pass.
 
+After the bounded write log (`fc4d2b5`) and signal-preserving runner (`15c74ca`)
+landed in `b461302`, local arm64 sync and session-thread async baselines were
+rerun with the same documented three-phase contract. The bounded log made heavy
+tests fast (`generic/001` 2 s, `generic/075` 1 s in both variants), but both main
+phases still hit bounded timeouts and are failures, not passes: the 30-minute
+sync run
+([XFSTESTS-sync-arm64-20261227-b](evidence/XFSTESTS-sync-arm64-20261227-b.md))
+reached `Ran: 272` of 723 included main tests (`Not run: 151`, `Failures: 87`,
+`Failed 87 of 272 tests`; 33 passed, 87 failed, 151 not run, 19 expunged,
+`generic/292` interrupted) and its runner preserved the partial result tree and
+terminated metadata before the outer timeout returned 137 after its 30 s
+kill-after; the 20-minute async
+run
+([XFSTESTS-async-arm64-20261227-b](evidence/XFSTESTS-async-arm64-20261227-b.md))
+reached `Ran: 326` (`Not run: 202`, `Failures: 80`, `Failed 80 of 326 tests`;
+43 passed, 80 failed, 202 not run, 25 expunged, `generic/355` interrupted) and
+was cleaned up cleanly after `TERM`. Both records expose new fixture blockers:
+repeated `persistent simple store is already locked` mount-log messages (10
+sync, 28 async) break rapid cycle/remount paths; `generic/125`/`126` show
+permission-semantics mismatches; and shared-host global OOM kills of `fuser`
+start at `generic/125` in sync (anon-rss 1.33 GB; 75 captured fuser OOM kills
+plus 6 other host OOM dmesg captures) and `generic/285` in async (anon-rss
+typically ~4.5-5.3 GB, min ~3.7 GB; 61 captured fuser OOM kills), producing
+`_check_dmesg` cascades. `--idmap` and `--posix-acl` remain rejected with exit
+2, so the 7 idmapped and 13 ACL tests cannot mount or execute. No exclusions or
+tests were edited and no parity cell is marked pass.
+
 Hosted live run `52123959641` at `41a3baf` records the same five named
 notifier-test ABI diagnostics on both hosted kernels `7.0.0-1020-azure`:
 negotiated 7.45, offered `0x5ff73fffffb`, reply `0x60408021`, negotiated
@@ -239,6 +266,8 @@ run and link it from the changed matrix cells.
 | L-sync-arm64-20261227-f | L-sync-arm64 (also E-arm64, host-suite) | linux-arm64 | Ubuntu 24.04.5 hosted runner, glibc 2.39, Linux 7.0.0-1020-azure aarch64, Blood 0.0.23, root + unprivileged uid 1001 + host-suite users uid 1002/1003/1004, `/dev/fuse`, fusermount3 3.14.0, notifier diagnostics negotiated 7.45, probe supported | Hosted Live Linux CI run 52123959641: 46 root-lane rows (14/14 live aggregate incl notifier rest + backing create, 45 smoke commands) + unprivileged pass = 47 rows, host-suite absent 4/4 + active 3/3, 0 not-applicable | pass | [L-sync-arm64-20261227-f](evidence/L-sync-arm64-20261227-f.md) |
 | XFSTESTS-sync-arm64-20261227-a | XFSTESTS-sync (fuse-xfstests baseline) | linux-arm64 | Ubuntu 24.04.5, glibc 2.39, Linux 7.0.14-linuxkit privileged Docker container without host mounts, Blood 0.0.23, root `/dev/fuse`, fusermount3 3.14.0, `examples/simple --data-dir --auto-unmount` | Pinned fuse-xfstests `2fde5ed` synchronous documented runner under 1800 s timeout: main phase reached 66/723 included tests (11 pass, generic/013 failure exit 137/output mismatch with separate OOM kill logged, 53 not run, generic/075 terminated); idmapped/ACL phases not reached; `--idmap`/`--posix-acl` mount probes fail exit 2 | fail (baseline incomplete pending compatibility; not a parity pass) | [XFSTESTS-sync-arm64-20261227-a](evidence/XFSTESTS-sync-arm64-20261227-a.md) |
 | XFSTESTS-async-arm64-20261227-a | XFSTESTS-async (fuse-xfstests baseline) | linux-arm64 | Ubuntu 24.04.5, glibc 2.39, Linux 7.0.14-linuxkit privileged Docker container without host mounts, Blood 0.0.23, root `/dev/fuse`, fusermount3 3.14.0, `examples/simple --async --data-dir --auto-unmount` | Pinned fuse-xfstests `2fde5ed` session-thread async documented runner under 900 s timeout: main phase reached 9/723 included tests (4 pass, 4 not run, generic/013 terminated); idmapped/ACL phases not reached; `--idmap`/`--posix-acl` mount probes fail exit 2 | fail (baseline incomplete pending compatibility; not a parity pass) | [XFSTESTS-async-arm64-20261227-a](evidence/XFSTESTS-async-arm64-20261227-a.md) |
+| XFSTESTS-sync-arm64-20261227-b | XFSTESTS-sync (fuse-xfstests baseline) | linux-arm64 | Ubuntu 24.04.5, glibc 2.39, Linux 7.0.14-linuxkit privileged Docker container without host mounts, Blood 0.0.23, root `/dev/fuse`, fusermount3 3.14.0, `examples/simple --data-dir --auto-unmount` at `b461302` | Pinned fuse-xfstests `2fde5ed` synchronous documented runner under 1800 s timeout: main `Ran: 272`, 33 pass, 87 fail (store lock/permission/OOM cascade), 151 not run, 19 expunged, generic/292 interrupted; 451 main not reached plus idmapped(7)/ACL(13) not executed; partial results tree/terminated metadata preserved | fail (baseline incomplete pending compatibility; not a parity pass) | [XFSTESTS-sync-arm64-20261227-b](evidence/XFSTESTS-sync-arm64-20261227-b.md) |
+| XFSTESTS-async-arm64-20261227-b | XFSTESTS-async (fuse-xfstests baseline) | linux-arm64 | Ubuntu 24.04.5, glibc 2.39, Linux 7.0.14-linuxkit privileged Docker container without host mounts, Blood 0.0.23, root `/dev/fuse`, fusermount3 3.14.0, `examples/simple --async --data-dir --auto-unmount` at `b461302` | Pinned fuse-xfstests `2fde5ed` session-thread async documented runner under 1200 s timeout: main `Ran: 326`, 43 pass, 80 fail (store lock/permission/OOM cascade), 202 not run, 25 expunged, generic/355 interrupted; 397 main not reached plus idmapped(7)/ACL(13) not executed; partial results tree/terminated metadata preserved | fail (baseline incomplete pending compatibility; not a parity pass) | [XFSTESTS-async-arm64-20261227-b](evidence/XFSTESTS-async-arm64-20261227-b.md) |
 
 [reference]: https://github.com/cberner/fuser/tree/b5b0f1d681914755582087bfe8b86bf754ff6509
 [issue-12]: https://github.com/vinimdocarmo/bfuser/issues/12
