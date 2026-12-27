@@ -133,11 +133,32 @@ notifier live test's `negotiated=...` ABI and raw flag values) in
 `root-live-tests.log` and `metadata.txt` without adding per-test noise or
 inferring feature status from it.
 
+The privileged workflow then creates the ephemeral host-suite users
+`fusertest1`, `fusertest2`, and `fusertestnoallow` when absent and runs the
+pinned-upstream host-suite adaptations in two clearly separated root phases:
+
+- **config-absent**: requires `/etc/fuse.conf` to have no active
+  `user_allow_other` line and runs `direct-no-helper`, `helper-auto-exit`,
+  `no-user-allow-other-sync`, and `no-user-allow-other-async`.
+- **config-active**: backs up `/etc/fuse.conf`, appends `user_allow_other` only
+  when absent, restores the exact backup with an `EXIT` trap on both success and
+  failure, and runs `allow-root-sync`, `allow-root-async`, and
+  `acl-all-helper`. The change never persists outside the ephemeral runner
+  root step.
+
+Both phases use `scripts/live/run-host-suite.sh` and write separate
+`host-metadata.txt` and `host-results.tsv` files under
+`host-absent/` and `host-active/`. The summary publishes each phase separately,
+each phase has its own uploaded artifact, and the final enforcement step fails
+the job unless user setup, unprivileged, root, config-absent, and config-active
+steps all succeeded. Mock and local validation never edits the host
+`/etc/fuse.conf` or executes the workflow's root configuration step.
+
 `scripts/live/run-live-ci-unprivileged.sh` and `scripts/live/run-live-ci.sh`
 write their separate metadata, results, per-command logs, and the shared
 `posix-suites.txt` under the runner temp directory. The workflow publishes all
 of them to the step summary and uploads them as a run artifact, then fails the
-job if either the unprivileged or root step did not succeed. Prerequisite
+job if the unprivileged, root, or host-suite steps did not succeed. Prerequisite
 detection is fail-closed: a missing `/dev/fuse`, mount permission, capability,
 helper, or native machine records the affected cases as `not-verified` and
 exits non-zero; it never counts a missing prerequisite as a pass. The test
