@@ -62,9 +62,11 @@ and 7.45 respectively). The notifier only gates and sends the resend notificatio
 rewrites resent request IDs with `FUSE_UNIQUE_RESEND` (`1 << 63`) and accepts answers only
 under that resent ID; codec and session dispatch preserve the full received request ID in
 the reply header. The notifier does not add ID rewriting, cancellation, or dedup behavior.
-A privileged Linux arm64 run records the `inval_entry` cached-entry refresh effect in
-[L-sync-arm64-20261227-a](parity/evidence/L-sync-arm64-20261227-a.md); other live kernel
-notification effects, including resend, remain unverified here.
+Privileged Linux arm64 runs record the `inval_entry` cached-entry refresh effect in
+[L-sync-arm64-20261227-a](parity/evidence/L-sync-arm64-20261227-a.md) and the delete,
+`inc_epoch`, prune, and single-request resend effects in
+[L-sync-arm64-20261227-d](parity/evidence/L-sync-arm64-20261227-d.md); live async and
+unverified edge behavior remain pending.
 
 `bfuser.linux` owns backing registration. `Kernel.ioctl_backing_open` and
 `Kernel.ioctl_backing_close` preserve the `fuse_backing_map { fd, flags, padding }` and `u32`
@@ -264,7 +266,7 @@ and forget never sends a reply. Tokio runtime modes are outside the contract.
 | INIT ABI, offered flags, atomic add and remove, and negotiated limits | `Version`, `InitFlags`, and `KernelConfig`. The protocol layer implements handshake decisions, capability checks, defaults, limit setters, and INIT reply encoding; the session owns the handshake. |
 | `mount`, `spawn_mount`, owned external `from_fd`, session `run` and `spawn` | `bfuser.linux.Config` records mount options, ACL, worker count, and fd cloning. The session owns readiness and INIT. The Linux adapter owns the mount and device fd. External fds carry no mount ownership. [#4][session], [#5][linux], [#6][helper]. |
 | Unmounter, join, unmount-then-join, and background teardown | [#4][session] owns serving and destroy ordering. [#5][linux] owns native unmount and detach outcomes. |
-| Kernel poll wakeup, entry and inode invalidation, store, delete, expiry, epoch, prune, and resend | `bfuser.notifier` implements ABI and capability gates, `ENOENT` handling, `PollNotifier`, and callback or connection-bound delivery. Codec and session dispatch preserve the kernel's resend high bit. [L-sync-arm64-20261227-a](parity/evidence/L-sync-arm64-20261227-a.md) verifies connection-bound entry invalidation; [E-arm64-20261227-c](parity/evidence/E-arm64-20261227-c.md) records connection-bound example poll, inode invalidation/store, and entry invalidation/expiry through the background session; earlier callback-delivered example smoke is recorded in [E-arm64-20261227-b](parity/evidence/E-arm64-20261227-b.md). |
+| Kernel poll wakeup, entry and inode invalidation, store, delete, expiry, epoch, prune, and resend | `bfuser.notifier` implements ABI and capability gates, `ENOENT` handling, `PollNotifier`, and callback or connection-bound delivery. Codec and session dispatch preserve the kernel's resend high bit. [L-sync-arm64-20261227-a](parity/evidence/L-sync-arm64-20261227-a.md) verifies connection-bound entry invalidation; [L-sync-arm64-20261227-d](parity/evidence/L-sync-arm64-20261227-d.md) verifies delete link-count clearing and entry invalidation, `inc_epoch`, prune, and single-request resend; [E-arm64-20261227-c](parity/evidence/E-arm64-20261227-c.md) records connection-bound example poll, inode invalidation/store, and entry invalidation/expiry through the background session; earlier callback-delivered example smoke is recorded in [E-arm64-20261227-b](parity/evidence/E-arm64-20261227-b.md). |
 | Linux backing-file registration and passthrough | `OpenReply.passthrough` takes a wire `bfuser.filesystem.BackingId`, also usable in `CreateReply`. `bfuser.linux.BackingId` implements raw and managed registration lifetime, `BackingChannel` liveness, reuse helpers, the ioctl seam, and `BackingEligibility`. `OpenReply.ordinary` returns `EINVAL` if given the passthrough flag. [P-arm64-20261227-a](parity/evidence/P-arm64-20261227-a.md) records the live arm64 open-reply path; general session reply wiring through `RequestContext` remains pending. |
 
 ### Mount helper boundary and consumer authority

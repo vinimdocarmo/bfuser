@@ -119,7 +119,10 @@ rows, 40 callback rows, and 5 session-and-mount rows. P-arm64-20261227-a marks l
 sync cells `pass` in protocol rows PR-53 and PR-54 and qualifies PR-51 live sync to the open-reply path on linux-arm64. E-arm64-20261227-a marks qualified live
 sync and session-thread async cells `pass` for the supported hello/null/simple smoke paths, including PR-40, SM-04, SM-22, SM-26 (root helper mount), and the basic
 callback paths listed in that record. L-sync-arm64-20261227-a records the
-cached-entry refresh scenario only. The latest hosted records confirm qualified
+cached-entry refresh scenario only. L-sync-arm64-20261227-d marks PR-45, PR-47,
+PR-48, and PR-49 live sync `pass` for the observed delete link-count and entry
+invalidation, epoch refresh, unused-inode prune forget, and single-request resend
+high-bit requeue scenarios only. The latest hosted records confirm qualified
 smoke, worker, backing, and unprivileged helper results on x86-64 and arm64,
 with ABI diagnostics scoped to their source test. Row outcomes remain pending
 until every required cell is evaluated. The pinned pjdfstest baseline ran all
