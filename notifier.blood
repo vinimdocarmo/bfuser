@@ -27,7 +27,8 @@ pub fn NotifierError.errno(error: NotifierError) -> bfuser.errno.Errno {
 }
 
 /// Retainable notifier state for one connection's INIT offer and offered ABI.
-/// Clone it to keep another handle with the same gates.
+/// Clone it to keep another handle with the same gates. Kept affine to mirror
+/// upstream's cloneable but non-`Copy` handle.
 @derive(Eq)
 pub struct Notifier {
     priv kernel_capabilities: bfuser.flags.InitFlags,
@@ -99,12 +100,19 @@ priv fn is_enoent(error: std.sys.IoError) -> bool {
     bfuser.errno.Errno.from_io_error(error) == bfuser.errno.Errno.ENOENT
 }
 
+/// Whether a transport failure for an already-absent cache entry is ignored.
+@derive(Copy)
+priv enum EnoentPolicy {
+    Ignore,
+    Preserve,
+}
+
 /// Narrow transport seam: encode one notification, then hand its complete frame to
-/// `send`. Invalidation-style records ignore kernel `ENOENT` when `ignore_enoent` is
-/// set; encoding and other transport failures stay in `NotifierError`.
+/// `send`. Encoding and transport failures stay in `NotifierError`, except `ENOENT`
+/// when the record's policy ignores already-absent cache entries.
 priv fn deliver(
     move encoded: Result<bfuser.protocol.ReplyFrame, bfuser.protocol.EncodeError>,
-    ignore_enoent: bool,
+    enoent: EnoentPolicy,
     send: [u8] -> Result<(), std.sys.IoError>,
 ) -> () fails { NotifierError } {
     let frame = match move encoded {
@@ -115,7 +123,7 @@ priv fn deliver(
     match send(bytes) {
         .Ok(()) => (),
         .Err(error) => {
-            if ignore_enoent && is_enoent(error) {
+            if enoent is .Ignore && is_enoent(error) {
                 return ()
             }
             fail NotifierError.Transport(error)
@@ -124,13 +132,14 @@ priv fn deliver(
 }
 
 /// Wake a kernel poll handle obtained when wakeups were requested. This is distinct
-/// from replying with current readiness events and needs no capability or ABI gate.
+/// from replying with current readiness events and needs no capability or ABI gate;
+/// the notifier receiver keeps the upstream notifier method shape.
 pub fn Notifier.poll(
     _notifier: Notifier,
     handle: bfuser.filesystem.PollHandle,
     send: [u8] -> Result<(), std.sys.IoError>,
 ) -> () fails { NotifierError } {
-    deliver(try bfuser.protocol.encode_notification(.Poll(handle)), false, send)?
+    deliver(try bfuser.protocol.encode_notification(.Poll(handle)), .Preserve, send)?
 }
 
 /// Invalidate a named directory entry. Kernel `ENOENT` for an already absent cache
@@ -142,7 +151,7 @@ pub fn Notifier.inval_entry(
     send: [u8] -> Result<(), std.sys.IoError>,
 ) -> () fails { NotifierError } {
     let notification = bfuser.session.Notification.InvalidateEntry { parent, name: name.to_vec() }
-    deliver(try bfuser.protocol.encode_notification(notification), true, send)?
+    deliver(try bfuser.protocol.encode_notification(notification), .Ignore, send)?
 }
 
 /// Invalidate cached inode attributes or a data range. Kernel `ENOENT` for an absent
@@ -155,7 +164,7 @@ pub fn Notifier.inval_inode(
     send: [u8] -> Result<(), std.sys.IoError>,
 ) -> () fails { NotifierError } {
     let notification = bfuser.session.Notification.InvalidateInode { ino, offset, length }
-    deliver(try bfuser.protocol.encode_notification(notification), true, send)?
+    deliver(try bfuser.protocol.encode_notification(notification), .Ignore, send)?
 }
 
 /// Update the kernel's cached copy of an inode's data at `offset`. Upstream treats an
@@ -168,7 +177,7 @@ pub fn Notifier.store(
     send: [u8] -> Result<(), std.sys.IoError>,
 ) -> () fails { NotifierError } {
     let notification = bfuser.session.Notification.Store { ino, offset, data: data.to_vec() }
-    deliver(try bfuser.protocol.encode_notification(notification), true, send)?
+    deliver(try bfuser.protocol.encode_notification(notification), .Ignore, send)?
 }
 
 /// Invalidate a name and inform deletion watchers. Kernel `ENOENT` for an absent
@@ -181,7 +190,7 @@ pub fn Notifier.delete(
     send: [u8] -> Result<(), std.sys.IoError>,
 ) -> () fails { NotifierError } {
     let notification = bfuser.session.Notification.Delete { parent, child, name: name.to_vec() }
-    deliver(try bfuser.protocol.encode_notification(notification), true, send)?
+    deliver(try bfuser.protocol.encode_notification(notification), .Ignore, send)?
 }
 
 /// Expire a named entry instead of detaching it. Requires the kernel's
@@ -194,7 +203,7 @@ pub fn Notifier.expire_entry(
 ) -> () fails { NotifierError } {
     require_capability(notifier, bfuser.flags.InitFlags.FUSE_HAS_EXPIRE_ONLY)?
     let notification = bfuser.session.Notification.ExpireEntry { parent, name: name.to_vec() }
-    deliver(try bfuser.protocol.encode_notification(notification), true, send)?
+    deliver(try bfuser.protocol.encode_notification(notification), .Ignore, send)?
 }
 
 /// Lazily refresh every cached entry by incrementing the connection epoch. Requires an
@@ -204,7 +213,7 @@ pub fn Notifier.inc_epoch(
     send: [u8] -> Result<(), std.sys.IoError>,
 ) -> () fails { NotifierError } {
     require_abi(notifier, bfuser.protocol.FUSE_NOTIFY_INC_EPOCH_VERSION)?
-    deliver(try bfuser.protocol.encode_notification(.IncEpoch), false, send)?
+    deliver(try bfuser.protocol.encode_notification(.IncEpoch), .Preserve, send)?
 }
 
 /// Ask the kernel to evict or forget the given unused inodes. Requires an ABI of at
@@ -216,7 +225,7 @@ pub fn Notifier.prune(
 ) -> () fails { NotifierError } {
     require_abi(notifier, bfuser.protocol.FUSE_NOTIFY_PRUNE_VERSION)?
     let nodes = inos.to_vec()
-    deliver(try bfuser.protocol.encode_notification(.Prune(move nodes)), false, send)?
+    deliver(try bfuser.protocol.encode_notification(.Prune(move nodes)), .Preserve, send)?
 }
 
 /// Ask the kernel to send every unanswered request again. Requires the kernel's
@@ -228,11 +237,12 @@ pub fn Notifier.resend(
     send: [u8] -> Result<(), std.sys.IoError>,
 ) -> () fails { NotifierError } {
     require_capability(notifier, bfuser.flags.InitFlags.FUSE_HAS_RESEND)?
-    deliver(try bfuser.protocol.encode_notification(.Resend), false, send)?
+    deliver(try bfuser.protocol.encode_notification(.Resend), .Preserve, send)?
 }
 
-/// A pending poll handle paired with notifier state for its connection.
-/// The instance can be cloned; `notify` consumes the instance it is called on.
+/// A pending poll handle paired with notifier state for its connection, matching
+/// upstream `PollNotifier`. The instance can be cloned; `notify` consumes the instance
+/// it is called on.
 @derive(Eq)
 pub struct PollNotifier {
     priv poll_handle: bfuser.filesystem.PollHandle,
