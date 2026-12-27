@@ -1,0 +1,25 @@
+namespace bfuser.examples.launcher
+
+test "simple permission-denied mount exits 2 while other errors stay 1" {
+    provide { std.sys.Stdio.Null } {
+        assert serve_error_with_mount_code(
+            "simple",
+            bfuser.linux.ServeError.Mount(bfuser.errno.Errno.EACCES),
+            2,
+        ) == 2
+        assert serve_error_with_mount_code(
+            "simple",
+            bfuser.linux.ServeError.Mount(bfuser.errno.Errno.EPERM),
+            2,
+        ) == 1
+        assert serve_error_with_mount_code(
+            "simple",
+            bfuser.linux.ServeError.Unmount(bfuser.errno.Errno.EIO),
+            2,
+        ) == 1
+        assert serve_error(
+            "simple",
+            bfuser.linux.ServeError.Mount(bfuser.errno.Errno.EACCES),
+        ) == 1
+    }
+}

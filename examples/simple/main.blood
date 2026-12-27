@@ -90,9 +90,10 @@ priv fn serve_run(move args: bfuser.examples.simple_cli.SimpleArgs, move stop: s
                 "bfuser-example-simple",
                 background,
             ),
-            .Err(error) => bfuser.examples.launcher.serve_error(
+            .Err(error) => bfuser.examples.launcher.serve_error_with_mount_code(
                 "bfuser-example-simple",
                 error,
+                2,
             ),
         }
     }
@@ -100,9 +101,10 @@ priv fn serve_run(move args: bfuser.examples.simple_cli.SimpleArgs, move stop: s
         try { bfuser.linux.mount_and_serve(mountpoint, config, SESSION_ID)? }
     match move outcome {
         .Ok(_) => 0,
-        .Err(error) => bfuser.examples.launcher.serve_error(
+        .Err(error) => bfuser.examples.launcher.serve_error_with_mount_code(
             "bfuser-example-simple",
             error,
+            2,
         ),
     }
 }

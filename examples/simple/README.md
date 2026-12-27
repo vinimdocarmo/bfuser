@@ -70,7 +70,10 @@ Supported flags:
 
 Unsupported upstream flags fail with exit code 2 instead of becoming no-ops:
 `--fsck`, `--idmap`, `--posix-acl`, and verbosity flags. `--n-threads 0` and
-invalid worker counts are also rejected.
+invalid worker counts are also rejected. A permission-denied mount failure
+(`EACCES`, such as a helper refusing `allow_other` when `user_allow_other` is
+absent from `/etc/fuse.conf`) also exits 2, matching the pinned upstream simple
+example's missing-`user_allow_other` result; other mount/serve failures exit 1.
 
 ## Smoke checks
 
