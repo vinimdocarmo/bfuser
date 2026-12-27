@@ -1,9 +1,10 @@
 # Environments and evidence
 
 Targets, environment metadata, coverage axes, the upstream test basis, and the
-pending test lanes for the parity matrix. Two Linux arm64 evidence records exist
-at this baseline: one mount-free deterministic record and one privileged live
-backing passthrough record.
+pending test lanes for the parity matrix. Three Linux arm64 evidence records
+exist at this baseline: one mount-free deterministic record, one privileged live
+backing passthrough record, and one privileged live hello/null/simple smoke
+record.
 
 ## Target toolchain
 
@@ -58,9 +59,9 @@ the value. A run covers one or more values and records them in its metadata.
 
 | Axis | Required values | Evidence required | Status |
 | --- | --- | --- | --- |
-| Target | `linux-x64`, `linux-arm64` | Build, mount-free, and live runs on both targets | partial: D-arm64 and P-arm64 recorded; x64 build/mount-free and live runs pending [api, runner, live] |
-| Mount mode | Direct, `fusermount3`, legacy `fusermount` | Live runs with each available mode per target | pending [mount, helper, live] |
-| Privilege | Elevated with root or `CAP_SYS_ADMIN`, unprivileged | Live runs for each mode. Record effective IDs, capabilities, and helper availability. | pending [mount, helper, live] |
+| Target | `linux-x64`, `linux-arm64` | Build, mount-free, and live runs on both targets | partial: D-arm64, P-arm64, and E-arm64 recorded; x64 build/mount-free and live runs pending [api, runner, live] |
+| Mount mode | Direct, `fusermount3`, legacy `fusermount` | Live runs with each available mode per target | partial: arm64 direct and root AutoUnmount helper smoke recorded; unprivileged helper modes and x64 pending [mount, helper, live] |
+| Privilege | Elevated with root or `CAP_SYS_ADMIN`, unprivileged | Live runs for each mode. Record effective IDs, capabilities, and helper availability. | partial: elevated arm64 root/CAP_SYS_ADMIN smoke recorded; unprivileged and x64 pending [mount, helper, live] |
 | Descriptor topology | Shared `/dev/fuse` fd, cloned fd per worker with multiple workers | Live runs with `clone_fd` false and true and more than one worker | pending [mount, live] |
 | Connection source | Owned mount, external fd | Mount-free socket or fd tests and live external connection run | pending [session, mount, live] |
 | Backing | Backing open and close, passthrough | Live run with ABI 7.40 or later, root in the initial user namespace, and `CAP_SYS_ADMIN` | partial: P-arm64 direct passthrough recorded; x64 and live async pending [backing, live] |
@@ -68,7 +69,7 @@ the value. A run covers one or more values and records them in its metadata.
 | Notifications | Poll, entry invalidation, inode invalidation, store, delete, entry expiry, epoch, prune, resend | Deterministic encoding and gate tests plus live effect runs on capable ABIs | partial: deterministic encoding and gate cases recorded; live effect runs pending [notifier, runner, live] |
 | Linux operations | Statx, tmpfile, security contexts, idmapped mounts, xattrs and ACLs, locks, bmap, ioctl, poll, fallocate, lseek, copy_file_range, syncfs | Per-callback rows and live runs on a capable kernel and ABI | partial: deterministic codec/session cells recorded; live runs pending [callbacks, live] |
 | Serialization | Seven upstream Serde types as Blood-native JSON | Mount-free round trips on both targets and fetched-dependency build | partial: arm64 mount-free round trips recorded; x64 and fetched-dependency build pending [api, runner, fetched] |
-| Session-thread async | All operation families without `interrupt` and with slice `forget` | Live async runs matching each live sync row | pending [session, mount, live] |
+| Session-thread async | All operation families without `interrupt` and with slice `forget` | Live async runs matching each live sync row | partial: arm64 hello/simple session-thread smoke recorded; full live async coverage pending [session, mount, live] |
 
 ## Upstream test basis
 
@@ -90,6 +91,18 @@ mount environment lacks idmap, statx, tmpfile, or fusectl support. Each live cas
 records both the kernel-visible result and the filesystem callback or reply where
 that adds evidence.
 
+The pinned pjdfstest and fuse-xfstests suites remain pending. The runnable
+`examples/simple` package is currently an in-memory layer and rejects the pinned
+upstream fixture flags `--data-dir`, `--suid`, `--dev`, `--idmap`, and
+`--posix-acl`, as well as `--fsck`, extra workers, and `--clone-fd`. It also lacks
+the extended simple callbacks and effects required by those suites: symlink,
+hard link, mknod, tmpfile, xattr and POSIX ACL operations, locks, bmap, ioctl,
+poll, fallocate, lseek, copy_file_range, syncfs, readdirplus, statx, and
+durable/backing-file semantics. A suite run against this fixture would fail or
+skip those paths and cannot meet #14 acceptance; see
+[`examples/simple/README.md`](../../examples/simple/README.md) and the
+[E-arm64 smoke record](evidence/E-arm64-20261227-a.md).
+
 Linux live prerequisites include a FUSE kernel, accessible `/dev/fuse`, and
 either permission to mount directly or a usable helper. Permission cases need
 controlled users and `/etc/fuse.conf`. Backing passthrough additionally needs ABI
@@ -104,16 +117,16 @@ as universal claims.
 | Lane | Scope | Targets | Trigger | Status |
 | --- | --- | --- | --- | --- |
 | `B-x64`, `B-arm64` | Blood build and API check for the package and public types | `linux-x64`, `linux-arm64` | Every change | pending [api, runner] |
-| `D-x64`, `D-arm64` | Deterministic protocol tests through a socket pair or in-memory connection | `linux-x64`, `linux-arm64` | Every change | partial: D-arm64 local run recorded; D-x64 and hosted CI pending [runner] |
+| `D-x64`, `D-arm64` | Deterministic protocol tests through a socket pair or in-memory connection | `linux-x64`, `linux-arm64` | Every change | partial: [hosted mount-free tests passed on both targets](https://github.com/vinimdocarmo/bfuser/actions/runs/52080910247); the D-arm64 record maps a local run to individual rows, and remaining row-level evidence is pending |
 | `L-sync-x64`, `L-sync-arm64` | Real mounts with a synchronous `Filesystem` across the coverage axes except backing passthrough (P lanes) | `linux-x64`, `linux-arm64` | Live environment run | pending [codec, session, callbacks, notifier, mount, helper, live] |
 | `L-async-x64`, `L-async-arm64` | Real mounts with `AsyncFilesystem` on session threads across the coverage axes except backing passthrough (P lanes) | `linux-x64`, `linux-arm64` | Live environment run | pending [codec, session, callbacks, notifier, mount, helper, live] |
 | `P-x64`, `P-arm64` | Backing passthrough live checks | `linux-x64`, `linux-arm64` | Live environment run | partial: P-arm64 direct privileged run recorded; P-x64 pending [backing, mount, live] |
-| `E-x64`, `E-arm64` | Ported example workflows | `linux-x64`, `linux-arm64` | Live environment run | pending [examples, live] |
-| `F-x64`, `F-arm64` | GitHub-fetched consumer build and checks | `linux-x64`, `linux-arm64` | Release pin | pending [fetched]: fixture/template added at `fixtures/fetched-consumer/`; canonical tag/commit locks and anonymous evidence remain pending because the canonical repository is private with no release tag |
+| `E-x64`, `E-arm64` | Ported example workflows | `linux-x64`, `linux-arm64` | Live environment run | partial: E-arm64 hello/null/simple supported smoke recorded; x64 and remaining example workflows pending [examples, live] |
+| `F-x64`, `F-arm64` | GitHub-fetched consumer build and checks | `linux-x64`, `linux-arm64` | Release pin | pending [fetched]: fixture added at `fixtures/fetched-consumer/`; canonical tag/commit locks and anonymous evidence remain pending because the canonical repository is private and has no release tag |
 
 ## Evidence ledger
 
-Two evidence records exist at this baseline. Future records live under
+Three evidence records exist at this baseline. Future records live under
 `docs/parity/evidence/` and use the template in
 [the evidence guide](evidence/README.md). Add one ledger row for each recorded
 run and link it from the changed matrix cells.
@@ -122,6 +135,7 @@ run and link it from the changed matrix cells.
 | --- | --- | --- | --- | --- | --- | --- |
 | D-arm64-20261227-a | D-arm64 | linux-arm64 | Ubuntu 20.04.6, glibc 2.31, Linux 7.0.14-linuxkit Docker container, Blood 0.0.23, mount-free | Deterministic codec/session tests for capability IDs in the run record | pass | [D-arm64-20261227-a](evidence/D-arm64-20261227-a.md) |
 | P-arm64-20261227-a | P-arm64 | linux-arm64 | Ubuntu 20.04.6, glibc 2.31, Linux 7.0.14-linuxkit privileged Docker container, Blood 0.0.23, direct `/dev/fuse`, FUSE ABI 7.45 | Linux backing passthrough live test for the PR-51 open-reply path, PR-53, and PR-54 | pass | [P-arm64-20261227-a](evidence/P-arm64-20261227-a.md) |
+| E-arm64-20261227-a | E-arm64 | linux-arm64 | Ubuntu 20.04.6, glibc 2.31, Linux 7.0.14-linuxkit privileged Docker container, Blood 0.0.23, `/dev/fuse`, direct + AutoUnmount helper, FUSE ABI 7.45 | Supported hello/null/simple smoke: sync, session-thread async, `--direct-io`, and `AutoUnmount` | pass | [E-arm64-20261227-a](evidence/E-arm64-20261227-a.md) |
 
 [reference]: https://github.com/cberner/fuser/tree/b5b0f1d681914755582087bfe8b86bf754ff6509
 [issue-12]: https://github.com/vinimdocarmo/bfuser/issues/12

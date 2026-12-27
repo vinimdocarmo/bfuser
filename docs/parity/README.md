@@ -15,12 +15,12 @@ It holds one row for each in-scope public capability from the
 | Targets | GNU/Linux x86-64 (`linux-x64`) and GNU/Linux arm64 (`linux-arm64`) |
 | Planned FUSE ABI ceiling | 7.47 |
 | Backends in scope | Linux `/dev/fuse` through direct mount, `fusermount3`, and legacy `fusermount` |
-| Matrix state | Every row outcome is still pending. One mount-free Linux arm64 deterministic run, [D-arm64-20261227-a](evidence/D-arm64-20261227-a.md), records evidence for deterministic protocol cells, and one privileged Linux arm64 backing run, [P-arm64-20261227-a](evidence/P-arm64-20261227-a.md), records live sync evidence for the PR-51 open-reply path, PR-53, and PR-54; all other cells stay pending. |
 | Harness and CI | The [hosted mount-free run](https://github.com/vinimdocarmo/bfuser/actions/runs/52080910247) passed on native x86-64 and arm64. The [standalone fetched-consumer fixture](../../fixtures/fetched-consumer/README.md) includes lock and smoke scripts; canonical anonymous `F-x64`/`F-arm64` evidence remains pending because the canonical repository is private and has no release tag. |
+| Matrix state | Every row outcome is still pending. One mount-free Linux arm64 deterministic run, [D-arm64-20261227-a](evidence/D-arm64-20261227-a.md), records evidence for deterministic protocol cells; one privileged Linux arm64 backing run, [P-arm64-20261227-a](evidence/P-arm64-20261227-a.md), records live sync evidence for the PR-51 open-reply path, PR-53, and PR-54; and one privileged Linux arm64 example smoke run, [E-arm64-20261227-a](evidence/E-arm64-20261227-a.md), records live sync and session-thread async evidence for the supported hello/null/simple paths; all other cells stay pending. Pinned #14 pjdfstest and xfstests remain pending. |
 | Blood API reference | Foundation public names follow [PR #16][pr-16] at the time of writing; the foundation is not merged on this branch. Names for later session, mount, notifier, async, and backing entry points are planned names owned by their issues. |
 
 Environment metadata for the recorded and future runs is defined in [Environments and evidence](environments.md).
-This baseline records two local pass runs and no skip, unavailable, or accepted exception.
+This baseline records three local pass runs and no skip, unavailable, or accepted exception.
 
 ## How to read the matrix
 
@@ -114,8 +114,9 @@ The following rows stay visible as excluded so no capability disappears silently
 
 D-arm64-20261227-a marks deterministic protocol cells `pass` in 51 protocol-document
 rows, 40 callback rows, and 5 session-and-mount rows. P-arm64-20261227-a marks live
-sync cells `pass` in protocol rows PR-53 and PR-54 and qualifies PR-51 live sync to the open-reply path on linux-arm64. Row
-outcomes remain pending until every required cell is evaluated.
+sync cells `pass` in protocol rows PR-53 and PR-54 and qualifies PR-51 live sync to the open-reply path on linux-arm64. E-arm64-20261227-a marks qualified live
+sync and session-thread async cells `pass` for the supported hello/null/simple smoke paths, including PR-40, SM-04, SM-22, SM-26 (root helper mount), and the basic
+callback paths listed in that record. Row outcomes remain pending until every required cell is evaluated. The pinned pjdfstest and fuse-xfstests suites remain pending because the in-memory `examples/simple` does not satisfy their fixture flags or callback requirements; see [Environments and evidence](environments.md).
 
 The protocol count contains 62 request, error, INIT, interrupt, async,
 notification, backing, and serialization rows plus 11 public value and flag rows.
