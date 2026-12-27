@@ -2,23 +2,25 @@
 
 Run records for the parity matrix live in this directory. Add a record only when
 the run exists. Link each record from the changed matrix cells and from the
-ledger in [Environments and evidence](../environments.md).
+ledger in [Environments and evidence](../environments.md), and record the field
+names and applicability required there.
 
 ## Naming
 
 Use `<lane>-<target>-<run-id>.md`. Examples are `D-x64-20270101-a.md` and
-`L-async-arm64-20270101-a.md`. Use one file for one successful run and its
-artifacts. Keep long logs outside the repository and link them from the record.
+`L-async-arm64-20270101-a.md`. Use one file for one run and its artifacts. Keep
+long logs outside the repository and link them from the record.
 
 ## Record template
 
 ```markdown
 # Run <run-id>
 
+- Run ID: <run-id>
 - Lane: <lane>
 - Scope: <capability IDs or suite names>
 - Outcome: <pass | fail | skipped | unavailable>
-- Recorded at: <UTC timestamp>
+- Started at (UTC): <UTC timestamp>
 
 ## Metadata
 

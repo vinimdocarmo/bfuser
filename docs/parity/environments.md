@@ -11,10 +11,10 @@ exists at this baseline.
 | Reference revision | [fuser `b5b0f1d681914755582087bfe8b86bf754ff6509`][reference], manifest 0.23.0 |
 | Blood version | 0.0.23 |
 | Targets | `linux-x64` and `linux-arm64`, GNU Linux with glibc |
-| Build floor | glibc 2.27 or later and Clang 16 or later for the Blood compiler host |
-| Default CPU output | x86-64-v3 on x86-64 and Armv8.2-A with dot product and LSE on arm64. `BLOOD_CPU=generic` changes generated code and does not change the prebuilt compiler host requirement. |
+| Build floor | glibc 2.27 or later and Clang 16 or later on the Linux host. |
+| Default CPU output | x86-64-v3 on x86-64 and Armv8.2-A with dot product and LSE on arm64. `BLOOD_CPU=generic` changes generated code and does not change the prebuilt Blood compiler's host requirement. |
 | Planned FUSE ABI ceiling | 7.47. The kernel offer and negotiated flags decide which features are usable. |
-| Excluded runtime | macOS FSKit, macOS experimental NFS, and Tokio-owned or host-runtime constructors |
+| Excluded targets and runtimes | Non-GNU or other Linux libc/CPU targets, macOS backends, and Tokio-owned or host-runtime constructors |
 
 ## Environment metadata fields
 
@@ -28,7 +28,7 @@ not apply to the lane.
 | `reference_revision` | `b5b0f1d681914755582087bfe8b86bf754ff6509` | every run |
 | `blood_version` | `0.0.23` | every run |
 | `target` | `linux-x64` or `linux-arm64` | every run |
-| `cpu_mode` | Default output or `BLOOD_CPU=generic` | build and live run |
+| `cpu_mode` | `default` or the exact `BLOOD_CPU` setting | build and live run |
 | `libc` | glibc version | build and live run |
 | `kernel` | Kernel release from `uname -r` | live run |
 | `fuse_abi_ceiling` | ABI advertised by the kernel or device | live run |
@@ -43,7 +43,7 @@ not apply to the lane.
 | `descriptor_mode` | `shared` or `cloned` | live run with workers above one |
 | `connection_kind` | Owned mount or external fd | live and connection run |
 | `backing_mode` | None, backing open and close, or passthrough | backing run |
-| `suite_revision` | Upstream suite and runner revisions | suite run |
+| `suite_revisions` | Upstream suite and runner revisions | suite run |
 | `filters_and_exclusions` | Applied filters and recorded exclusions | suite run |
 | `command` | Exact command line | every run |
 | `started_at` | UTC timestamp | every run |
@@ -76,11 +76,12 @@ filters, and reasons. It does not select a smaller convenient subset.
 
 | Upstream basis | Pinned revision | Required coverage |
 | --- | --- | --- |
+| Upstream Linux host, mount, session, and helper tests | Reference revision | Direct mount, both helpers, `AutoUnmount`, ACLs, shared and cloned descriptors, external-fd sessions, replacement and concurrent mounts, teardown and reaping, mount-table names, and mounted syscall cases such as statx, tmpfile, caller IDs, and blocked-request `EINTR`, including the `simple` smoke fixture. |
 | pjdfstest | `d3beed6f5f15c204a8af3df2f518241931a42e94` | Sync and session-thread async Linux variants through the writable example filesystem. Tokio variant excluded. Upstream reported 205 files and 2,732 assertions per variant. |
 | fuse-xfstests | `fleetfs-xfs-v2026.03.20` | Sync and session-thread async Linux variants, including separate idmapped-mount and POSIX ACL groups. Keep explicit exclusions and runner `Not run` records with a reason. |
 | Example workflows | Reference revision | `hello`, `async_hello`, `null`, `simple`, `passthrough`, `passthrough_fork`, `ioctl`, `poll`, `poll_client`, `notify_inval_inode`, and `notify_inval_entry`. Port work is tracked in [#12][issue-12]. |
 | Native serialization | Reference revision | Round trips for `FileType`, `FileAttr`, `RequestId`, `INodeNo`, `FileHandle`, `LockOwner`, and `Version` through Blood `std.json`. |
-| Fetched consumer | #15 | A separate Blood consumer with no local path override fetches and locks a pinned `bfuser` revision on both targets and runs the documented checks. |
+| Fetched consumer | #15 | A separate Blood consumer with no local path override fetches and locks a pinned `bfuser` revision on both targets, grants the documented FFI authority, builds any required native wrapper, and runs the documented protocol and real-mount checks through its normal build. |
 
 Live runs must record early returns and missing prerequisites as `unavailable` or
 `skipped`, not `pass`. Upstream cases can return early when the kernel ABI or
@@ -103,8 +104,8 @@ as universal claims.
 | --- | --- | --- | --- | --- |
 | `B-x64`, `B-arm64` | Blood build and API check for the package and public types | `linux-x64`, `linux-arm64` | Every change | pending [api, runner] |
 | `D-x64`, `D-arm64` | Deterministic protocol tests through a socket pair or in-memory connection | `linux-x64`, `linux-arm64` | Every change | pending [codec, session, runner] |
-| `L-sync-x64`, `L-sync-arm64` | Real mounts with a synchronous `Filesystem` across the coverage axes | `linux-x64`, `linux-arm64` | Live environment run | pending [codec, session, callbacks, mount, helper, live] |
-| `L-async-x64`, `L-async-arm64` | Real mounts with `AsyncFilesystem` on session threads across the coverage axes | `linux-x64`, `linux-arm64` | Live environment run | pending [codec, session, callbacks, mount, helper, live] |
+| `L-sync-x64`, `L-sync-arm64` | Real mounts with a synchronous `Filesystem` across the coverage axes except backing passthrough (P lanes) | `linux-x64`, `linux-arm64` | Live environment run | pending [codec, session, callbacks, notifier, mount, helper, live] |
+| `L-async-x64`, `L-async-arm64` | Real mounts with `AsyncFilesystem` on session threads across the coverage axes except backing passthrough (P lanes) | `linux-x64`, `linux-arm64` | Live environment run | pending [codec, session, callbacks, notifier, mount, helper, live] |
 | `P-x64`, `P-arm64` | Backing passthrough live checks | `linux-x64`, `linux-arm64` | Live environment run | pending [backing, mount, live] |
 | `E-x64`, `E-arm64` | Ported example workflows | `linux-x64`, `linux-arm64` | Live environment run | pending [examples, live] |
 | `F-x64`, `F-arm64` | GitHub-fetched consumer build and checks | `linux-x64`, `linux-arm64` | Release pin | pending [fetched] |

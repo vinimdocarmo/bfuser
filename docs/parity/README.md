@@ -10,12 +10,14 @@ It holds one row for each in-scope public capability from the
 | Field | Value |
 | --- | --- |
 | Reference revision | [cberner/fuser `b5b0f1d681914755582087bfe8b86bf754ff6509`][reference], manifest version 0.23.0 |
+| Reference basis | The pinned manifest identifies 0.23.0 and the pinned ABI source advertises 7.47. Older upstream changelog headings and README usage snippets do not override the pin. |
 | Blood version | 0.0.23 |
 | Targets | GNU/Linux x86-64 (`linux-x64`) and GNU/Linux arm64 (`linux-arm64`) |
 | Planned FUSE ABI ceiling | 7.47 |
 | Backends in scope | Linux `/dev/fuse` through direct mount, `fusermount3`, and legacy `fusermount` |
 | Matrix state | Planning baseline. No row has recorded evidence yet. Every in-scope row is pending. |
-| Blood API reference | Public names follow [PR #16][pr-16] at the time of writing. The foundation is not merged on this branch. |
+| Harness and CI | No deterministic protocol test harness or mount-free CI workflow is included in this matrix baseline. That runner work stays pending on [#3][issue-3], [#4][issue-4], and [#13][issue-13]. |
+| Blood API reference | Foundation public names follow [PR #16][pr-16] at the time of writing; the foundation is not merged on this branch. Names for later session, mount, notifier, async, and backing entry points are planned names owned by their issues. |
 
 Environment metadata for each future run is defined in [Environments and evidence](environments.md).
 This baseline records no pass, skip, or accepted exception.
@@ -30,12 +32,13 @@ Each capability row has these evidence columns.
 | Deterministic protocol | A mount-free test through a socket pair or in-memory connection checks encoded requests, replies, defaults, errors, or negotiation. |
 | Live sync | A real mount with a synchronous `Filesystem` observes the kernel-visible outcome and the callback or reply where useful. |
 | Live async | A real mount with `AsyncFilesystem` on session threads observes the same outcome. |
-| Outcome | `pass` only when every required cell has evidence in its required environment. Skipped, unavailable, and not-applicable cells never count as pass. |
+| Outcome | `pass` only when every required cell has evidence in its required environment or holds an explicit accepted exception. Skipped, unavailable, and not-applicable cells never count as pass. |
 
-Status cells use one of these values.
+Evidence cells and row outcomes use these values. A row outcome is `pending` until every required cell has been evaluated.
 
 | Value | Meaning |
 | --- | --- |
+| `pending` | Required evidence is not recorded yet. In an Outcome cell this is the row summary; the evidence cells name the blockers. |
 | `pending [blockers]` | Required evidence is not recorded. The list names open blockers from the blocker table below. |
 | `pass` | Required evidence exists in the required environment and links to a run record. |
 | `fail` | Evidence exists and shows a mismatch with the reference contract. |
@@ -76,10 +79,12 @@ The following rows stay visible as excluded so no capability disappears silently
 | Capability | Reason | Source |
 | --- | --- | --- |
 | macOS FSKit backend and macOS experimental NFS backend | The port targets GNU/Linux. | [#7][evidence-decision] |
+| Other Linux libc or CPU targets and non-Linux operating systems | The backend decision limits initial targets to GNU/Linux x86-64 and arm64 with Blood v0.0.23. | [#4][backend-decision] |
 | `setvolname` callback and macOS-only `SetAttr` delivery | The callback is macOS-only. Linux does not deliver creation, change, backup time, or macOS file flags through `SetAttr`. | [API inventory][inventory] |
 | Tokio runtime modes `with_own_runtime` and `with_runtime` | Excluded. Session-thread async execution remains in scope. | [#7][evidence-decision] |
 | io_uring transport, passthrough V2 `BACKING_CREATE`, and virtiofs-only submounts or DAX | Outside the pinned upstream Linux capability set. | [API inventory][inventory] |
 | Rust Serde and `rmp-serde` byte compatibility for the seven serializable types | The API decision chose Blood-native JSON. No cross-language wire schema was chosen. | [#5][api-decision] |
+| Rust source signatures and deprecated aliases such as `Request::unique` | The API decision keeps observable behavior and idiomatic Blood names; Rust signatures and deprecated aliases are not compatibility requirements. | [#5][api-decision] |
 | `retrieve` notification | Upstream decodes the opcode but rejects it and exposes no public retrieve call. | [API inventory][inventory] |
 | macOS `AsFd` placeholder behavior, `Session::from_fd` on macOS, `noowners` masked `chown`, and macOS cached ACL behavior | macOS-only behavior. | [API inventory][inventory] |
 
@@ -103,9 +108,9 @@ The following rows stay visible as excluded so no capability disappears silently
 | Document | Rows | Pending | Passing |
 | --- | --- | --- | --- |
 | [Callbacks](callbacks.md) | 46 | 46 | 0 |
-| [Session and mount](session-mount.md) | 30 | 30 | 0 |
+| [Session and mount](session-mount.md) | 31 | 31 | 0 |
 | [Protocol](protocol.md) | 73 | 73 | 0 |
-| Total | 149 | 149 | 0 |
+| Total | 150 | 150 | 0 |
 
 The protocol count contains 62 request, error, INIT, interrupt, async,
 notification, backing, and serialization rows plus 11 public value and flag rows.
@@ -128,6 +133,7 @@ Regenerate counts with
 [inventory]: https://github.com/vinimdocarmo/bfuser-sha256-archive/issues/3
 [api-decision]: https://github.com/vinimdocarmo/bfuser-sha256-archive/issues/5
 [evidence-decision]: https://github.com/vinimdocarmo/bfuser-sha256-archive/issues/7
+[backend-decision]: https://github.com/vinimdocarmo/bfuser-sha256-archive/issues/4
 [pr-16]: https://github.com/vinimdocarmo/bfuser/pull/16
 [issue-2]: https://github.com/vinimdocarmo/bfuser/issues/2
 [issue-3]: https://github.com/vinimdocarmo/bfuser/issues/3
