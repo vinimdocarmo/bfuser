@@ -1,0 +1,78 @@
+namespace bfuser.examples.passthrough_cli
+
+priv fn args_of(values: [str]) -> Vec<str> {
+    let args: Vec<str> = []
+    for value in values {
+        args.push(value.clone())
+    }
+    args
+}
+
+test "passthrough CLI parses backing file and common flags" {
+    let parsed = parse(args_of([
+        "--mount-point",
+        "/mnt/passthrough",
+        "--backing-file",
+        "/tmp/backing",
+        "--async",
+        "--auto-unmount",
+        "--allow-root",
+        "--n-threads",
+        "1",
+        "-o",
+        "noatime",
+    ]).view_of())
+    let .Serve(serve) = move parsed else {
+        assert false
+        return
+    };
+    assert serve.mountpoint == "/mnt/passthrough"
+    assert serve.backing_file == "/tmp/backing"
+    assert serve.async_mode
+    assert serve.auto_unmount
+    assert serve.allow_root
+    assert serve.options.len() == 1
+    assert serve.options[0] == "noatime"
+
+    let equals = parse(args_of(["/mnt/plain", "--backing-file=/tmp/disposable"]).view_of())
+    let .Serve(plain) = move equals else {
+        assert false
+        return
+    };
+    assert plain.mountpoint == "/mnt/plain"
+    assert plain.backing_file == "/tmp/disposable"
+    assert !plain.async_mode
+
+    match parse(args_of(["--help"]).view_of()) {
+        .Help => (),
+        _ => assert false,
+    }
+    match parse(args_of([]).view_of()) {
+        .Error(message) => assert message == "missing mount point",
+        _ => assert false,
+    }
+    match parse(args_of(["/mnt"]).view_of()) {
+        .Error(message) => assert message == "missing backing file",
+        _ => assert false,
+    }
+    match parse(args_of(["/mnt", "--backing-file"]).view_of()) {
+        .Error(message) => assert message == "--backing-file requires a path",
+        _ => assert false,
+    }
+    match parse(args_of(["/mnt", "--backing-file="]).view_of()) {
+        .Error(message) => assert message == "--backing-file requires a path",
+        _ => assert false,
+    }
+    match parse(args_of(["/mnt", "--backing-file", "/a", "--backing-file", "/b"]).view_of()) {
+        .Error(message) => assert message == "backing file given more than once",
+        _ => assert false,
+    }
+    match parse(args_of(["/mnt", "--backing-file", "/a", "--clone-fd"]).view_of()) {
+        .Error(message) => assert message.starts_with("--clone-fd is not supported"),
+        _ => assert false,
+    }
+    match parse(args_of(["/mnt", "--backing-file", "/a", "--n-threads", "2"]).view_of()) {
+        .Error(message) => assert message == "--n-threads supports only one worker",
+        _ => assert false,
+    }
+}

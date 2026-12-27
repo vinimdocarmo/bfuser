@@ -1,0 +1,439 @@
+namespace bfuser.examples.passthrough
+
+priv const REQUEST: bfuser.filesystem.RequestContext = bfuser.filesystem.RequestContext {
+    id: bfuser.values.RequestId { value: 1 },
+    pid: 7,
+}
+priv const ROOT: bfuser.values.INodeNo = bfuser.values.INodeNo.ROOT
+priv const FILE: bfuser.values.INodeNo = bfuser.values.INodeNo { value: 2 }
+priv const BACKING: str = "/backing"
+priv const BACKING_BYTES: str = "backing-bytes-v1"
+priv const DEVICE_FD: i32 = 70
+
+@derive(Copy, Eq, Show)
+priv struct BackingOpenCall {
+    device_fd: i32,
+    backing_fd: i32,
+    flags: u32,
+    padding: u64,
+}
+
+@derive(Copy, Eq, Show)
+priv struct BackingCloseCall {
+    device_fd: i32,
+    backing_id: u32,
+}
+
+@derive(Copy, Eq, Show)
+priv enum OpenStep {
+    Return(u32),
+    Fail(i32),
+}
+
+priv struct FakeState {
+    open_calls: Vec<BackingOpenCall> = [],
+    close_calls: Vec<BackingCloseCall> = [],
+    closed_fds: Vec<i32> = [],
+    open_script: Vec<OpenStep> = [],
+    open_index: u64 = 0,
+}
+
+priv fn push_open_step(state: view Shared<Mutex<FakeState>>, step: OpenStep) {
+    Shared.with_mutex(state, { mut s => s.open_script.push(step) })
+}
+
+priv fn open_calls(state: view Shared<Mutex<FakeState>>) -> Vec<BackingOpenCall> {
+    Shared.with_mutex(state, { s => s.open_calls.clone() })
+}
+
+priv fn close_calls(state: view Shared<Mutex<FakeState>>) -> Vec<BackingCloseCall> {
+    Shared.with_mutex(state, { s => s.close_calls.clone() })
+}
+
+priv fn closed_fds(state: view Shared<Mutex<FakeState>>) -> Vec<i32> {
+    Shared.with_mutex(state, { s => s.closed_fds.clone() })
+}
+
+priv layer bfuser.linux.Kernel.PassthroughFake(
+    move state: Shared<Mutex<FakeState>>,
+): bfuser.linux.Kernel {
+    fn open(path: str, flags: i32, mode: u32) -> i32 fails { std.os.Errno } {
+        let _ = path
+        let _ = flags
+        let _ = mode
+        fail std.os.Errno { code: bfuser.errno.Errno.ENOSYS.code() }
+    }
+
+    fn close(fd: i32) -> () fails { std.os.Errno } {
+        Shared.with_mutex(state, { mut s => s.closed_fds.push(fd) })
+        ()
+    }
+
+    fn read(fd: i32, mut buf: [u8]) -> u64 fails { std.os.Errno } {
+        let _ = fd
+        let _ = buf
+        0
+    }
+
+    fn writev(fd: i32, parts: [[u8]]) -> u64 fails { std.os.Errno } {
+        let _ = fd
+        let _ = parts
+        0
+    }
+
+    fn fstat_mode(fd: i32) -> u32 fails { std.os.Errno } {
+        let _ = fd
+        0
+    }
+
+    fn poll_events(fd: i32, timeout_ms: i32) -> i16 fails { std.os.Errno } {
+        let _ = fd
+        let _ = timeout_ms
+        0
+    }
+
+    fn ioctl_clone(target_fd: i32, source_fd: i32) -> () fails { std.os.Errno } {
+        let _ = target_fd
+        let _ = source_fd
+        ()
+    }
+
+    fn ioctl_backing_open(
+        device_fd: i32,
+        backing_fd: i32,
+        flags: u32,
+        padding: u64,
+    ) -> u32 fails { std.os.Errno } {
+        let outcome: Result<u32, i32> = Shared.with_mutex(state, { mut s => {
+            s.open_calls.push(BackingOpenCall { device_fd, backing_fd, flags, padding })
+            let scripted = s.open_script.get_cloned(s.open_index)
+            let step = match scripted {
+                .Some(value) => value,
+                .None => OpenStep.Return(1),
+            }
+            s.open_index += 1
+            match step {
+                .Return(id) => .Ok(id),
+                .Fail(code) => .Err(code),
+            }
+        } })
+        match outcome {
+            .Ok(id) => id,
+            .Err(code) => fail std.os.Errno { code },
+        }
+    }
+
+    fn ioctl_backing_close(device_fd: i32, backing_id: u32) -> () fails { std.os.Errno } {
+        Shared.with_mutex(state, { mut s => s.close_calls.push(BackingCloseCall { device_fd, backing_id }) })
+        ()
+    }
+
+    fn getuid() -> u32 { 0 }
+    fn getgid() -> u32 { 0 }
+
+    fn page_size() -> u32 fails { std.os.Errno } { 4096 }
+
+    fn mount(
+        source: Option<str>,
+        target: str,
+        fstype: str,
+        flags: u64,
+        data: Option<str>,
+    ) -> () fails { std.os.Errno } {
+        let _ = source
+        let _ = target
+        let _ = fstype
+        let _ = flags
+        let _ = data
+        ()
+    }
+
+    fn umount2(target: str, flags: i32) -> () fails { std.os.Errno } {
+        let _ = target
+        let _ = flags
+        ()
+    }
+}
+
+priv fn dir_at(cookie: u64) -> bfuser.filesystem.DirectoryPosition {
+    bfuser.filesystem.DirectoryPosition {
+        ino: ROOT,
+        handle: bfuser.values.FileHandle.STATELESS,
+        cookie: bfuser.filesystem.DirectoryCookie { value: cookie },
+    }
+}
+
+priv fn file_at(handle: bfuser.values.FileHandle, offset: u64) -> bfuser.filesystem.FilePosition {
+    bfuser.filesystem.FilePosition { ino: FILE, handle, offset }
+}
+
+test "passthrough lookup, getattr, and readdir match the upstream layout" {
+    let fake = Shared.new_mutex(FakeState {})
+    defer Shared.release_mutex(move fake)
+    provide {
+        bfuser.linux.Kernel.PassthroughFake(Shared.share(fake)),
+        std.sys.MemFs,
+        std.sys.Stdio.Null,
+    } {
+        let channel = bfuser.linux.BackingChannel.new(DEVICE_FD)
+        let state = Shared.new_mutex(PassthroughState.new(move channel, BACKING.clone(), 501, 20))
+        defer PassthroughState.close(move state)
+        provide { Filesystem.Passthrough(state) } {
+            let root = bfuser.filesystem.Filesystem.getattr(REQUEST, ROOT, .None)?
+            assert root.attr.ino == ROOT
+            assert root.attr.size == 0
+            assert root.attr.blocks == 0
+            assert root.attr.kind == .Directory
+            assert root.attr.perm.bits == 0o755
+            assert root.attr.nlink == 2
+            assert root.attr.uid == 501
+            assert root.attr.gid == 20
+            assert root.attr.blksize == 512
+            assert root.ttl == TTL
+
+            let entry = bfuser.filesystem.Filesystem.lookup(REQUEST, ROOT, std.bytes.of_str("passthrough"))?
+            assert entry.attr.ino == FILE
+            assert entry.attr.size == 123_456
+            assert entry.attr.blocks == 1
+            assert entry.attr.kind == .RegularFile
+            assert entry.attr.perm.bits == 0o644
+            assert entry.attr.nlink == 1
+            assert entry.attr.uid == 333
+            assert entry.attr.gid == 333
+            assert entry.attr.blksize == 512
+            assert entry.generation.value == 0
+            assert entry.entry_ttl == TTL
+            assert entry.attr_ttl == TTL
+
+            let file = bfuser.filesystem.Filesystem.getattr(REQUEST, FILE, .None)?
+            assert file.attr.ino == FILE
+            assert file.attr.size == 123_456
+            assert file.ttl == TTL
+            assert (try bfuser.filesystem.Filesystem.lookup(REQUEST, ROOT, std.bytes.of_str("missing"))).err() == .Some(bfuser.errno.Errno.ENOENT)
+            assert (try bfuser.filesystem.Filesystem.lookup(REQUEST, FILE, std.bytes.of_str("passthrough"))).err() == .Some(bfuser.errno.Errno.ENOENT)
+            assert (try bfuser.filesystem.Filesystem.getattr(REQUEST, bfuser.values.INodeNo { value: 99 }, .None)).err() == .Some(bfuser.errno.Errno.ENOENT)
+
+            let all = bfuser.filesystem.Filesystem.readdir(REQUEST, dir_at(0), 4096)?
+            assert all.entries.len() == 3
+            assert all.entries[0].name == std.bytes.of_str(".")
+            assert all.entries[0].ino == ROOT
+            assert all.entries[0].kind == .Directory
+            assert all.entries[0].next_cookie.value == 1
+            assert all.entries[1].name == std.bytes.of_str("..")
+            assert all.entries[1].next_cookie.value == 2
+            assert all.entries[2].name == std.bytes.of_str("passthrough")
+            assert all.entries[2].ino == FILE
+            assert all.entries[2].kind == .RegularFile
+            assert all.entries[2].next_cookie.value == 3
+
+            let resumed = bfuser.filesystem.Filesystem.readdir(REQUEST, dir_at(2), 4096)?
+            assert resumed.entries.len() == 1
+            assert resumed.entries[0].name == std.bytes.of_str("passthrough")
+            let exhausted = bfuser.filesystem.Filesystem.readdir(REQUEST, dir_at(3), 4096)?
+            assert exhausted.entries.len() == 0
+            assert (try bfuser.filesystem.Filesystem.readdir(REQUEST, bfuser.filesystem.DirectoryPosition {
+                ino: FILE,
+                handle: bfuser.values.FileHandle.STATELESS,
+                cookie: bfuser.filesystem.DirectoryCookie { value: 0 },
+            }, 4096)).err() == .Some(bfuser.errno.Errno.ENOENT)
+        }
+    }
+}
+
+test "passthrough init negotiates passthrough and stack depth two or refuses" {
+    let fake = Shared.new_mutex(FakeState {})
+    defer Shared.release_mutex(move fake)
+    provide {
+        bfuser.linux.Kernel.PassthroughFake(Shared.share(fake)),
+        std.sys.MemFs,
+        std.sys.Stdio.Null,
+    } {
+        let channel = bfuser.linux.BackingChannel.new(DEVICE_FD)
+        let state = Shared.new_mutex(PassthroughState.new(move channel, BACKING.clone(), 501, 20))
+        defer PassthroughState.close(move state)
+        provide { Filesystem.Passthrough(state) } {
+            let passthrough = bfuser.flags.InitFlags.FUSE_PASSTHROUGH
+            let offered = passthrough.union(bfuser.flags.InitFlags.FUSE_INIT_EXT)
+            let config = bfuser.filesystem.KernelConfig.from_init(
+                bfuser.values.Version { major: 7, minor: 47 },
+                offered,
+                0x10000,
+                false,
+                bfuser.linux.SessionAcl.Owner,
+                4096,
+            )
+            bfuser.filesystem.Filesystem.init(REQUEST, mut config)?
+            assert config.max_stack_depth == 2
+            assert bfuser.filesystem.KernelConfig.reply_flags(config).contains(passthrough)
+
+            let refused_config = bfuser.filesystem.KernelConfig.from_init(
+                bfuser.values.Version { major: 7, minor: 47 },
+                bfuser.flags.InitFlags.FUSE_INIT_EXT,
+                0x10000,
+                false,
+                bfuser.linux.SessionAcl.Owner,
+                4096,
+            )
+            let refused = try bfuser.filesystem.Filesystem.init(REQUEST, mut refused_config)
+            match move refused {
+                .Err(error) => assert bfuser.filesystem.InitError.wire_errno(error) == bfuser.errno.Errno.EOPNOTSUPP,
+                .Ok(_) => assert false,
+            }
+            assert refused_config.max_stack_depth == 0
+        }
+    }
+}
+
+test "passthrough open reuses one backing across handles, release closes it, and fallback read serves bytes" {
+    let fake = Shared.new_mutex(FakeState {})
+    defer Shared.release_mutex(move fake)
+    push_open_step(fake, .Return(0x11))
+    push_open_step(fake, .Return(0x22))
+    provide {
+        bfuser.linux.Kernel.PassthroughFake(Shared.share(fake)),
+        std.sys.MemFs,
+        std.sys.Stdio.Null,
+    } {
+        std.sys.Fs.write(BACKING, std.bytes.of_str(BACKING_BYTES))?
+        let channel = bfuser.linux.BackingChannel.new(DEVICE_FD)
+        let state = Shared.new_mutex(PassthroughState.new(move channel, BACKING.clone(), 501, 20))
+        defer PassthroughState.close(move state)
+        provide { Filesystem.Passthrough(state) } {
+            assert (try bfuser.filesystem.Filesystem.open(
+                REQUEST,
+                bfuser.values.INodeNo { value: 99 },
+                bfuser.flags.OpenFlags { bits: 0 },
+                false,
+            )).err() == .Some(bfuser.errno.Errno.ENOENT)
+            assert open_calls(fake).len() == 0
+
+            let empty_flags = bfuser.flags.OpenFlags { bits: 0 }
+            let first = bfuser.filesystem.Filesystem.open(REQUEST, FILE, empty_flags, false)?
+            let second = bfuser.filesystem.Filesystem.open(REQUEST, FILE, empty_flags, false)?
+            assert first.handle.value == 1
+            assert second.handle.value == 2
+            let .Passthrough(first_flags, first_backing) = first.mode() else {
+                assert false
+                return
+            };
+            let .Passthrough(second_flags, second_backing) = second.mode() else {
+                assert false
+                return
+            };
+            assert first_flags == bfuser.flags.FopenFlags.FOPEN_PASSTHROUGH
+            assert second_flags == bfuser.flags.FopenFlags.FOPEN_PASSTHROUGH
+            assert first_backing.raw == 0x11
+            assert second_backing.raw == 0x11
+
+            let opened = open_calls(fake)
+            assert opened.len() == 1
+            assert opened[0].device_fd == DEVICE_FD
+            assert opened[0].backing_fd >= 0
+            assert opened[0].flags == 0
+            assert opened[0].padding == 0
+
+            let first_bytes = bfuser.examples.support.read_bytes(bfuser.filesystem.Filesystem.read(
+                REQUEST,
+                file_at(first.handle, 0),
+                7,
+                empty_flags,
+                .None,
+            )?)
+            assert first_bytes == std.bytes.of_str("backing")
+            let second_bytes = bfuser.examples.support.read_bytes(bfuser.filesystem.Filesystem.read(
+                REQUEST,
+                file_at(second.handle, 8),
+                5,
+                empty_flags,
+                .None,
+            )?)
+            assert second_bytes == std.bytes.of_str("bytes")
+            let eof = bfuser.examples.support.read_bytes(bfuser.filesystem.Filesystem.read(
+                REQUEST,
+                file_at(second.handle, 100),
+                5,
+                empty_flags,
+                .None,
+            )?)
+            assert eof.len() == 0
+            assert (try bfuser.filesystem.Filesystem.read(
+                REQUEST,
+                file_at(bfuser.values.FileHandle { value: 99 }, 0),
+                5,
+                empty_flags,
+                .None,
+            )).err() == .Some(bfuser.errno.Errno.EBADF)
+
+            bfuser.filesystem.Filesystem.release(REQUEST, FILE, first.handle, empty_flags, .None, false)?
+            assert close_calls(fake).len() == 0
+            assert (try bfuser.filesystem.Filesystem.read(
+                REQUEST,
+                file_at(first.handle, 0),
+                5,
+                empty_flags,
+                .None,
+            )).err() == .Some(bfuser.errno.Errno.EBADF)
+
+            bfuser.filesystem.Filesystem.release(REQUEST, FILE, second.handle, empty_flags, .None, false)?
+            let closes = close_calls(fake)
+            assert closes.len() == 1
+            assert closes[0].device_fd == DEVICE_FD
+            assert closes[0].backing_id == 0x11
+
+            bfuser.filesystem.Filesystem.release(REQUEST, FILE, second.handle, empty_flags, .None, false)?
+            assert close_calls(fake).len() == 1
+
+            let third = bfuser.filesystem.Filesystem.open(REQUEST, FILE, empty_flags, false)?
+            assert third.handle.value == 3
+            let .Passthrough(_, third_backing) = third.mode() else {
+                assert false
+                return
+            };
+            assert third_backing.raw == 0x22
+            assert open_calls(fake).len() == 2
+            let third_bytes = bfuser.examples.support.read_bytes(bfuser.filesystem.Filesystem.read(
+                REQUEST,
+                file_at(third.handle, 0),
+                20,
+                empty_flags,
+                .None,
+            )?)
+            assert third_bytes == std.bytes.of_str(BACKING_BYTES)
+            bfuser.filesystem.Filesystem.release(REQUEST, FILE, third.handle, empty_flags, .None, false)?
+            let after_third = close_calls(fake)
+            assert after_third.len() == 2
+            assert after_third[1].backing_id == 0x22
+        }
+    }
+    let closed = closed_fds(fake)
+    assert closed.len() == 1
+    assert closed[0] == DEVICE_FD
+}
+
+test "passthrough open maps a missing backing file and a failed registration without closing twice" {
+    let fake = Shared.new_mutex(FakeState {})
+    defer Shared.release_mutex(move fake)
+    push_open_step(fake, .Fail(bfuser.errno.Errno.EPERM.code()))
+    provide {
+        bfuser.linux.Kernel.PassthroughFake(Shared.share(fake)),
+        std.sys.MemFs,
+        std.sys.Stdio.Null,
+    } {
+        let channel = bfuser.linux.BackingChannel.new(DEVICE_FD)
+        let state = Shared.new_mutex(PassthroughState.new(move channel, BACKING.clone(), 501, 20))
+        defer PassthroughState.close(move state)
+        provide { Filesystem.Passthrough(state) } {
+            let empty_flags = bfuser.flags.OpenFlags { bits: 0 }
+            assert (try bfuser.filesystem.Filesystem.open(REQUEST, FILE, empty_flags, false)).err() == .Some(bfuser.errno.Errno.ENOENT)
+            assert open_calls(fake).len() == 0
+
+            std.sys.Fs.write(BACKING, std.bytes.of_str(BACKING_BYTES))?
+            assert (try bfuser.filesystem.Filesystem.open(REQUEST, FILE, empty_flags, false)).err() == .Some(bfuser.errno.Errno.EPERM)
+            assert open_calls(fake).len() == 1
+            assert close_calls(fake).len() == 0
+        }
+    }
+    let closed = closed_fds(fake)
+    assert closed.len() == 1
+    assert closed[0] == DEVICE_FD
+}
