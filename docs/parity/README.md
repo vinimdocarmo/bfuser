@@ -15,12 +15,12 @@ It holds one row for each in-scope public capability from the
 | Targets | GNU/Linux x86-64 (`linux-x64`) and GNU/Linux arm64 (`linux-arm64`) |
 | Planned FUSE ABI ceiling | 7.47 |
 | Backends in scope | Linux `/dev/fuse` through direct mount, `fusermount3`, and legacy `fusermount` |
-| Matrix state | Planning baseline. No row has recorded evidence yet. Every in-scope row is pending. |
-| Harness and CI | No deterministic protocol test harness or mount-free CI workflow is included in this matrix baseline. That runner work stays pending on [#3][issue-3], [#4][issue-4], and [#13][issue-13]. |
+| Matrix state | Every row outcome is still pending. One mount-free Linux arm64 deterministic run, [D-arm64-20261227-a](evidence/D-arm64-20261227-a.md), records evidence for deterministic protocol cells; all other cells stay pending. |
+| Harness and CI | The package includes mount-free protocol/session tests and a mount-free workflow. The recorded local Linux arm64 Docker run covers deterministic protocol cells only; x86-64, hosted CI execution, live sync, live async, and full parity remain pending on [#13][issue-13]. |
 | Blood API reference | Foundation public names follow [PR #16][pr-16] at the time of writing; the foundation is not merged on this branch. Names for later session, mount, notifier, async, and backing entry points are planned names owned by their issues. |
 
-Environment metadata for each future run is defined in [Environments and evidence](environments.md).
-This baseline records no pass, skip, or accepted exception.
+Environment metadata for the recorded and future runs is defined in [Environments and evidence](environments.md).
+This baseline records one local D-arm64 pass run and no live, skip, or accepted exception.
 
 ## How to read the matrix
 
@@ -111,6 +111,10 @@ The following rows stay visible as excluded so no capability disappears silently
 | [Session and mount](session-mount.md) | 31 | 31 | 0 |
 | [Protocol](protocol.md) | 73 | 73 | 0 |
 | Total | 150 | 150 | 0 |
+
+D-arm64-20261227-a marks deterministic protocol cells `pass` in 51 protocol-document
+rows, 40 callback rows, and 5 session-and-mount rows. Row outcomes remain pending
+until every required cell is evaluated.
 
 The protocol count contains 62 request, error, INIT, interrupt, async,
 notification, backing, and serialization rows plus 11 public value and flag rows.

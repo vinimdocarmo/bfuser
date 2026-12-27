@@ -1,8 +1,8 @@
 # Environments and evidence
 
 Targets, environment metadata, coverage axes, the upstream test basis, and the
-pending test lanes for the parity matrix. No live or mount-free evidence record
-exists at this baseline.
+pending test lanes for the parity matrix. One mount-free Linux arm64 evidence
+record exists at this baseline; no live evidence record exists.
 
 ## Target toolchain
 
@@ -57,16 +57,16 @@ the value. A run covers one or more values and records them in its metadata.
 
 | Axis | Required values | Evidence required | Status |
 | --- | --- | --- | --- |
-| Target | `linux-x64`, `linux-arm64` | Build, mount-free, and live runs on both targets | pending [api, runner, live] |
+| Target | `linux-x64`, `linux-arm64` | Build, mount-free, and live runs on both targets | partial: D-arm64 recorded; x64 build/mount-free and live runs pending [api, runner, live] |
 | Mount mode | Direct, `fusermount3`, legacy `fusermount` | Live runs with each available mode per target | pending [mount, helper, live] |
 | Privilege | Elevated with root or `CAP_SYS_ADMIN`, unprivileged | Live runs for each mode. Record effective IDs, capabilities, and helper availability. | pending [mount, helper, live] |
 | Descriptor topology | Shared `/dev/fuse` fd, cloned fd per worker with multiple workers | Live runs with `clone_fd` false and true and more than one worker | pending [mount, live] |
 | Connection source | Owned mount, external fd | Mount-free socket or fd tests and live external connection run | pending [session, mount, live] |
 | Backing | Backing open and close, passthrough | Live run with ABI 7.40 or later, root in the initial user namespace, and `CAP_SYS_ADMIN` | pending [backing, live] |
-| Interrupts | Sync `EINTR` and `EAGAIN` retry, sync `ENOSYS` disable, async interruptible cancellation | Deterministic frames and live blocked-request runs | pending [session, runner, live] |
-| Notifications | Poll, entry invalidation, inode invalidation, store, delete, entry expiry, epoch, prune, resend | Deterministic encoding and gate tests plus live effect runs on capable ABIs | pending [notifier, runner, live] |
-| Linux operations | Statx, tmpfile, security contexts, idmapped mounts, xattrs and ACLs, locks, bmap, ioctl, poll, fallocate, lseek, copy_file_range, syncfs | Per-callback rows and live runs on a capable kernel and ABI | pending [callbacks, codec, session, live] |
-| Serialization | Seven upstream Serde types as Blood-native JSON | Mount-free round trips on both targets and fetched-dependency build | pending [api, runner, fetched] |
+| Interrupts | Sync `EINTR` and `EAGAIN` retry, sync `ENOSYS` disable, async interruptible cancellation | Deterministic frames and live blocked-request runs | partial: deterministic frame/tracker cases recorded; live and async pending [session, runner, live] |
+| Notifications | Poll, entry invalidation, inode invalidation, store, delete, entry expiry, epoch, prune, resend | Deterministic encoding and gate tests plus live effect runs on capable ABIs | partial: deterministic encoding and gate cases recorded; live effect runs pending [notifier, runner, live] |
+| Linux operations | Statx, tmpfile, security contexts, idmapped mounts, xattrs and ACLs, locks, bmap, ioctl, poll, fallocate, lseek, copy_file_range, syncfs | Per-callback rows and live runs on a capable kernel and ABI | partial: deterministic codec/session cells recorded; live runs pending [callbacks, live] |
+| Serialization | Seven upstream Serde types as Blood-native JSON | Mount-free round trips on both targets and fetched-dependency build | partial: arm64 mount-free round trips recorded; x64 and fetched-dependency build pending [api, runner, fetched] |
 | Session-thread async | All operation families without `interrupt` and with slice `forget` | Live async runs matching each live sync row | pending [session, mount, live] |
 
 ## Upstream test basis
@@ -103,7 +103,7 @@ as universal claims.
 | Lane | Scope | Targets | Trigger | Status |
 | --- | --- | --- | --- | --- |
 | `B-x64`, `B-arm64` | Blood build and API check for the package and public types | `linux-x64`, `linux-arm64` | Every change | pending [api, runner] |
-| `D-x64`, `D-arm64` | Deterministic protocol tests through a socket pair or in-memory connection | `linux-x64`, `linux-arm64` | Every change | pending [codec, session, runner] |
+| `D-x64`, `D-arm64` | Deterministic protocol tests through a socket pair or in-memory connection | `linux-x64`, `linux-arm64` | Every change | partial: D-arm64 local run recorded; D-x64 and hosted CI pending [runner] |
 | `L-sync-x64`, `L-sync-arm64` | Real mounts with a synchronous `Filesystem` across the coverage axes except backing passthrough (P lanes) | `linux-x64`, `linux-arm64` | Live environment run | pending [codec, session, callbacks, notifier, mount, helper, live] |
 | `L-async-x64`, `L-async-arm64` | Real mounts with `AsyncFilesystem` on session threads across the coverage axes except backing passthrough (P lanes) | `linux-x64`, `linux-arm64` | Live environment run | pending [codec, session, callbacks, notifier, mount, helper, live] |
 | `P-x64`, `P-arm64` | Backing passthrough live checks | `linux-x64`, `linux-arm64` | Live environment run | pending [backing, mount, live] |
@@ -112,14 +112,14 @@ as universal claims.
 
 ## Evidence ledger
 
-No evidence records exist at this baseline. Future records live under
+One mount-free evidence record exists at this baseline. Future records live under
 `docs/parity/evidence/` and use the template in
 [the evidence guide](evidence/README.md). Add one ledger row for each recorded
 run and link it from the changed matrix cells.
 
 | Evidence ID | Lane | Target | Environment summary | Scope | Outcome | Record |
 | --- | --- | --- | --- | --- | --- | --- |
-| none yet | n/a | n/a | n/a | n/a | n/a | n/a |
+| D-arm64-20261227-a | D-arm64 | linux-arm64 | Ubuntu 20.04.6, glibc 2.31, Linux 7.0.14-linuxkit Docker container, Blood 0.0.23, mount-free | Deterministic codec/session tests for capability IDs in the run record | pass | [D-arm64-20261227-a](evidence/D-arm64-20261227-a.md) |
 
 [reference]: https://github.com/cberner/fuser/tree/b5b0f1d681914755582087bfe8b86bf754ff6509
 [issue-12]: https://github.com/vinimdocarmo/bfuser/issues/12
