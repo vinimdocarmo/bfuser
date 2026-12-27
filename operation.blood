@@ -1,0 +1,229 @@
+namespace bfuser.session
+
+/// A decoded request handed to the session by the protocol layer.
+pub struct Request {
+    pub context: bfuser.filesystem.RequestContext,
+    pub operation: Operation,
+}
+
+pub enum Operation {
+    Destroy,
+    Interrupt(bfuser.values.RequestId),
+    Forget(bfuser.filesystem.Forget),
+    BatchForget(Vec<bfuser.filesystem.Forget>),
+    Lookup {
+        parent: bfuser.values.INodeNo,
+        name: Vec<u8>,
+    },
+    Getattr {
+        ino: bfuser.values.INodeNo,
+        handle: Option<bfuser.values.FileHandle>,
+    },
+    Statx {
+        ino: bfuser.values.INodeNo,
+        handle: Option<bfuser.values.FileHandle>,
+        mask: bfuser.flags.StatxMask,
+    },
+    Setattr {
+        ino: bfuser.values.INodeNo,
+        handle: Option<bfuser.values.FileHandle>,
+        changes: bfuser.values.SetAttr,
+        kill_suid_gid: bool,
+    },
+    Readlink(bfuser.values.INodeNo),
+    Mknod {
+        creation: bfuser.filesystem.Creation,
+        name: Vec<u8>,
+        kind: bfuser.values.FileType,
+        rdev: u32,
+    },
+    Mkdir {
+        creation: bfuser.filesystem.Creation,
+        name: Vec<u8>,
+    },
+    Unlink {
+        parent: bfuser.values.INodeNo,
+        name: Vec<u8>,
+    },
+    Rmdir {
+        parent: bfuser.values.INodeNo,
+        name: Vec<u8>,
+    },
+    Symlink {
+        parent: bfuser.values.INodeNo,
+        name: Vec<u8>,
+        target: Vec<u8>,
+        owner: bfuser.values.Owner,
+        security_contexts: Vec<bfuser.filesystem.SecurityContext>,
+    },
+    Rename {
+        parent: bfuser.values.INodeNo,
+        name: Vec<u8>,
+        new_parent: bfuser.values.INodeNo,
+        new_name: Vec<u8>,
+        flags: bfuser.flags.RenameFlags,
+        owner: Option<bfuser.values.Owner>,
+    },
+    Link {
+        ino: bfuser.values.INodeNo,
+        new_parent: bfuser.values.INodeNo,
+        new_name: Vec<u8>,
+    },
+    Create {
+        creation: bfuser.filesystem.Creation,
+        name: Vec<u8>,
+        flags: bfuser.flags.OpenFlags,
+        kill_suid_gid: bool,
+    },
+    Tmpfile {
+        creation: bfuser.filesystem.Creation,
+        flags: bfuser.flags.OpenFlags,
+        kill_suid_gid: bool,
+    },
+    Open {
+        ino: bfuser.values.INodeNo,
+        flags: bfuser.flags.OpenFlags,
+        kill_suid_gid: bool,
+    },
+    Read {
+        file: bfuser.filesystem.FilePosition,
+        size: u32,
+        flags: bfuser.flags.OpenFlags,
+        lock_owner: Option<bfuser.values.LockOwner>,
+    },
+    Write {
+        file: bfuser.filesystem.FilePosition,
+        data: Vec<u8>,
+        write_flags: bfuser.flags.WriteFlags,
+        flags: bfuser.flags.OpenFlags,
+        lock_owner: Option<bfuser.values.LockOwner>,
+    },
+    Flush {
+        ino: bfuser.values.INodeNo,
+        handle: bfuser.values.FileHandle,
+        lock_owner: bfuser.values.LockOwner,
+    },
+    Release {
+        ino: bfuser.values.INodeNo,
+        handle: bfuser.values.FileHandle,
+        flags: bfuser.flags.OpenFlags,
+        lock_owner: Option<bfuser.values.LockOwner>,
+        flush: bool,
+    },
+    Fsync {
+        ino: bfuser.values.INodeNo,
+        handle: bfuser.values.FileHandle,
+        datasync: bool,
+    },
+    Opendir {
+        ino: bfuser.values.INodeNo,
+        flags: bfuser.flags.OpenFlags,
+    },
+    Readdir {
+        dir: bfuser.filesystem.DirectoryPosition,
+        size: u32,
+    },
+    Readdirplus {
+        dir: bfuser.filesystem.DirectoryPosition,
+        size: u32,
+    },
+    Releasedir {
+        ino: bfuser.values.INodeNo,
+        handle: bfuser.values.FileHandle,
+        flags: bfuser.flags.OpenFlags,
+    },
+    Fsyncdir {
+        ino: bfuser.values.INodeNo,
+        handle: bfuser.values.FileHandle,
+        datasync: bool,
+    },
+    Statfs(bfuser.values.INodeNo),
+    Access {
+        ino: bfuser.values.INodeNo,
+        mask: bfuser.flags.AccessFlags,
+    },
+    Setxattr {
+        ino: bfuser.values.INodeNo,
+        name: Vec<u8>,
+        value: Vec<u8>,
+        flags: bfuser.flags.XattrFlags,
+        kill_sgid: bool,
+    },
+    Getxattr {
+        ino: bfuser.values.INodeNo,
+        name: Vec<u8>,
+        size: u32,
+    },
+    Listxattr {
+        ino: bfuser.values.INodeNo,
+        size: u32,
+    },
+    Removexattr {
+        ino: bfuser.values.INodeNo,
+        name: Vec<u8>,
+    },
+    Getlk {
+        ino: bfuser.values.INodeNo,
+        handle: bfuser.values.FileHandle,
+        owner: bfuser.values.LockOwner,
+        range: bfuser.filesystem.LockRange,
+        lock_type: bfuser.flags.LockType,
+    },
+    Setlk {
+        ino: bfuser.values.INodeNo,
+        handle: bfuser.values.FileHandle,
+        lock: bfuser.filesystem.SetLock,
+    },
+    Flock {
+        ino: bfuser.values.INodeNo,
+        handle: bfuser.values.FileHandle,
+        owner: bfuser.values.LockOwner,
+        lock_type: bfuser.flags.LockType,
+        pid: u32,
+        wait: bool,
+    },
+    Bmap {
+        ino: bfuser.values.INodeNo,
+        block_size: u32,
+        index: u64,
+    },
+    Ioctl {
+        ino: bfuser.values.INodeNo,
+        handle: bfuser.values.FileHandle,
+        flags: bfuser.flags.IoctlFlags,
+        cmd: u32,
+        input: Vec<u8>,
+        out_size: u32,
+    },
+    Poll {
+        ino: bfuser.values.INodeNo,
+        handle: bfuser.values.FileHandle,
+        events: bfuser.flags.PollEvents,
+        wake_handle: Option<bfuser.filesystem.PollHandle>,
+    },
+    Fallocate {
+        file: bfuser.filesystem.FilePosition,
+        length: u64,
+        mode: bfuser.flags.FallocateFlags,
+    },
+    Lseek {
+        file: bfuser.filesystem.FilePosition,
+        whence: bfuser.flags.Whence,
+    },
+    CopyFileRange {
+        source: bfuser.filesystem.FilePosition,
+        destination: bfuser.filesystem.FilePosition,
+        length: u64,
+        flags: bfuser.flags.CopyFileRangeFlags,
+    },
+    Syncfs(bfuser.values.INodeNo),
+}
+
+/// Whether the request expects a reply. Forgets never answer; interrupts only answer
+/// ENOSYS when interrupts are disabled.
+pub fn Operation.expects_reply(op: Operation) -> bool {
+    match op {
+        .Forget(_) | .BatchForget(_) | .Interrupt(_) => false,
+        _ => true,
+    }
+}

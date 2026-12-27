@@ -199,6 +199,20 @@ pub fn ReplyOutbox.pending_count(outbox: ReplyOutbox) -> u64 {
     std.sync.Shared.with_mutex(outbox.messages, { queue => queue.len() })
 }
 
+/// Whether a completed message for `id` is waiting to be flushed. A reply-taking handler
+/// that did not complete inline leaves no message here, so the session can pass on a held
+/// interrupt after the handler returns.
+pub fn ReplyOutbox.has_message(outbox: ReplyOutbox, id: bfuser.values.RequestId) -> bool {
+    std.sync.Shared.with_mutex(outbox.messages, { queue =>
+        for message in queue {
+            if message.id == id {
+                return true
+            }
+        }
+        false
+    })
+}
+
 pub fn ReplyOutbox.release(move outbox: ReplyOutbox) {
     let ReplyOutbox { messages } = move outbox
     std.sync.Shared.release_mutex(move messages)

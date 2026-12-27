@@ -1,0 +1,50 @@
+namespace bfuser.session
+
+/// Inputs the protocol negotiation needs from the session configuration. Wire defaults and
+/// limit setters belong to the protocol layer (#3).
+@derive(Copy, Eq)
+pub struct InitSettings {
+    pub default_permissions: bool,
+}
+
+/// Result of decoding the first (or retry) INIT frame.
+pub enum DecodedInit {
+    /// INIT is ready to hand to the filesystem. `config` already carries the protocol
+    /// layer's default requested flags and limits for this ABI and settings.
+    Run {
+        context: bfuser.filesystem.RequestContext,
+        config: bfuser.filesystem.KernelConfig,
+    },
+    /// The kernel major is newer than ours; send our version and wait for another INIT.
+    NewerMajor {
+        id: bfuser.values.RequestId,
+        version: bfuser.values.Version,
+    },
+    /// Unsupported ABI or invalid INIT; answer `errno` and end the handshake.
+    Reject {
+        id: bfuser.values.RequestId,
+        errno: bfuser.errno.Errno,
+    },
+    Malformed,
+}
+
+/// Result of decoding an ordinary frame after INIT.
+pub enum DecodedFrame {
+    Request(Request),
+    /// A supported header whose operation is unknown or malformed; answer `errno`.
+    Error {
+        id: bfuser.values.RequestId,
+        errno: bfuser.errno.Errno,
+    },
+    /// The frame cannot be answered and ends the serving loop.
+    Malformed,
+}
+
+/// Protocol/codec integration seam. #3 implements this service: it parses complete FUSE
+/// request frames into semantic operations and encodes semantic reply messages back into
+/// reply frames. Session code never reads or writes wire layouts.
+pub service Protocol {
+    fn decode_init(frame: [u8], settings: InitSettings) -> DecodedInit;
+    fn decode_frame(frame: [u8]) -> DecodedFrame;
+    fn encode_reply(message: ReplyMessage) -> Vec<u8>;
+}
