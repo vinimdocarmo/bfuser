@@ -3,7 +3,9 @@
 ## Mount-free workflow
 
 [`.github/workflows/mount-free.yml`](../.github/workflows/mount-free.yml) runs on
-every push and pull request for `bfuser` on native GNU/Linux x86-64 and arm64.
+every pull request, pushes to `main`, and manual dispatch for `bfuser` on native
+GNU/Linux x86-64 and arm64. Feature branches do not trigger a separate `push`
+run while a pull request is open.
 It installs the official Blood v0.0.25 assets with SHA-256 verification and runs
 the normal package commands:
 
