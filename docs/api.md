@@ -8,10 +8,28 @@ The target is GNU/Linux on x86-64 and arm64. The API can be compiled and tested 
 
 | Module | Responsibility |
 | --- | --- |
-| `bfuser.filesystem` | Filesystem service, request context, typed results, and the public inputs to FUSE encoding. [#3][protocol] adds Linux wire records and negotiation. |
+| `bfuser.filesystem` | Filesystem service, request context, typed results, reply payloads, and `KernelConfig` negotiation defaults, capabilities, and limits. |
+| `bfuser.protocol` | Pure Linux FUSE ABI 7.47 codec: request framing and records, reply frames, notification records, and INIT handshake steps. |
 | `bfuser.values`, `bfuser.flags`, `bfuser.errno` | IDs, inode metadata, native serialization, flag domains, and positive Linux error codes. |
 | `bfuser.session` | Notification inputs. [#4][session] adds dispatch, mount-independent connection handling, reply lifetimes, interrupts, and teardown. |
 | `bfuser.linux` | Linux mount configuration. [#5][linux] and [#6][helper] add the native connection, mount ownership, helper handoff, and unmount. |
+
+The protocol layer has no OS or session dependencies. `parse_request` turns complete request
+bytes and the negotiated `InitFlags` into an owned `Request` and `Operation`, with
+`RequestError.errno()` mapping decoding outcomes. `encode_response` consumes the typed reply
+payloads and returns a `ReplyFrame` whose first part is the output header and whose remaining
+parts are payload slices for `writev`; `encode_error`, `encode_empty`, and
+`encode_notification` cover the remaining output records. `start_init` classifies an INIT
+request into a newer-major retry, an unsupported-version rejection (`EPROTO`), or a
+`KernelConfig`; `encode_init_reply`, `encode_init_version_only`, and `encode_init_unsupported`
+produce the handshake replies. Directory encoding bounds payload bytes by the request limit,
+including entry headers and 8-byte alignment. Sizing constants such as `READ_BUFFER_SIZE`,
+`MAX_WRITE_SIZE`, and `MAX_IOVECS` live in `bfuser.protocol`.
+
+`InitOptions` carries the session's ACL, default-permissions choice, and page size for
+`max_pages`; the session or Linux adapter must supply the real page size. Request decoding
+preserves the setxattr extension flags and non-wide `copy_file_range` length so dispatch can
+apply the upstream `ENOTSUP` and 32-bit-count policies.
 
 `bfuser.filesystem.Filesystem` is a Blood service. A filesystem layer can override a
 subset of its methods, including methods that need host capabilities. Use
@@ -80,7 +98,7 @@ and forget never sends a reply. Tokio runtime modes are outside the contract.
 
 | Upstream capability | Foundation value and implementation issue |
 | --- | --- |
-| INIT ABI, offered flags, atomic add and remove, and negotiated limits | `Version`, `InitFlags`, and `KernelConfig`. [#3][protocol] implements the handshake, capability checks, and limit setters. |
+| INIT ABI, offered flags, atomic add and remove, and negotiated limits | `Version`, `InitFlags`, and `KernelConfig`. The protocol layer implements handshake decisions, capability checks, defaults, limit setters, and INIT reply encoding; the session owns the handshake. |
 | `mount`, `spawn_mount`, owned external `from_fd`, session `run` and `spawn` | `bfuser.linux.Config` records mount options, ACL, worker count, and fd cloning. The session owns readiness and INIT. The Linux adapter owns the mount and device fd. External fds carry no mount ownership. [#4][session], [#5][linux], [#6][helper]. |
 | Unmounter, join, unmount-then-join, and background teardown | [#4][session] owns serving and destroy ordering. [#5][linux] owns native unmount and detach outcomes. |
 | Kernel poll wakeup, entry and inode invalidation, store, delete, expiry, epoch, prune, and resend | `bfuser.session.Notification` has a variant for each. [#7][notifier] adds the connection-bound notifier, capability gates, and transport error handling. |
