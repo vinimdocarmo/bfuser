@@ -58,9 +58,11 @@ keeps native connection errno values. Invalidation-style records (`inval_entry`,
 entry; `poll`, `inc_epoch`, `prune`, and `resend` preserve it. `expire_entry` and `resend` gate
 on the kernel offer bits `FUSE_HAS_EXPIRE_ONLY` and `FUSE_HAS_RESEND`; `inc_epoch` and `prune`
 gate on the componentwise lower of the kernel-offered ABI and this package's 7.47 ABI (7.44
-and 7.45 respectively). The notifier only gates and sends the resend notification; upstream
-resend ID rewriting, high-bit retry behavior, and live kernel effects belong to session
-dispatch or later live verification and are not implemented or verified here.
+and 7.45 respectively). The notifier only gates and sends the resend notification. Linux
+rewrites resent request IDs with `FUSE_UNIQUE_RESEND` (`1 << 63`) and accepts answers only
+under that resent ID; codec and session dispatch preserve the full received request ID in
+the reply header. The notifier does not add ID rewriting, cancellation, or dedup behavior,
+and live kernel resend effects remain unverified here.
 
 `bfuser.linux` owns backing registration. `Kernel.ioctl_backing_open` and
 `Kernel.ioctl_backing_close` preserve the `fuse_backing_map { fd, flags, padding }` and `u32`
@@ -176,7 +178,7 @@ and forget never sends a reply. Tokio runtime modes are outside the contract.
 | INIT ABI, offered flags, atomic add and remove, and negotiated limits | `Version`, `InitFlags`, and `KernelConfig`. The protocol layer implements handshake decisions, capability checks, defaults, limit setters, and INIT reply encoding; the session owns the handshake. |
 | `mount`, `spawn_mount`, owned external `from_fd`, session `run` and `spawn` | `bfuser.linux.Config` records mount options, ACL, worker count, and fd cloning. The session owns readiness and INIT. The Linux adapter owns the mount and device fd. External fds carry no mount ownership. [#4][session], [#5][linux], [#6][helper]. |
 | Unmounter, join, unmount-then-join, and background teardown | [#4][session] owns serving and destroy ordering. [#5][linux] owns native unmount and detach outcomes. |
-| Kernel poll wakeup, entry and inode invalidation, store, delete, expiry, epoch, prune, and resend | `bfuser.session.Notification` has a variant for each. `bfuser.notifier` implements the capability and ABI gates, `ENOENT` policy, `PollNotifier`, session metadata helpers, callback delivery, and connection-bound delivery over `bfuser.session.Connection.send(ReplyFrame)`. Session dispatch still owns resent-ID policy; live kernel effects remain pending. |
+| Kernel poll wakeup, entry and inode invalidation, store, delete, expiry, epoch, prune, and resend | `bfuser.session.Notification` has a variant for each. `bfuser.notifier` implements the capability and ABI gates, `ENOENT` policy, `PollNotifier`, session metadata helpers, callback delivery, and connection-bound delivery over `bfuser.session.Connection.send(ReplyFrame)`. Codec and session dispatch preserve the full received request ID, including the kernel's resend high bit; live kernel effects remain pending. |
 | Linux backing-file registration and passthrough | `OpenReply.passthrough` takes a wire `bfuser.filesystem.BackingId`, also usable in `CreateReply`. `bfuser.linux.BackingId` implements raw and managed registration lifetime, `BackingChannel` liveness, reuse helpers, the ioctl seam, and `BackingEligibility`. `OpenReply.ordinary` returns `EINVAL` if given the passthrough flag. Session reply wiring and live passthrough evidence remain pending. |
 
 ### Mount helper boundary and consumer authority
