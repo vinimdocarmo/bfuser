@@ -77,11 +77,13 @@ lifetime lock, so the last close marks the descriptor closed before releasing th
 no managed operation can ioctl a closed or reused number. `BackingChannel.new` takes
 ownership of a standalone descriptor and its last close closes it as well.
 
-The remaining session wiring is to take strong `LinuxConnection.backing_channel()` shares
-for reply handlers that may outlive the connection handle, release every strong share at
-teardown, and pass the channel to open/create handlers so they can call `BackingId.create`
-or `wrap_raw` and build passthrough `OpenReply`/`CreateReply` values. That reply integration
-and the live privileged passthrough run are not part of this branch.
+The live author fixture in `linux_backing_live_tests.blood` takes a strong
+`LinuxConnection.backing_channel()` share into filesystem author state, creates one managed
+`BackingId` on the first open through `BackingId.create`, reuses its wire ID across two
+concurrent open handles, keeps it through both releases, and closes it while the connection
+descriptor is still open. It serves through the existing `mount_direct`, `Session.run`, and
+`LinuxTransport` seams without a new launcher. General session wiring that passes backing
+access to open/create handlers through `RequestContext` remains pending.
 
 `bfuser.linux.LinuxTransport` wraps one owned `LinuxConnection` for the session's
 shareable `Connection` seam as `Connection.Linux`. `receive` maps `ReadEvent` directly to
@@ -218,11 +220,12 @@ offer determine whether a feature is usable. Unrestricted ioctl gets an explicit
 by the session or Linux adapter. An operation such as `statx`
 can stop arriving after `ENOSYS`. These are different outcomes.
 
-Backing passthrough has deterministic adapter and reply-encoding tests only on this
-branch. No privileged Linux run has exercised `FUSE_DEV_IOC_BACKING_OPEN`/`CLOSE` on a
-real `/dev/fuse`, so live backing bytes, concurrent reuse, stat size, and kernel effect
-observation remain unclaimed until a kernel/ABI 7.40+ environment with root in the
-initial user namespace, `CAP_SYS_ADMIN`, and `CONFIG_FUSE_PASSTHROUGH` records evidence.
+Backing passthrough has deterministic adapter and reply-encoding tests plus a privileged
+Linux arm64 live run recorded as [P-arm64-20261227-a](parity/evidence/P-arm64-20261227-a.md)
+with direct `/dev/fuse`, FUSE ABI 7.45, root in the initial user namespace,
+`CAP_SYS_ADMIN`, and `CONFIG_FUSE_PASSTHROUGH=y`. That run exercises backing bytes,
+concurrent reuse of one backing ID, filesystem-supplied stat size, and backing open and
+close effects. Live x86-64, live async, and full parity remain pending.
 
 macOS backends are outside this Linux port. The upstream FSKit backend cannot
 deliver Linux kernel notification effects and may report a successful `chown`

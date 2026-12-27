@@ -90,7 +90,7 @@ notifier, mount, or backing seams, and no silent no-op effects are provided.
 | --- | --- |
 | `async_hello` | Session-thread async adapter and selection (#4). |
 | Runnable entry points for `ioctl`, `poll` + `poll_client`, `notify_inval_inode`, `notify_inval_entry` | Public mount startup and foreground session/notifier handles (#4, #5). `poll_client` also needs Linux fd open, `O_NONBLOCK`, `poll(2)`, and read client calls behind the formatting logic. Live observation waits on #14. |
-| `passthrough`, `passthrough_fork` | Backing-ID registration and Linux backing operations (#8), plus session/mount lifecycle (#4, #5). |
+| `passthrough`, `passthrough_fork` | Runnable example entry points and workspace program members (#12); backing registration and live passthrough are exercised by `linux_backing_live_tests.blood` in [P-arm64-20261227-a](../docs/parity/evidence/P-arm64-20261227-a.md). |
 
 When runnable programs are added, they will need their own workspace example
 package member because examples are programs rather than library modules.
