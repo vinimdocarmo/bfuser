@@ -1,0 +1,1059 @@
+namespace bfuser.linux
+
+priv const NR_ROOT: bfuser.values.INodeNo = bfuser.values.INodeNo.ROOT
+priv const NR_TARGET: bfuser.values.INodeNo = bfuser.values.INodeNo { value: 2 }
+priv const NR_NAME: str = "target"
+priv const NR_TTL: bfuser.filesystem.CacheTime = bfuser.filesystem.CacheTime { seconds: 3600 }
+
+priv struct NotifierRestState {
+    notifier: Option<bfuser.notifier.Notifier> = .None,
+    target_size: u64 = 3,
+    target_present: bool = true,
+    resend_mode: bool = false,
+    lookup_calls: u64 = 0,
+    getattr_calls: u64 = 0,
+    forget_calls: u64 = 0,
+    first_request_id: u64 = 0,
+    second_request_id: u64 = 0,
+    second_lookup_done: bool = false,
+    client_done: bool = false,
+    client_code: u64 = 0,
+    client_size: u64 = 0,
+    offered_major: u32 = 0,
+    offered_minor: u32 = 0,
+    offered_flags: u64 = 0,
+    reply_flags: u64 = 0,
+    kernel_capabilities: u64 = 0,
+    resend_capable: bool = false,
+    notification_attempts: u64 = 0,
+    notification_ok: bool = false,
+    notification_errno: i32 = 0,
+}
+
+priv fn nr_bytes_eq(data: [u8], text: str) -> bool {
+    if data.len() != text.len() {
+        return false
+    }
+    for i in 0..data.len() {
+        if data[i] != text.byte(i) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn nr_attr(
+    ino: bfuser.values.INodeNo,
+    size: u64,
+    kind: bfuser.values.FileType,
+    perm: u32,
+    nlink: u32,
+) -> bfuser.values.FileAttr {
+    bfuser.values.FileAttr {
+        ino,
+        size,
+        blocks: 0,
+        atime: bfuser.values.Timestamp.EPOCH,
+        mtime: bfuser.values.Timestamp.EPOCH,
+        ctime: bfuser.values.Timestamp.EPOCH,
+        crtime: bfuser.values.Timestamp.EPOCH,
+        kind,
+        perm: bfuser.flags.Mode.permissions_of(perm),
+        nlink,
+        uid: 0,
+        gid: 0,
+        rdev: 0,
+        blksize: 4096,
+        flags: 0,
+    }
+}
+
+priv fn nr_root_attr() -> bfuser.values.FileAttr {
+    nr_attr(NR_ROOT, 0, .Directory, 0o755, 2)
+}
+
+priv fn nr_target_entry(size: u64) -> bfuser.filesystem.EntryReply {
+    bfuser.filesystem.EntryReply {
+        attr: nr_attr(NR_TARGET, size, .RegularFile, 0o644, 1),
+        generation: bfuser.values.Generation { value: 0 },
+        entry_ttl: NR_TTL,
+        attr_ttl: NR_TTL,
+    }
+}
+
+priv fn nr_target_attr(size: u64) -> bfuser.filesystem.AttrReply {
+    bfuser.filesystem.AttrReply {
+        attr: nr_attr(NR_TARGET, size, .RegularFile, 0o644, 1),
+        ttl: NR_TTL,
+    }
+}
+
+priv fn nr_notifier(state: view Shared<Mutex<NotifierRestState>>) -> Option<bfuser.notifier.Notifier> {
+    Shared.with_mutex(state, { s => s.notifier.clone() })
+}
+
+priv fn nr_abi_at_least(state: view Shared<Mutex<NotifierRestState>>, minor: u32) -> bool {
+    Shared.with_mutex(state, { s => s.offered_major == 7u32 && s.offered_minor >= minor })
+}
+
+priv fn nr_record_notification(
+    state: view Shared<Mutex<NotifierRestState>>,
+    result: Result<(), bfuser.notifier.NotifierError>,
+) {
+    match result {
+        .Ok(()) => Shared.with_mutex(state, { mut s => {
+            s.notification_attempts += 1u64
+            s.notification_ok = true
+        } }),
+        .Err(error) => Shared.with_mutex(state, { mut s => {
+            s.notification_attempts += 1u64
+            s.notification_errno = error.errno().code()
+        } }),
+    }
+}
+
+priv fn nr_io_code(kind: std.sys.IoKind) -> u64 {
+    match kind {
+        .NotFound => 2u64,
+        .Denied => 3u64,
+        .Invalid => 4u64,
+        .UnexpectedEof => 5u64,
+        .Other { code } => if code > 0 { code.to_u64() } else { 6u64 },
+        _ => 7u64,
+    }
+}
+
+priv layer NotifierRestFs(
+    move state: Shared<Mutex<NotifierRestState>>,
+    held: Shared<Mutex<Vec<bfuser.session.Reply<bfuser.filesystem.EntryReply>>>>,
+): bfuser.session.SyncFilesystem {
+    fn init(
+        _req: bfuser.filesystem.RequestContext,
+        mut config: bfuser.filesystem.KernelConfig,
+    ) -> () fails { bfuser.filesystem.InitError } {
+        let notifier = bfuser.notifier.Notifier.from_config(config)
+        let capabilities = bfuser.filesystem.KernelConfig.capabilities(config)
+        Shared.with_mutex(state, { mut s => {
+            s.notifier = .Some(notifier)
+            s.offered_major = config.version.major
+            s.offered_minor = config.version.minor
+            s.offered_flags = config.offered.bits
+            s.reply_flags = bfuser.filesystem.KernelConfig.reply_flags(config).bits
+            s.kernel_capabilities = capabilities.bits
+            s.resend_capable = capabilities.contains(bfuser.flags.InitFlags.FUSE_HAS_RESEND)
+        } })
+    }
+
+    fn forget(_req: bfuser.filesystem.RequestContext, node: bfuser.filesystem.Forget) -> () {
+        let _ = node
+        Shared.with_mutex(state, { mut s => s.forget_calls += 1u64 })
+    }
+
+    fn lookup(
+        req: bfuser.filesystem.RequestContext,
+        parent: bfuser.values.INodeNo,
+        name: [u8],
+        move reply: bfuser.session.Reply<bfuser.filesystem.EntryReply>,
+    ) -> () {
+        if parent != NR_ROOT || !nr_bytes_eq(name, NR_NAME) {
+            let _ = reply.error(bfuser.errno.Errno.ENOENT)
+            return
+        }
+        let call = Shared.with_mutex(state, { mut s => {
+            s.lookup_calls += 1u64
+            s.lookup_calls
+        } })
+        let present = Shared.with_mutex(state, { s => s.target_present })
+        if !present {
+            let _ = reply.error(bfuser.errno.Errno.ENOENT)
+            return
+        }
+        let resend_mode = Shared.with_mutex(state, { s => s.resend_mode })
+        if resend_mode && call == 1u64 {
+            Shared.with_mutex(state, { mut s => s.first_request_id = req.id.value })
+            Shared.with_mutex(held, { mut items => items.push_linear(move reply) })
+            return
+        }
+        if resend_mode {
+            Shared.with_mutex(state, { mut s => {
+                s.second_request_id = req.id.value
+                s.second_lookup_done = true
+            } })
+        }
+        let size = Shared.with_mutex(state, { s => s.target_size })
+        let _ = reply.complete(nr_target_entry(size))
+    }
+
+    fn getattr(
+        _req: bfuser.filesystem.RequestContext,
+        ino: bfuser.values.INodeNo,
+        _handle: Option<bfuser.values.FileHandle>,
+        move reply: bfuser.session.Reply<bfuser.filesystem.AttrReply>,
+    ) -> () {
+        if ino == NR_ROOT {
+            let _ = reply.complete(bfuser.filesystem.AttrReply {
+                attr: nr_root_attr(),
+                ttl: NR_TTL,
+            })
+            return
+        }
+        if ino == NR_TARGET {
+            let size = Shared.with_mutex(state, { mut s => {
+                s.getattr_calls += 1u64
+                s.target_size
+            } })
+            let _ = reply.complete(nr_target_attr(size))
+            return
+        }
+        let _ = reply.error(bfuser.errno.Errno.ENOENT)
+    }
+
+    fn open(
+        _req: bfuser.filesystem.RequestContext,
+        ino: bfuser.values.INodeNo,
+        _flags: bfuser.flags.OpenFlags,
+        _kill_suid_gid: bool,
+        move reply: bfuser.session.Reply<bfuser.filesystem.OpenReply>,
+    ) -> () {
+        if ino != NR_TARGET {
+            let _ = reply.error(bfuser.errno.Errno.ENOENT)
+            return
+        }
+        let _ = reply.complete(bfuser.filesystem.OpenReply.STATELESS)
+    }
+}
+
+@derive(Copy)
+priv struct RestDeleteOutcome {
+    gate_unavailable: bool = false,
+    client_code: u64 = 0,
+    initial_size: u64 = 0,
+    before_nlink: u64 = 0,
+    after_nlink: u64 = 0,
+    after_path_missing: bool = false,
+    lookups_before: u64 = 0,
+    lookups_after: u64 = 0,
+}
+
+priv fn rest_delete_client(
+    mountpoint: str,
+    state: Shared<Mutex<NotifierRestState>>,
+    notifier: bfuser.notifier.Notifier,
+) -> RestDeleteOutcome needs { bfuser.session.Connection, std.sys.Fs } fails { std.sys.IoError } {
+    let path = std.path.join(mountpoint, NR_NAME)
+    let initial_size = std.sys.Fs.stat(path)?.len
+    let lookups_before = Shared.with_mutex(state, { s => s.lookup_calls })
+    let fd = std.sys.Fs.open(path, .Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let before_nlink = std.sys.Fs.stat_fd(fd)?.nlink
+    Shared.with_mutex(state, { mut s => s.target_present = false })
+    let target_name: Vec<u8> = std.bytes.of_str(NR_NAME)
+    let notification: Result<(), bfuser.notifier.NotifierError> =
+        try bfuser.notifier.Notifier.delete_connection(
+            notifier,
+            NR_ROOT,
+            NR_TARGET,
+            target_name,
+        )
+    nr_record_notification(state, notification)
+    let after_nlink = std.sys.Fs.stat_fd(fd)?.nlink
+    let after_path: Result<u64, std.sys.IoError> = try {
+        std.sys.Fs.stat(path)?.len
+    }
+    let after_path_missing = match move after_path {
+        .Ok(_) => false,
+        .Err(error) => match error.kind {
+            .NotFound => true,
+            _ => false,
+        },
+    }
+    let lookups_after = Shared.with_mutex(state, { s => s.lookup_calls })
+    RestDeleteOutcome {
+        initial_size,
+        before_nlink,
+        after_nlink,
+        after_path_missing,
+        lookups_before,
+        lookups_after,
+    }
+}
+
+priv fn rest_delete_body(
+    mountpoint: str,
+    state: Shared<Mutex<NotifierRestState>>,
+) -> RestDeleteOutcome needs { bfuser.session.Connection, std.sys.Fs } {
+    let available = nr_notifier(state)
+    let .Some(notifier) = available else {
+        return RestDeleteOutcome { gate_unavailable: true }
+    }
+    let result: Result<RestDeleteOutcome, std.sys.IoError> = try {
+        rest_delete_client(mountpoint, state, notifier)?
+    }
+    match move result {
+        .Ok(value) => value,
+        .Err(error) => RestDeleteOutcome { client_code: nr_io_code(error.kind) },
+    }
+}
+
+priv fn nr_finish(
+    mut owner: MountOwner,
+    move transport: LinuxTransport,
+) -> Result<UnmountOutcome, bfuser.errno.Errno> needs { Kernel } {
+    let restored = LinuxTransport.take_connection(move transport)
+    match move restored {
+        .Some(connection) => {
+            let outcome: Result<UnmountOutcome, bfuser.errno.Errno> = try {
+                owner.try_unmount(connection)?
+            }
+            LinuxConnection.close(move connection)
+            outcome
+        },
+        .None => .Err(bfuser.errno.Errno.EIO),
+    }
+}
+
+priv fn nr_release_held(
+    move held: Shared<Mutex<Vec<bfuser.session.Reply<bfuser.filesystem.EntryReply>>>>,
+) {
+    Shared.release_mutex_with(move held, |move items| {
+        items.drain_with(|move item| { let _ = item.abandon() })
+    })
+}
+
+priv fn nr_tick() {
+    let pause = std.sync.WaitFlag.new()
+    let _ = pause.wait_timeout(1_000_000u64)
+    pause.close()
+}
+
+@tag("live")
+@target(os: "linux")
+@timeout(ms: 15000)
+test "live Linux delete notification invalidates the entry and clears link count" {
+    let state = Shared.new_mutex(NotifierRestState {})
+    defer Shared.release_mutex(move state)
+    let held = Shared.new_mutex(Vec.new_linear<bfuser.session.Reply<bfuser.filesystem.EntryReply>>())
+    defer nr_release_held(move held)
+    provide {
+        std.sys.Host,
+        std.os.Libc,
+        MountSyscalls.Native,
+        NativeWritevSys,
+        Kernel.Libc,
+        std.tasks.PoolTasks,
+    } {
+        let dir = std.test.TempDir.with_prefix("bfuser-live-nr-delete")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let mountpoint = std.path.join(dir.path().clone(), "mnt")
+        std.sys.Fs.create_dir(mountpoint)?
+        let options: Vec<MountOption> = []
+        options.push(.FsName("bfuser-live-nr-delete"))
+        options.push(.DefaultPermissions)
+        let config = Config {
+            mount_options: options,
+            acl: .Owner,
+            n_threads: .None,
+            clone_fd: false,
+        }
+        let init = init_options(config)?
+        let direct: DirectMountResult = try {
+            mount_direct(mountpoint, config)?
+        } catch {
+            err => {
+                if err == bfuser.errno.Errno.ENOENT
+                    || err == bfuser.errno.Errno.EACCES
+                    || err == bfuser.errno.Errno.EPERM
+                    || err == bfuser.errno.Errno.ENODEV {
+                    std.test.skip("requires privileged direct /dev/fuse mount")
+                    return
+                }
+                fail err
+            },
+        };
+        let mounted_opt: Option<Mounted> = match move direct {
+            .Fallback(_) => .None,
+            .Mounted { connection, owner } => .Some(Mounted { connection, owner }),
+        };
+        let .Some(mounted) = mounted_opt else {
+            std.test.skip("requires privileged direct /dev/fuse mount")
+            return
+        };
+        let Mounted { connection, owner } = move mounted
+        let transport = LinuxTransport.new(connection)
+        let owner_uid = std.os.current_euid() ?? Kernel.getuid()
+        let session = bfuser.session.Session.new_with_owner(501, owner_uid)
+        let run_result = provide {
+            bfuser.session.Connection.Linux(transport.state()),
+            NotifierRestFs(Shared.share(state), held),
+            std.sys.Stdio.Null,
+        } {
+            let result: Result<
+                bfuser.session.BackgroundResult<RestDeleteOutcome>,
+                bfuser.session.SessionFailure,
+            > = try {
+                bfuser.session.Session.with_background_context(
+                    move session,
+                    init,
+                    (),
+                    |_control, _context| rest_delete_body(mountpoint, state),
+                )?
+            }
+            result
+        };
+        let unmount = nr_finish(mut owner, move transport)
+        let background = match move run_result {
+            .Ok(value) => value,
+            .Err(failure) => {
+                let _ = failure
+                assert false
+                return
+            },
+        };
+        let bfuser.session.BackgroundResult {
+            value: outcome,
+            outcome: session_result,
+        } = move background
+        let session_outcome = match move session_result {
+            .Ok(value) => value,
+            .Err(_) => {
+                assert false
+                return
+            },
+        };
+        assert session_outcome.destroyed
+        assert unmount.is_ok()
+        let snapshot = Shared.with_mutex(state, { s => (
+            s.offered_major,
+            s.offered_minor,
+            s.offered_flags,
+            s.reply_flags,
+            s.kernel_capabilities,
+            s.notification_attempts,
+            s.notification_ok,
+            s.notification_errno,
+            s.getattr_calls,
+        ) })
+        std.sys.Stdio.eprintln(
+            "bfuser-live-notifier-rest delete: negotiated=${snapshot.0}.${snapshot.1} offered_flags=${snapshot.2} reply_flags=${snapshot.3} kernel_capabilities=${snapshot.4} initial_size=${outcome.initial_size} before_nlink=${outcome.before_nlink} after_nlink=${outcome.after_nlink} after_path_missing=${outcome.after_path_missing} lookups=${outcome.lookups_before}->${outcome.lookups_after} notification_attempts=${snapshot.5} notification_ok=${snapshot.6}",
+        )
+        assert !outcome.gate_unavailable
+        assert outcome.client_code == 0
+        assert outcome.initial_size == 3
+        assert outcome.before_nlink == 1
+        assert outcome.after_nlink == 0
+        assert outcome.after_path_missing
+        assert outcome.lookups_before == 1
+        assert outcome.lookups_after == 2
+        assert snapshot.5 == 1
+        assert snapshot.6
+        assert snapshot.7 == 0
+    }
+}
+
+@derive(Copy)
+priv struct RestEpochOutcome {
+    gate_unavailable: bool = false,
+    client_code: u64 = 0,
+    initial_size: u64 = 0,
+    cached_size: u64 = 0,
+    refreshed_size: u64 = 0,
+    lookups_initial: u64 = 0,
+    lookups_cached: u64 = 0,
+    lookups_after: u64 = 0,
+}
+
+priv fn rest_epoch_client(
+    mountpoint: str,
+    state: Shared<Mutex<NotifierRestState>>,
+    notifier: bfuser.notifier.Notifier,
+) -> RestEpochOutcome needs { bfuser.session.Connection, std.sys.Fs } fails { std.sys.IoError } {
+    let path = std.path.join(mountpoint, NR_NAME)
+    let initial_size = std.sys.Fs.stat(path)?.len
+    let lookups_initial = Shared.with_mutex(state, { s => s.lookup_calls })
+    Shared.with_mutex(state, { mut s => s.target_size = 4 })
+    let cached_size = std.sys.Fs.stat(path)?.len
+    let lookups_cached = Shared.with_mutex(state, { s => s.lookup_calls })
+    Shared.with_mutex(state, { mut s => s.target_size = 5 })
+    let notification: Result<(), bfuser.notifier.NotifierError> =
+        try bfuser.notifier.Notifier.inc_epoch_connection(notifier)
+    nr_record_notification(state, notification)
+    let refreshed_size = std.sys.Fs.stat(path)?.len
+    let lookups_after = Shared.with_mutex(state, { s => s.lookup_calls })
+    RestEpochOutcome {
+        initial_size,
+        cached_size,
+        refreshed_size,
+        lookups_initial,
+        lookups_cached,
+        lookups_after,
+    }
+}
+
+priv fn rest_epoch_body(
+    mountpoint: str,
+    state: Shared<Mutex<NotifierRestState>>,
+) -> RestEpochOutcome needs { bfuser.session.Connection, std.sys.Fs } {
+    if !nr_abi_at_least(state, 44) {
+        return RestEpochOutcome { gate_unavailable: true }
+    }
+    let available = nr_notifier(state)
+    let .Some(notifier) = available else {
+        return RestEpochOutcome { gate_unavailable: true }
+    }
+    let result: Result<RestEpochOutcome, std.sys.IoError> = try {
+        rest_epoch_client(mountpoint, state, notifier)?
+    }
+    match move result {
+        .Ok(value) => value,
+        .Err(error) => RestEpochOutcome { client_code: nr_io_code(error.kind) },
+    }
+}
+
+@derive(Copy)
+priv struct RestPruneOutcome {
+    gate_unavailable: bool = false,
+    client_code: u64 = 0,
+    initial_size: u64 = 0,
+    after_size: u64 = 0,
+    lookups_before: u64 = 0,
+    lookups_after: u64 = 0,
+    forgets_before: u64 = 0,
+    forgets_after: u64 = 0,
+}
+
+priv fn rest_prune_client(
+    mountpoint: str,
+    state: Shared<Mutex<NotifierRestState>>,
+    notifier: bfuser.notifier.Notifier,
+) -> RestPruneOutcome needs { bfuser.session.Connection, std.sys.Fs } fails { std.sys.IoError } {
+    let path = std.path.join(mountpoint, NR_NAME)
+    let initial_size = std.sys.Fs.stat(path)?.len
+    let lookups_before = Shared.with_mutex(state, { s => s.lookup_calls })
+    let forgets_before = Shared.with_mutex(state, { s => s.forget_calls })
+    Shared.with_mutex(state, { mut s => s.target_size = 4 })
+    let inos: Vec<bfuser.values.INodeNo> = [NR_TARGET]
+    let notification: Result<(), bfuser.notifier.NotifierError> =
+        try bfuser.notifier.Notifier.prune_connection(notifier, inos)
+    nr_record_notification(state, notification)
+    let notification_ok = Shared.with_mutex(state, { s => s.notification_ok })
+    if notification_ok {
+        let deadline = std.perf.now_ns() + 2_000_000_000u64
+        while std.perf.now_ns() < deadline {
+            let forgets = Shared.with_mutex(state, { s => s.forget_calls })
+            if forgets > forgets_before {
+                break
+            }
+            nr_tick()
+        }
+    }
+    let forgets_after = Shared.with_mutex(state, { s => s.forget_calls })
+    let after_size = std.sys.Fs.stat(path)?.len
+    let lookups_after = Shared.with_mutex(state, { s => s.lookup_calls })
+    RestPruneOutcome {
+        initial_size,
+        after_size,
+        lookups_before,
+        lookups_after,
+        forgets_before,
+        forgets_after,
+    }
+}
+
+priv fn rest_prune_body(
+    mountpoint: str,
+    state: Shared<Mutex<NotifierRestState>>,
+) -> RestPruneOutcome needs { bfuser.session.Connection, std.sys.Fs } {
+    if !nr_abi_at_least(state, 45) {
+        return RestPruneOutcome { gate_unavailable: true }
+    }
+    let available = nr_notifier(state)
+    let .Some(notifier) = available else {
+        return RestPruneOutcome { gate_unavailable: true }
+    }
+    let result: Result<RestPruneOutcome, std.sys.IoError> = try {
+        rest_prune_client(mountpoint, state, notifier)?
+    }
+    match move result {
+        .Ok(value) => value,
+        .Err(error) => RestPruneOutcome { client_code: nr_io_code(error.kind) },
+    }
+}
+
+@derive(Copy)
+priv struct RestResendOutcome {
+    gate_unavailable: bool = false,
+    client_code: u64 = 0,
+    client_size: u64 = 0,
+    lookups: u64 = 0,
+    first_request_id: u64 = 0,
+    second_request_id: u64 = 0,
+    second_lookup_done: bool = false,
+    client_done: bool = false,
+    high_bit_set: bool = false,
+}
+
+priv fn rest_resend_client(path: str, state: Shared<Mutex<NotifierRestState>>) needs { std.sys.Fs } {
+    let result: Result<u64, std.sys.IoError> = try {
+        std.sys.Fs.stat(path)?.len
+    }
+    let code = 0u64
+    let size = 0u64
+    match move result {
+        .Ok(value) => size = value,
+        .Err(error) => code = nr_io_code(error.kind),
+    }
+    Shared.with_mutex(state, { mut s => {
+        s.client_done = true
+        s.client_code = code
+        s.client_size = size
+    } })
+}
+
+priv fn rest_resend_body(
+    mountpoint: str,
+    state: Shared<Mutex<NotifierRestState>>,
+    held: Shared<Mutex<Vec<bfuser.session.Reply<bfuser.filesystem.EntryReply>>>>,
+) -> RestResendOutcome needs {
+    bfuser.session.Connection,
+    std.sys.Fs,
+    std.tasks.Tasks,
+} {
+    let capable = Shared.with_mutex(state, { s => s.resend_capable })
+    if !capable {
+        return RestResendOutcome { gate_unavailable: true }
+    }
+    let available = nr_notifier(state)
+    let .Some(notifier) = available else {
+        return RestResendOutcome { gate_unavailable: true }
+    }
+    Shared.with_mutex(state, { mut s => {
+        s.target_size = 7
+        s.resend_mode = true
+    } })
+    let path = std.path.join(mountpoint, NR_NAME)
+    scope {
+        let client = fork { rest_resend_client(path, state) }
+        let deadline = std.perf.now_ns() + 2_000_000_000u64
+        while std.perf.now_ns() < deadline {
+            let ready = Shared.with_mutex(state, { s => s.lookup_calls >= 1u64 })
+            let held_count = Shared.with_mutex(held, { items => items.len() })
+            if ready && held_count >= 1u64 {
+                break
+            }
+            nr_tick()
+        }
+        let notification: Result<(), bfuser.notifier.NotifierError> =
+            try bfuser.notifier.Notifier.resend_connection(notifier)
+        nr_record_notification(state, notification)
+        let notification_ok = Shared.with_mutex(state, { s => s.notification_ok })
+        if notification_ok {
+            let wait_deadline = std.perf.now_ns() + 3_000_000_000u64
+            while std.perf.now_ns() < wait_deadline {
+                let done = Shared.with_mutex(state, { s => s.client_done })
+                if done {
+                    break
+                }
+                nr_tick()
+            }
+        }
+        let client_done = Shared.with_mutex(state, { s => s.client_done })
+        if !client_done {
+            let abandoned = Shared.with_mutex(held, { mut items => items.try_pop() })
+            match move abandoned {
+                .Some(reply) => {
+                    let _ = reply.error(bfuser.errno.Errno.EIO)
+                },
+                .None => (),
+            }
+        }
+        let _ = client.join_ok()
+        Shared.with_mutex(state, { s => RestResendOutcome {
+            client_code: s.client_code,
+            client_size: s.client_size,
+            lookups: s.lookup_calls,
+            first_request_id: s.first_request_id,
+            second_request_id: s.second_request_id,
+            second_lookup_done: s.second_lookup_done,
+            client_done: s.client_done,
+            high_bit_set: (s.second_request_id & (1 << 63)) != 0,
+        } })
+    }
+}
+
+@tag("live")
+@target(os: "linux")
+@timeout(ms: 15000)
+test "live Linux inc_epoch refreshes cached entries on the next lookup" {
+    let state = Shared.new_mutex(NotifierRestState {})
+    defer Shared.release_mutex(move state)
+    let held = Shared.new_mutex(Vec.new_linear<bfuser.session.Reply<bfuser.filesystem.EntryReply>>())
+    defer nr_release_held(move held)
+    provide {
+        std.sys.Host,
+        std.os.Libc,
+        MountSyscalls.Native,
+        NativeWritevSys,
+        Kernel.Libc,
+        std.tasks.PoolTasks,
+    } {
+        let dir = std.test.TempDir.with_prefix("bfuser-live-nr-epoch")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let mountpoint = std.path.join(dir.path().clone(), "mnt")
+        std.sys.Fs.create_dir(mountpoint)?
+        let options: Vec<MountOption> = []
+        options.push(.FsName("bfuser-live-nr-epoch"))
+        options.push(.DefaultPermissions)
+        let config = Config {
+            mount_options: options,
+            acl: .Owner,
+            n_threads: .None,
+            clone_fd: false,
+        }
+        let init = init_options(config)?
+        let direct: DirectMountResult = try {
+            mount_direct(mountpoint, config)?
+        } catch {
+            err => {
+                if err == bfuser.errno.Errno.ENOENT
+                    || err == bfuser.errno.Errno.EACCES
+                    || err == bfuser.errno.Errno.EPERM
+                    || err == bfuser.errno.Errno.ENODEV {
+                    std.test.skip("requires privileged direct /dev/fuse mount")
+                    return
+                }
+                fail err
+            },
+        };
+        let mounted_opt: Option<Mounted> = match move direct {
+            .Fallback(_) => .None,
+            .Mounted { connection, owner } => .Some(Mounted { connection, owner }),
+        };
+        let .Some(mounted) = mounted_opt else {
+            std.test.skip("requires privileged direct /dev/fuse mount")
+            return
+        };
+        let Mounted { connection, owner } = move mounted
+        let transport = LinuxTransport.new(connection)
+        let owner_uid = std.os.current_euid() ?? Kernel.getuid()
+        let session = bfuser.session.Session.new_with_owner(502, owner_uid)
+        let run_result = provide {
+            bfuser.session.Connection.Linux(transport.state()),
+            NotifierRestFs(Shared.share(state), held),
+            std.sys.Stdio.Null,
+        } {
+            let result: Result<
+                bfuser.session.BackgroundResult<RestEpochOutcome>,
+                bfuser.session.SessionFailure,
+            > = try {
+                bfuser.session.Session.with_background_context(
+                    move session,
+                    init,
+                    (),
+                    |_control, _context| rest_epoch_body(mountpoint, state),
+                )?
+            }
+            result
+        };
+        let unmount = nr_finish(mut owner, move transport)
+        let background = match move run_result {
+            .Ok(value) => value,
+            .Err(_) => {
+                assert false
+                return
+            },
+        };
+        let bfuser.session.BackgroundResult {
+            value: outcome,
+            outcome: session_result,
+        } = move background
+        let session_outcome = match move session_result {
+            .Ok(value) => value,
+            .Err(_) => {
+                assert false
+                return
+            },
+        };
+        assert session_outcome.destroyed
+        assert unmount.is_ok()
+        let snapshot = Shared.with_mutex(state, { s => (
+            s.offered_major,
+            s.offered_minor,
+            s.offered_flags,
+            s.reply_flags,
+            s.kernel_capabilities,
+            s.notification_attempts,
+            s.notification_ok,
+            s.notification_errno,
+        ) })
+        std.sys.Stdio.eprintln(
+            "bfuser-live-notifier-rest inc_epoch: negotiated=${snapshot.0}.${snapshot.1} offered_flags=${snapshot.2} reply_flags=${snapshot.3} kernel_capabilities=${snapshot.4} sizes=${outcome.initial_size},${outcome.cached_size},${outcome.refreshed_size} lookups=${outcome.lookups_initial}->${outcome.lookups_cached}->${outcome.lookups_after} notification_attempts=${snapshot.5} notification_ok=${snapshot.6}",
+        )
+        if outcome.gate_unavailable {
+            std.test.skip("requires negotiated FUSE ABI 7.44 for inc_epoch")
+            return
+        }
+        assert outcome.client_code == 0
+        assert outcome.initial_size == 3
+        assert outcome.cached_size == 3
+        assert outcome.refreshed_size == 5
+        assert outcome.lookups_initial == 1
+        assert outcome.lookups_cached == 1
+        assert outcome.lookups_after == 2
+        assert snapshot.5 == 1
+        assert snapshot.6
+        assert snapshot.7 == 0
+    }
+}
+
+@tag("live")
+@target(os: "linux")
+@timeout(ms: 15000)
+test "live Linux prune evicts an unused cached inode and sends forget" {
+    let state = Shared.new_mutex(NotifierRestState {})
+    defer Shared.release_mutex(move state)
+    let held = Shared.new_mutex(Vec.new_linear<bfuser.session.Reply<bfuser.filesystem.EntryReply>>())
+    defer nr_release_held(move held)
+    provide {
+        std.sys.Host,
+        std.os.Libc,
+        MountSyscalls.Native,
+        NativeWritevSys,
+        Kernel.Libc,
+        std.tasks.PoolTasks,
+    } {
+        let dir = std.test.TempDir.with_prefix("bfuser-live-nr-prune")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let mountpoint = std.path.join(dir.path().clone(), "mnt")
+        std.sys.Fs.create_dir(mountpoint)?
+        let options: Vec<MountOption> = []
+        options.push(.FsName("bfuser-live-nr-prune"))
+        options.push(.DefaultPermissions)
+        let config = Config {
+            mount_options: options,
+            acl: .Owner,
+            n_threads: .None,
+            clone_fd: false,
+        }
+        let init = init_options(config)?
+        let direct: DirectMountResult = try {
+            mount_direct(mountpoint, config)?
+        } catch {
+            err => {
+                if err == bfuser.errno.Errno.ENOENT
+                    || err == bfuser.errno.Errno.EACCES
+                    || err == bfuser.errno.Errno.EPERM
+                    || err == bfuser.errno.Errno.ENODEV {
+                    std.test.skip("requires privileged direct /dev/fuse mount")
+                    return
+                }
+                fail err
+            },
+        };
+        let mounted_opt: Option<Mounted> = match move direct {
+            .Fallback(_) => .None,
+            .Mounted { connection, owner } => .Some(Mounted { connection, owner }),
+        };
+        let .Some(mounted) = mounted_opt else {
+            std.test.skip("requires privileged direct /dev/fuse mount")
+            return
+        };
+        let Mounted { connection, owner } = move mounted
+        let transport = LinuxTransport.new(connection)
+        let owner_uid = std.os.current_euid() ?? Kernel.getuid()
+        let session = bfuser.session.Session.new_with_owner(503, owner_uid)
+        let run_result = provide {
+            bfuser.session.Connection.Linux(transport.state()),
+            NotifierRestFs(Shared.share(state), held),
+            std.sys.Stdio.Null,
+        } {
+            let result: Result<
+                bfuser.session.BackgroundResult<RestPruneOutcome>,
+                bfuser.session.SessionFailure,
+            > = try {
+                bfuser.session.Session.with_background_context(
+                    move session,
+                    init,
+                    (),
+                    |_control, _context| rest_prune_body(mountpoint, state),
+                )?
+            }
+            result
+        };
+        let unmount = nr_finish(mut owner, move transport)
+        let background = match move run_result {
+            .Ok(value) => value,
+            .Err(_) => {
+                assert false
+                return
+            },
+        };
+        let bfuser.session.BackgroundResult {
+            value: outcome,
+            outcome: session_result,
+        } = move background
+        let session_outcome = match move session_result {
+            .Ok(value) => value,
+            .Err(_) => {
+                assert false
+                return
+            },
+        };
+        assert session_outcome.destroyed
+        assert unmount.is_ok()
+        let snapshot = Shared.with_mutex(state, { s => (
+            s.offered_major,
+            s.offered_minor,
+            s.offered_flags,
+            s.reply_flags,
+            s.kernel_capabilities,
+            s.notification_attempts,
+            s.notification_ok,
+            s.notification_errno,
+        ) })
+        std.sys.Stdio.eprintln(
+            "bfuser-live-notifier-rest prune: negotiated=${snapshot.0}.${snapshot.1} offered_flags=${snapshot.2} reply_flags=${snapshot.3} kernel_capabilities=${snapshot.4} sizes=${outcome.initial_size}->${outcome.after_size} lookups=${outcome.lookups_before}->${outcome.lookups_after} forgets=${outcome.forgets_before}->${outcome.forgets_after} notification_attempts=${snapshot.5} notification_ok=${snapshot.6}",
+        )
+        if outcome.gate_unavailable {
+            std.test.skip("requires negotiated FUSE ABI 7.45 for prune")
+            return
+        }
+        assert outcome.client_code == 0
+        assert outcome.initial_size == 3
+        assert outcome.after_size == 4
+        assert outcome.lookups_before == 1
+        assert outcome.lookups_after == 2
+        assert outcome.forgets_before == 0
+        assert outcome.forgets_after >= 1
+        assert snapshot.5 == 1
+        assert snapshot.6
+        assert snapshot.7 == 0
+    }
+}
+
+@tag("live")
+@target(os: "linux")
+@timeout(ms: 15000)
+test "live Linux resend requeues a held request under the high-bit id" {
+    let state = Shared.new_mutex(NotifierRestState {})
+    defer Shared.release_mutex(move state)
+    let held = Shared.new_mutex(Vec.new_linear<bfuser.session.Reply<bfuser.filesystem.EntryReply>>())
+    defer nr_release_held(move held)
+    provide {
+        std.sys.Host,
+        std.os.Libc,
+        MountSyscalls.Native,
+        NativeWritevSys,
+        Kernel.Libc,
+        std.tasks.PoolTasks,
+    } {
+        let dir = std.test.TempDir.with_prefix("bfuser-live-nr-resend")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let mountpoint = std.path.join(dir.path().clone(), "mnt")
+        std.sys.Fs.create_dir(mountpoint)?
+        let options: Vec<MountOption> = []
+        options.push(.FsName("bfuser-live-nr-resend"))
+        options.push(.DefaultPermissions)
+        let config = Config {
+            mount_options: options,
+            acl: .Owner,
+            n_threads: .None,
+            clone_fd: false,
+        }
+        let init = init_options(config)?
+        let direct: DirectMountResult = try {
+            mount_direct(mountpoint, config)?
+        } catch {
+            err => {
+                if err == bfuser.errno.Errno.ENOENT
+                    || err == bfuser.errno.Errno.EACCES
+                    || err == bfuser.errno.Errno.EPERM
+                    || err == bfuser.errno.Errno.ENODEV {
+                    std.test.skip("requires privileged direct /dev/fuse mount")
+                    return
+                }
+                fail err
+            },
+        };
+        let mounted_opt: Option<Mounted> = match move direct {
+            .Fallback(_) => .None,
+            .Mounted { connection, owner } => .Some(Mounted { connection, owner }),
+        };
+        let .Some(mounted) = mounted_opt else {
+            std.test.skip("requires privileged direct /dev/fuse mount")
+            return
+        };
+        let Mounted { connection, owner } = move mounted
+        let transport = LinuxTransport.new(connection)
+        let owner_uid = std.os.current_euid() ?? Kernel.getuid()
+        let session = bfuser.session.Session.new_with_owner(504, owner_uid)
+        let run_result = provide {
+            bfuser.session.Connection.Linux(transport.state()),
+            NotifierRestFs(Shared.share(state), held),
+            std.sys.Stdio.Null,
+        } {
+            let result: Result<
+                bfuser.session.BackgroundResult<RestResendOutcome>,
+                bfuser.session.SessionFailure,
+            > = try {
+                bfuser.session.Session.with_background_context(
+                    move session,
+                    init,
+                    (),
+                    |_control, _context| rest_resend_body(mountpoint, state, held),
+                )?
+            }
+            result
+        };
+        let unmount = nr_finish(mut owner, move transport)
+        let background = match move run_result {
+            .Ok(value) => value,
+            .Err(_) => {
+                assert false
+                return
+            },
+        };
+        let bfuser.session.BackgroundResult {
+            value: outcome,
+            outcome: session_result,
+        } = move background
+        let session_outcome = match move session_result {
+            .Ok(value) => value,
+            .Err(_) => {
+                assert false
+                return
+            },
+        };
+        assert session_outcome.destroyed
+        assert unmount.is_ok()
+        let snapshot = Shared.with_mutex(state, { s => (
+            s.offered_major,
+            s.offered_minor,
+            s.offered_flags,
+            s.reply_flags,
+            s.kernel_capabilities,
+            s.resend_capable,
+            s.notification_attempts,
+            s.notification_ok,
+            s.notification_errno,
+        ) })
+        std.sys.Stdio.eprintln(
+            "bfuser-live-notifier-rest resend: negotiated=${snapshot.0}.${snapshot.1} offered_flags=${snapshot.2} reply_flags=${snapshot.3} kernel_capabilities=${snapshot.4} resend_capable=${snapshot.5} client_size=${outcome.client_size} lookups=${outcome.lookups} first_id=${outcome.first_request_id} second_id=${outcome.second_request_id} second_lookup_done=${outcome.second_lookup_done} notification_attempts=${snapshot.6} notification_ok=${snapshot.7}",
+        )
+        if outcome.gate_unavailable {
+            std.test.skip("requires kernel FUSE_HAS_RESEND offer for resend")
+            return
+        }
+        assert outcome.client_code == 0
+        assert outcome.client_done
+        assert outcome.client_size == 7
+        assert outcome.lookups == 2
+        assert outcome.first_request_id > 0u64
+        assert (outcome.first_request_id & (1 << 63)) == 0u64
+        assert outcome.second_lookup_done
+        assert outcome.high_bit_set
+        assert outcome.second_request_id == (outcome.first_request_id | (1 << 63))
+        assert snapshot.6 == 1
+        assert snapshot.7
+        assert snapshot.8 == 0
+    }
+}
