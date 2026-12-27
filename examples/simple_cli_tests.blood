@@ -1,0 +1,158 @@
+namespace bfuser.examples.simple_cli
+
+priv fn args_of(values: [str]) -> Vec<str> {
+    let args: Vec<str> = []
+    for value in values {
+        args.push(value.clone())
+    }
+    args
+}
+
+test "simple CLI parses mount point, direct-io, async, auto-unmount, workers, idmap, ACL, and options" {
+    let args = args_of([
+        "--mount-point",
+        "/mnt/simple",
+        "--direct-io",
+        "--async",
+        "--auto-unmount",
+        "--n-threads",
+        "2",
+        "--clone-fd",
+        "--suid",
+        "--dev",
+        "--idmap",
+        "--posix-acl",
+        "-o",
+        "noatime",
+        "--option=fsname=ignored",
+    ])
+    let parsed = parse(args.view_of())
+    let .Serve(serve) = move parsed else {
+        assert false
+        return
+    };
+    assert serve.mountpoint == "/mnt/simple"
+    assert serve.data_dir.is_none()
+    assert serve.direct_io
+    assert serve.async_mode
+    assert serve.auto_unmount
+    assert serve.n_threads == 2
+    assert serve.clone_fd
+    assert serve.suid
+    assert serve.dev
+    assert serve.idmap
+    assert serve.posix_acl
+    assert serve.options.len() == 2
+    assert serve.options[0] == "noatime"
+    assert serve.options[1] == "fsname=ignored"
+}
+
+test "simple CLI parses --data-dir in both forms and keeps in-memory by default" {
+    let spaced = parse(args_of(["/mnt/one", "--data-dir", "/var/tmp/simple-data"]).view_of())
+    let .Serve(one) = move spaced else {
+        assert false
+        return
+    };
+    let .Some(data_dir) = one.data_dir else {
+        assert false
+        return
+    };
+    assert data_dir == "/var/tmp/simple-data"
+
+    let equals = parse(args_of(["--mount-point=/mnt/two", "--data-dir=/var/tmp/simple-equals"]).view_of())
+    let .Serve(two) = move equals else {
+        assert false
+        return
+    };
+    let .Some(equals_dir) = two.data_dir else {
+        assert false
+        return
+    };
+    assert equals_dir == "/var/tmp/simple-equals"
+
+    match parse(args_of(["/mnt", "--data-dir"]).view_of()) {
+        .Error(message) => assert message == "--data-dir requires a directory",
+        _ => assert false,
+    }
+    match parse(args_of(["/mnt", "--data-dir="]).view_of()) {
+        .Error(message) => assert message == "--data-dir requires a directory",
+        _ => assert false,
+    }
+    match parse(args_of(["/mnt", "--data-dir", "/one", "--data-dir=/two"]).view_of()) {
+        .Error(message) => assert message == "data directory given more than once",
+        _ => assert false,
+    }
+}
+
+test "simple CLI accepts a positional mount point, defaults, and equals form" {
+    let positional = parse(args_of(["/mnt/one"]).view_of())
+    let .Serve(one) = move positional else {
+        assert false
+        return
+    };
+    assert one.mountpoint == "/mnt/one"
+    assert !one.direct_io
+    assert !one.async_mode
+    assert one.n_threads == 1
+    assert !one.clone_fd
+    assert !one.suid
+    assert !one.dev
+    assert !one.idmap
+    assert !one.posix_acl
+
+    let equals = parse(args_of(["--mount-point=/mnt/two", "--n-threads=4"]).view_of())
+    let .Serve(two) = move equals else {
+        assert false
+        return
+    };
+    assert two.mountpoint == "/mnt/two"
+    assert two.n_threads == 4
+    assert two.options.len() == 0
+}
+
+test "simple CLI reports help and rejects missing or duplicate mount points" {
+    match parse(args_of(["--help"]).view_of()) {
+        .Help => (),
+        _ => assert false,
+    }
+    match parse(args_of([]).view_of()) {
+        .Error(message) => assert message == "missing mount point",
+        _ => assert false,
+    }
+    match parse(args_of(["/mnt/one", "/mnt/two"]).view_of()) {
+        .Error(message) => assert message == "mount point given more than once",
+        _ => assert false,
+    }
+    match parse(args_of(["--mount-point"]).view_of()) {
+        .Error(message) => assert message == "--mount-point requires a directory",
+        _ => assert false,
+    }
+}
+
+test "simple CLI rejects invalid workers and unsupported fsck and unknown flags" {
+    let zero = parse(args_of(["/mnt", "--n-threads", "0"]).view_of())
+    match move zero {
+        .Error(message) => assert message == "--n-threads requires at least one worker",
+        _ => assert false,
+    }
+    let invalid = parse(args_of(["/mnt", "--n-threads", "many"]).view_of())
+    match move invalid {
+        .Error(message) => assert message == "--n-threads requires a positive integer",
+        _ => assert false,
+    }
+    let missing = parse(args_of(["/mnt", "--n-threads"]).view_of())
+    match move missing {
+        .Error(message) => assert message == "--n-threads requires a worker count",
+        _ => assert false,
+    }
+    let fsck = parse(args_of(["/mnt", "--fsck"]).view_of())
+    match move fsck {
+        .Error(message) => assert message.starts_with("--fsck is not supported"),
+        _ => assert false,
+    }
+    let unknown = parse(args_of(["/mnt", "--bogus"]).view_of())
+    match move unknown {
+        .Error(message) => assert message == "unsupported option: --bogus",
+        _ => assert false,
+    }
+}

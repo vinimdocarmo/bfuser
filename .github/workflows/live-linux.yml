@@ -1,0 +1,431 @@
+name: Live Linux CI
+
+# This live lane never runs on pull_request events: it must not execute
+# untrusted PR code on a runner where it can mount filesystems. It runs only by
+# explicit dispatch or an intentional push to an integration branch touching
+# the live lane inputs. No secrets are referenced. The unprivileged helper case
+# runs as the non-root runner before the privileged root lane.
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - task/parity-integration
+      - main
+    paths:
+      - '.github/workflows/live-linux.yml'
+      - 'scripts/live/**'
+      - 'examples/**'
+      - '*.blood'
+      - 'native/**'
+      - 'package.blood'
+      - 'workspace.blood'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: live-linux-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  live-fuse:
+    name: live-fuse (${{ matrix.target }})
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # Official GitHub-hosted runner labels and private-repository prerequisites:
+          # docs/ci.md
+          - target: linux-x64
+            runner: ubuntu-24.04
+            host: linux-x86_64
+            machine: x86_64
+            sha256: 22bc7b4896607dfc0d69dab91db54416b94367b81646e77d12054f682866ec9a
+          - target: linux-arm64
+            runner: ubuntu-24.04-arm
+            host: linux-arm64
+            machine: aarch64
+            sha256: d91624e00ac7560d213b17b6e0e44bd147710971a15a4fbd6985bf6efb506d7e
+    env:
+      BLOOD_VERSION: "0.0.23"
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install Blood v0.0.23
+        shell: bash
+        env:
+          BLOOD_HOST: ${{ matrix.host }}
+          BLOOD_SHA256: ${{ matrix.sha256 }}
+        run: |
+          set -euo pipefail
+          archive="blood-${BLOOD_VERSION}-${BLOOD_HOST}.tar.gz"
+          base="https://github.com/anomalyco/blood/releases/download/v${BLOOD_VERSION}"
+          download="${RUNNER_TEMP}/blood-download"
+          toolchain="${RUNNER_TEMP}/blood-toolchain"
+          rm -rf "$download" "$toolchain"
+          mkdir -p "$download" "$toolchain"
+          curl -fsSL "$base/$archive" -o "$download/$archive"
+          curl -fsSL "$base/SHA256SUMS.txt" -o "$download/SHA256SUMS.txt"
+          (
+            cd "$download"
+            grep -Fx "${BLOOD_SHA256}  ${archive}" SHA256SUMS.txt > "${archive}.sha256"
+            sha256sum -c "${archive}.sha256"
+          )
+          tar -xzf "$download/$archive" -C "$toolchain"
+          test -x "$toolchain/blood"
+          test -s "$toolchain/std-store/sysroot.k2"
+          echo "$toolchain" >> "$GITHUB_PATH"
+          rm -rf "$download"
+
+      - name: Verify native Linux host and Blood version
+        shell: bash
+        env:
+          EXPECTED_MACHINE: ${{ matrix.machine }}
+          EXPECTED_TARGET: ${{ matrix.target }}
+        run: |
+          set -euo pipefail
+          test "$(uname -s)" = "Linux"
+          test "$(uname -m)" = "$EXPECTED_MACHINE"
+          version="$(blood --version)"
+          printf '%s\n' "$version"
+          case "$version" in
+            "blood ${BLOOD_VERSION} "*) ;;
+            *) echo "unexpected Blood version: $version" >&2; exit 1 ;;
+          esac
+          clang --version | head -n 1
+          ldd --version | head -n 1
+          printf 'target=%s runner=%s machine=%s\n' "$EXPECTED_TARGET" "${{ matrix.runner }}" "$(uname -m)"
+
+      - name: Prepare live CI log directory
+        shell: bash
+        run: |
+          set -euo pipefail
+          rm -rf "${RUNNER_TEMP}/bfuser-live-ci"
+          mkdir -p "${RUNNER_TEMP}/bfuser-live-ci"
+
+      - name: Run native unprivileged /dev/fuse helper case
+        id: unprivileged
+        continue-on-error: true
+        shell: bash
+        env:
+          EXPECTED_MACHINE: ${{ matrix.machine }}
+          EXPECTED_TARGET: ${{ matrix.target }}
+          EXPECTED_BLOOD_VERSION: ${{ env.BLOOD_VERSION }}
+          RUNNER_LABEL: ${{ matrix.runner }}
+          LIVE_LOG_DIR: ${{ runner.temp }}/bfuser-live-ci
+        run: |
+          set -euo pipefail
+          bash scripts/live/run-live-ci-unprivileged.sh --log-dir "$LIVE_LOG_DIR"
+
+      - name: Run native privileged /dev/fuse live lane
+        id: root
+        if: ${{ !cancelled() }}
+        shell: bash
+        env:
+          EXPECTED_MACHINE: ${{ matrix.machine }}
+          EXPECTED_TARGET: ${{ matrix.target }}
+          EXPECTED_BLOOD_VERSION: ${{ env.BLOOD_VERSION }}
+          RUNNER_LABEL: ${{ matrix.runner }}
+          LIVE_LOG_DIR: ${{ runner.temp }}/bfuser-live-ci
+        run: |
+          set -euo pipefail
+          sudo -n env \
+            PATH="$PATH" \
+            HOME="$HOME" \
+            EXPECTED_MACHINE="$EXPECTED_MACHINE" \
+            EXPECTED_TARGET="$EXPECTED_TARGET" \
+            EXPECTED_BLOOD_VERSION="$EXPECTED_BLOOD_VERSION" \
+            RUNNER_LABEL="$RUNNER_LABEL" \
+            GITHUB_RUN_ID="${GITHUB_RUN_ID:-local}" \
+            GITHUB_RUN_ATTEMPT="${GITHUB_RUN_ATTEMPT:-0}" \
+            GITHUB_WORKFLOW="${GITHUB_WORKFLOW:-local}" \
+            GITHUB_JOB="${GITHUB_JOB:-local}" \
+            GITHUB_SHA="${GITHUB_SHA:-}" \
+            RUNNER_NAME="${RUNNER_NAME:-unknown}" \
+            RUNNER_OS="${RUNNER_OS:-unknown}" \
+            RUNNER_ARCH="${RUNNER_ARCH:-unknown}" \
+            RUNNER_ENVIRONMENT="${RUNNER_ENVIRONMENT:-unknown}" \
+            ImageOS="${ImageOS:-unknown}" \
+            ImageVersion="${ImageVersion:-unknown}" \
+            bash scripts/live/run-live-ci.sh --log-dir "$LIVE_LOG_DIR"
+
+      - name: Create ephemeral host-suite users
+        id: host_users
+        if: ${{ !cancelled() }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo -n bash -euo pipefail -c '
+            for user in fusertest1 fusertest2 fusertestnoallow; do
+              if ! id "$user" >/dev/null 2>&1; then
+                useradd -m "$user"
+              fi
+            done
+            for user in fusertest1 fusertest2 fusertestnoallow; do
+              id "$user"
+            done
+          '
+
+      - name: Run privileged host suite config-absent phase
+        id: host_absent
+        if: ${{ !cancelled() }}
+        shell: bash
+        env:
+          LIVE_LOG_DIR: ${{ runner.temp }}/bfuser-live-ci
+        run: |
+          set -euo pipefail
+          sudo -n env \
+            PATH="$PATH" \
+            HOME="$HOME" \
+            GITHUB_RUN_ID="${GITHUB_RUN_ID:-local}" \
+            GITHUB_RUN_ATTEMPT="${GITHUB_RUN_ATTEMPT:-0}" \
+            GITHUB_WORKFLOW="${GITHUB_WORKFLOW:-local}" \
+            GITHUB_JOB="${GITHUB_JOB:-local}" \
+            GITHUB_SHA="${GITHUB_SHA:-}" \
+            RUNNER_NAME="${RUNNER_NAME:-unknown}" \
+            RUNNER_OS="${RUNNER_OS:-unknown}" \
+            RUNNER_ARCH="${RUNNER_ARCH:-unknown}" \
+            RUNNER_ENVIRONMENT="${RUNNER_ENVIRONMENT:-unknown}" \
+            ImageOS="${ImageOS:-unknown}" \
+            ImageVersion="${ImageVersion:-unknown}" \
+            bash -euo pipefail -c '
+              log_dir=$1
+              conf=/etc/fuse.conf
+              if [ -r "$conf" ] && grep -Eq "^[[:space:]]*user_allow_other" "$conf"; then
+                echo "host suite config-absent requires no active user_allow_other in $conf" >&2
+                exit 1
+              fi
+              bash scripts/live/run-host-suite.sh --log-dir "$log_dir" \
+                --case direct-no-helper \
+                --case helper-auto-exit \
+                --case no-user-allow-other-sync \
+                --case no-user-allow-other-async
+            ' bash "${LIVE_LOG_DIR}/host-absent"
+
+      - name: Run privileged host suite config-active phase
+        id: host_active
+        if: ${{ !cancelled() }}
+        shell: bash
+        env:
+          LIVE_LOG_DIR: ${{ runner.temp }}/bfuser-live-ci
+        run: |
+          set -euo pipefail
+          sudo -n env \
+            PATH="$PATH" \
+            HOME="$HOME" \
+            GITHUB_RUN_ID="${GITHUB_RUN_ID:-local}" \
+            GITHUB_RUN_ATTEMPT="${GITHUB_RUN_ATTEMPT:-0}" \
+            GITHUB_WORKFLOW="${GITHUB_WORKFLOW:-local}" \
+            GITHUB_JOB="${GITHUB_JOB:-local}" \
+            GITHUB_SHA="${GITHUB_SHA:-}" \
+            RUNNER_NAME="${RUNNER_NAME:-unknown}" \
+            RUNNER_OS="${RUNNER_OS:-unknown}" \
+            RUNNER_ARCH="${RUNNER_ARCH:-unknown}" \
+            RUNNER_ENVIRONMENT="${RUNNER_ENVIRONMENT:-unknown}" \
+            ImageOS="${ImageOS:-unknown}" \
+            ImageVersion="${ImageVersion:-unknown}" \
+            bash -euo pipefail -c '
+              set -euo pipefail
+              log_dir=$1
+              conf=/etc/fuse.conf
+              backup=$(mktemp /tmp/bfuser-fuse-conf.XXXXXX)
+              created_file=0
+              if [ -e "$conf" ]; then
+                cp -a "$conf" "$backup"
+              else
+                created_file=1
+              fi
+              restore() {
+                status=$?
+                trap - EXIT
+                if [ "$created_file" -eq 1 ]; then
+                  rm -f "$conf"
+                else
+                  cp -a "$backup" "$conf"
+                fi
+                rm -f "$backup"
+                exit "$status"
+              }
+              trap restore EXIT
+              if ! grep -Eq "^[[:space:]]*user_allow_other" "$conf" 2>/dev/null; then
+                printf "user_allow_other\n" >> "$conf"
+              fi
+              bash scripts/live/run-host-suite.sh --log-dir "$log_dir" \
+                --case allow-root-sync \
+                --case allow-root-async \
+                --case acl-all-helper
+            ' bash "${LIVE_LOG_DIR}/host-active"
+
+      - name: Ensure pjdfstest prerequisites
+        id: pjdfstest_prereqs
+        if: ${{ !cancelled() }}
+        continue-on-error: true
+        shell: bash
+        run: |
+          set -euo pipefail
+          missing=""
+          for cmd in git make autoconf automake autoreconf prove bc openssl dd gcc; do
+            if ! command -v "$cmd" >/dev/null 2>&1; then
+              missing="$missing $cmd"
+            fi
+          done
+          if [ -n "$missing" ]; then
+            echo "installing pjdfstest prerequisites:$missing"
+            sudo -n apt-get update
+            sudo -n env DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+              autoconf automake bc build-essential git openssl perl
+          fi
+          for cmd in git make autoconf automake autoreconf prove bc openssl dd gcc; do
+            command -v "$cmd" >/dev/null 2>&1 || { echo "missing prerequisite: $cmd" >&2; exit 1; }
+          done
+
+      - name: Prepare pinned pjdfstest suite
+        id: prepare_pjdfstest
+        if: ${{ !cancelled() }}
+        continue-on-error: true
+        shell: bash
+        env:
+          LIVE_LOG_DIR: ${{ runner.temp }}/bfuser-live-ci
+          PJDFSTEST_CACHE: ${{ runner.temp }}/bfuser-live-suites
+        run: |
+          set -euo pipefail
+          log_dir="$LIVE_LOG_DIR/pjdfstest"
+          mkdir -p "$log_dir"
+          bash scripts/live/prepare-suites.sh --cache "$PJDFSTEST_CACHE" --suite pjdfstest 2>&1 | tee "$log_dir/prepare.log"
+
+      - name: Run pinned pjdfstest sync and async variants
+        id: pjdfstest
+        if: ${{ !cancelled() }}
+        continue-on-error: true
+        shell: bash
+        env:
+          EXPECTED_MACHINE: ${{ matrix.machine }}
+          EXPECTED_TARGET: ${{ matrix.target }}
+          EXPECTED_BLOOD_VERSION: ${{ env.BLOOD_VERSION }}
+          RUNNER_LABEL: ${{ matrix.runner }}
+          LIVE_LOG_DIR: ${{ runner.temp }}/bfuser-live-ci
+          PJDFSTEST_CACHE: ${{ runner.temp }}/bfuser-live-suites
+        run: |
+          set -euo pipefail
+          sudo -n env \
+            PATH="$PATH" \
+            HOME="$HOME" \
+            EXPECTED_MACHINE="$EXPECTED_MACHINE" \
+            EXPECTED_TARGET="$EXPECTED_TARGET" \
+            EXPECTED_BLOOD_VERSION="$EXPECTED_BLOOD_VERSION" \
+            RUNNER_LABEL="$RUNNER_LABEL" \
+            GITHUB_RUN_ID="${GITHUB_RUN_ID:-local}" \
+            GITHUB_RUN_ATTEMPT="${GITHUB_RUN_ATTEMPT:-0}" \
+            GITHUB_WORKFLOW="${GITHUB_WORKFLOW:-local}" \
+            GITHUB_JOB="${GITHUB_JOB:-local}" \
+            GITHUB_SHA="${GITHUB_SHA:-}" \
+            RUNNER_NAME="${RUNNER_NAME:-unknown}" \
+            RUNNER_OS="${RUNNER_OS:-unknown}" \
+            RUNNER_ARCH="${RUNNER_ARCH:-unknown}" \
+            RUNNER_ENVIRONMENT="${RUNNER_ENVIRONMENT:-unknown}" \
+            ImageOS="${ImageOS:-unknown}" \
+            ImageVersion="${ImageVersion:-unknown}" \
+            bash scripts/live/run-live-pjdfstest.sh \
+              --log-dir "$LIVE_LOG_DIR/pjdfstest" \
+              --suite-dir "$PJDFSTEST_CACHE/pjdfstest"
+
+      - name: Publish live CI metadata
+        if: always()
+        shell: bash
+        env:
+          LIVE_LOG_DIR: ${{ runner.temp }}/bfuser-live-ci
+        run: |
+          set -euo pipefail
+          {
+            printf "## Unprivileged helper metadata\\n\\n\`\`\`text\\n"
+            cat "$LIVE_LOG_DIR/unprivileged-metadata.txt" 2>/dev/null || printf 'unprivileged metadata unavailable\n'
+            printf "\`\`\`\\n\\n## Unprivileged helper results\\n\\n\`\`\`text\\n"
+            cat "$LIVE_LOG_DIR/unprivileged-results.tsv" 2>/dev/null || printf 'unprivileged results unavailable\n'
+            printf "\`\`\`\\n"
+            printf "## Privileged root live CI metadata\\n\\n\`\`\`text\\n"
+            cat "$LIVE_LOG_DIR/metadata.txt" 2>/dev/null || printf 'metadata unavailable\n'
+            printf "\`\`\`\\n\\n## Privileged root live CI results\\n\\n\`\`\`text\\n"
+            cat "$LIVE_LOG_DIR/results.tsv" 2>/dev/null || printf 'results unavailable\n'
+            printf "\`\`\`\\n"
+            printf "## Host suite config-absent metadata\\n\\n\`\`\`text\\n"
+            cat "$LIVE_LOG_DIR/host-absent/host-metadata.txt" 2>/dev/null || printf 'host config-absent metadata unavailable\n'
+            printf "\`\`\`\\n\\n## Host suite config-absent results\\n\\n\`\`\`text\\n"
+            cat "$LIVE_LOG_DIR/host-absent/host-results.tsv" 2>/dev/null || printf 'host config-absent results unavailable\n'
+            printf "\`\`\`\\n"
+            printf "## Host suite config-active metadata\\n\\n\`\`\`text\\n"
+            cat "$LIVE_LOG_DIR/host-active/host-metadata.txt" 2>/dev/null || printf 'host config-active metadata unavailable\n'
+            printf "\`\`\`\\n\\n## Host suite config-active results\\n\\n\`\`\`text\\n"
+            cat "$LIVE_LOG_DIR/host-active/host-results.tsv" 2>/dev/null || printf 'host config-active results unavailable\n'
+            printf "\`\`\`\\n"
+            printf "## Pinned pjdfstest metadata\\n\\n\`\`\`text\\n"
+            cat "$LIVE_LOG_DIR/pjdfstest/pjdfstest-metadata.txt" 2>/dev/null || printf 'pjdfstest metadata unavailable\n'
+            printf "\`\`\`\\n\\n## Pinned pjdfstest results\\n\\n\`\`\`text\\n"
+            cat "$LIVE_LOG_DIR/pjdfstest/pjdfstest-results.tsv" 2>/dev/null || printf 'pjdfstest results unavailable\n'
+            printf "\`\`\`\\n"
+            printf "\\n## Pinned POSIX suites (separate status)\\n\\n\`\`\`text\\n"
+            cat "$LIVE_LOG_DIR/posix-suites.txt" 2>/dev/null || printf 'status unavailable\n'
+            printf "\`\`\`\\n"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload live CI logs and metadata
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: live-ci-${{ matrix.target }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/bfuser-live-ci
+          if-no-files-found: warn
+
+      - name: Upload host suite config-absent metadata and results
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: host-suite-absent-${{ matrix.target }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/bfuser-live-ci/host-absent
+          if-no-files-found: warn
+
+      - name: Upload host suite config-active metadata and results
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: host-suite-active-${{ matrix.target }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/bfuser-live-ci/host-active
+          if-no-files-found: warn
+
+      - name: Upload pjdfstest metadata and results
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: pjdfstest-${{ matrix.target }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/bfuser-live-ci/pjdfstest
+          if-no-files-found: warn
+
+      - name: Enforce live lane outcomes
+        if: always()
+        shell: bash
+        env:
+          UNPRIVILEGED_OUTCOME: ${{ steps.unprivileged.outcome }}
+          ROOT_OUTCOME: ${{ steps.root.outcome }}
+          HOST_USERS_OUTCOME: ${{ steps.host_users.outcome }}
+          HOST_ABSENT_OUTCOME: ${{ steps.host_absent.outcome }}
+          HOST_ACTIVE_OUTCOME: ${{ steps.host_active.outcome }}
+          PJDFSTEST_PREREQS_OUTCOME: ${{ steps.pjdfstest_prereqs.outcome }}
+          PREPARE_PJDFSTEST_OUTCOME: ${{ steps.prepare_pjdfstest.outcome }}
+          PJDFSTEST_OUTCOME: ${{ steps.pjdfstest.outcome }}
+        run: |
+          set -euo pipefail
+          printf 'unprivileged=%s root=%s host_users=%s host_absent=%s host_active=%s pjdfs_prereqs=%s pjdfs_prepare=%s pjdfs_run=%s\n' \
+            "$UNPRIVILEGED_OUTCOME" "$ROOT_OUTCOME" "$HOST_USERS_OUTCOME" "$HOST_ABSENT_OUTCOME" "$HOST_ACTIVE_OUTCOME" \
+            "$PJDFSTEST_PREREQS_OUTCOME" "$PREPARE_PJDFSTEST_OUTCOME" "$PJDFSTEST_OUTCOME"
+          if [ "$UNPRIVILEGED_OUTCOME" != "success" ] || [ "$ROOT_OUTCOME" != "success" ] || \
+             [ "$HOST_USERS_OUTCOME" != "success" ] || [ "$HOST_ABSENT_OUTCOME" != "success" ] || \
+             [ "$HOST_ACTIVE_OUTCOME" != "success" ] || \
+             [ "$PJDFSTEST_PREREQS_OUTCOME" != "success" ] || \
+             [ "$PREPARE_PJDFSTEST_OUTCOME" != "success" ] || \
+             [ "$PJDFSTEST_OUTCOME" != "success" ]; then
+            exit 1
+          fi

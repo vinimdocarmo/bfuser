@@ -1,0 +1,134 @@
+namespace bfuser.examples.ioctl
+
+priv const REQUEST: bfuser.filesystem.RequestContext = bfuser.filesystem.RequestContext {
+    id: bfuser.values.RequestId { value: 1 },
+    pid: 7,
+}
+
+priv const ROOT: bfuser.values.INodeNo = bfuser.values.INodeNo.ROOT
+priv const FILE: bfuser.values.INodeNo = bfuser.values.INodeNo { value: 2 }
+
+priv fn dir_at(cookie: u64) -> bfuser.filesystem.DirectoryPosition {
+    bfuser.filesystem.DirectoryPosition {
+        ino: ROOT,
+        handle: bfuser.values.FileHandle.STATELESS,
+        cookie: bfuser.filesystem.DirectoryCookie { value: cookie },
+    }
+}
+
+priv fn file_at(offset: u64) -> bfuser.filesystem.FilePosition {
+    bfuser.filesystem.FilePosition {
+        ino: FILE,
+        handle: bfuser.values.FileHandle.STATELESS,
+        offset,
+    }
+}
+
+priv fn size_input(size: u64) -> Vec<u8> {
+    let bytes = std.bytes.Bytes.with_capacity(8)
+    bytes.push_u64_le(size)
+    bytes.into_vec()
+}
+
+test "ioctl lookup, readdir, and attributes match the upstream fioc layout" {
+    let state = Shared.new_mutex(FiocState.new(501, 20))
+    defer Shared.release_mutex(move state)
+    provide { Filesystem.Fioc(Shared.share(state)) } {
+        let root = bfuser.filesystem.Filesystem.getattr(REQUEST, ROOT, .None)?
+        assert root.attr.ino == ROOT
+        assert root.attr.kind == .Directory
+        assert root.attr.perm.bits == 0o755
+        assert root.attr.nlink == 2
+        assert root.attr.uid == 501
+        assert root.attr.gid == 20
+        assert root.attr.blksize == 512
+        assert root.ttl == TTL
+
+        let entry = bfuser.filesystem.Filesystem.lookup(REQUEST, ROOT, std.bytes.of_str("fioc"))?
+        assert entry.attr.ino == FILE
+        assert entry.attr.kind == .RegularFile
+        assert entry.attr.perm.bits == 0o644
+        assert entry.attr.size == 0
+        assert entry.attr.blocks == 1
+        assert entry.attr.nlink == 1
+        assert entry.attr.uid == 501
+        assert entry.attr.gid == 20
+        assert entry.attr.blksize == 512
+        assert entry.generation.value == 0
+        assert entry.attr_ttl == TTL
+        assert (try bfuser.filesystem.Filesystem.lookup(REQUEST, ROOT, std.bytes.of_str("missing"))).err() == .Some(bfuser.errno.Errno.ENOENT)
+        assert (try bfuser.filesystem.Filesystem.lookup(REQUEST, FILE, std.bytes.of_str("fioc"))).err() == .Some(bfuser.errno.Errno.ENOENT)
+        assert (try bfuser.filesystem.Filesystem.getattr(REQUEST, bfuser.values.INodeNo { value: 99 }, .None)).err() == .Some(bfuser.errno.Errno.ENOENT)
+
+        let all = bfuser.filesystem.Filesystem.readdir(REQUEST, dir_at(0), 4096)?
+        assert all.entries.len() == 3
+        assert all.entries[0].name == std.bytes.of_str(".")
+        assert all.entries[0].next_cookie.value == 1
+        assert all.entries[1].name == std.bytes.of_str("..")
+        assert all.entries[1].next_cookie.value == 2
+        assert all.entries[2].name == std.bytes.of_str("fioc")
+        assert all.entries[2].ino == FILE
+        assert all.entries[2].kind == .RegularFile
+        assert all.entries[2].next_cookie.value == 3
+
+        let resumed = bfuser.filesystem.Filesystem.readdir(REQUEST, dir_at(2), 4096)?
+        assert resumed.entries.len() == 1
+        assert resumed.entries[0].name == std.bytes.of_str("fioc")
+        let exhausted = bfuser.filesystem.Filesystem.readdir(REQUEST, dir_at(3), 4096)?
+        assert exhausted.entries.len() == 0
+        assert (try bfuser.filesystem.Filesystem.readdir(REQUEST, bfuser.filesystem.DirectoryPosition {
+            ino: FILE,
+            handle: bfuser.values.FileHandle.STATELESS,
+            cookie: bfuser.filesystem.DirectoryCookie { value: 0 },
+        }, 4096)).err() == .Some(bfuser.errno.Errno.ENOENT)
+    }
+}
+
+test "ioctl get and set size mutate content and report bounded replies" {
+    let state = Shared.new_mutex(FiocState.new(501, 20))
+    defer Shared.release_mutex(move state)
+    provide { Filesystem.Fioc(Shared.share(state)) } {
+        let flags = bfuser.flags.IoctlFlags.empty()
+        let handle = bfuser.values.FileHandle.STATELESS
+        let initial = bfuser.filesystem.Filesystem.ioctl(REQUEST, FILE, handle, flags, FIOC_GET_SIZE, [], 8)?
+        assert initial.result == 0
+        assert initial.data.len() == 8
+        assert std.bytes.load_u64_le(initial.data, 0) == 0
+
+        let input = size_input(5)
+        let set = bfuser.filesystem.Filesystem.ioctl(REQUEST, FILE, handle, flags, FIOC_SET_SIZE, input, 0)?
+        assert set.result == 0
+        assert set.data.len() == 0
+
+        let after = bfuser.filesystem.Filesystem.ioctl(REQUEST, FILE, handle, flags, FIOC_GET_SIZE, [], 8)?
+        assert std.bytes.load_u64_le(after.data, 0) == 5
+        let content = bfuser.examples.support.read_bytes(bfuser.filesystem.Filesystem.read(REQUEST, file_at(0), 10, bfuser.flags.OpenFlags { bits: 0 }, .None)?)
+        let expected: Vec<u8> = []
+        expected.resize_u8(5, 0)
+        assert content == expected
+        let middle = bfuser.examples.support.read_bytes(bfuser.filesystem.Filesystem.read(REQUEST, file_at(2), 2, bfuser.flags.OpenFlags { bits: 0 }, .None)?)
+        assert middle.len() == 2
+        assert middle[0] == 0 && middle[1] == 0
+        let eof = bfuser.examples.support.read_bytes(bfuser.filesystem.Filesystem.read(REQUEST, file_at(9), 2, bfuser.flags.OpenFlags { bits: 0 }, .None)?)
+        assert eof.len() == 0
+        assert bfuser.filesystem.Filesystem.getattr(REQUEST, FILE, .None)?.attr.size == 0
+
+        let shrink = size_input(2)
+        bfuser.filesystem.Filesystem.ioctl(REQUEST, FILE, handle, flags, FIOC_SET_SIZE, shrink, 0)?
+        let shrunk = bfuser.filesystem.Filesystem.ioctl(REQUEST, FILE, handle, flags, FIOC_GET_SIZE, [], 8)?
+        assert std.bytes.load_u64_le(shrunk.data, 0) == 2
+
+        let invalid_input = std.bytes.of_str("short")
+        assert (try bfuser.filesystem.Filesystem.ioctl(REQUEST, FILE, handle, flags, FIOC_SET_SIZE, invalid_input, 0)).err() == .Some(bfuser.errno.Errno.EINVAL)
+        assert (try bfuser.filesystem.Filesystem.ioctl(REQUEST, FILE, handle, flags, 1, [], 0)).err() == .Some(bfuser.errno.Errno.EINVAL)
+        assert (try bfuser.filesystem.Filesystem.ioctl(REQUEST, FILE, handle, flags, FIOC_GET_SIZE, [], 4)).err() == .Some(bfuser.errno.Errno.EINVAL)
+        assert (try bfuser.filesystem.Filesystem.ioctl(REQUEST, ROOT, handle, flags, FIOC_GET_SIZE, [], 8)).err() == .Some(bfuser.errno.Errno.EINVAL)
+        let unchanged = bfuser.filesystem.Filesystem.ioctl(REQUEST, FILE, handle, flags, FIOC_GET_SIZE, [], 8)?
+        assert std.bytes.load_u64_le(unchanged.data, 0) == 2
+        assert (try bfuser.filesystem.Filesystem.read(REQUEST, bfuser.filesystem.FilePosition {
+            ino: ROOT,
+            handle: handle,
+            offset: 0,
+        }, 1, bfuser.flags.OpenFlags { bits: 0 }, .None)).err() == .Some(bfuser.errno.Errno.ENOENT)
+    }
+}

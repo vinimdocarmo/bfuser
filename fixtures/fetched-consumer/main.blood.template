@@ -1,0 +1,309 @@
+namespace bfuser_fetched_consumer
+
+priv const USAGE: str = "usage: bfuser-fetched-consumer protocol | serve MOUNTPOINT"
+priv const MOUNT_FS_NAME: str = "bfuser-consumer"
+priv const SESSION_ID: u64 = 1
+priv const CONTENT: str = "bfuser fetched consumer\n"
+priv const ROOT_INO: u64 = 1
+priv const FILE_INO: u64 = 2
+priv const BLOCK_SIZE: u32 = 512
+priv const TTL: bfuser.filesystem.CacheTime = bfuser.filesystem.CacheTime { seconds: 1 }
+
+priv fn bytes_eq_text(data: [u8], text: str) -> bool {
+    if data.len() != text.len() {
+        return false
+    }
+    for i in 0..data.len() {
+        if data[i] != text.byte(i) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn base_attr(ino: u64, size: u64, blocks: u64, kind: bfuser.values.FileType, perm: u32, nlink: u32) -> bfuser.values.FileAttr {
+    bfuser.values.FileAttr {
+        ino: bfuser.values.INodeNo { value: ino },
+        size,
+        blocks,
+        atime: bfuser.values.Timestamp.EPOCH,
+        mtime: bfuser.values.Timestamp.EPOCH,
+        ctime: bfuser.values.Timestamp.EPOCH,
+        crtime: bfuser.values.Timestamp.EPOCH,
+        kind,
+        perm: bfuser.flags.Mode.permissions_of(perm),
+        nlink,
+        uid: 501,
+        gid: 20,
+        rdev: 0,
+        blksize: BLOCK_SIZE,
+        flags: 0,
+    }
+}
+
+priv fn root_attr() -> bfuser.values.FileAttr {
+    base_attr(ROOT_INO, 0, 0, .Directory, 0o755, 2)
+}
+
+priv fn file_attr() -> bfuser.values.FileAttr {
+    base_attr(FILE_INO, CONTENT.len(), 1, .RegularFile, 0o444, 1)
+}
+
+priv fn entry_reply(attr: bfuser.values.FileAttr) -> bfuser.filesystem.EntryReply {
+    bfuser.filesystem.EntryReply {
+        attr: attr.clone(),
+        generation: bfuser.values.Generation { value: 0 },
+        entry_ttl: TTL,
+        attr_ttl: TTL,
+    }
+}
+
+priv fn attr_reply(attr: bfuser.values.FileAttr) -> bfuser.filesystem.AttrReply {
+    bfuser.filesystem.AttrReply { attr: attr.clone(), ttl: TTL }
+}
+
+priv fn read_range(bytes: view Vec<u8>, offset: u64, size: u32) -> Vec<u8> {
+    let len = bytes.len()
+    if offset >= len {
+        return []
+    }
+    let end = std.num.min(len, offset + size.to_u64())
+    bytes.view_of()[offset..end].to_vec()
+}
+
+priv fn push_entry(mut entries: Vec<bfuser.filesystem.DirectoryEntry>, ino: u64, kind: bfuser.values.FileType, name: str, cookie: u64) {
+    entries.push(bfuser.filesystem.DirectoryEntry {
+        ino: bfuser.values.INodeNo { value: ino },
+        kind,
+        name: std.bytes.of_str(name),
+        next_cookie: bfuser.filesystem.DirectoryCookie { value: cookie },
+    })
+}
+
+/// Minimal read-only filesystem owned by the consumer project.
+pub layer Filesystem.Consumer: bfuser.filesystem.Filesystem {
+    fn lookup(
+        _req: bfuser.filesystem.RequestContext,
+        parent: bfuser.values.INodeNo,
+        name: [u8],
+    ) -> bfuser.filesystem.EntryReply fails { bfuser.errno.Errno } {
+        if parent.value != ROOT_INO || !bytes_eq_text(name, "consumer.txt") {
+            fail bfuser.errno.Errno.ENOENT
+        }
+        entry_reply(file_attr())
+    }
+
+    fn getattr(
+        _req: bfuser.filesystem.RequestContext,
+        ino: bfuser.values.INodeNo,
+        _handle: Option<bfuser.values.FileHandle>,
+    ) -> bfuser.filesystem.AttrReply fails { bfuser.errno.Errno } {
+        match ino.value {
+            ROOT_INO => attr_reply(root_attr()),
+            FILE_INO => attr_reply(file_attr()),
+            _ => fail bfuser.errno.Errno.ENOENT,
+        }
+    }
+
+    fn read(
+        _req: bfuser.filesystem.RequestContext,
+        file: bfuser.filesystem.FilePosition,
+        size: u32,
+        _flags: bfuser.flags.OpenFlags,
+        _lock_owner: Option<bfuser.values.LockOwner>,
+    ) -> bfuser.filesystem.DataReply fails { bfuser.errno.Errno } {
+        if file.ino.value != FILE_INO {
+            fail bfuser.errno.Errno.ENOENT
+        }
+        let bytes = std.bytes.of_str(CONTENT)
+        .Bytes(read_range(bytes, file.offset, size))
+    }
+
+    fn readdir(
+        _req: bfuser.filesystem.RequestContext,
+        dir: bfuser.filesystem.DirectoryPosition,
+        _size: u32,
+    ) -> bfuser.filesystem.DirectoryReply fails { bfuser.errno.Errno } {
+        if dir.ino.value != ROOT_INO {
+            fail bfuser.errno.Errno.ENOENT
+        }
+        let entries: Vec<bfuser.filesystem.DirectoryEntry> = []
+        let cookie = dir.cookie.value
+        if cookie < 1 {
+            push_entry(mut entries, ROOT_INO, .Directory, ".", 1)
+        }
+        if cookie < 2 {
+            push_entry(mut entries, ROOT_INO, .Directory, "..", 2)
+        }
+        if cookie < 3 {
+            push_entry(mut entries, FILE_INO, .RegularFile, "consumer.txt", 3)
+        }
+        bfuser.filesystem.DirectoryReply { entries }
+    }
+}
+
+priv fn protocol_check() -> u8 needs { std.sys.Stdio } {
+    let name = std.bytes.of_str("consumer.txt")
+    name.push_byte(0)
+    let frame_len = bfuser.protocol.REQUEST_HEADER_SIZE + name.len()
+    let raw = std.bytes.Bytes.with_capacity(frame_len)
+    raw.push_u32_le(frame_len.to_u32())
+    raw.push_u32_le(1)
+    raw.push_u64_le(0x1122)
+    raw.push_u64_le(ROOT_INO)
+    raw.push_u32_le(1000)
+    raw.push_u32_le(1001)
+    raw.push_u32_le(1234)
+    raw.push_u16_le(0)
+    raw.push_u16_le(0)
+    raw.push_bytes(name.view_of())
+    let request: Result<bfuser.protocol.Request, bfuser.protocol.RequestError> =
+        try { bfuser.protocol.parse_request(raw.into_vec(), bfuser.flags.InitFlags.empty())? }
+    let request = match move request {
+        .Ok(request) => request,
+        .Err(error) => {
+            std.sys.Stdio.eprintln("protocol check: parse_request failed: ${error}")
+            return 1
+        },
+    }
+    if request.header.unique.value != 0x1122 || request.header.nodeid.value != ROOT_INO {
+        std.sys.Stdio.eprintln("protocol check: request header fields mismatch")
+        return 1
+    }
+    if request.context.uid != .Some(1000) || request.context.gid != .Some(1001) || request.context.pid != 1234 {
+        std.sys.Stdio.eprintln("protocol check: request context fields mismatch")
+        return 1
+    }
+    match request.operation {
+        .Lookup { name } => {
+            if !bytes_eq_text(name.view_of(), "consumer.txt") {
+                std.sys.Stdio.eprintln("protocol check: lookup name mismatch")
+                return 1
+            }
+        },
+        _ => {
+            std.sys.Stdio.eprintln("protocol check: expected lookup operation")
+            return 1
+        },
+    }
+
+    let offered = bfuser.flags.InitFlags.empty()
+        .union(bfuser.flags.InitFlags.FUSE_INIT_EXT)
+        .union(bfuser.flags.InitFlags.FUSE_BIG_WRITES)
+        .union(bfuser.flags.InitFlags.FUSE_MAX_PAGES)
+    let start = bfuser.protocol.start_init(
+        bfuser.protocol.InitRequest {
+            version: bfuser.values.Version { major: 7, minor: 47 },
+            max_readahead: 131_072,
+            offered,
+        },
+        bfuser.protocol.InitOptions {
+            default_permissions: false,
+            acl: .Owner,
+            page_size: 4096,
+        },
+    )
+    let config = match start {
+        .Config(config) => config,
+        _ => {
+            std.sys.Stdio.eprintln("protocol check: INIT handshake did not produce a config")
+            return 1
+        },
+    }
+    let init_reply = bfuser.protocol.encode_init_reply(bfuser.values.RequestId { value: 1 }, config).to_bytes()
+    if init_reply.len() != bfuser.protocol.REPLY_HEADER_SIZE + bfuser.protocol.INIT_OUT_SIZE {
+        std.sys.Stdio.eprintln("protocol check: INIT reply size mismatch")
+        return 1
+    }
+    if std.bytes.load_u32_le(init_reply, 16) != 7 || std.bytes.load_u32_le(init_reply, 20) != 47 {
+        std.sys.Stdio.eprintln("protocol check: INIT reply ABI mismatch")
+        return 1
+    }
+
+    let data_reply: Result<bfuser.protocol.ReplyFrame, bfuser.protocol.EncodeError> =
+        try { bfuser.protocol.encode_response(request.header.unique, .Data(.Bytes(std.bytes.of_str(CONTENT))))? }
+    let data_reply = match move data_reply {
+        .Ok(frame) => frame.to_bytes(),
+        .Err(error) => {
+            std.sys.Stdio.eprintln("protocol check: encode_response failed: ${error}")
+            return 1
+        },
+    }
+    if data_reply.len() != 16 + CONTENT.len() || std.bytes.load_u32_le(data_reply, 0) != (16 + CONTENT.len()).to_u32() {
+        std.sys.Stdio.eprintln("protocol check: data reply size mismatch")
+        return 1
+    }
+    if std.bytes.load_u64_le(data_reply, 8) != 0x1122 {
+        std.sys.Stdio.eprintln("protocol check: data reply unique mismatch")
+        return 1
+    }
+    0
+}
+
+priv fn serve_mount(mountpoint: str) -> u8 needs {
+    bfuser.linux.Kernel,
+    bfuser.linux.MountHelperHost,
+    bfuser.linux.ProcessIdentity,
+    bfuser.session.SyncFilesystem,
+    std.sys.Stdio,
+} {
+    let mount_options: Vec<bfuser.linux.MountOption> = []
+    mount_options.push(.FsName(MOUNT_FS_NAME))
+    mount_options.push(.ReadOnly)
+    let config = bfuser.linux.Config {
+        mount_options,
+        acl: .Owner,
+        n_threads: .None,
+        clone_fd: false,
+    }
+    let outcome: Result<bfuser.linux.ServeOutcome, bfuser.linux.ServeError> =
+        try { bfuser.linux.mount_and_serve(mountpoint, config, SESSION_ID)? }
+    match move outcome {
+        .Ok(_) => 0,
+        .Err(error) => {
+            match error {
+                .Mount(errno) => std.sys.Stdio.eprintln(
+                    "bfuser-fetched-consumer: mount failed with errno ${errno.code()}",
+                ),
+                .UnsupportedConfig(errno) => std.sys.Stdio.eprintln(
+                    "bfuser-fetched-consumer: unsupported config errno ${errno.code()}",
+                ),
+                .InitOptions(errno) => std.sys.Stdio.eprintln(
+                    "bfuser-fetched-consumer: init options failed with errno ${errno.code()}",
+                ),
+                .Session(_) => std.sys.Stdio.eprintln("bfuser-fetched-consumer: session failed"),
+                .Unmount(errno) => std.sys.Stdio.eprintln(
+                    "bfuser-fetched-consumer: unmount failed with errno ${errno.code()}",
+                ),
+            }
+            1
+        },
+    }
+}
+
+pub fn main() -> u8 {
+    provide {
+        std.sys.Host,
+        std.os.Libc,
+        bfuser.linux.NativeMountSyscalls,
+        bfuser.linux.NativeWritevSys,
+        bfuser.linux.NativeProcessIdentity,
+        bfuser.mount_helper.Native,
+        bfuser.linux.MountSyscalls.Native,
+        bfuser.linux.Kernel.Libc,
+        bfuser.linux.MountHelperHost.Live,
+        bfuser.linux.ProcessIdentity.Native,
+        bfuser_fetched_consumer.Filesystem.Consumer,
+        bfuser.session.SyncFilesystem.Adapter,
+    } {
+        let args = std.os.args()
+        if args.len() == 1 && args[0] == "protocol" {
+            return protocol_check()
+        }
+        if args.len() == 2 && args[0] == "serve" {
+            return serve_mount(args[1].clone())
+        }
+        std.sys.Stdio.eprintln(USAGE)
+        2
+    }
+}

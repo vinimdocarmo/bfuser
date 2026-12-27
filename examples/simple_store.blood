@@ -1,0 +1,1315 @@
+namespace bfuser.examples.simple
+
+priv const STATE_FILE: str = "simple-state.json"
+priv const LOG_FILE: str = "simple-state.log"
+priv const STATE_TEMP_PREFIX: str = ".simple-state.json.blood-tmp-"
+priv const SNAPSHOT_VERSION: u64 = 3
+priv const SNAPSHOT_VERSION_V2: u64 = 2
+priv const SNAPSHOT_VERSION_V1: u64 = 1
+priv const STORE_LOG_COMPACT_BYTES: u64 = 128 * 1024 * 1024
+priv const STORE_SMALL_MAX_NODES: u64 = 32
+priv const STORE_SMALL_MAX_DATA: u64 = 4096
+priv const STORE_SMALL_MAX_ENTRIES: u64 = 64
+priv const STORE_LOCK_RETRY_ATTEMPTS: u64 = 100
+priv const STORE_LOCK_RETRY_DELAY_MS: u64 = 20
+
+/// Why a persistent simple backing directory could not be opened.
+pub enum SimpleStoreError {
+    Io(std.sys.IoError),
+    Corrupt(str),
+    Busy(str),
+}
+
+/// One diagnostic line for [[SimpleStoreError]].
+pub fn SimpleStoreError.message(error: SimpleStoreError) -> str {
+    match error {
+        .Io(io_error) => "persistent simple store I/O error at ${io_error.path}: ${io_error.kind.message()}",
+        .Corrupt(reason) => "persistent simple store is unreadable: ${reason}",
+        .Busy(path) => "persistent simple store is already locked: ${path}",
+    }
+}
+
+@derive(std.Json)
+priv struct StoredNode {
+    ino: u64,
+    /// Parent inode for directories; legacy single-link parent in v1.
+    parent: u64,
+    /// Legacy v1 single-link raw name bytes as base64; empty in v2 and v3.
+    name: str,
+    kind: bfuser.values.FileType,
+    perm: bfuser.flags.Mode,
+    uid: u32,
+    gid: u32,
+    nlink: u32,
+    size: u64,
+    atime: bfuser.values.Timestamp,
+    mtime: bfuser.values.Timestamp,
+    ctime: bfuser.values.Timestamp,
+    /// Legacy inline base64 of regular-file bytes or symlink target in v1/v2; empty in v3.
+    data: str,
+    live: bool,
+    rdev: u32 = 0,
+    crtime: bfuser.values.Timestamp = bfuser.values.Timestamp.EPOCH,
+    xattrs: Vec<StoredXattr> = [],
+}
+
+@derive(std.Json)
+priv struct StoredEntry {
+    parent: u64,
+    /// Base64 of the raw directory-entry name bytes.
+    name: str,
+    ino: u64,
+}
+
+@derive(std.Json)
+priv struct StoredSnapshot {
+    version: u64,
+    clock_seconds: i64,
+    nodes: Vec<StoredNode>,
+    entries: Vec<StoredEntry> = [],
+    /// Last durable log record incorporated into this base snapshot.
+    log_seq: u64 = 0,
+}
+
+@derive(std.Json)
+priv struct LogEnvelope {
+    seq: u64,
+    record: StoreRecord,
+}
+
+priv struct LegacyEntry {
+    parent: u64,
+    name: Vec<u8>,
+    ino: u64,
+}
+
+priv fn state_path(data_dir: str) -> str {
+    std.path.join(data_dir, STATE_FILE)
+}
+
+priv fn log_path(data_dir: str) -> str {
+    std.path.join(data_dir, LOG_FILE)
+}
+
+priv fn cleanup_stale_temps(data_dir: str) -> () needs { std.sys.Fs } fails { std.sys.IoError } {
+    let entries = std.sys.Fs.list(data_dir)?
+    for entry in entries {
+        if entry.kind is std.sys.FileKind.File && entry.name.starts_with(STATE_TEMP_PREFIX) {
+            std.sys.Fs.remove(std.path.join(data_dir, entry.name))?
+        }
+    }
+}
+
+priv fn write_utf8(fd: std.os.Fd, text: str) -> () needs { std.sys.Fs } fails { std.sys.IoError } {
+    let bytes = std.bytes.of_str(text)
+    std.sys.Fs.write_all(fd, bytes.view_of())?
+}
+
+priv fn encode_node_record(state: view SimpleState, node: SimpleNode) -> StoredNode {
+    if node.live && node.nlink > 0 {
+        StoredNode {
+            ino: node.ino,
+            parent: node.parent,
+            name: "",
+            kind: node.kind,
+            perm: node.perm,
+            uid: node.uid,
+            gid: node.gid,
+            nlink: node.nlink,
+            size: node.size,
+            atime: node.atime,
+            mtime: node.mtime,
+            ctime: node.ctime,
+            data: if state.disk_backed { "" } else { std.enc.base64_str(node.data.view_of(), .Standard) },
+            live: true,
+            rdev: node.rdev,
+            crtime: node.crtime,
+            xattrs: encode_xattrs(node.xattrs.view_of()),
+        }
+    } else {
+        StoredNode {
+            ino: node.ino,
+            parent: 0,
+            name: "",
+            kind: .RegularFile,
+            perm: bfuser.flags.Mode.empty(),
+            uid: 0,
+            gid: 0,
+            nlink: 0,
+            size: 0,
+            atime: bfuser.values.Timestamp.EPOCH,
+            mtime: bfuser.values.Timestamp.EPOCH,
+            ctime: bfuser.values.Timestamp.EPOCH,
+            data: "",
+            live: false,
+        }
+    }
+}
+
+priv fn write_snapshot_stream(state: view SimpleState, data_dir: str) -> () needs { std.sys.Fs } fails { std.sys.IoError } {
+    let temp = std.path.join(data_dir, "${STATE_TEMP_PREFIX}current")
+    let snapshot_version = if state.disk_backed { SNAPSHOT_VERSION } else { SNAPSHOT_VERSION_V2 }
+    let fd = std.sys.Fs.open(temp, .Truncate)?
+    let result: Result<(), std.sys.IoError> = try {
+        write_utf8(fd, "{\"version\":${snapshot_version},\"clock_seconds\":${state.clock_seconds},\"nodes\":[")?
+        for i in 0..state.nodes.len() {
+            if i > 0 {
+                write_utf8(fd, ",")?
+            }
+            let stored = encode_node_record(state, state.nodes[i])
+            let text = std.json.encode(stored)
+            write_utf8(fd, text)?
+        }
+        write_utf8(fd, "],\"entries\":[")?
+        let first_entry = true
+        for i in 0..state.nodes.len() {
+            let node = state.nodes[i]
+            if node.live && node.nlink > 0 && node.kind == .Directory {
+                for j in 0..node.children.len() {
+                    if !first_entry {
+                        write_utf8(fd, ",")?
+                    }
+                    first_entry = false
+                    let entry = StoredEntry {
+                        parent: node.ino,
+                        name: std.enc.base64_str(state.nodes[i].children[j].name.view_of(), .Standard),
+                        ino: state.nodes[i].children[j].ino,
+                    }
+                    let text = std.json.encode(entry)
+                    write_utf8(fd, text)?
+                }
+            }
+        }
+        write_utf8(fd, "],\"log_seq\":${state.store_seq}}")?
+    };
+    std.sys.Fs.close_quiet(fd)
+    match move result {
+        .Ok(_) => (),
+        .Err(error) => {
+            let removed: Result<(), std.sys.IoError> = try {
+                std.sys.Fs.remove(temp)?
+            };
+            match move removed {
+                .Ok(_) => (),
+                .Err(_) => (),
+            }
+            fail error
+        },
+    }
+    let renamed: Result<(), std.sys.IoError> = try {
+        std.sys.Fs.rename(temp, state_path(data_dir))?
+    };
+    match move renamed {
+        .Ok(_) => (),
+        .Err(error) => {
+            let removed: Result<(), std.sys.IoError> = try {
+                std.sys.Fs.remove(temp)?
+            };
+            match move removed {
+                .Ok(_) => (),
+                .Err(_) => (),
+            }
+            fail error
+        },
+    }
+}
+
+/// Durably replace this state's base snapshot beneath `data_dir` through a streamed sibling
+/// temporary file and atomic rename. Disk-backed states write a version 3 metadata-only snapshot
+/// whose regular-file and symlink content lives in `data_dir/contents/<ino>`; in-memory states
+/// still write the legacy inline version 2 form. Handles are transient and are not written; an
+/// inode with no remaining link is written as a dead slot so restart cannot revive an unlinked
+/// file. The snapshot records the last log sequence already incorporated so leftover log records
+/// are ignored until the log is truncated.
+pub fn SimpleState.save_persistent(state: view SimpleState, data_dir: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    write_snapshot_stream(state, data_dir)?
+}
+
+priv fn snapshot_is_small(state: view SimpleState) -> bool {
+    if state.nodes.len() > STORE_SMALL_MAX_NODES {
+        return false
+    }
+    let data_bytes = 0u64
+    let entry_count = 0u64
+    for i in 0..state.nodes.len() {
+        if !state.disk_backed {
+            data_bytes += state.nodes[i].data.len()
+        }
+        entry_count += state.nodes[i].children.len()
+        if data_bytes > STORE_SMALL_MAX_DATA || entry_count > STORE_SMALL_MAX_ENTRIES {
+            return false
+        }
+    }
+    true
+}
+
+priv fn should_compact(state: view SimpleState) -> bool {
+    if state.store_log_end == 0 {
+        return false
+    }
+    if snapshot_is_small(state) {
+        return true
+    }
+    state.store_log_end >= STORE_LOG_COMPACT_BYTES
+}
+
+priv fn truncate_log(data_dir: str) -> () needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(log_path(data_dir), .ReadWriteCreate)?
+    let result: Result<(), std.sys.IoError> = try {
+        std.sys.Fs.truncate(fd, 0)?
+    };
+    std.sys.Fs.close_quiet(fd)
+    match move result {
+        .Ok(_) => (),
+        .Err(error) => fail error,
+    }
+}
+
+priv fn append_log_bytes(data_dir: str, at: u64, bytes: [u8]) -> (u64, u64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(log_path(data_dir), .ReadWriteCreate)?
+    let result: Result<(u64, u64), std.sys.IoError> = try {
+        let actual = std.sys.Fs.size(fd)?
+        let start = if actual < at { actual } else { at }
+        if actual > start {
+            std.sys.Fs.truncate(fd, start)?
+        }
+        let written = std.sys.Fs.write_at(fd, start, bytes)?
+        (start, written)
+    };
+    std.sys.Fs.close_quiet(fd)
+    match move result {
+        .Ok(value) => value,
+        .Err(error) => fail error,
+    }
+}
+
+priv fn append_log_record(mut state: SimpleState, data_dir: str, move record: StoreRecord) -> StoreRecord needs { std.sys.Fs } fails { bfuser.errno.Errno } {
+    let seq = state.store_seq + 1
+    let record_json = std.json.encode(record)
+    let line = "{\"seq\":${seq},\"record\":${record_json}}\n"
+    let bytes = std.bytes.of_str(line)
+    let appended: Result<(u64, u64), std.sys.IoError> = try {
+        append_log_bytes(data_dir, state.store_log_end, bytes.view_of())?
+    };
+    let (start, written) = match move appended {
+        .Ok(value) => value,
+        .Err(_) => fail bfuser.errno.Errno.EIO,
+    };
+    if written != bytes.len() {
+        fail bfuser.errno.Errno.EIO
+    }
+    state.store_seq = seq
+    state.store_log_end = start + written
+    record
+}
+
+priv fn compact_log(mut state: SimpleState, data_dir: str) -> () needs { std.sys.Fs } {
+    let saved: Result<(), std.sys.IoError> = try {
+        write_snapshot_stream(state, data_dir)?
+    };
+    match move saved {
+        .Ok(_) => {
+            state.store_dirty = false
+            let truncated: Result<(), std.sys.IoError> = try {
+                truncate_log(data_dir)?
+            };
+            match move truncated {
+                .Ok(_) => { state.store_log_end = 0 },
+                .Err(_) => (),
+            }
+        },
+        .Err(_) => (),
+    }
+}
+
+priv fn replay_log(mut state: SimpleState, data_dir: str) -> () needs { std.sys.Fs } fails { SimpleStoreError } {
+    let path = log_path(data_dir)
+    let present: Result<bool, std.sys.IoError> = try {
+        std.sys.Fs.exists(path)?
+    };
+    let exists = match move present {
+        .Ok(value) => value,
+        .Err(error) => fail SimpleStoreError.Io(move error),
+    };
+    if !exists {
+        state.store_log_end = 0
+        return ()
+    }
+    let raw: Result<Vec<u8>, std.sys.IoError> = try {
+        std.sys.Fs.read(path)?
+    };
+    let bytes = match move raw {
+        .Ok(value) => value,
+        .Err(error) => fail SimpleStoreError.Io(move error),
+    };
+    let valid_end = 0u64
+    for i in 0..bytes.len() {
+        if bytes[i] == 10 {
+            valid_end = i + 1
+        }
+    }
+    if valid_end > 0 {
+        let text: str = std.bytes.to_str(bytes.view_of()[0..valid_end]) catch {
+            std.Malformed { .. } => fail SimpleStoreError.Corrupt("store log is not valid UTF-8"),
+        };
+        for line in text.split("\n") {
+            if line.len() == 0 {
+                continue
+            }
+            let envelope: LogEnvelope = std.json.decode<LogEnvelope>(line) catch {
+                bad => fail SimpleStoreError.Corrupt("invalid store log JSON: ${bad.format()}"),
+            };
+            if envelope.seq <= state.store_seq {
+                continue
+            }
+            if envelope.seq != state.store_seq + 1 {
+                fail SimpleStoreError.Corrupt("store log sequence gap at ${envelope.seq}")
+            }
+            if !apply_record(mut state, move envelope.record) {
+                fail SimpleStoreError.Corrupt("store log record ${envelope.seq} is invalid")
+            }
+            state.store_seq = envelope.seq
+        }
+    }
+    state.store_log_end = valid_end
+    ()
+}
+
+priv fn decode_snapshot(text: str, direct_io: bool, data_dir: str) -> (SimpleState, bool, bool) fails { SimpleStoreError } {
+    let snapshot: StoredSnapshot = std.json.decode<StoredSnapshot>(text) catch {
+        bad => fail SimpleStoreError.Corrupt("invalid JSON: ${bad.format()}"),
+    };
+    if snapshot.version != SNAPSHOT_VERSION && snapshot.version != SNAPSHOT_VERSION_V2 && snapshot.version != SNAPSHOT_VERSION_V1 {
+        fail SimpleStoreError.Corrupt("unsupported snapshot version ${snapshot.version}")
+    }
+    if snapshot.nodes.len() == 0 {
+        fail SimpleStoreError.Corrupt("snapshot has no root inode")
+    }
+    let inline_legacy = snapshot.version != SNAPSHOT_VERSION
+    let legacy_v1 = snapshot.version == SNAPSHOT_VERSION_V1
+    if legacy_v1 && snapshot.entries.len() != 0 {
+        fail SimpleStoreError.Corrupt("version 1 snapshot carries directory entries")
+    }
+
+    let nodes: Vec<SimpleNode> = Vec.with_capacity(snapshot.nodes.len())
+    let legacy_entries: Vec<LegacyEntry> = []
+    let cleaned = false
+    let slot = 1u64
+    for stored in snapshot.nodes {
+        if stored.ino != slot {
+            fail SimpleStoreError.Corrupt("inode ${stored.ino} is stored at slot ${slot}")
+        }
+        let live = stored.live && stored.nlink > 0
+        if stored.live && stored.nlink == 0 {
+            cleaned = true
+        }
+        if live {
+            if stored.kind != .Directory && stored.kind != .RegularFile && stored.kind != .Symlink
+                && stored.kind != .NamedPipe && stored.kind != .Socket
+                && stored.kind != .CharDevice && stored.kind != .BlockDevice {
+                fail SimpleStoreError.Corrupt("inode ${stored.ino} has an unsupported file type")
+            }
+            let data: Vec<u8> = if inline_legacy {
+                let decoded: Vec<u8> = std.enc.base64_decode_vec(stored.data, .Standard) catch {
+                    std.Malformed { .. } => fail SimpleStoreError.Corrupt("inode ${stored.ino} has invalid content encoding"),
+                };
+                if (stored.kind == .RegularFile || stored.kind == .Symlink) && stored.size != decoded.len() {
+                    fail SimpleStoreError.Corrupt("inode ${stored.ino} content length does not match its size")
+                }
+                if stored.kind == .Directory && decoded.len() != 0 {
+                    fail SimpleStoreError.Corrupt("inode ${stored.ino} directory carries file contents")
+                }
+                if stored.kind == .Symlink && decoded.len() == 0 {
+                    fail SimpleStoreError.Corrupt("inode ${stored.ino} symlink target is empty")
+                }
+                if stored.kind == .Symlink && decoded.len() > MAX_SYMLINK_TARGET {
+                    fail SimpleStoreError.Corrupt("inode ${stored.ino} symlink target is too long")
+                }
+                if stored.kind == .Symlink {
+                    for i in 0..decoded.len() {
+                        if decoded[i] == 0 {
+                            fail SimpleStoreError.Corrupt("inode ${stored.ino} symlink target contains NUL")
+                        }
+                    }
+                }
+                decoded
+            } else {
+                if stored.data.len() != 0 {
+                    fail SimpleStoreError.Corrupt("inode ${stored.ino} carries inline content in version 3 snapshot")
+                }
+                if stored.kind == .RegularFile && stored.size > MAX_FILE_SIZE {
+                    fail SimpleStoreError.Corrupt("inode ${stored.ino} size exceeds the maximum file size")
+                }
+                if stored.kind == .Symlink && stored.size == 0 {
+                    fail SimpleStoreError.Corrupt("inode ${stored.ino} symlink target is empty")
+                }
+                if stored.kind == .Symlink && stored.size > MAX_SYMLINK_TARGET {
+                    fail SimpleStoreError.Corrupt("inode ${stored.ino} symlink target is too long")
+                }
+                []
+            };
+            if stored.ino == 1 && stored.parent != 1 {
+                fail SimpleStoreError.Corrupt("root inode is missing or invalid")
+            }
+            if legacy_v1 {
+                let name: Vec<u8> = std.enc.base64_decode_vec(stored.name, .Standard) catch {
+                    std.Malformed { .. } => fail SimpleStoreError.Corrupt("inode ${stored.ino} has an invalid name encoding"),
+                };
+                if stored.ino == 1 {
+                    if stored.parent != 1 || name.len() != 0 {
+                        fail SimpleStoreError.Corrupt("root inode is missing or invalid")
+                    }
+                } else {
+                    if name.len() == 0 || name.len() > MAX_NAME_LENGTH {
+                        fail SimpleStoreError.Corrupt("inode ${stored.ino} has an invalid name length")
+                    }
+                    if bytes_eq_text(name, ".") || bytes_eq_text(name, "..") {
+                        fail SimpleStoreError.Corrupt("inode ${stored.ino} has a reserved name")
+                    }
+                    legacy_entries.push(LegacyEntry {
+                        parent: stored.parent,
+                        name,
+                        ino: stored.ino,
+                    })
+                }
+            }
+            let .Some(decoded_xattrs) = decode_xattrs(stored.xattrs.view_of()) else {
+                fail SimpleStoreError.Corrupt("inode ${stored.ino} has an invalid extended attribute encoding")
+            };
+            nodes.push(SimpleNode {
+                ino: stored.ino,
+                parent: if stored.ino == 1 { 1 } else { 0 },
+                kind: stored.kind,
+                perm: stored.perm,
+                uid: stored.uid,
+                gid: stored.gid,
+                nlink: stored.nlink,
+                open_handles: 0,
+                size: stored.size,
+                atime: stored.atime,
+                mtime: stored.mtime,
+                ctime: stored.ctime,
+                data,
+                children: [],
+                live: true,
+                rdev: stored.rdev,
+                crtime: stored.crtime,
+                xattrs: decoded_xattrs,
+                anonymous: false,
+            })
+        } else {
+            nodes.push(SimpleNode {
+                ino: stored.ino,
+                parent: 0,
+                kind: .RegularFile,
+                perm: bfuser.flags.Mode.empty(),
+                uid: 0,
+                gid: 0,
+                nlink: 0,
+                open_handles: 0,
+                size: 0,
+                atime: bfuser.values.Timestamp.EPOCH,
+                mtime: bfuser.values.Timestamp.EPOCH,
+                ctime: bfuser.values.Timestamp.EPOCH,
+                data: [],
+                children: [],
+                live: false,
+            })
+        }
+        slot += 1
+    }
+
+    let root = nodes[0]
+    if !root.live || root.kind != .Directory || root.nlink < 2 {
+        fail SimpleStoreError.Corrupt("root inode is missing or invalid")
+    }
+
+    let handles: Vec<SimpleHandle> = []
+    let content_dir = std.path.join(data_dir, CONTENTS_DIR)
+    let state = SimpleState {
+        nodes,
+        handles,
+        direct_io,
+        clock_seconds: snapshot.clock_seconds,
+        store_seq: snapshot.log_seq,
+        store_log_end: 0,
+        disk_backed: true,
+        content_dir,
+    }
+
+    if legacy_v1 {
+        for legacy_entry in legacy_entries {
+            if legacy_entry.parent == 0 || legacy_entry.parent > state.nodes.len() || legacy_entry.parent == legacy_entry.ino {
+                fail SimpleStoreError.Corrupt("inode ${legacy_entry.ino} has an invalid parent")
+            }
+            let parent_index = legacy_entry.parent - 1
+            let parent = state.nodes[parent_index]
+            if !parent.live || parent.kind != .Directory {
+                fail SimpleStoreError.Corrupt("inode ${legacy_entry.ino} has a missing or non-directory parent")
+            }
+            if find_child(state, parent_index, legacy_entry.name.view_of()) is .Some(_) {
+                fail SimpleStoreError.Corrupt("inode ${legacy_entry.ino} duplicates a sibling name")
+            }
+            let target_index = legacy_entry.ino - 1
+            if state.nodes[target_index].kind == .Directory {
+                if state.nodes[target_index].parent != 0 {
+                    fail SimpleStoreError.Corrupt("inode ${legacy_entry.ino} directory has multiple directory entries")
+                }
+                state.nodes[target_index].parent = legacy_entry.parent
+            }
+            insert_child_sorted(mut state, parent_index, legacy_entry.name.view_of(), legacy_entry.ino)
+        }
+    } else {
+        for stored_entry in snapshot.entries {
+            if stored_entry.parent == 0 || stored_entry.parent > state.nodes.len() {
+                fail SimpleStoreError.Corrupt("directory entry has an invalid parent")
+            }
+            if stored_entry.ino == 0 || stored_entry.ino > state.nodes.len() {
+                fail SimpleStoreError.Corrupt("directory entry has an invalid inode")
+            }
+            let name: Vec<u8> = std.enc.base64_decode_vec(stored_entry.name, .Standard) catch {
+                std.Malformed { .. } => fail SimpleStoreError.Corrupt("inode ${stored_entry.ino} has an invalid name encoding"),
+            };
+            if name.len() == 0 || name.len() > MAX_NAME_LENGTH {
+                fail SimpleStoreError.Corrupt("inode ${stored_entry.ino} has an invalid name length")
+            }
+            if bytes_eq_text(name, ".") || bytes_eq_text(name, "..") {
+                fail SimpleStoreError.Corrupt("inode ${stored_entry.ino} has a reserved name")
+            }
+            let parent_index = stored_entry.parent - 1
+            let parent = state.nodes[parent_index]
+            if !parent.live || parent.kind != .Directory {
+                fail SimpleStoreError.Corrupt("inode ${stored_entry.ino} has a missing or non-directory parent")
+            }
+            let target_index = stored_entry.ino - 1
+            if !state.nodes[target_index].live {
+                fail SimpleStoreError.Corrupt("directory entry points to dead inode ${stored_entry.ino}")
+            }
+            if find_child(state, parent_index, name.view_of()) is .Some(_) {
+                fail SimpleStoreError.Corrupt("inode ${stored_entry.ino} duplicates a sibling name")
+            }
+            if state.nodes[target_index].kind == .Directory {
+                if state.nodes[target_index].parent != 0 {
+                    fail SimpleStoreError.Corrupt("inode ${stored_entry.ino} directory has multiple directory entries")
+                }
+                state.nodes[target_index].parent = stored_entry.parent
+            }
+            insert_child_sorted(mut state, parent_index, name.view_of(), stored_entry.ino)
+        }
+    }
+
+    let entry_counts: Vec<u32> = Vec.filled(state.nodes.len(), 0)
+    let node_count = state.nodes.len()
+    for i in 0..node_count {
+        if state.nodes[i].live && state.nodes[i].kind == .Directory {
+            let child_count = state.nodes[i].children.len()
+            for j in 0..child_count {
+                let child_ino = state.nodes[i].children[j].ino
+                entry_counts[child_ino - 1] += 1
+            }
+        }
+    }
+    for i in 0..node_count {
+        if state.nodes[i].live {
+            let ino = i + 1
+            if state.nodes[i].kind == .Directory {
+                if i == 0 {
+                    if entry_counts[i] != 0 {
+                        fail SimpleStoreError.Corrupt("root inode has a directory entry")
+                    }
+                } else if entry_counts[i] != 1 {
+                    fail SimpleStoreError.Corrupt("directory inode ${ino} has multiple directory entries")
+                }
+            } else if entry_counts[i] != state.nodes[i].nlink {
+                fail SimpleStoreError.Corrupt("inode ${ino} link count does not match its directory entries")
+            }
+        }
+    }
+
+    let visited_dirs: Vec<u8> = Vec.filled(state.nodes.len(), 0)
+    visited_dirs[0] = 1
+    let stack: Vec<u64> = []
+    stack.push(1)
+    while stack.len() > 0 {
+        let ino = stack.pop() ?? break
+        let dir_index = ino - 1
+        let child_count = state.nodes[dir_index].children.len()
+        for i in 0..child_count {
+            let child_ino = state.nodes[dir_index].children[i].ino
+            let child_index = child_ino - 1
+            if state.nodes[child_index].kind == .Directory {
+                if visited_dirs[child_index] != 0 {
+                    fail SimpleStoreError.Corrupt("directory inode ${child_ino} is linked twice")
+                }
+                visited_dirs[child_index] = 1
+                stack.push(child_ino)
+            }
+        }
+    }
+    let walk_index = 0u64
+    while walk_index < state.nodes.len() {
+        if state.nodes[walk_index].live && state.nodes[walk_index].kind == .Directory && visited_dirs[walk_index] == 0 {
+            fail SimpleStoreError.Corrupt("inode ${walk_index + 1} is unreachable from the root")
+        }
+        walk_index += 1
+    }
+
+    (state, inline_legacy || cleaned, inline_legacy)
+}
+
+priv fn migrate_legacy_contents(mut state: SimpleState) -> () needs { std.sys.Fs } fails { SimpleStoreError } {
+    let made: Result<(), std.sys.IoError> = try { std.sys.Fs.make_dir_all(state.content_dir)? };
+    match move made {
+        .Ok(_) => (),
+        .Err(error) => fail SimpleStoreError.Io(move error),
+    }
+    for i in 0..state.nodes.len() {
+        if state.nodes[i].live && node_has_content(state.nodes[i].kind) {
+            let ino = state.nodes[i].ino
+            let written: Result<(), std.sys.IoError> = try { content_create_or_replace(state, ino, state.nodes[i].data.view_of())? };
+            match move written {
+                .Ok(_) => (),
+                .Err(error) => fail SimpleStoreError.Io(move error),
+            }
+            state.nodes[i].data.clear()
+        }
+    }
+}
+
+priv fn verify_content_state(state: view SimpleState) -> () needs { std.sys.Fs } fails { SimpleStoreError } {
+    for i in 0..state.nodes.len() {
+        if state.nodes[i].live && node_has_content(state.nodes[i].kind) {
+            let ino = state.nodes[i].ino
+            let expected = state.nodes[i].size
+            let actual = match content_file_size(state, ino) {
+                .Some(size) => size,
+                .None => fail SimpleStoreError.Corrupt("inode ${ino} content file is missing"),
+            };
+            if actual != expected {
+                fail SimpleStoreError.Corrupt("inode ${ino} content length ${actual} does not match its size ${expected}")
+            }
+            if state.nodes[i].kind == .Symlink {
+                let read_result: Result<Vec<u8>, bfuser.errno.Errno> = try { content_read_exact(state, ino, 0, expected)? };
+                let target = match move read_result {
+                    .Ok(value) => value,
+                    .Err(_) => fail SimpleStoreError.Corrupt("inode ${ino} content file is unreadable"),
+                };
+                if target.len() == 0 {
+                    fail SimpleStoreError.Corrupt("inode ${ino} symlink target is empty")
+                }
+                if target.len() > MAX_SYMLINK_TARGET {
+                    fail SimpleStoreError.Corrupt("inode ${ino} symlink target is too long")
+                }
+                for j in 0..target.len() {
+                    if target[j] == 0 {
+                        fail SimpleStoreError.Corrupt("inode ${ino} symlink target contains NUL")
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn parse_content_name(name: str) -> Option<u64> {
+    let parsed: u64 = try { std.num.parse_u64(name)? } catch {
+        std.Malformed { .. } | std.Overflow { .. } => return .None,
+    };
+    .Some(parsed)
+}
+
+priv fn cleanup_orphan_contents(state: view SimpleState) -> () needs { std.sys.Fs } fails { SimpleStoreError } {
+    let listed: Result<Vec<std.sys.DirEntry>, std.sys.IoError> = try { std.sys.Fs.list(state.content_dir)? };
+    let entries = match move listed {
+        .Ok(value) => value,
+        .Err(error) => fail SimpleStoreError.Io(move error),
+    };
+    for entry in entries {
+        let parsed = parse_content_name(entry.name)
+        let keep = true
+        if entry.name.starts_with(CONTENT_TEMP_PREFIX) {
+            keep = false
+        } else {
+            if parsed is .Some(ino) {
+                keep = ino > 0 && ino <= state.nodes.len() && state.nodes[ino - 1].live && node_has_content(state.nodes[ino - 1].kind)
+            }
+        }
+        if !keep {
+            let path = std.path.join(state.content_dir, entry.name)
+            let removed: Result<(), std.sys.IoError> = try { std.sys.Fs.remove(path)? };
+            match move removed {
+                .Ok(_) => (),
+                .Err(_) => (),
+            }
+        }
+    }
+}
+
+priv fn rollback_log_to(mut state: SimpleState, data_dir: str, old_seq: u64, old_end: u64) -> () needs { std.sys.Fs } {
+    let opened: Result<std.os.Fd, std.sys.IoError> = try { std.sys.Fs.open(log_path(data_dir), .ReadWriteCreate)? };
+    let fd = match move opened {
+        .Ok(value) => value,
+        .Err(_) => {
+            state.store_seq = old_seq
+            state.store_log_end = old_end
+            return ()
+        },
+    };
+    let truncated: Result<(), std.sys.IoError> = try { std.sys.Fs.truncate(fd, old_end)? };
+    std.sys.Fs.close_quiet(fd)
+    match move truncated {
+        .Ok(_) => (),
+        .Err(_) => (),
+    }
+    state.store_seq = old_seq
+    state.store_log_end = old_end
+}
+
+priv fn load_locked(data_dir: str, direct_io: bool) -> SimpleState needs { std.sys.Fs } fails { SimpleStoreError } {
+    let cleaned: Result<(), std.sys.IoError> = try {
+        cleanup_stale_temps(data_dir)?
+    };
+    match move cleaned {
+        .Ok(_) => (),
+        .Err(error) => fail SimpleStoreError.Io(move error),
+    }
+    let path = state_path(data_dir)
+    let present: Result<bool, std.sys.IoError> = try {
+        std.sys.Fs.exists(path)?
+    };
+    let exists = match move present {
+        .Ok(value) => value,
+        .Err(error) => fail SimpleStoreError.Io(move error),
+    };
+    if !exists {
+        let log_present: Result<bool, std.sys.IoError> = try {
+            std.sys.Fs.exists(log_path(data_dir))?
+        };
+        let has_log = match move log_present {
+            .Ok(value) => value,
+            .Err(error) => fail SimpleStoreError.Io(move error),
+        };
+        if has_log {
+            let log_raw: Result<Vec<u8>, std.sys.IoError> = try {
+                std.sys.Fs.read(log_path(data_dir))?
+            };
+            let log_bytes = match move log_raw {
+                .Ok(value) => value,
+                .Err(error) => fail SimpleStoreError.Io(move error),
+            };
+            if log_bytes.len() > 0 {
+                fail SimpleStoreError.Corrupt("base snapshot is missing while a store log is present")
+            }
+        }
+        let content_dir = std.path.join(data_dir, CONTENTS_DIR)
+        let created_contents: Result<(), std.sys.IoError> = try { std.sys.Fs.make_dir_all(content_dir)? };
+        match move created_contents {
+            .Ok(_) => (),
+            .Err(error) => fail SimpleStoreError.Io(move error),
+        }
+        let state = SimpleState.new_with(direct_io)
+        state.disk_backed = true
+        state.content_dir = content_dir
+        cleanup_orphan_contents(state)?
+        let saved: Result<(), std.sys.IoError> = try {
+            state.save_persistent(data_dir)?
+        };
+        match move saved {
+            .Ok(_) => (),
+            .Err(error) => fail SimpleStoreError.Io(move error),
+        }
+        return state
+    }
+    let raw: Result<Vec<u8>, std.sys.IoError> = try {
+        std.sys.Fs.read(path)?
+    };
+    let bytes = match move raw {
+        .Ok(value) => value,
+        .Err(error) => fail SimpleStoreError.Io(move error),
+    };
+    let text: str = std.bytes.to_str(bytes.view_of()) catch {
+        std.Malformed { .. } => fail SimpleStoreError.Corrupt("snapshot is not valid UTF-8"),
+    };
+    let decoded = decode_snapshot(text, direct_io, data_dir)?
+    let (state, needs_rewrite, inline_legacy) = decoded
+    if inline_legacy {
+        migrate_legacy_contents(mut state)?
+    }
+    if needs_rewrite {
+        let saved: Result<(), std.sys.IoError> = try {
+            state.save_persistent(data_dir)?
+        };
+        match move saved {
+            .Ok(_) => (),
+            .Err(error) => fail SimpleStoreError.Io(move error),
+        }
+    }
+    replay_log(mut state, data_dir)?
+    discard_unlinked(mut state)
+    verify_content_state(state)?
+    let created_contents: Result<(), std.sys.IoError> = try { std.sys.Fs.make_dir_all(state.content_dir)? };
+    match move created_contents {
+        .Ok(_) => (),
+        .Err(error) => fail SimpleStoreError.Io(move error),
+    }
+    cleanup_orphan_contents(state)?
+    state
+}
+
+priv fn acquire_store_lock(path: str) -> Option<std.sys.Fs.Lock> needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    for attempt in 0..STORE_LOCK_RETRY_ATTEMPTS {
+        let lock = std.sys.Fs.try_lock_path(path, .Exclusive)?
+        let .Some(held) = lock else {
+            if attempt + 1 < STORE_LOCK_RETRY_ATTEMPTS {
+                std.time.sleep(std.time.millis(STORE_LOCK_RETRY_DELAY_MS.to_i64()))
+            }
+            continue
+        };
+        return .Some(held)
+    }
+    .None
+}
+
+/// Open the backing directory `data_dir`, acquire its process-held exclusive OS lock, and recover
+/// the persistent disk-backed tree, or initialize a fresh root when no snapshot exists. Regular
+/// file and symlink bytes live in `data_dir/contents/<ino>`; legacy inline version 1/2 snapshots
+/// migrate into that directory and are rewritten as metadata-only version 3 snapshots. The lock
+/// sentinel is `<data_dir>/.simple-state.json.lock`; it is never unlinked, and the caller holds
+/// the returned guard until serving ends. Another process opening the same store fails
+/// `SimpleStoreError.Busy` before cleanup or snapshot access. Stale atomic-write and content
+/// temporaries and unreferenced content files are removed after recovery, every live content file
+/// is checked against its metadata size, and a snapshot that cannot be parsed is refused instead
+/// of overwritten. After a crash, unlinked inodes without persisted handles stay dead and their
+/// content files are collected.
+pub fn SimpleState.load_persistent(data_dir: str, direct_io: bool) -> (SimpleState, std.sys.Fs.Lock) needs { std.sys.Fs, std.sys.Clock } fails { SimpleStoreError } {
+    if data_dir.len() == 0 {
+        fail SimpleStoreError.Corrupt("data directory path is empty")
+    }
+    let dir_created: Result<(), std.sys.IoError> = try {
+        std.sys.Fs.make_dir_all(data_dir)?
+    };
+    match move dir_created {
+        .Ok(_) => (),
+        .Err(error) => fail SimpleStoreError.Io(move error),
+    }
+    let path = state_path(data_dir)
+    let acquired: Result<Option<std.sys.Fs.Lock>, std.sys.IoError> = try {
+        acquire_store_lock(path)?
+    };
+    let lock_opt = match move acquired {
+        .Ok(value) => value,
+        .Err(error) => fail SimpleStoreError.Io(move error),
+    };
+    let .Some(lock) = lock_opt else {
+        fail SimpleStoreError.Busy(path)
+    };
+    let loaded: Result<SimpleState, SimpleStoreError> = try {
+        load_locked(data_dir, direct_io)?
+    };
+    match move loaded {
+        .Ok(state) => (state, move lock),
+        .Err(error) => {
+            std.sys.Fs.Lock.release(move lock)
+            fail error
+        },
+    }
+}
+
+priv fn persist_and_apply(mut state: SimpleState, data_dir: str, move record: StoreRecord) needs { std.sys.Fs } fails { bfuser.errno.Errno } {
+    let old_seq = state.store_seq
+    let old_end = state.store_log_end
+    let logged = append_log_record(mut state, data_dir, record)?
+    if !apply_record(mut state, move logged) {
+        rollback_log_to(mut state, data_dir, old_seq, old_end)
+        fail bfuser.errno.Errno.EIO
+    }
+    if should_compact(state) {
+        compact_log(mut state, data_dir)
+    }
+    ()
+}
+
+priv fn persistent_copy_file_range(mut state: SimpleState, data_dir: str, req: bfuser.filesystem.RequestContext, source: bfuser.filesystem.FilePosition, destination: bfuser.filesystem.FilePosition, length: u64, flags: bfuser.flags.CopyFileRangeFlags) -> bfuser.filesystem.CopyReply needs { std.sys.Fs } fails { bfuser.errno.Errno } {
+    let (record, copied) = prepare_copy_file_range(state, req, source, destination, length, flags)?
+    persist_and_apply(mut state, data_dir, move record)?
+    bfuser.filesystem.CopyReply { count: copied }
+}
+
+priv fn content_os_seek(fd: std.os.Fd, offset: u64, whence: bfuser.flags.Whence) -> Option<u64> needs { std.os.Libc } fails { bfuser.errno.Errno } {
+    let raw: Result<u64, std.os.Errno> = try {
+        std.os.Fd.lseek(fd, offset.to_i64(), whence.to_linux())?
+    };
+    match move raw {
+        .Ok(value) => .Some(value),
+        .Err(std.os.Errno { code }) => {
+            if code == bfuser.errno.Errno.ENXIO.code() {
+                .None
+            } else {
+                fail bfuser.errno.Errno.from_i32(code)
+            }
+        },
+    }
+}
+
+priv fn content_scan_blocks(fd: std.os.Fd, scan_start: u64, scan_end: u64, size: u64, want_data: bool, query_offset: u64) -> Option<u64> needs { std.sys.Fs } fails { bfuser.errno.Errno } {
+    let block_size = BLOCK_SIZE.to_u64()
+    let begin = (scan_start / block_size) * block_size
+    let end = if scan_end > size { size } else { scan_end }
+    let at = begin
+    while at < end {
+        let remaining = end - at
+        let chunk = if remaining > CONTENT_ZERO_CHUNK { CONTENT_ZERO_CHUNK } else { remaining }
+        let read_result: Result<Vec<u8>, std.sys.IoError> = try {
+            std.sys.Fs.read_exact_at(fd, at, chunk)?
+        };
+        let bytes = match move read_result {
+            .Ok(value) => value,
+            .Err(_) => fail bfuser.errno.Errno.EIO,
+        };
+        let off = 0u64
+        while off < bytes.len() {
+            let block_start = at + off
+            let limit = if block_start >= size {
+                0u64
+            } else {
+                let remaining_in_file = size - block_start
+                if remaining_in_file > block_size { block_size } else { remaining_in_file }
+            }
+            let has_data = false
+            let i = 0u64
+            while i < limit && off + i < bytes.len() {
+                if bytes[off + i] != 0 {
+                    has_data = true
+                    break
+                }
+                i += 1
+            }
+            if has_data == want_data {
+                if query_offset >= block_start && query_offset < block_start + block_size && query_offset < size {
+                    return .Some(query_offset)
+                }
+                return .Some(block_start)
+            }
+            off += block_size
+        }
+        at += chunk
+    }
+    .None
+}
+
+priv fn content_next_data(fd: std.os.Fd, size: u64, start: u64) -> Option<u64> needs { std.sys.Fs, std.os.Libc } fails { bfuser.errno.Errno } {
+    let pos = start
+    while pos < size {
+        let data_start = match content_os_seek(fd, pos, .Data)? {
+            .Some(value) => value,
+            .None => return .None,
+        };
+        if data_start >= size {
+            return .None
+        }
+        let hole_start = match content_os_seek(fd, data_start, .Hole)? {
+            .Some(value) => value,
+            .None => size,
+        };
+        let extent_end = if hole_start > data_start {
+            if hole_start > size { size } else { hole_start }
+        } else {
+            size
+        };
+        let found_data = content_scan_blocks(fd, data_start, extent_end, size, true, pos)?
+        if found_data is .Some(offset) {
+            return .Some(offset)
+        }
+        if extent_end > pos {
+            pos = extent_end
+        } else {
+            pos += 1
+        }
+    }
+    .None
+}
+
+priv fn content_next_hole(fd: std.os.Fd, size: u64, start: u64) -> Option<u64> needs { std.sys.Fs, std.os.Libc } fails { bfuser.errno.Errno } {
+    let data_start = match content_os_seek(fd, start, .Data)? {
+        .Some(value) => value,
+        .None => return .Some(start),
+    };
+    if data_start > start || data_start >= size {
+        return .Some(start)
+    }
+    let hole_end = match content_os_seek(fd, start, .Hole)? {
+        .Some(value) => value,
+        .None => size,
+    };
+    let extent_end = if hole_end > size { size } else { hole_end };
+    let found_hole = content_scan_blocks(fd, start, extent_end, size, false, start)?
+    if found_hole is .Some(offset) {
+        return .Some(offset)
+    }
+    if extent_end < size {
+        .Some(extent_end)
+    } else {
+        .None
+    }
+}
+
+priv fn persistent_lseek(state: view SimpleState, file: bfuser.filesystem.FilePosition, whence: bfuser.flags.Whence) -> bfuser.filesystem.SeekReply needs { std.sys.Fs, std.os.Libc } fails { bfuser.errno.Errno } {
+    let .Some(opened) = handle_lookup(state, file.handle, file.ino) else {
+        fail bfuser.errno.Errno.EBADF
+    }
+    if opened.directory {
+        fail bfuser.errno.Errno.EISDIR
+    }
+    let index = require_node(state, file.ino)?
+    if state.nodes[index].kind != .RegularFile {
+        fail bfuser.errno.Errno.EINVAL
+    }
+    let size = state.nodes[index].size
+    if file.offset >= size {
+        fail bfuser.errno.Errno.ENXIO
+    }
+    let opened_fd: Result<std.os.Fd, std.sys.IoError> = try {
+        std.sys.Fs.open(content_path(state, file.ino.value), .ReadNonBlockNoFollow)?
+    };
+    let fd = match move opened_fd {
+        .Ok(value) => value,
+        .Err(_) => fail bfuser.errno.Errno.EIO,
+    };
+    defer std.sys.Fs.close_quiet(move fd)
+    let next_offset: Option<u64> = match whence {
+        .Data => content_next_data(fd, size, file.offset)?,
+        .Hole => content_next_hole(fd, size, file.offset)?,
+    };
+    match next_offset {
+        .Some(offset) => bfuser.filesystem.SeekReply { offset },
+        .None => if whence is .Hole { bfuser.filesystem.SeekReply { offset: size } } else { fail bfuser.errno.Errno.ENXIO },
+    }
+}
+
+/// The simple filesystem over a shared in-memory tree with durable persistence beneath `data_dir`.
+/// Mutating callbacks validate without touching live state, append a compact effect record to the
+/// write log, apply it to memory only after the log write succeeds, and compact to an atomic base
+/// snapshot only when the state is small or the bounded log threshold is reached. A failed log
+/// write answers `EIO` without applying the mutation or corrupting the prior durable log/base.
+pub layer Filesystem.PersistentSimple(
+    move state: Shared<Mutex<SimpleState>>,
+    move data_dir: str,
+): bfuser.filesystem.Filesystem needs { std.sys.Fs, std.os.Libc } {
+    fn init(_req: bfuser.filesystem.RequestContext, mut config: bfuser.filesystem.KernelConfig) -> () fails { bfuser.filesystem.InitError } {
+        let features = Shared.with_mutex(state, { s => (s.idmapped, s.posix_acl, s.suid_support) })
+        let (idmapped, posix_acl, suid_support) = features
+        let (killpriv_negotiated, suid) = init_features(idmapped, posix_acl, suid_support, mut config)?
+        Shared.with_mutex(state, { mut s => {
+            s.killpriv_negotiated = killpriv_negotiated
+            s.suid_support = suid
+            ()
+        } })
+    }
+
+    fn destroy() -> () {
+        Shared.with_mutex(state, { mut s => {
+            if s.store_log_end > 0 || s.store_dirty {
+                compact_log(mut s, data_dir)
+            }
+        } })
+    }
+
+    fn lookup(req: bfuser.filesystem.RequestContext, parent: bfuser.values.INodeNo, name: [u8]) -> bfuser.filesystem.EntryReply fails { bfuser.errno.Errno } {
+        Shared.with_mutex(state, { s => lookup(s, req, parent, name)? })
+    }
+
+    fn getattr(req: bfuser.filesystem.RequestContext, ino: bfuser.values.INodeNo, handle: Option<bfuser.values.FileHandle>) -> bfuser.filesystem.AttrReply fails { bfuser.errno.Errno } {
+        Shared.with_mutex(state, { s => getattr(s, req, ino, handle)? })
+    }
+
+    fn readlink(req: bfuser.filesystem.RequestContext, ino: bfuser.values.INodeNo) -> bfuser.filesystem.DataReply fails { bfuser.errno.Errno } {
+        Shared.with_mutex(state, { s => readlink(s, req, ino)? })
+    }
+
+    fn setattr(req: bfuser.filesystem.RequestContext, ino: bfuser.values.INodeNo, handle: Option<bfuser.values.FileHandle>, changes: bfuser.values.SetAttr, kill_suid_gid: bool) -> bfuser.filesystem.AttrReply fails { bfuser.errno.Errno } {
+        Shared.with_mutex(state, { mut s => {
+            let record = prepare_setattr(s, req, ino, handle, changes, kill_suid_gid)?
+            persist_and_apply(mut s, data_dir, move record)?
+            attr_reply(node_attr(s.nodes[ino.value - 1]))
+        } })
+    }
+
+    fn access(req: bfuser.filesystem.RequestContext, ino: bfuser.values.INodeNo, mask: bfuser.flags.AccessFlags) -> () fails { bfuser.errno.Errno } {
+        Shared.with_mutex(state, { s => access(s, req, ino, mask)? })
+    }
+
+    fn create(req: bfuser.filesystem.RequestContext, creation: bfuser.filesystem.Creation, name: [u8], flags: bfuser.flags.OpenFlags, _kill_suid_gid: bool) -> bfuser.filesystem.CreateReply fails { bfuser.errno.Errno } {
+        Shared.with_mutex(state, { mut s => {
+            let record = prepare_create(s, req, creation, name, flags)?
+            persist_and_apply(mut s, data_dir, move record)?
+            finish_create(mut s, flags)?
+        } })
+    }
+
+    fn mkdir(req: bfuser.filesystem.RequestContext, creation: bfuser.filesystem.Creation, name: [u8]) -> bfuser.filesystem.EntryReply fails { bfuser.errno.Errno } {
+        Shared.with_mutex(state, { mut s => {
+            let record = prepare_mkdir(s, req, creation, name)?
+            persist_and_apply(mut s, data_dir, move record)?
+            finish_entry(s)
+        } })
+    }
+
+    fn symlink(req: bfuser.filesystem.RequestContext, parent: bfuser.values.INodeNo, name: [u8], target: [u8], owner: bfuser.values.Owner, security_contexts: [bfuser.filesystem.SecurityContext]) -> bfuser.filesystem.EntryReply fails { bfuser.errno.Errno } {
+        Shared.with_mutex(state, { mut s => {
+            let record = prepare_symlink(s, req, parent, name, target, owner)?
+            persist_and_apply(mut s, data_dir, move record)?
+            finish_entry(s)
+        } })
+    }
+
+    fn link(req: bfuser.filesystem.RequestContext, ino: bfuser.values.INodeNo, new_parent: bfuser.values.INodeNo, new_name: [u8]) -> bfuser.filesystem.EntryReply fails { bfuser.errno.Errno } {
+        Shared.with_mutex(state, { mut s => {
+            let record = prepare_link(s, req, ino, new_parent, new_name)?
+            persist_and_apply(mut s, data_dir, move record)?
+            entry_reply(node_attr(s.nodes[ino.value - 1]))
+        } })
+    }
+
+    fn unlink(req: bfuser.filesystem.RequestContext, parent: bfuser.values.INodeNo, name: [u8]) -> () fails { bfuser.errno.Errno } {
+        Shared.with_mutex(state, { mut s => {
+            let record = prepare_unlink(s, req, parent, name)?
+            persist_and_apply(mut s, data_dir, move record)?
+            ()
+        } })
+    }
+
+    fn rmdir(req: bfuser.filesystem.RequestContext, parent: bfuser.values.INodeNo, name: [u8]) -> () fails { bfuser.errno.Errno } {
+        Shared.with_mutex(state, { mut s => {
+            let record = prepare_rmdir(s, req, parent, name)?
+            persist_and_apply(mut s, data_dir, move record)?
+            ()
+        } })
+    }
+
+    fn rename(req: bfuser.filesystem.RequestContext, parent: bfuser.values.INodeNo, name: [u8], new_parent: bfuser.values.INodeNo, new_name: [u8], flags: bfuser.flags.RenameFlags, owner: Option<bfuser.values.Owner>) -> () fails { bfuser.errno.Errno } {
+        Shared.with_mutex(state, { mut s => {
+            let record = prepare_rename(s, req, parent, name, new_parent, new_name, flags)?
+            match move record {
+                .Some(rec) => { persist_and_apply(mut s, data_dir, move rec)? },
+                .None => (),
+            }
+            ()
+        } })
+    }
+
+    fn open(req: bfuser.filesystem.RequestContext, ino: bfuser.values.INodeNo, flags: bfuser.flags.OpenFlags, _kill_suid_gid: bool) -> bfuser.filesystem.OpenReply fails { bfuser.errno.Errno } {
+        Shared.with_mutex(state, { mut s => open(mut s, req, ino, flags)? })
+    }
+
+    fn read(_req: bfuser.filesystem.RequestContext, file: bfuser.filesystem.FilePosition, size: u32, _flags: bfuser.flags.OpenFlags, _lock_owner: Option<bfuser.values.LockOwner>) -> bfuser.filesystem.DataReply fails { bfuser.errno.Errno } {
+        Shared.with_mutex(state, { mut s => read(mut s, file, size)? })
+    }
+
+    fn write(req: bfuser.filesystem.RequestContext, file: bfuser.filesystem.FilePosition, data: [u8], write_flags: bfuser.flags.WriteFlags, _flags: bfuser.flags.OpenFlags, _lock_owner: Option<bfuser.values.LockOwner>) -> bfuser.filesystem.WriteReply fails { bfuser.errno.Errno } {
+        Shared.with_mutex(state, { mut s => {
+            let record = prepare_write(s, req, file, data, write_flags)?
+            let count = data.len().to_u32()
+            persist_and_apply(mut s, data_dir, move record)?
+            bfuser.filesystem.WriteReply { count }
+        } })
+    }
+
+    fn release(_req: bfuser.filesystem.RequestContext, ino: bfuser.values.INodeNo, handle: bfuser.values.FileHandle, _flags: bfuser.flags.OpenFlags, _lock_owner: Option<bfuser.values.LockOwner>, _flush: bool) -> () fails { bfuser.errno.Errno } {
+        Shared.with_mutex(state, { mut s => release_handle(mut s, handle, ino) })
+    }
+
+    fn opendir(req: bfuser.filesystem.RequestContext, ino: bfuser.values.INodeNo, flags: bfuser.flags.OpenFlags) -> bfuser.filesystem.OpenReply fails { bfuser.errno.Errno } {
+        Shared.with_mutex(state, { mut s => opendir(mut s, req, ino, flags)? })
+    }
+
+    fn readdir(_req: bfuser.filesystem.RequestContext, dir: bfuser.filesystem.DirectoryPosition, _size: u32) -> bfuser.filesystem.DirectoryReply fails { bfuser.errno.Errno } {
+        Shared.with_mutex(state, { s => readdir(s, dir)? })
+    }
+
+    fn releasedir(_req: bfuser.filesystem.RequestContext, ino: bfuser.values.INodeNo, handle: bfuser.values.FileHandle, _flags: bfuser.flags.OpenFlags) -> () fails { bfuser.errno.Errno } {
+        Shared.with_mutex(state, { mut s => release_handle(mut s, handle, ino) })
+    }
+
+    fn statx(req: bfuser.filesystem.RequestContext, ino: bfuser.values.INodeNo, handle: Option<bfuser.values.FileHandle>, _mask: bfuser.flags.StatxMask) -> bfuser.filesystem.StatxReply fails { bfuser.errno.Errno } {
+        Shared.with_mutex(state, { s => statx(s, req, ino, handle)? })
+    }
+
+    fn mknod(req: bfuser.filesystem.RequestContext, creation: bfuser.filesystem.Creation, name: [u8], kind: bfuser.values.FileType, rdev: u32) -> bfuser.filesystem.EntryReply fails { bfuser.errno.Errno } {
+        Shared.with_mutex(state, { mut s => {
+            let record = prepare_mknod(s, req, creation, name, kind, rdev)?
+            persist_and_apply(mut s, data_dir, move record)?
+            finish_entry(s)
+        } })
+    }
+
+    fn tmpfile(req: bfuser.filesystem.RequestContext, creation: bfuser.filesystem.Creation, flags: bfuser.flags.OpenFlags, _kill_suid_gid: bool) -> bfuser.filesystem.CreateReply fails { bfuser.errno.Errno } {
+        Shared.with_mutex(state, { mut s => {
+            let record = prepare_tmpfile(s, req, creation, flags)?
+            persist_and_apply(mut s, data_dir, move record)?
+            finish_tmpfile(mut s, flags)?
+        } })
+    }
+
+    fn readdirplus(_req: bfuser.filesystem.RequestContext, dir: bfuser.filesystem.DirectoryPosition, _size: u32) -> bfuser.filesystem.DirectoryPlusReply fails { bfuser.errno.Errno } {
+        Shared.with_mutex(state, { s => readdirplus(s, dir)? })
+    }
+
+    fn lseek(_req: bfuser.filesystem.RequestContext, file: bfuser.filesystem.FilePosition, whence: bfuser.flags.Whence) -> bfuser.filesystem.SeekReply fails { bfuser.errno.Errno } {
+        Shared.with_mutex(state, { s => persistent_lseek(s, file, whence)? })
+    }
+
+    fn fallocate(req: bfuser.filesystem.RequestContext, file: bfuser.filesystem.FilePosition, length: u64, mode: bfuser.flags.FallocateFlags) -> () fails { bfuser.errno.Errno } {
+        Shared.with_mutex(state, { mut s => {
+            let record = prepare_fallocate(s, req, file, length, mode)?
+            persist_and_apply(mut s, data_dir, move record)?
+            ()
+        } })
+    }
+
+    fn copy_file_range(req: bfuser.filesystem.RequestContext, source: bfuser.filesystem.FilePosition, destination: bfuser.filesystem.FilePosition, length: u64, flags: bfuser.flags.CopyFileRangeFlags) -> bfuser.filesystem.CopyReply fails { bfuser.errno.Errno } {
+        Shared.with_mutex(state, { mut s => persistent_copy_file_range(mut s, data_dir, req, source, destination, length, flags)? })
+    }
+
+    fn setxattr(req: bfuser.filesystem.RequestContext, ino: bfuser.values.INodeNo, name: [u8], value: [u8], flags: bfuser.flags.XattrFlags, kill_sgid: bool) -> () fails { bfuser.errno.Errno } {
+        Shared.with_mutex(state, { mut s => {
+            let record = prepare_setxattr(s, req, ino, name, value, flags, kill_sgid)?
+            persist_and_apply(mut s, data_dir, move record)?
+            ()
+        } })
+    }
+
+    fn getxattr(req: bfuser.filesystem.RequestContext, ino: bfuser.values.INodeNo, name: [u8], size: u32) -> bfuser.filesystem.XattrReply fails { bfuser.errno.Errno } {
+        Shared.with_mutex(state, { s => getxattr(s, req, ino, name, size)? })
+    }
+
+    fn listxattr(req: bfuser.filesystem.RequestContext, ino: bfuser.values.INodeNo, size: u32) -> bfuser.filesystem.XattrReply fails { bfuser.errno.Errno } {
+        Shared.with_mutex(state, { s => listxattr(s, req, ino, size)? })
+    }
+
+    fn removexattr(req: bfuser.filesystem.RequestContext, ino: bfuser.values.INodeNo, name: [u8]) -> () fails { bfuser.errno.Errno } {
+        Shared.with_mutex(state, { mut s => {
+            let record = prepare_removexattr(s, req, ino, name)?
+            persist_and_apply(mut s, data_dir, move record)?
+            ()
+        } })
+    }
+
+    fn flush(_req: bfuser.filesystem.RequestContext, _ino: bfuser.values.INodeNo, _handle: bfuser.values.FileHandle, _lock_owner: bfuser.values.LockOwner) -> () fails { bfuser.errno.Errno } {
+        ()
+    }
+
+    fn fsync(_req: bfuser.filesystem.RequestContext, _ino: bfuser.values.INodeNo, _handle: bfuser.values.FileHandle, _datasync: bool) -> () fails { bfuser.errno.Errno } {
+        ()
+    }
+
+    fn fsyncdir(_req: bfuser.filesystem.RequestContext, _ino: bfuser.values.INodeNo, _handle: bfuser.values.FileHandle, _datasync: bool) -> () fails { bfuser.errno.Errno } {
+        ()
+    }
+
+    fn syncfs(_req: bfuser.filesystem.RequestContext, _ino: bfuser.values.INodeNo) -> () fails { bfuser.errno.Errno } {
+        ()
+    }
+
+    fn statfs(_req: bfuser.filesystem.RequestContext, _ino: bfuser.values.INodeNo) -> bfuser.filesystem.StatfsReply fails { bfuser.errno.Errno } {
+        Shared.with_mutex(state, { s => statfs(s) })
+    }
+}

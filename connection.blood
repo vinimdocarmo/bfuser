@@ -1,0 +1,252 @@
+namespace bfuser.session
+
+/// A transport event supplied by the connection to the session. Request events carry one
+/// complete request frame as bytes; protocol decoding belongs to #3. `EndOfStream` and
+/// `Disconnected` are both normal session endings, matching the Linux adapter's
+/// `ReadEvent` outcomes.
+pub enum Incoming {
+    Request(Vec<u8>),
+    EndOfStream,
+    Disconnected,
+}
+
+/// Result of a timed receive. Kept separate from `Incoming` so existing transports and
+/// callers that only know the original receive variants remain source compatible.
+pub enum ReceiveResult {
+    Incoming(Incoming),
+    Timeout,
+}
+
+/// Transport seam between the session core and the Linux adapter (#5) or a test link.
+/// Replies stay as protocol `ReplyFrame` values so vectored payload parts reach a vectored
+/// write without being flattened. Transport errors are reported as errno values
+/// distinct from the normal `EndOfStream`/`Disconnected` events.
+pub shareable service Connection {
+    fn receive() -> Incoming fails { bfuser.errno.Errno };
+    /// Wait up to `timeout_ns` for the next frame or close event, returning `Timeout` if the
+    /// deadline passes with no transport event. The default keeps old implements working
+    /// by delegating to `receive()` unchanged.
+    fn receive_timeout(_timeout_ns: u64) -> ReceiveResult fails { bfuser.errno.Errno } {
+        .Incoming(Connection.receive()?)
+    }
+    fn send(move frame: bfuser.protocol.ReplyFrame) fails { bfuser.errno.Errno };
+    /// Send a reply on the connection that read its request when the transport has
+    /// worker-local descriptors. Transports with one shared descriptor ignore the route.
+    fn send_routed(_route: u64, move frame: bfuser.protocol.ReplyFrame) fails { bfuser.errno.Errno } {
+        Connection.send(move frame)?
+    }
+}
+
+pub struct MemoryState {
+    priv inbound: Vec<Vec<u8>>,
+    priv next: u64,
+    priv sent: Vec<bfuser.protocol.ReplyFrame>,
+    priv fail_send: bool,
+    priv fail_receive_code: i32,
+    priv disconnected: bool,
+    priv closed: bool,
+    priv hold_open: bool,
+    priv timeout_history: Vec<u64>,
+    priv timeouts_until_close: Option<u64>,
+}
+
+pub linear struct MemoryConnection {
+    priv state: std.sync.Shared<std.sync.Mutex<MemoryState>>,
+}
+
+pub fn MemoryConnection.new() -> MemoryConnection {
+    MemoryConnection {
+        state: std.sync.Shared.new_mutex(MemoryState {
+            inbound: [],
+            next: 0,
+            sent: [],
+            fail_send: false,
+            fail_receive_code: 0,
+            disconnected: false,
+            closed: false,
+            hold_open: false,
+            timeout_history: [],
+            timeouts_until_close: .None,
+        }),
+    }
+}
+
+pub fn MemoryConnection.state(conn: MemoryConnection) -> std.sync.Shared<std.sync.Mutex<MemoryState>> {
+    conn.state.share()
+}
+
+pub fn MemoryConnection.push(conn: MemoryConnection, move frame: Vec<u8>) {
+    std.sync.Shared.with_mutex(conn.state, { mut state => state.inbound.push(move frame) })
+}
+
+pub fn MemoryConnection.share(conn: MemoryConnection) -> MemoryConnection {
+    MemoryConnection { state: conn.state.share() }
+}
+
+pub fn MemoryConnection.from_state(move state: std.sync.Shared<std.sync.Mutex<MemoryState>>) -> MemoryConnection {
+    MemoryConnection { state }
+}
+
+/// Mark the connection as closed so timed receives report `EndOfStream`.
+pub fn MemoryConnection.close(conn: MemoryConnection) {
+    std.sync.Shared.with_mutex(conn.state, { mut state => state.closed = true })
+}
+
+/// Mark subsequent empty receives as a kernel disconnect.
+pub fn MemoryConnection.disconnect(conn: MemoryConnection) {
+    std.sync.Shared.with_mutex(conn.state, { mut state => state.disconnected = true })
+}
+
+/// When true, timed receives with no queued frame wait for the timeout and return
+/// `Timeout` instead of the scripted `EndOfStream`.
+pub fn MemoryConnection.hold_open(conn: MemoryConnection, hold: bool) {
+    std.sync.Shared.with_mutex(conn.state, { mut state => state.hold_open = hold })
+}
+
+/// Return `EndOfStream` once `count` timed-out receives have been served.
+pub fn MemoryConnection.end_after_timeouts(conn: MemoryConnection, count: u64) {
+    std.sync.Shared.with_mutex(conn.state, { mut state => state.timeouts_until_close = .Some(count) })
+}
+
+/// Make the next empty receive fail with `error` instead of returning an event.
+pub fn MemoryConnection.fail_receive(conn: MemoryConnection, error: bfuser.errno.Errno) {
+    std.sync.Shared.with_mutex(conn.state, { mut state => state.fail_receive_code = error.code() })
+}
+
+pub fn MemoryConnection.fail_next_send(conn: MemoryConnection, fail: bool) {
+    std.sync.Shared.with_mutex(conn.state, { mut state => state.fail_send = fail })
+}
+
+pub fn MemoryConnection.sent_count(conn: MemoryConnection) -> u64 {
+    std.sync.Shared.with_mutex(conn.state, { state => state.sent.len() })
+}
+
+pub fn MemoryConnection.timeout_calls(conn: MemoryConnection) -> u64 {
+    std.sync.Shared.with_mutex(conn.state, { state => state.timeout_history.len() })
+}
+
+pub fn MemoryConnection.timeout_history(conn: MemoryConnection) -> Vec<u64> {
+    std.sync.Shared.with_mutex(conn.state, { state => state.timeout_history.clone() })
+}
+
+/// Remove all sent frames, preserving their vectored parts.
+pub fn MemoryConnection.sent_frames(conn: MemoryConnection) -> Vec<bfuser.protocol.ReplyFrame> {
+    std.sync.Shared.with_mutex(conn.state, { mut state => std.mem.take(mut state.sent) })
+}
+
+pub fn MemoryConnection.release(move conn: MemoryConnection) {
+    let MemoryConnection { state } = move conn
+    std.sync.Shared.release_mutex(move state)
+}
+
+priv fn memory_take_frame(state: std.sync.Shared<std.sync.Mutex<MemoryState>>) -> Option<Vec<u8>> {
+    std.sync.Shared.with_mutex(state, { mut s =>
+        if s.next < s.inbound.len() {
+            let index = s.next
+            s.next += 1
+            .Some(s.inbound[index].clone())
+        } else {
+            .None
+        }
+    })
+}
+
+priv fn memory_take_receive_error(state: std.sync.Shared<std.sync.Mutex<MemoryState>>) -> i32 {
+    std.sync.Shared.with_mutex(state, { mut s =>
+        let code = s.fail_receive_code
+        s.fail_receive_code = 0
+        code
+    })
+}
+
+pub layer Connection.Memory(move state: std.sync.Shared<std.sync.Mutex<MemoryState>>): Connection {
+    fn receive() -> Incoming fails { bfuser.errno.Errno } {
+        let next = memory_take_frame(state)
+        match move next {
+            .Some(frame) => .Request(move frame),
+            .None => {
+                let fail_code = memory_take_receive_error(state)
+                if fail_code != 0 {
+                    fail bfuser.errno.Errno.from_i32(fail_code)
+                }
+                let disconnected = std.sync.Shared.with_mutex(state, { s => s.disconnected })
+                if disconnected { .Disconnected } else { .EndOfStream }
+            },
+        }
+    }
+
+    fn receive_timeout(timeout_ns: u64) -> ReceiveResult fails { bfuser.errno.Errno } {
+        let next = memory_take_frame(state)
+        match move next {
+            .Some(frame) => return .Incoming(.Request(move frame)),
+            .None => (),
+        }
+        let fail_code = memory_take_receive_error(state)
+        if fail_code != 0 {
+            fail bfuser.errno.Errno.from_i32(fail_code)
+        }
+        let disconnected = std.sync.Shared.with_mutex(state, { s => s.disconnected })
+        if disconnected {
+            return .Incoming(.Disconnected)
+        }
+        let closed = std.sync.Shared.with_mutex(state, { s => s.closed })
+        if closed {
+            return .Incoming(.EndOfStream)
+        }
+        let hold_open = std.sync.Shared.with_mutex(state, { s => s.hold_open })
+        if !hold_open {
+            return .Incoming(.EndOfStream)
+        }
+        let end_now = std.sync.Shared.with_mutex(state, { mut s =>
+            if s.timeouts_until_close is .Some(left) {
+                if left == 0u64 {
+                    s.closed = true
+                    return true
+                }
+                if left == 1u64 {
+                    s.timeouts_until_close = .Some(0u64)
+                } else {
+                    s.timeouts_until_close = .Some(left - 1u64)
+                }
+            }
+            s.timeout_history.push(timeout_ns)
+            false
+        })
+        if end_now {
+            return .Incoming(.EndOfStream)
+        }
+        if timeout_ns > 0u64 {
+            let wait = std.sync.WaitFlag.new()
+            let _ = wait.wait_timeout(timeout_ns)
+            wait.close()
+        }
+        let after_next = memory_take_frame(state)
+        match move after_next {
+            .Some(frame) => return .Incoming(.Request(move frame)),
+            .None => (),
+        }
+        let after_disconnected = std.sync.Shared.with_mutex(state, { s => s.disconnected })
+        if after_disconnected {
+            return .Incoming(.Disconnected)
+        }
+        let after_closed = std.sync.Shared.with_mutex(state, { s => s.closed })
+        if after_closed {
+            return .Incoming(.EndOfStream)
+        }
+        .Timeout
+    }
+
+    fn send(move frame: bfuser.protocol.ReplyFrame) fails { bfuser.errno.Errno } {
+        let failed = std.sync.Shared.with_mutex(state, { mut s =>
+            if s.fail_send {
+                true
+            } else {
+                s.sent.push(move frame)
+                false
+            }
+        })
+        if failed {
+            fail bfuser.errno.Errno.EIO
+        }
+    }
+}

@@ -1,0 +1,331 @@
+# CI
+
+## Mount-free workflow
+
+[`.github/workflows/mount-free.yml`](../.github/workflows/mount-free.yml) runs on
+every push and pull request for `bfuser` on native GNU/Linux x86-64 and arm64.
+It installs the official Blood v0.0.23 assets with SHA-256 verification and runs
+the normal package commands:
+
+- `blood check`
+- `blood lint`
+- `blood test --skip-tag live`
+
+The workflow does not use `/dev/fuse`, a mount helper, mount privileges, or CPU
+emulation. Tests that need a real mount or helper carry the `live` tag, so
+`--skip-tag live` excludes them from selection instead of running them and
+counting an unavailable environment as a pass. Live-mount suites remain in
+issue #14 and do not run here.
+
+A live-enabled run selects those tests explicitly with `blood test --tag live`
+on a GNU/Linux host with accessible `/dev/fuse` and the required privileges or
+helper (use `--skip-tag live-unprivileged` as root, or `--tag live-unprivileged`
+as a non-root user with a helper). Live tests fail when a mount, helper handoff,
+or expected mount-table effect cannot be achieved; they do not silently return a
+pass. Privileged direct mounts need root or `CAP_SYS_ADMIN`, and non-root
+`AutoUnmount` with the `Owner` ACL needs `fusermount3` 3.15 or later.
+
+## Live Linux workflow
+
+[`.github/workflows/live-linux.yml`](../.github/workflows/live-linux.yml) is the
+native `/dev/fuse` live lane for the already runnable live coverage. It is
+not a PR workflow: no `pull_request` trigger is present, it references no
+secrets, and it has only `contents: read` permission. It runs on:
+
+- `workflow_dispatch` (explicit operator dispatch);
+- an intentional push to `task/parity-integration` or `main` touching the live
+  lane inputs (the workflow, `scripts/live/**`, `examples/**`, root `*.blood`,
+  `native/**`, or the package/workspace manifests).
+
+The workflow uses the same native `ubuntu-24.04` / `ubuntu-24.04-arm` matrix and
+the same checksum-pinned Blood v0.0.23 install step as the mount-free workflow.
+It does not use a container, CPU emulation, or a self-hosted runner.
+
+The workflow first runs a distinct unprivileged helper case as the non-root
+runner user, before the root lane can create root-owned build state. It
+requires a real non-root uid/euid, opens `/dev/fuse`, detects the helper, and
+runs `blood test --no-color --show-output --engine native --tag live-unprivileged`.
+It requires a nonempty, no-skip native test selection and
+records uid, capability, helper, and per-case outcome separately in
+`unprivileged-metadata.txt` and `unprivileged-results.tsv`. It does not modify
+`/etc/fuse.conf` or gain privileges; missing prerequisites are `not-verified`,
+never a pass.
+
+The root lane still runs as root via passwordless `sudo` on the hosted runner
+host, even if the unprivileged case could not run, so its results are always
+collected. Before running any test it probes and records the actual environment:
+
+- `/dev/fuse` exists as a character device and can be opened;
+- `fuse` is listed in `/proc/filesystems`;
+- uid 0, euid 0, and effective `CAP_SYS_ADMIN` from `/proc/self/status`;
+- uid/gid maps for the user namespace;
+- a real tmpfs mount/unmount probe for root mount permission;
+- `FUSERMOUNT_PATH` or detected `fusermount3`/`fusermount` helper path and
+  `-V` version;
+- `/etc/fuse.conf` `user_allow_other` state;
+- kernel, libc, OS release, runner label/name/image/arch/environment, Blood
+  version, and revision.
+
+It then runs the root live-tagged tests with
+`blood test --no-color --show-output --tag live --skip-tag live-unprivileged`
+and the forty-five verified example smoke and persistence commands:
+
+```sh
+bash examples/hello/smoke.sh
+bash examples/hello/smoke.sh --async
+bash examples/hello/smoke.sh --n-threads 2
+bash examples/hello/smoke.sh --n-threads 2 --clone-fd
+bash examples/hello/smoke.sh --auto-unmount --allow-root
+bash examples/async_hello/smoke.sh
+bash examples/async_hello/smoke.sh --n-threads 2
+bash examples/async_hello/smoke.sh --n-threads 2 --clone-fd
+bash examples/async_hello/smoke.sh --auto-unmount --allow-root
+bash examples/null/smoke.sh
+bash examples/null/smoke.sh --n-threads 2
+bash examples/null/smoke.sh --n-threads 2 --clone-fd
+bash examples/null/smoke.sh --auto-unmount --allow-root
+bash examples/simple/smoke.sh
+bash examples/simple/smoke.sh --async
+bash examples/simple/smoke.sh --direct-io
+bash examples/simple/smoke.sh --n-threads 2
+bash examples/simple/smoke.sh --n-threads 2 --clone-fd
+bash examples/simple/smoke.sh --suid --dev
+bash examples/simple/smoke.sh --auto-unmount
+bash examples/simple/persistence_smoke.sh
+bash examples/simple/persistence_smoke.sh --async
+bash examples/simple/symlink_smoke.sh
+bash examples/simple/symlink_smoke.sh --async
+bash examples/simple/hardlink_smoke.sh
+bash examples/simple/hardlink_smoke.sh --async
+bash examples/ioctl/smoke.sh
+bash examples/ioctl/smoke.sh --auto-unmount
+bash examples/poll_client/smoke.sh
+bash examples/poll/smoke.sh
+bash examples/poll/smoke.sh --auto-unmount
+bash examples/notify_inval_inode/smoke.sh
+bash examples/notify_inval_inode/smoke.sh --notify-store
+bash examples/notify_inval_inode/smoke.sh --no-notify
+bash examples/notify_inval_inode/smoke.sh --auto-unmount --notify-store
+bash examples/notify_inval_entry/smoke.sh
+bash examples/notify_inval_entry/smoke.sh --only-expire
+bash examples/notify_inval_entry/smoke.sh --no-notify
+bash examples/notify_inval_entry/smoke.sh --auto-unmount --only-expire
+bash examples/passthrough/smoke.sh
+bash examples/passthrough/smoke.sh --async
+bash examples/passthrough/smoke.sh --auto-unmount --allow-root
+bash examples/passthrough_fork/smoke.sh
+bash examples/passthrough_fork/smoke.sh --async
+bash examples/passthrough_fork/smoke.sh --auto-unmount --allow-root
+```
+
+The six `passthrough`/`passthrough_fork` cases are feature-dependent.
+`scripts/live/probe-fuse-passthrough.sh` mounts a short-lived direct `/dev/fuse`
+mount, reads the kernel INIT offer, requires ABI 7.40+ with
+`FUSE_PASSTHROUGH`, and tries `FUSE_DEV_IOC_BACKING_OPEN` on a disposable
+backing file. If a valid kernel/device lacks usable passthrough (probe exit 2),
+those six cases are recorded separately as `not-applicable` with the probe
+evidence/log and the required cases still determine the lane outcome. A probe
+error records `not-verified` and fails the lane; a supported-kernel smoke
+failure records `fail`. A skipped effect is never recorded as a pass.
+
+`--show-output` exposes the existing live-test diagnostic line (including the
+notifier live test's `negotiated=...` ABI and raw flag values) in
+`root-live-tests.log` and `metadata.txt` without adding per-test noise or
+inferring feature status from it.
+
+The privileged workflow then creates the ephemeral host-suite users
+`fusertest1`, `fusertest2`, and `fusertestnoallow` when absent and runs the
+pinned-upstream host-suite adaptations in two clearly separated root phases:
+
+- **config-absent**: requires `/etc/fuse.conf` to have no active
+  `user_allow_other` line and runs `direct-no-helper`, `helper-auto-exit`,
+  `no-user-allow-other-sync`, and `no-user-allow-other-async`.
+- **config-active**: backs up `/etc/fuse.conf`, appends `user_allow_other` only
+  when absent, restores the exact backup with an `EXIT` trap on both success and
+  failure, and runs `allow-root-sync`, `allow-root-async`, and
+  `acl-all-helper`. The change never persists outside the ephemeral runner
+  root step.
+
+Both phases use `scripts/live/run-host-suite.sh` and write separate
+`host-metadata.txt` and `host-results.tsv` files under
+`host-absent/` and `host-active/`. The summary publishes each phase separately,
+each phase has its own uploaded artifact, and the final enforcement step fails
+the job unless user setup, unprivileged, root, config-absent, and config-active
+steps all succeeded. Mock and local validation never edits the host
+`/etc/fuse.conf` or executes the workflow's root configuration step.
+
+The workflow then ensures the pjdfstest build/runtime prerequisites, clones and
+builds only the exact pinned `pjdfstest` checkout with
+`prepare-suites.sh --cache "$RUNNER_TEMP/bfuser-live-suites" --suite pjdfstest`
+(no credentials, and it does not clone or build `fuse-xfstests`), and runs
+`scripts/live/run-live-pjdfstest.sh` as root. For each required variant
+(`sync` and `async-session-thread`) that script builds `examples/simple` once,
+creates a fresh disposable `--data-dir` and mount, launches simple with
+`--suid --dev --auto-unmount` (plus `--async` for session-thread), runs
+`run-pjdfstest.sh` with no exclusions, verifies a real `Result: PASS` with no
+skipped/failed files and matching `Files=`/`ok` counts, unmounts and cleans up
+on success or failure, and records separate `pjdfstest-metadata.txt`,
+`pjdfstest-results.tsv`, per-variant `results-*` logs, and build/server logs.
+Missing prerequisites record both variants as `not-verified` and fail the step;
+actual suite, launcher, cleanup, or build failures record `fail`; skipped output
+never counts as a pass. The summary publishes the pjdfstest metadata/results,
+a separate pjdfstest artifact is uploaded, and the final enforcement step fails
+unless the prerequisite, prepare, and pjdfstest run steps also succeeded.
+
+`scripts/live/run-live-ci-unprivileged.sh` and `scripts/live/run-live-ci.sh`
+write their separate metadata, results, per-command logs, and the shared
+`posix-suites.txt` under the runner temp directory. The workflow publishes all
+of them to the step summary and uploads them as a run artifact, then fails the
+job if the unprivileged, root, host-suite, or pjdfstest steps did not succeed.
+Prerequisite detection is fail-closed: a missing `/dev/fuse`, mount permission,
+capability, helper, or native machine records the affected cases as
+`not-verified` and exits non-zero; it never counts a missing prerequisite as a
+pass. The test summaries are parsed so `failed`, `refused`, or `skipped` cases
+and an empty or missing native selection fail or report `not-verified` instead
+of passing.
+
+The pinned `pjdfstest` suite is bound to this lane in its separate required
+step; `fuse-xfstests` remains intentionally unbound pending x86-64 matrix
+validation and binding. The runnable `examples/simple` persists a Blood-native snapshot
+across mounts for `--data-dir`, maps `--suid` and `--dev` to mount options,
+supports session-thread `--async` plus shared/cloned workers, and now handles
+the `--idmap`/`--posix-acl` fixture flags plus extended callbacks mknod,
+tmpfile, statx, fallocate, lseek, copy_file_range, sync operations, readdirplus,
+xattrs, and POSIX ACLs; locks, bmap, ioctl, poll, and full backing/sparse
+semantics remain gaps; see
+[`examples/simple/README.md`](../examples/simple/README.md). `posix-suites.txt`
+records pjdfstest as `separate-pjdfstest-step` and fuse-xfstests as
+`not-run` / `pending-separate-binding`, not `pass`. Local arm64 pjdfstest sync
+and session-thread async runs through `examples/simple` pass all 2,732 assertions
+each with no exclusions
+([PJDFS-sync-arm64-20261227-b](parity/evidence/PJDFS-sync-arm64-20261227-b.md),
+[PJDFS-async-arm64-20261227-b](parity/evidence/PJDFS-async-arm64-20261227-b.md)),
+and the bound hosted step now passes both variants on both targets
+([sync x64](parity/evidence/PJDFS-sync-x64-20261227-a.md),
+[async x64](parity/evidence/PJDFS-async-x64-20261227-a.md),
+[sync arm64](parity/evidence/PJDFS-sync-arm64-20261227-c.md),
+[async arm64](parity/evidence/PJDFS-async-arm64-20261227-c.md)).
+`fuse-xfstests` remains unbound; the bounded arm64 extended-simple subset at
+`9478429` is recorded in
+[XFSTESTS-subset-arm64-20261227-a](parity/evidence/XFSTESTS-subset-arm64-20261227-a.md).
+Final arm64 sync and async full three-phase runs at code `bd0eb9f`/integration
+`775654b` are recorded in
+[XFSTESTS-sync-arm64-20261227-e](parity/evidence/XFSTESTS-sync-arm64-20261227-e.md)
+and
+[XFSTESTS-async-arm64-20261227-e](parity/evidence/XFSTESTS-async-arm64-20261227-e.md):
+main reports only environment-limited `generic/633` (`563` not run, `58`
+expunged, `generic/696`/`697` pass), ACL reports `Passed all 15 tests`, and
+idmapped passes `generic/656`/`698` with `633`/`644`/`689` environment-limited
+and `696`/`697` failing only on upstream linuxkit kernel O_TMPFILE EOVERFLOW
+(`539dce114465`); `generic/699` not run. The full matrix on x86-64 remains
+pending.
+
+## Runners and prerequisites
+
+Runner labels and private-repository behavior follow the official
+[GitHub-hosted runners reference][hosted-runners] and
+[GitHub Actions billing][actions-billing].
+
+| Target | Runner label | Machine | Runner image basis |
+| --- | --- | --- | --- |
+| `linux-x64` | `ubuntu-24.04` | `x86_64` | [Ubuntu 24.04 image][ubuntu-x64] |
+| `linux-arm64` | `ubuntu-24.04-arm` | `aarch64` | [Ubuntu 24.04 arm64 image][ubuntu-arm64] |
+
+Both images provide the Blood Linux host floor: glibc 2.39 (requires 2.27 or
+later) and Clang 16.0.6, 17.0.6, and 18.1.3 (requires 16 or later). The prebuilt
+Blood compiler requires x86-64-v3 on `linux-x64`; arm64 generated code defaults
+to Armv8.2-A with dot product and LSE. The workflow keeps the default CPU mode
+and asserts `uname -s`, `uname -m`, and `blood --version` before running the
+package commands. It also prints `clang --version` and the linked glibc version.
+If the host cannot run the pinned compiler, the workflow fails rather than
+falling back to emulation.
+
+This repository is private and has GitHub Actions enabled. No self-hosted runners
+are currently configured. Standard GitHub-hosted arm64 usage requires no runner
+registration or repository permission beyond Actions being available, but on a
+private repository it draws from the account's included compute usage and is
+then billed at the standard Linux 2-core arm64 rate. The account needs included
+compute usage or a valid payment method; GitHub Actions is not available for
+private repositories on legacy per-repository plans. GitHub Free includes USD 12
+per month of compute usage, and standard Linux rates are USD 0.006 per minute for
+2-core x64 and USD 0.005 per minute for 2-core arm64 ([runner pricing][pricing],
+[included usage][billing]).
+
+If hosted `ubuntu-24.04-arm` capacity is unavailable to this account, configure a
+self-hosted Linux arm64 runner and point the `linux-arm64` matrix entry at it.
+Do not replace it with QEMU or cross-architecture emulation, and do not skip the
+arm64 job.
+
+## Pinned Blood assets
+
+Both assets come from the official
+[Blood v0.0.23 release][blood-release]. The workflow downloads the archive and
+`SHA256SUMS.txt`, requires the matching entry to equal the pinned digest below,
+verifies it with `sha256sum -c`, extracts `blood` and `std-store/sysroot.k2`,
+and adds `blood` to `GITHUB_PATH`.
+
+| Host | Asset | SHA-256 |
+| --- | --- | --- |
+| `linux-x86_64` | `blood-0.0.23-linux-x86_64.tar.gz` | `22bc7b4896607dfc0d69dab91db54416b94367b81646e77d12054f682866ec9a` |
+| `linux-arm64` | `blood-0.0.23-linux-arm64.tar.gz` | `d91624e00ac7560d213b17b6e0e44bd147710971a15a4fbd6985bf6efb506d7e` |
+
+The live workflow reuses these exact assets and checksums. `actions/checkout`
+is pinned to the `v7.0.1` commit SHA in both workflows, and the live workflow
+pins `actions/upload-artifact` to the `v4.6.2` commit SHA.
+
+## Scope and pending evidence
+
+`blood test` discovers `*_tests.blood` files, so executable protocol and session
+tests run in the mount-free workflow. Latest hosted mount-free run
+[52157641756](https://github.com/vinimdocarmo/bfuser/actions/runs/52157641756)
+passed on both native targets at revision `775654b`: `blood check` was ok,
+`blood lint` completed with two advice messages (`bool_param_flag` on
+`configure_mount_features` and `unmarked_copy` on `Notifier`, advice only), and
+377 mount-free tests passed per target (`skipped=0`). That run does not map
+individual rows in the parity matrix and is recorded in
+[D-x64-20261227-a](parity/evidence/D-x64-20261227-a.md) and
+[D-arm64-20261227-b](parity/evidence/D-arm64-20261227-b.md).
+
+Latest hosted [Live Linux CI run
+52157641694](https://github.com/vinimdocarmo/bfuser/actions/runs/52157641694)
+passed on both hosted `linux-x64` and `linux-arm64` at `775654b`:
+`results.tsv` has 46 root-lane rows (root-live-tests aggregate picked/executed/passed
+14/14 plus 45 example smoke commands), the separate unprivileged helper row
+passed (47 total rows), host-suite config-absent passed 4/4 rows and
+config-active passed 3/3 rows, and the separate required pjdfstest step passed
+both sync and async variants with 205 files and 2,732 assertions each, all
+`pass` with exit status 0. `optional_not_applicable_cases=0`, and the passthrough
+probe on both targets reported `result=supported` (init offer 7.45,
+`FUSE_PASSTHROUGH` offered, `backing_open id=1`, close ok). Its per-target
+records are [L-sync-x64-20261227-f](parity/evidence/L-sync-x64-20261227-f.md)
+and [L-sync-arm64-20261227-h](parity/evidence/L-sync-arm64-20261227-h.md)
+(with separate hosted pjdfstest results recorded there). Notifier tests printed
+exact observed ABI diagnostics (entry invalidation, delete, inc_epoch, prune,
+resend): negotiated 7.45, offered flags `0x5ff73fffffb`, reply flags
+`0x60408021`, negotiated flags `0x20408021`, kernel capabilities
+`0x5ff33fffffb` on both hosted kernels; these are scoped to those tests and
+kernels, not all-kernel assumptions. Historical failed arm64 run
+[52109430119](https://github.com/vinimdocarmo/bfuser/actions/runs/52109430119)
+remains preserved as a resolved test-race result. The dedicated pjdfstest
+prepare/run steps passed on both hosted targets; fuse-xfstests remains pending
+and unbound, with final arm64 fixture evidence in
+[XFSTESTS-sync-arm64-20261227-e](parity/evidence/XFSTESTS-sync-arm64-20261227-e.md)
+and [XFSTESTS-async-arm64-20261227-e](parity/evidence/XFSTESTS-async-arm64-20261227-e.md),
+the historical `e589b4d` record marked fixed, and x86-64 full matrix still
+pending. The canonical fetched consumer was not exercised. Full live async
+coverage, feature-specific live rows, and parity row outcomes remain pending.
+Neither workflow marks a parity row as passing.
+
+The live workflow's run metadata and per-case results are attached to each run
+as artifacts. A hosted live run becomes evidence only after its run record is
+added under `docs/parity/evidence/` and linked from
+[Environments and evidence](parity/environments.md); a completed workflow alone
+is not a parity claim.
+
+[hosted-runners]: https://docs.github.com/en/actions/reference/runners/github-hosted-runners
+[actions-billing]: https://docs.github.com/en/billing/concepts/product-billing/github-actions
+[pricing]: https://docs.github.com/en/billing/reference/actions-runner-pricing
+[billing]: https://docs.github.com/en/billing/concepts/product-billing/github-actions#included-compute-usage-and-storage
+[ubuntu-x64]: https://github.com/actions/runner-images/blob/main/images/ubuntu/Ubuntu2404-Readme.md
+[ubuntu-arm64]: https://github.com/actions/runner-images/blob/main/images/ubuntu/Ubuntu2404-Arm64-Readme.md
+[blood-release]: https://github.com/anomalyco/blood/releases/tag/v0.0.23

@@ -1,0 +1,1759 @@
+namespace bfuser.session
+
+// Kernel-dependent I/O behavior verified on a live mount, not simulated by these tests:
+// cached reads zero-fill short replies while direct I/O exposes the short count;
+// FUSE_ASYNC_DIO and O_DIRECT short writes fail with EIO in the kernel;
+// flush errors surface through close while release errors do not reach close or munmap;
+// readdirplus accepted attributed entries become kernel lookups returned through forget;
+// directory cookies resume across mutable directories and reopened handles;
+// large async direct-I/O pieces may arrive concurrently and out of order.
+
+priv fn io_id(value: u64) -> bfuser.values.RequestId {
+    bfuser.values.RequestId { value }
+}
+
+priv fn io_ino(value: u64) -> bfuser.values.INodeNo {
+    bfuser.values.INodeNo { value }
+}
+
+priv fn io_handle(value: u64) -> bfuser.values.FileHandle {
+    bfuser.values.FileHandle { value }
+}
+
+priv fn io_owner(value: u64) -> bfuser.values.LockOwner {
+    bfuser.values.LockOwner { value }
+}
+
+priv fn io_context(id_value: u64) -> bfuser.filesystem.RequestContext {
+    bfuser.filesystem.RequestContext {
+        id: io_id(id_value),
+        uid: .Some(1000),
+        gid: .Some(1001),
+        pid: 42,
+    }
+}
+
+priv fn io_header(id_value: u64, ino_value: u64) -> bfuser.protocol.RequestHeader {
+    bfuser.protocol.RequestHeader {
+        len: 0,
+        opcode: bfuser.protocol.Opcode { bits: 0 },
+        unique: io_id(id_value),
+        nodeid: io_ino(ino_value),
+        uid: 1000,
+        gid: 1001,
+        pid: 42,
+        total_extlen: 0,
+        padding: 0,
+    }
+}
+
+priv fn io_position(ino_value: u64, handle_value: u64, offset: u64) -> bfuser.filesystem.FilePosition {
+    bfuser.filesystem.FilePosition {
+        ino: io_ino(ino_value),
+        handle: io_handle(handle_value),
+        offset,
+    }
+}
+
+priv fn io_dir_position(ino_value: u64, handle_value: u64, cookie: u64) -> bfuser.filesystem.DirectoryPosition {
+    bfuser.filesystem.DirectoryPosition {
+        ino: io_ino(ino_value),
+        handle: io_handle(handle_value),
+        cookie: bfuser.filesystem.DirectoryCookie { value: cookie },
+    }
+}
+
+priv fn io_cookie(value: u64) -> bfuser.filesystem.DirectoryCookie {
+    bfuser.filesystem.DirectoryCookie { value }
+}
+
+priv fn io_attr(ino_value: u64, kind: bfuser.values.FileType) -> bfuser.values.FileAttr {
+    bfuser.values.FileAttr {
+        ino: io_ino(ino_value),
+        size: 0,
+        blocks: 0,
+        atime: bfuser.values.Timestamp.EPOCH,
+        mtime: bfuser.values.Timestamp.EPOCH,
+        ctime: bfuser.values.Timestamp.EPOCH,
+        crtime: bfuser.values.Timestamp.EPOCH,
+        kind,
+        perm: bfuser.flags.Mode.permissions_of(0o644),
+        nlink: 1,
+        uid: 1000,
+        gid: 1001,
+        rdev: 0,
+        blksize: 4096,
+        flags: 0,
+    }
+}
+
+priv fn io_entry(ino_value: u64, kind: bfuser.values.FileType) -> bfuser.filesystem.EntryReply {
+    bfuser.filesystem.EntryReply {
+        attr: io_attr(ino_value, kind),
+        generation: bfuser.values.Generation { value: 1 },
+        entry_ttl: bfuser.filesystem.CacheTime { seconds: 1 },
+        attr_ttl: bfuser.filesystem.CacheTime { seconds: 1 },
+    }
+}
+
+priv fn io_listed_ino(index: u64) -> bfuser.values.INodeNo {
+    io_ino(10 + index)
+}
+
+priv fn io_listed_kind(index: u64) -> bfuser.values.FileType {
+    if index < 2 { .Directory } else { .RegularFile }
+}
+
+priv fn io_listed_name(index: u64) -> Vec<u8> {
+    let name: Vec<u8> = match index {
+        0 => [46],
+        1 => [46, 46],
+        2 => [102, 105, 108, 101],
+        _ => [97, 45, 108, 111, 110, 103, 101, 114, 45, 110, 97, 109, 101],
+    }
+    name
+}
+
+priv fn io_listed_entry(index: u64) -> bfuser.filesystem.EntryReply {
+    bfuser.filesystem.EntryReply {
+        attr: io_attr(10 + index, io_listed_kind(index)),
+        generation: bfuser.values.Generation { value: 7 },
+        entry_ttl: bfuser.filesystem.CacheTime { seconds: 0, nanoseconds: 500_000_000 },
+        attr_ttl: bfuser.filesystem.CacheTime { seconds: 1 + index },
+    }
+}
+
+priv fn encode_io_message(move message: bfuser.session.ReplyMessage) -> bfuser.protocol.ReplyFrame fails { bfuser.protocol.EncodeError } {
+    let ReplyMessage { id, outcome, directory_size, copy_wide } = move message
+    encode_reply_message(id, move outcome, directory_size, copy_wide)?
+}
+
+priv fn dispatch_io_defaults(outbox: ReplyOutbox) -> () needs { SyncFilesystem } {
+    dispatch_operation(io_header(1, 5), io_context(1), .Open {
+        flags: bfuser.flags.OpenFlags { bits: 0x802 },
+        kill_suid_gid: true,
+    }, outbox, 4096)
+    dispatch_operation(io_header(2, 5), io_context(2), .Read {
+        file: io_position(5, 11, 10),
+        size: 5,
+        flags: bfuser.flags.OpenFlags { bits: 0x800 },
+        lock_owner: .Some(io_owner(77)),
+    }, outbox, 4096)
+    dispatch_operation(io_header(3, 5), io_context(3), .Write {
+        file: io_position(5, 11, 10),
+        data: [1, 2],
+        write_flags: bfuser.flags.WriteFlags.FUSE_WRITE_CACHE,
+        flags: bfuser.flags.OpenFlags { bits: 0x800 },
+        lock_owner: .None,
+    }, outbox, 4096)
+    dispatch_operation(io_header(4, 5), io_context(4), .Flush {
+        handle: io_handle(11),
+        lock_owner: io_owner(77),
+    }, outbox, 4096)
+    dispatch_operation(io_header(5, 5), io_context(5), .Release {
+        handle: io_handle(11),
+        flags: bfuser.flags.OpenFlags { bits: 0x800 },
+        lock_owner: .Some(io_owner(77)),
+        flush: true,
+    }, outbox, 4096)
+    dispatch_operation(io_header(6, 5), io_context(6), .FSync {
+        handle: io_handle(11),
+        datasync: true,
+    }, outbox, 4096)
+    dispatch_operation(io_header(7, 5), io_context(7), .OpenDir {
+        flags: bfuser.flags.OpenFlags { bits: 0x800 },
+    }, outbox, 4096)
+    dispatch_operation(io_header(8, 5), io_context(8), .ReadDir {
+        dir: io_dir_position(5, 11, 0),
+        size: 128,
+    }, outbox, 4096)
+    dispatch_operation(io_header(9, 5), io_context(9), .ReadDirPlus {
+        dir: io_dir_position(5, 11, 0),
+        size: 256,
+    }, outbox, 4096)
+    dispatch_operation(io_header(10, 5), io_context(10), .ReleaseDir {
+        handle: io_handle(11),
+        flags: bfuser.flags.OpenFlags { bits: 0x800 },
+    }, outbox, 4096)
+    dispatch_operation(io_header(11, 5), io_context(11), .FSyncDir {
+        handle: io_handle(11),
+        datasync: true,
+    }, outbox, 4096)
+    dispatch_operation(io_header(12, 5), io_context(12), .FAllocate {
+        file: io_position(5, 11, 100),
+        length: 200,
+        mode: bfuser.flags.FallocateFlags.FALLOC_FL_KEEP_SIZE,
+    }, outbox, 4096)
+    dispatch_operation(io_header(13, 5), io_context(13), .Lseek {
+        file: io_position(5, 11, 100),
+        whence: .Data,
+    }, outbox, 4096)
+    dispatch_operation(io_header(14, 6), io_context(14), .CopyFileRange {
+        source: io_position(5, 11, 100),
+        destination: io_position(2, 3, 200),
+        length: 300,
+        flags: bfuser.flags.CopyFileRangeFlags.empty(),
+        wide: false,
+    }, outbox, 4096)
+}
+
+priv fn assert_io_default_messages(messages: Vec<bfuser.session.ReplyMessage>) {
+    assert messages.len() == 14
+    let .Open(opened) = messages[0].outcome else { assert false; return }
+    assert opened.handle == bfuser.values.FileHandle.STATELESS
+    assert opened.mode() == bfuser.filesystem.OpenMode.Ordinary(bfuser.flags.FopenFlags.empty())
+    for index in 1..4 {
+        let .Error(error) = messages[index].outcome else { assert false; return }
+        assert error == bfuser.errno.Errno.ENOSYS
+    }
+    let .Empty = messages[4].outcome else { assert false; return }
+    let .Error(fsync_error) = messages[5].outcome else { assert false; return }
+    assert fsync_error == bfuser.errno.Errno.ENOSYS
+    let .Open(directory) = messages[6].outcome else { assert false; return }
+    assert directory.handle == bfuser.values.FileHandle.STATELESS
+    assert directory.mode() == bfuser.filesystem.OpenMode.Ordinary(bfuser.flags.FopenFlags.empty())
+    let .Error(readdir_error) = messages[7].outcome else { assert false; return }
+    assert readdir_error == bfuser.errno.Errno.ENOSYS
+    assert messages[7].directory_size == 128
+    let .Error(readdir_plus_error) = messages[8].outcome else { assert false; return }
+    assert readdir_plus_error == bfuser.errno.Errno.ENOSYS
+    assert messages[8].directory_size == 256
+    let .Empty = messages[9].outcome else { assert false; return }
+    let .Error(fsyncdir_error) = messages[10].outcome else { assert false; return }
+    assert fsyncdir_error == bfuser.errno.Errno.ENOSYS
+    let .Error(fallocate_error) = messages[11].outcome else { assert false; return }
+    assert fallocate_error == bfuser.errno.Errno.ENOSYS
+    let .Error(lseek_error) = messages[12].outcome else { assert false; return }
+    assert lseek_error == bfuser.errno.Errno.ENOSYS
+    let .Error(copy_error) = messages[13].outcome else { assert false; return }
+    assert copy_error == bfuser.errno.Errno.ENOSYS
+    assert !messages[13].copy_wide
+}
+
+test "file and directory I/O defaults match upstream through sync and session-thread dispatch" {
+    let control = SessionInterrupt.new_state()
+    defer SessionInterrupt.release_state(move control)
+    let sync_outbox = ReplyOutbox.new()
+    provide { SyncFilesystem.Default } {
+        dispatch_io_defaults(sync_outbox)
+    }
+    assert_io_default_messages(sync_outbox.take())
+    sync_outbox.release()
+
+    let async_outbox = ReplyOutbox.new()
+    provide {
+        bfuser.filesystem.Filesystem.Default,
+        SessionInterrupt.Live(control.share()),
+        SyncFilesystem.SessionThread,
+    } {
+        dispatch_io_defaults(async_outbox)
+    }
+    assert_io_default_messages(async_outbox.take())
+    async_outbox.release()
+}
+
+priv struct FileIoState {
+    open_flags: i32,
+    open_kill: bool,
+    read_calls: u64,
+    first_read_file: bfuser.filesystem.FilePosition,
+    first_read_size: u32,
+    first_read_flags: i32,
+    first_read_owner: Option<bfuser.values.LockOwner>,
+    read_file: bfuser.filesystem.FilePosition,
+    read_size: u32,
+    read_flags: i32,
+    read_owner: Option<bfuser.values.LockOwner>,
+    write_calls: u64,
+    first_write_file: bfuser.filesystem.FilePosition,
+    first_write_data: Vec<u8>,
+    first_write_flags: u32,
+    first_write_open_flags: i32,
+    first_write_owner: Option<bfuser.values.LockOwner>,
+    write_file: bfuser.filesystem.FilePosition,
+    write_data: Vec<u8>,
+    write_flags: u32,
+    write_open_flags: i32,
+    write_owner: Option<bfuser.values.LockOwner>,
+    flush_calls: u64,
+    flush_handle: u64,
+    flush_owner: u64,
+    release_handle: u64,
+    release_flags: i32,
+    release_owner: Option<bfuser.values.LockOwner>,
+    release_flush: bool,
+    fsync_handle: u64,
+    fsync_datasync: bool,
+}
+
+priv fn new_file_io_state() -> std.sync.Shared<std.sync.Mutex<FileIoState>> {
+    std.sync.Shared.new_mutex(FileIoState {
+        open_flags: 0,
+        open_kill: false,
+        read_calls: 0,
+        first_read_file: io_position(1, 0, 0),
+        first_read_size: 0,
+        first_read_flags: 0,
+        first_read_owner: .None,
+        read_file: io_position(1, 0, 0),
+        read_size: 0,
+        read_flags: 0,
+        read_owner: .None,
+        write_calls: 0,
+        first_write_file: io_position(1, 0, 0),
+        first_write_data: [],
+        first_write_flags: 0,
+        first_write_open_flags: 0,
+        first_write_owner: .None,
+        write_file: io_position(1, 0, 0),
+        write_data: [],
+        write_flags: 0,
+        write_open_flags: 0,
+        write_owner: .None,
+        flush_calls: 0,
+        flush_handle: 0,
+        flush_owner: 0,
+        release_handle: 0,
+        release_flags: 0,
+        release_owner: .None,
+        release_flush: false,
+        fsync_handle: 0,
+        fsync_datasync: false,
+    })
+}
+
+priv layer FileIoFs(move state: std.sync.Shared<std.sync.Mutex<FileIoState>>): SyncFilesystem {
+    fn open(
+        req: bfuser.filesystem.RequestContext,
+        ino_value: bfuser.values.INodeNo,
+        flags: bfuser.flags.OpenFlags,
+        kill_suid_gid: bool,
+        move reply: Reply<bfuser.filesystem.OpenReply>,
+    ) -> () {
+        let _ = (req, ino_value)
+        std.sync.Shared.with_mutex(state, { mut s =>
+            s.open_flags = flags.bits
+            s.open_kill = kill_suid_gid
+        })
+        let open_flags = bfuser.flags.FopenFlags.FOPEN_DIRECT_IO.union(bfuser.flags.FopenFlags.FOPEN_KEEP_CACHE)
+        match try { bfuser.filesystem.OpenReply.ordinary(io_handle(0x22), open_flags)? } {
+            .Ok(opened) => { let _ = reply.complete(opened) },
+            .Err(error) => { let _ = reply.error(error) },
+        }
+    }
+
+    fn read(
+        req: bfuser.filesystem.RequestContext,
+        file: bfuser.filesystem.FilePosition,
+        size: u32,
+        flags: bfuser.flags.OpenFlags,
+        lock_owner: Option<bfuser.values.LockOwner>,
+        move reply: Reply<bfuser.filesystem.DataReply>,
+    ) -> () {
+        let _ = req
+        std.sync.Shared.with_mutex(state, { mut s =>
+            s.read_calls += 1
+            if s.read_calls == 1 {
+                s.first_read_file = file
+                s.first_read_size = size
+                s.first_read_flags = flags.bits
+                s.first_read_owner = lock_owner
+            }
+            s.read_file = file
+            s.read_size = size
+            s.read_flags = flags.bits
+            s.read_owner = lock_owner
+        })
+        let _ = reply.complete(bfuser.filesystem.DataReply.Bytes([7, 8]))
+    }
+
+    fn write(
+        req: bfuser.filesystem.RequestContext,
+        file: bfuser.filesystem.FilePosition,
+        data: [u8],
+        write_flags: bfuser.flags.WriteFlags,
+        flags: bfuser.flags.OpenFlags,
+        lock_owner: Option<bfuser.values.LockOwner>,
+        move reply: Reply<bfuser.filesystem.WriteReply>,
+    ) -> () {
+        let _ = req
+        std.sync.Shared.with_mutex(state, { mut s =>
+            s.write_calls += 1
+            if s.write_calls == 1 {
+                s.first_write_file = file
+                s.first_write_data = data.to_vec()
+                s.first_write_flags = write_flags.bits
+                s.first_write_open_flags = flags.bits
+                s.first_write_owner = lock_owner
+            }
+            s.write_file = file
+            s.write_data = data.to_vec()
+            s.write_flags = write_flags.bits
+            s.write_open_flags = flags.bits
+            s.write_owner = lock_owner
+        })
+        let _ = reply.complete(bfuser.filesystem.WriteReply { count: 2 })
+    }
+
+    fn flush(
+        req: bfuser.filesystem.RequestContext,
+        ino_value: bfuser.values.INodeNo,
+        handle: bfuser.values.FileHandle,
+        lock_owner: bfuser.values.LockOwner,
+        move reply: Reply<()>,
+    ) -> () {
+        let _ = (req, ino_value)
+        let calls = std.sync.Shared.with_mutex(state, { mut s =>
+            s.flush_calls += 1
+            s.flush_handle = handle.value
+            s.flush_owner = lock_owner.value
+            s.flush_calls
+        })
+        if calls == 2 {
+            let _ = reply.error(bfuser.errno.Errno.EIO)
+        } else {
+            let _ = reply.complete(())
+        }
+    }
+
+    fn release(
+        req: bfuser.filesystem.RequestContext,
+        ino_value: bfuser.values.INodeNo,
+        handle: bfuser.values.FileHandle,
+        flags: bfuser.flags.OpenFlags,
+        lock_owner: Option<bfuser.values.LockOwner>,
+        flush: bool,
+        move reply: Reply<()>,
+    ) -> () {
+        let _ = (req, ino_value)
+        std.sync.Shared.with_mutex(state, { mut s =>
+            s.release_handle = handle.value
+            s.release_flags = flags.bits
+            s.release_owner = lock_owner
+            s.release_flush = flush
+        })
+        let _ = reply.error(bfuser.errno.Errno.ENOSPC)
+    }
+
+    fn fsync(
+        req: bfuser.filesystem.RequestContext,
+        ino_value: bfuser.values.INodeNo,
+        handle: bfuser.values.FileHandle,
+        datasync: bool,
+        move reply: Reply<()>,
+    ) -> () {
+        let _ = (req, ino_value)
+        std.sync.Shared.with_mutex(state, { mut s =>
+            s.fsync_handle = handle.value
+            s.fsync_datasync = datasync
+        })
+        let _ = reply.complete(())
+    }
+}
+
+test "file I/O dispatch preserves arguments, short results, and repeated flush errors" {
+    let state = new_file_io_state()
+    defer std.sync.Shared.release_mutex(move state)
+    let outbox = ReplyOutbox.new()
+    provide { FileIoFs(state.share()) } {
+        dispatch_operation(io_header(1, 5), io_context(1), .Open {
+            flags: bfuser.flags.OpenFlags { bits: 0x802 },
+            kill_suid_gid: true,
+        }, outbox, 4096)
+        dispatch_operation(io_header(2, 5), io_context(2), .Read {
+            file: io_position(5, 0x22, 123),
+            size: 5,
+            flags: bfuser.flags.OpenFlags { bits: 0x800 },
+            lock_owner: .Some(io_owner(77)),
+        }, outbox, 4096)
+        dispatch_operation(io_header(3, 5), io_context(3), .Read {
+            file: io_position(5, 0x22, 200),
+            size: 4,
+            flags: bfuser.flags.OpenFlags { bits: 0x801 },
+            lock_owner: .None,
+        }, outbox, 4096)
+        let data: Vec<u8> = [1, 2, 3, 4, 5, 6, 7, 8]
+        let write_flags = bfuser.flags.WriteFlags.FUSE_WRITE_CACHE.union(bfuser.flags.WriteFlags.FUSE_WRITE_LOCKOWNER)
+        dispatch_operation(io_header(4, 5), io_context(4), .Write {
+            file: io_position(5, 0x22, 4096),
+            data,
+            write_flags,
+            flags: bfuser.flags.OpenFlags { bits: 0x401 },
+            lock_owner: .Some(io_owner(88)),
+        }, outbox, 4096)
+        dispatch_operation(io_header(5, 5), io_context(5), .Write {
+            file: io_position(5, 0x22, 4097),
+            data: [9, 9],
+            write_flags: bfuser.flags.WriteFlags.FUSE_WRITE_CACHE,
+            flags: bfuser.flags.OpenFlags { bits: 0x400 },
+            lock_owner: .None,
+        }, outbox, 4096)
+        dispatch_operation(io_header(6, 5), io_context(6), .Flush {
+            handle: io_handle(0x22),
+            lock_owner: io_owner(88),
+        }, outbox, 4096)
+        dispatch_operation(io_header(7, 5), io_context(7), .Flush {
+            handle: io_handle(0x22),
+            lock_owner: io_owner(88),
+        }, outbox, 4096)
+        dispatch_operation(io_header(8, 5), io_context(8), .Flush {
+            handle: io_handle(0x22),
+            lock_owner: io_owner(88),
+        }, outbox, 4096)
+        dispatch_operation(io_header(9, 5), io_context(9), .Release {
+            handle: io_handle(0x22),
+            flags: bfuser.flags.OpenFlags { bits: 0x800 },
+            lock_owner: .Some(io_owner(99)),
+            flush: true,
+        }, outbox, 4096)
+        dispatch_operation(io_header(10, 5), io_context(10), .FSync {
+            handle: io_handle(0x22),
+            datasync: true,
+        }, outbox, 4096)
+    }
+    let messages = outbox.take()
+    outbox.release()
+    assert messages.len() == 10
+    for message in move messages {
+        let unique = message.id.value
+        let frame = encode_io_message(message)?
+        let bytes = frame.to_bytes()
+        if unique == 1 {
+            assert frame.error == 0 && frame.total_len == 32
+            assert std.bytes.load_u64_le(bytes, 16) == 0x22
+            assert std.bytes.load_u32_le(bytes, 24) == 3
+            assert std.bytes.load_u32_le(bytes, 28) == 0
+        } else if unique == 2 || unique == 3 {
+            assert frame.error == 0 && frame.total_len == 18
+            assert bytes[16] == 7 && bytes[17] == 8
+        } else if unique == 4 || unique == 5 {
+            assert frame.error == 0 && frame.total_len == 24
+            assert std.bytes.load_u32_le(bytes, 16) == 2
+            assert std.bytes.load_u32_le(bytes, 20) == 0
+        } else if unique == 6 || unique == 8 {
+            assert frame.error == 0 && frame.total_len == 16
+        } else if unique == 7 {
+            assert frame.error == -5 && frame.total_len == 16
+        } else if unique == 9 {
+            assert frame.error == -28 && frame.total_len == 16
+        } else if unique == 10 {
+            assert frame.error == 0 && frame.total_len == 16
+        } else {
+            assert false
+        }
+    }
+    let snapshot = std.sync.Shared.with_mutex(state, { s => s.clone() })
+    assert snapshot.open_flags == 0x802 && snapshot.open_kill
+    assert snapshot.read_calls == 2
+    assert snapshot.first_read_file == io_position(5, 0x22, 123)
+    assert snapshot.first_read_size == 5
+    assert snapshot.first_read_flags == 0x800
+    assert snapshot.first_read_owner == .Some(io_owner(77))
+    assert snapshot.read_file == io_position(5, 0x22, 200)
+    assert snapshot.read_size == 4
+    assert snapshot.read_flags == 0x801
+    assert snapshot.read_owner == .None
+    assert snapshot.write_calls == 2
+    assert snapshot.first_write_file == io_position(5, 0x22, 4096)
+    assert snapshot.first_write_data == [1, 2, 3, 4, 5, 6, 7, 8]
+    assert snapshot.first_write_flags == 3
+    assert snapshot.first_write_open_flags == 0x401
+    assert snapshot.first_write_owner == .Some(io_owner(88))
+    assert snapshot.write_file == io_position(5, 0x22, 4097)
+    assert snapshot.write_data == [9, 9]
+    assert snapshot.write_flags == 1
+    assert snapshot.write_open_flags == 0x400
+    assert snapshot.write_owner == .None
+    assert snapshot.flush_calls == 3
+    assert snapshot.flush_handle == 0x22 && snapshot.flush_owner == 88
+    assert snapshot.release_handle == 0x22 && snapshot.release_flags == 0x800
+    assert snapshot.release_owner == .Some(io_owner(99)) && snapshot.release_flush
+    assert snapshot.fsync_handle == 0x22 && snapshot.fsync_datasync
+}
+
+priv struct DirIoState {
+    opendir_flags: i32,
+    last_cookie: u64,
+    last_size: u32,
+    lookup_counts: Vec<u64>,
+    unattr_file: bool,
+    releasedir_handle: u64,
+    releasedir_flags: i32,
+    fsyncdir_handle: u64,
+    fsyncdir_datasync: bool,
+}
+
+priv fn new_dir_io_state() -> std.sync.Shared<std.sync.Mutex<DirIoState>> {
+    std.sync.Shared.new_mutex(DirIoState {
+        opendir_flags: 0,
+        last_cookie: 0,
+        last_size: 0,
+        lookup_counts: [],
+        unattr_file: false,
+        releasedir_handle: 0,
+        releasedir_flags: 0,
+        fsyncdir_handle: 0,
+        fsyncdir_datasync: false,
+    })
+}
+
+priv layer DirIoFs(move state: std.sync.Shared<std.sync.Mutex<DirIoState>>): SyncFilesystem {
+    fn opendir(
+        req: bfuser.filesystem.RequestContext,
+        ino_value: bfuser.values.INodeNo,
+        flags: bfuser.flags.OpenFlags,
+        move reply: Reply<bfuser.filesystem.OpenReply>,
+    ) -> () {
+        let _ = (req, ino_value)
+        std.sync.Shared.with_mutex(state, { mut s => s.opendir_flags = flags.bits })
+        let dir_flags = bfuser.flags.FopenFlags.FOPEN_CACHE_DIR
+        match try { bfuser.filesystem.OpenReply.ordinary(io_handle(0x44), dir_flags)? } {
+            .Ok(opened) => { let _ = reply.complete(opened) },
+            .Err(error) => { let _ = reply.error(error) },
+        }
+    }
+
+    fn readdir(
+        req: bfuser.filesystem.RequestContext,
+        dir: bfuser.filesystem.DirectoryPosition,
+        size: u32,
+        move reply: Reply<bfuser.filesystem.DirectoryReply>,
+    ) -> () {
+        let _ = req
+        std.sync.Shared.with_mutex(state, { mut s =>
+            s.last_cookie = dir.cookie.value
+            s.last_size = size
+        })
+        let builder = bfuser.filesystem.DirectoryBuilder.new(size)
+        for index in dir.cookie.value..4 {
+            let name = io_listed_name(index)
+            let added = builder.add(io_listed_ino(index), io_listed_kind(index), name, io_cookie(index + 1))
+            if added.is_err() { break }
+        }
+        let _ = reply.complete(builder.build())
+    }
+
+    fn readdirplus(
+        req: bfuser.filesystem.RequestContext,
+        dir: bfuser.filesystem.DirectoryPosition,
+        size: u32,
+        move reply: Reply<bfuser.filesystem.DirectoryPlusReply>,
+    ) -> () {
+        let _ = req
+        let unattr = std.sync.Shared.with_mutex(state, { mut s =>
+            s.last_cookie = dir.cookie.value
+            s.last_size = size
+            s.unattr_file
+        })
+        let builder = bfuser.filesystem.DirectoryPlusBuilder.new(size)
+        for index in dir.cookie.value..4 {
+            let name = io_listed_name(index)
+            if unattr && index == 2 {
+                let added = builder.add_without_attr(io_listed_ino(index), io_listed_kind(index), name, io_cookie(index + 1))
+                if added.is_err() { break }
+            } else {
+                let added = builder.add(name, io_cookie(index + 1), io_listed_entry(index))
+                if added.is_err() { break }
+            }
+        }
+        let lookups = builder.lookup_count()
+        std.sync.Shared.with_mutex(state, { mut s => s.lookup_counts.push(lookups) })
+        let _ = reply.complete(builder.build())
+    }
+
+    fn releasedir(
+        req: bfuser.filesystem.RequestContext,
+        ino_value: bfuser.values.INodeNo,
+        handle: bfuser.values.FileHandle,
+        flags: bfuser.flags.OpenFlags,
+        move reply: Reply<()>,
+    ) -> () {
+        let _ = (req, ino_value)
+        std.sync.Shared.with_mutex(state, { mut s =>
+            s.releasedir_handle = handle.value
+            s.releasedir_flags = flags.bits
+        })
+        let _ = reply.complete(())
+    }
+
+    fn fsyncdir(
+        req: bfuser.filesystem.RequestContext,
+        ino_value: bfuser.values.INodeNo,
+        handle: bfuser.values.FileHandle,
+        datasync: bool,
+        move reply: Reply<()>,
+    ) -> () {
+        let _ = (req, ino_value)
+        std.sync.Shared.with_mutex(state, { mut s =>
+            s.fsyncdir_handle = handle.value
+            s.fsyncdir_datasync = datasync
+        })
+        let _ = reply.complete(())
+    }
+}
+
+test "plain readdir stays byte bounded and resumes from cookies" {
+    let state = new_dir_io_state()
+    defer std.sync.Shared.release_mutex(move state)
+    let outbox = ReplyOutbox.new()
+    provide { DirIoFs(state.share()) } {
+        dispatch_operation(io_header(1, 5), io_context(1), .OpenDir {
+            flags: bfuser.flags.OpenFlags { bits: 0x800 },
+        }, outbox, 4096)
+        dispatch_operation(io_header(2, 5), io_context(2), .ReadDir {
+            dir: io_dir_position(5, 0x44, 0),
+            size: 64,
+        }, outbox, 4096)
+        dispatch_operation(io_header(3, 5), io_context(3), .ReadDir {
+            dir: io_dir_position(5, 0x44, 2),
+            size: 64,
+        }, outbox, 4096)
+        dispatch_operation(io_header(4, 5), io_context(4), .ReadDir {
+            dir: io_dir_position(5, 0x44, 3),
+            size: 64,
+        }, outbox, 4096)
+        dispatch_operation(io_header(5, 5), io_context(5), .ReadDir {
+            dir: io_dir_position(5, 0x44, 4),
+            size: 4096,
+        }, outbox, 4096)
+        dispatch_operation(io_header(6, 5), io_context(6), .ReadDir {
+            dir: io_dir_position(5, 0x44, 0),
+            size: 96,
+        }, outbox, 4096)
+        dispatch_operation(io_header(7, 5), io_context(7), .ReadDir {
+            dir: io_dir_position(5, 0x44, 0),
+            size: 95,
+        }, outbox, 4096)
+        dispatch_operation(io_header(8, 5), io_context(8), .ReadDir {
+            dir: io_dir_position(5, 0x44, 0),
+            size: 136,
+        }, outbox, 4096)
+        dispatch_operation(io_header(9, 5), io_context(9), .ReadDir {
+            dir: io_dir_position(5, 0x44, 0),
+            size: 135,
+        }, outbox, 4096)
+        dispatch_operation(io_header(10, 5), io_context(10), .ReleaseDir {
+            handle: io_handle(0x44),
+            flags: bfuser.flags.OpenFlags { bits: 0x800 },
+        }, outbox, 4096)
+        dispatch_operation(io_header(11, 5), io_context(11), .FSyncDir {
+            handle: io_handle(0x44),
+            datasync: true,
+        }, outbox, 4096)
+    }
+    let messages = outbox.take()
+    outbox.release()
+    assert messages.len() == 11
+    for message in move messages {
+        let unique = message.id.value
+        let size = message.directory_size
+        let frame = encode_io_message(message)?
+        let bytes = frame.to_bytes()
+        if unique == 1 {
+            assert size == 0
+            assert frame.error == 0 && frame.total_len == 32
+            assert std.bytes.load_u64_le(bytes, 16) == 0x44
+            assert std.bytes.load_u32_le(bytes, 24) == 8
+            assert std.bytes.load_u32_le(bytes, 28) == 0
+        } else if unique == 2 {
+            assert size == 64
+            assert frame.error == 0 && frame.total_len == 16 + 64
+            assert std.bytes.load_u64_le(bytes, 16) == 10
+            assert std.bytes.load_u64_le(bytes, 24) == 1
+            assert std.bytes.load_u32_le(bytes, 32) == 1
+            assert std.bytes.load_u32_le(bytes, 36) == 4
+            assert bytes[40] == 46
+            assert std.bytes.load_u64_le(bytes, 16 + 32) == 11
+            assert std.bytes.load_u64_le(bytes, 16 + 40) == 2
+            assert std.bytes.load_u32_le(bytes, 16 + 48) == 2
+            assert bytes[16 + 56] == 46 && bytes[16 + 57] == 46
+        } else if unique == 3 {
+            assert size == 64
+            assert frame.error == 0 && frame.total_len == 16 + 32
+            assert std.bytes.load_u64_le(bytes, 16) == 12
+            assert std.bytes.load_u64_le(bytes, 24) == 3
+            assert std.bytes.load_u32_le(bytes, 32) == 4
+            assert bytes[40] == 102 && bytes[41] == 105 && bytes[42] == 108 && bytes[43] == 101
+        } else if unique == 4 {
+            assert size == 64
+            assert frame.error == 0 && frame.total_len == 16 + 40
+            assert std.bytes.load_u64_le(bytes, 16) == 13
+            assert std.bytes.load_u64_le(bytes, 24) == 4
+            assert std.bytes.load_u32_le(bytes, 32) == 13
+        } else if unique == 5 {
+            assert size == 4096
+            assert frame.error == 0 && frame.total_len == 16
+        } else if unique == 6 {
+            assert size == 96
+            assert frame.total_len == 16 + 96
+        } else if unique == 7 {
+            assert size == 95
+            assert frame.total_len == 16 + 64
+        } else if unique == 8 {
+            assert size == 136
+            assert frame.total_len == 16 + 136
+        } else if unique == 9 {
+            assert size == 135
+            assert frame.total_len == 16 + 96
+        } else if unique == 10 || unique == 11 {
+            assert size == 0
+            assert frame.error == 0 && frame.total_len == 16
+        } else {
+            assert false
+        }
+    }
+    let snapshot = std.sync.Shared.with_mutex(state, { s => s.clone() })
+    assert snapshot.opendir_flags == 0x800
+    assert snapshot.releasedir_handle == 0x44 && snapshot.releasedir_flags == 0x800
+    assert snapshot.fsyncdir_handle == 0x44 && snapshot.fsyncdir_datasync
+}
+
+test "readdirplus bounds entries, exposes attributes, and counts lookups" {
+    let state = new_dir_io_state()
+    defer std.sync.Shared.release_mutex(move state)
+    let outbox = ReplyOutbox.new()
+    provide { DirIoFs(state.share()) } {
+        dispatch_operation(io_header(1, 5), io_context(1), .ReadDirPlus {
+            dir: io_dir_position(5, 0x44, 0),
+            size: 320,
+        }, outbox, 4096)
+        dispatch_operation(io_header(2, 5), io_context(2), .ReadDirPlus {
+            dir: io_dir_position(5, 0x44, 2),
+            size: 320,
+        }, outbox, 4096)
+        dispatch_operation(io_header(3, 5), io_context(3), .ReadDirPlus {
+            dir: io_dir_position(5, 0x44, 0),
+            size: 648,
+        }, outbox, 4096)
+        dispatch_operation(io_header(4, 5), io_context(4), .ReadDirPlus {
+            dir: io_dir_position(5, 0x44, 0),
+            size: 647,
+        }, outbox, 4096)
+        dispatch_operation(io_header(5, 5), io_context(5), .ReadDirPlus {
+            dir: io_dir_position(5, 0x44, 2),
+            size: 160,
+        }, outbox, 4096)
+        std.sync.Shared.with_mutex(state, { mut s => s.unattr_file = true })
+        dispatch_operation(io_header(6, 5), io_context(6), .ReadDirPlus {
+            dir: io_dir_position(5, 0x44, 2),
+            size: 160,
+        }, outbox, 4096)
+    }
+    let messages = outbox.take()
+    outbox.release()
+    assert messages.len() == 6
+    for message in move messages {
+        let unique = message.id.value
+        let frame = encode_io_message(message)?
+        let bytes = frame.to_bytes()
+        if unique == 1 {
+            assert frame.error == 0 && frame.total_len == 16 + 320
+            // First attributed entry is "." at payload offset 16.
+            assert std.bytes.load_u64_le(bytes, 16) == 10
+            assert std.bytes.load_u64_le(bytes, 24) == 7
+            assert std.bytes.load_u64_le(bytes, 40) == 1
+            assert std.bytes.load_u32_le(bytes, 48) == 500_000_000
+            assert std.bytes.load_u32_le(bytes, 52) == 0
+            assert std.bytes.load_u64_le(bytes, 16 + 40) == 10
+            assert std.bytes.load_u64_le(bytes, 16 + 128) == 10
+            assert std.bytes.load_u64_le(bytes, 16 + 136) == 1
+            assert std.bytes.load_u32_le(bytes, 16 + 144) == 1
+            assert std.bytes.load_u32_le(bytes, 16 + 148) == 4
+            assert bytes[16 + 152] == 46
+            // Second attributed entry is ".." at payload offset 176.
+            assert std.bytes.load_u64_le(bytes, 16 + 160) == 11
+            assert std.bytes.load_u64_le(bytes, 16 + 160 + 128) == 11
+            assert std.bytes.load_u64_le(bytes, 16 + 160 + 136) == 2
+        } else if unique == 2 {
+            assert frame.error == 0 && frame.total_len == 16 + 160
+            assert std.bytes.load_u64_le(bytes, 16) == 12
+            assert std.bytes.load_u64_le(bytes, 24) == 7
+            assert std.bytes.load_u64_le(bytes, 16 + 128) == 12
+            assert std.bytes.load_u64_le(bytes, 16 + 136) == 3
+            assert std.bytes.load_u32_le(bytes, 16 + 144) == 4
+        } else if unique == 3 {
+            assert frame.total_len == 16 + 648
+        } else if unique == 4 {
+            assert frame.total_len == 16 + 480
+        } else if unique == 5 {
+            assert frame.total_len == 16 + 160
+        } else if unique == 6 {
+            assert frame.total_len == 16 + 160
+            // An entry without attributes carries zeroed fuse_entry_out bytes.
+            assert std.bytes.load_u64_le(bytes, 16) == 0
+            assert std.bytes.load_u64_le(bytes, 24) == 0
+            assert std.bytes.load_u32_le(bytes, 16 + 128) == 12
+            assert std.bytes.load_u64_le(bytes, 16 + 136) == 3
+            assert std.bytes.load_u32_le(bytes, 16 + 144) == 4
+            assert std.bytes.load_u32_le(bytes, 16 + 148) == 8
+            assert bytes[16 + 152] == 102 && bytes[16 + 153] == 105
+        } else {
+            assert false
+        }
+    }
+    let lookups = std.sync.Shared.with_mutex(state, { s => s.lookup_counts.clone() })
+    assert lookups == [0, 1, 2, 1, 1, 0]
+}
+
+priv layer RangeIoFs(move state: std.sync.Shared<std.sync.Mutex<RangeIoState>>): SyncFilesystem {
+    fn fallocate(
+        req: bfuser.filesystem.RequestContext,
+        file: bfuser.filesystem.FilePosition,
+        length: u64,
+        mode: bfuser.flags.FallocateFlags,
+        move reply: Reply<()>,
+    ) -> () {
+        let _ = req
+        std.sync.Shared.with_mutex(state, { mut s =>
+            s.fallocate_file = file
+            s.fallocate_length = length
+            s.fallocate_mode = mode.bits
+        })
+        let _ = reply.complete(())
+    }
+
+    fn lseek(
+        req: bfuser.filesystem.RequestContext,
+        file: bfuser.filesystem.FilePosition,
+        whence: bfuser.flags.Whence,
+        move reply: Reply<bfuser.filesystem.SeekReply>,
+    ) -> () {
+        let _ = req
+        std.sync.Shared.with_mutex(state, { mut s =>
+            s.lseek_file = file
+            s.lseek_whence = .Some(whence)
+        })
+        let _ = reply.complete(bfuser.filesystem.SeekReply { offset: 4096 })
+    }
+
+    fn copy_file_range(
+        req: bfuser.filesystem.RequestContext,
+        source: bfuser.filesystem.FilePosition,
+        destination: bfuser.filesystem.FilePosition,
+        length: u64,
+        flags: bfuser.flags.CopyFileRangeFlags,
+        move reply: Reply<bfuser.filesystem.CopyReply>,
+    ) -> () {
+        let _ = req
+        std.sync.Shared.with_mutex(state, { mut s =>
+            s.copy_source = source
+            s.copy_destination = destination
+            s.copy_lengths.push(length)
+            s.copy_flags = flags.bits
+        })
+        let _ = reply.complete(bfuser.filesystem.CopyReply { count: 0x1_0000_0001 })
+    }
+}
+
+priv struct RangeIoState {
+    fallocate_file: bfuser.filesystem.FilePosition,
+    fallocate_length: u64,
+    fallocate_mode: i32,
+    lseek_file: bfuser.filesystem.FilePosition,
+    lseek_whence: Option<bfuser.flags.Whence>,
+    copy_source: bfuser.filesystem.FilePosition,
+    copy_destination: bfuser.filesystem.FilePosition,
+    copy_lengths: Vec<u64>,
+    copy_flags: u64,
+}
+
+priv fn new_range_io_state() -> std.sync.Shared<std.sync.Mutex<RangeIoState>> {
+    std.sync.Shared.new_mutex(RangeIoState {
+        fallocate_file: io_position(1, 0, 0),
+        fallocate_length: 0,
+        fallocate_mode: 0,
+        lseek_file: io_position(1, 0, 0),
+        lseek_whence: .None,
+        copy_source: io_position(1, 0, 0),
+        copy_destination: io_position(1, 0, 0),
+        copy_lengths: [],
+        copy_flags: 0,
+    })
+}
+
+priv fn range_copy_op(unique: u64, length: u64, wide: bool, flags: u64) -> bfuser.protocol.Operation {
+    .CopyFileRange {
+        source: io_position(6, 1, 512),
+        destination: io_position(8, 2, 8192),
+        length,
+        flags: bfuser.flags.CopyFileRangeFlags { bits: flags },
+        wide,
+    }
+}
+
+test "fallocate, lseek, and distinct copy widths dispatch with pinned limits" {
+    let state = new_range_io_state()
+    defer std.sync.Shared.release_mutex(move state)
+    let outbox = ReplyOutbox.new()
+    provide { RangeIoFs(state.share()) } {
+        dispatch_operation(io_header(1, 6), io_context(1), .FAllocate {
+            file: io_position(6, 1, 4096),
+            length: 1024,
+            mode: bfuser.flags.FallocateFlags.FALLOC_FL_KEEP_SIZE.union(bfuser.flags.FallocateFlags.FALLOC_FL_PUNCH_HOLE),
+        }, outbox, 4096)
+        dispatch_operation(io_header(2, 6), io_context(2), .Lseek {
+            file: io_position(6, 1, 2048),
+            whence: .Data,
+        }, outbox, 4096)
+        dispatch_operation(io_header(3, 6), io_context(3), .Lseek {
+            file: io_position(6, 1, 0),
+            whence: .Hole,
+        }, outbox, 4096)
+        dispatch_operation(io_header(4, 6), io_context(4), range_copy_op(4, 5_000_000_000, false, 0), outbox, 4096)
+        dispatch_operation(io_header(5, 6), io_context(5), range_copy_op(5, 5_000_000_000, true, 0), outbox, 4096)
+        dispatch_operation(io_header(6, 6), io_context(6), range_copy_op(6, 100, false, 0), outbox, 8192)
+        dispatch_operation(io_header(7, 6), io_context(7), range_copy_op(7, 5_000_000_000, false, 0), outbox, 8192)
+        dispatch_operation(io_header(8, 6), io_context(8), range_copy_op(8, 5_000_000_000, false, 5), outbox, 0)
+    }
+    let messages = outbox.take()
+    outbox.release()
+    assert messages.len() == 8
+    for message in move messages {
+        let unique = message.id.value
+        let frame = encode_io_message(message)?
+        let bytes = frame.to_bytes()
+        if unique == 1 {
+            assert frame.error == 0 && frame.total_len == 16
+        } else if unique == 2 || unique == 3 {
+            assert frame.error == 0 && frame.total_len == 24
+            assert std.bytes.load_u64_le(bytes, 16) == 4096
+        } else if unique == 4 {
+            assert frame.error == 0 && frame.total_len == 24
+            assert std.bytes.load_u32_le(bytes, 16) == std.u32.MAX
+            assert std.bytes.load_u32_le(bytes, 20) == 0
+        } else if unique == 5 {
+            assert frame.error == 0 && frame.total_len == 24
+            assert std.bytes.load_u64_le(bytes, 16) == 0x1_0000_0001
+        } else if unique == 6 || unique == 7 {
+            assert frame.error == 0 && frame.total_len == 24
+            assert std.bytes.load_u32_le(bytes, 16) == std.u32.MAX
+        } else if unique == 8 {
+            assert frame.error == 0 && frame.total_len == 24
+        } else {
+            assert false
+        }
+    }
+    let snapshot = std.sync.Shared.with_mutex(state, { s => s.clone() })
+    assert snapshot.fallocate_file == io_position(6, 1, 4096)
+    assert snapshot.fallocate_length == 1024
+    assert snapshot.fallocate_mode == 3
+    assert snapshot.lseek_file == io_position(6, 1, 0)
+    assert snapshot.lseek_whence == .Some(.Hole)
+    assert snapshot.copy_source == io_position(6, 1, 512)
+    assert snapshot.copy_destination == io_position(8, 2, 8192)
+    assert snapshot.copy_lengths == [4_294_963_200, 5_000_000_000, 100, 4_294_959_104, 4_294_963_200]
+    assert snapshot.copy_flags == 5
+}
+
+test "copy lengths combine width and effective page size" {
+    assert bfuser.filesystem.max_32_bit_copy_len(4096) == 4_294_963_200
+    assert bfuser.filesystem.max_32_bit_copy_len(0) == 4_294_963_200
+    assert bfuser.filesystem.max_32_bit_copy_len(8192) == 4_294_959_104
+    assert bfuser.filesystem.effective_copy_len(5_000_000_000, false, 4096) == 4_294_963_200
+    assert bfuser.filesystem.effective_copy_len(5_000_000_000, true, 4096) == 5_000_000_000
+    assert bfuser.filesystem.effective_copy_len(100, false, 4096) == 100
+    assert bfuser.filesystem.effective_copy_len(5_000_000_000, false, 8192) == 4_294_959_104
+}
+
+test "owned write data and read responses fit both callback modes" {
+    let source = std.bytes.Bytes.new()
+    source.push_bytes([56, 32, 98, 121, 116, 101, 115, 46])
+    let copied = bfuser.filesystem.WriteData.copy_of(source.view_of())
+    source.clear()
+    assert copied.len() == 8
+    assert !copied.is_empty()
+    assert copied.to_vec() == [56, 32, 98, 121, 116, 101, 115, 46]
+
+    let response = bfuser.filesystem.ReadResponse.from_write(move copied)
+    assert response.len() == 8
+    assert response.data_for(4) == [56, 32, 98, 121]
+    assert response.data_for(0).len() == 0
+    assert response.data_for(4096) == [56, 32, 98, 121, 116, 101, 115, 46]
+    let reply = response.into_data_reply(4)
+    let .Bytes(bytes) = reply else { assert false; return }
+    assert bytes == [56, 32, 98, 121]
+
+    let large = bfuser.filesystem.ReadResponse.copy_of([97, 32, 102, 105, 108, 101])
+    assert large.data_for(4096) == [97, 32, 102, 105, 108, 101]
+    let full_reply = large.into_data_reply(4096)
+    let .Bytes(full_bytes) = full_reply else { assert false; return }
+    assert full_bytes == [97, 32, 102, 105, 108, 101]
+    let empty = bfuser.filesystem.ReadResponse.new([])
+    assert empty.into_bytes().len() == 0
+}
+
+test "bounded directory builders agree with wire bounds and reject entries without adding" {
+    let plain = bfuser.filesystem.DirectoryBuilder.new(31)
+    assert plain.remaining_capacity() == 31
+    let refused = plain.add(io_ino(1), .RegularFile, [46], io_cookie(1))
+    assert refused.is_err()
+    assert plain.remaining_capacity() == 31
+    let empty = plain.build()
+    assert empty.entries.len() == 0
+
+    let built_plain = bfuser.filesystem.DirectoryBuilder.new(64)
+    assert built_plain.remaining_capacity() == 64
+    assert built_plain.add(io_ino(10), .Directory, [46], io_cookie(1)).is_ok()
+    assert built_plain.remaining_capacity() == 32
+    assert built_plain.add(io_ino(11), .Directory, [46, 46], io_cookie(2)).is_ok()
+    assert built_plain.remaining_capacity() == 0
+    assert built_plain.add(io_ino(12), .RegularFile, [102, 105, 108, 101], io_cookie(3)).is_err()
+    assert built_plain.remaining_capacity() == 0
+    let partial = built_plain.build()
+    assert partial.entries.len() == 2
+
+    let plus = bfuser.filesystem.DirectoryPlusBuilder.new(160)
+    assert plus.remaining_capacity() == 160
+    assert plus.add([46], io_cookie(1), io_listed_entry(0)).is_ok()
+    assert plus.lookup_count() == 0
+    assert plus.remaining_capacity() == 0
+    assert plus.add([46, 46], io_cookie(2), io_listed_entry(1)).is_err()
+    assert plus.add_without_attr(io_ino(12), .RegularFile, [102, 105, 108, 101], io_cookie(3)).is_err()
+    assert plus.lookup_count() == 0
+    let built_plus = plus.build()
+    assert built_plus.entries.len() == 1
+
+    let lookups = bfuser.filesystem.DirectoryPlusBuilder.new(4096)
+    assert lookups.add([46], io_cookie(1), io_listed_entry(0)).is_ok()
+    assert lookups.add([46, 46], io_cookie(2), io_listed_entry(1)).is_ok()
+    assert lookups.add([102, 105, 108, 101], io_cookie(3), io_listed_entry(2)).is_ok()
+    assert lookups.lookup_count() == 1
+    assert lookups.add_without_attr(io_ino(13), .RegularFile, [97], io_cookie(4)).is_ok()
+    assert lookups.lookup_count() == 1
+    assert lookups.remaining_capacity() < 4096
+    let built_lookups = lookups.build()
+    assert built_lookups.entries.len() == 4
+
+    let entry = bfuser.filesystem.DirectoryEntry {
+        ino: io_ino(2),
+        kind: .RegularFile,
+        name: [97, 98, 99],
+        next_cookie: io_cookie(1),
+    }
+    assert entry.serialized_len() == 32
+    assert partial.entries[0].serialized_len() == 32
+    assert partial.entries[1].serialized_len() == 32
+}
+
+priv layer FoundationIo: bfuser.filesystem.Filesystem {
+    fn open(
+        req: bfuser.filesystem.RequestContext,
+        ino_value: bfuser.values.INodeNo,
+        flags: bfuser.flags.OpenFlags,
+        kill_suid_gid: bool,
+    ) -> bfuser.filesystem.OpenReply fails { bfuser.errno.Errno } {
+        let _ = (req, ino_value, flags, kill_suid_gid)
+        bfuser.filesystem.OpenReply.ordinary(io_handle(0x33), bfuser.flags.FopenFlags.FOPEN_DIRECT_IO)?
+    }
+
+    fn read(
+        req: bfuser.filesystem.RequestContext,
+        file: bfuser.filesystem.FilePosition,
+        size: u32,
+        flags: bfuser.flags.OpenFlags,
+        lock_owner: Option<bfuser.values.LockOwner>,
+    ) -> bfuser.filesystem.DataReply fails { bfuser.errno.Errno } {
+        let _ = (req, file, flags, lock_owner)
+        bfuser.filesystem.ReadResponse.copy_of([9, 8, 7]).into_data_reply(size)
+    }
+
+    fn write(
+        req: bfuser.filesystem.RequestContext,
+        file: bfuser.filesystem.FilePosition,
+        data: [u8],
+        write_flags: bfuser.flags.WriteFlags,
+        flags: bfuser.flags.OpenFlags,
+        lock_owner: Option<bfuser.values.LockOwner>,
+    ) -> bfuser.filesystem.WriteReply fails { bfuser.errno.Errno } {
+        let _ = (req, file, data, write_flags, flags, lock_owner)
+        fail bfuser.errno.Errno.EAGAIN
+    }
+
+    fn flush(
+        req: bfuser.filesystem.RequestContext,
+        ino_value: bfuser.values.INodeNo,
+        handle: bfuser.values.FileHandle,
+        lock_owner: bfuser.values.LockOwner,
+    ) -> () fails { bfuser.errno.Errno } {
+        let _ = (req, ino_value, handle, lock_owner)
+        fail bfuser.errno.Errno.EIO
+    }
+
+    fn release(
+        req: bfuser.filesystem.RequestContext,
+        ino_value: bfuser.values.INodeNo,
+        handle: bfuser.values.FileHandle,
+        flags: bfuser.flags.OpenFlags,
+        lock_owner: Option<bfuser.values.LockOwner>,
+        flush: bool,
+    ) -> () fails { bfuser.errno.Errno } {
+        let _ = (req, ino_value, handle, flags, lock_owner, flush)
+        fail bfuser.errno.Errno.ENOSPC
+    }
+
+    fn opendir(
+        req: bfuser.filesystem.RequestContext,
+        ino_value: bfuser.values.INodeNo,
+        flags: bfuser.flags.OpenFlags,
+    ) -> bfuser.filesystem.OpenReply fails { bfuser.errno.Errno } {
+        let _ = (req, ino_value, flags)
+        bfuser.filesystem.OpenReply.ordinary(io_handle(0x35), bfuser.flags.FopenFlags.FOPEN_CACHE_DIR)?
+    }
+
+    fn readdir(
+        req: bfuser.filesystem.RequestContext,
+        dir: bfuser.filesystem.DirectoryPosition,
+        size: u32,
+    ) -> bfuser.filesystem.DirectoryReply fails { bfuser.errno.Errno } {
+        let _ = (req, dir, size)
+        let builder = bfuser.filesystem.DirectoryBuilder.new(size)
+        let _ = builder.add(io_ino(2), .RegularFile, [97, 98, 99], io_cookie(1))
+        builder.build()
+    }
+
+    fn readdirplus(
+        req: bfuser.filesystem.RequestContext,
+        dir: bfuser.filesystem.DirectoryPosition,
+        size: u32,
+    ) -> bfuser.filesystem.DirectoryPlusReply fails { bfuser.errno.Errno } {
+        let _ = (req, dir, size)
+        let builder = bfuser.filesystem.DirectoryPlusBuilder.new(size)
+        let _ = builder.add([102, 105, 108, 101], io_cookie(1), io_listed_entry(2))
+        builder.build()
+    }
+
+    fn lseek(
+        req: bfuser.filesystem.RequestContext,
+        file: bfuser.filesystem.FilePosition,
+        whence: bfuser.flags.Whence,
+    ) -> bfuser.filesystem.SeekReply fails { bfuser.errno.Errno } {
+        let _ = (req, file, whence)
+        bfuser.filesystem.SeekReply { offset: 77 }
+    }
+
+    fn copy_file_range(
+        req: bfuser.filesystem.RequestContext,
+        source: bfuser.filesystem.FilePosition,
+        destination: bfuser.filesystem.FilePosition,
+        length: u64,
+        flags: bfuser.flags.CopyFileRangeFlags,
+    ) -> bfuser.filesystem.CopyReply fails { bfuser.errno.Errno } {
+        let _ = (req, source, destination, flags)
+        bfuser.filesystem.CopyReply { count: length }
+    }
+}
+
+test "sync adapter forwards typed-return I/O callbacks and errors" {
+    let outbox = ReplyOutbox.new()
+    provide { FoundationIo, SyncFilesystem.Adapter } {
+        dispatch_operation(io_header(1, 6), io_context(1), .Open {
+            flags: bfuser.flags.OpenFlags { bits: 0 },
+            kill_suid_gid: false,
+        }, outbox, 4096)
+        dispatch_operation(io_header(2, 6), io_context(2), .Read {
+            file: io_position(6, 1, 0),
+            size: 2,
+            flags: bfuser.flags.OpenFlags { bits: 0 },
+            lock_owner: .None,
+        }, outbox, 4096)
+        dispatch_operation(io_header(3, 6), io_context(3), .Write {
+            file: io_position(6, 1, 0),
+            data: [1],
+            write_flags: bfuser.flags.WriteFlags.empty(),
+            flags: bfuser.flags.OpenFlags { bits: 0 },
+            lock_owner: .None,
+        }, outbox, 4096)
+        dispatch_operation(io_header(4, 6), io_context(4), .Flush {
+            handle: io_handle(1),
+            lock_owner: io_owner(1),
+        }, outbox, 4096)
+        dispatch_operation(io_header(5, 6), io_context(5), .Release {
+            handle: io_handle(1),
+            flags: bfuser.flags.OpenFlags { bits: 0 },
+            lock_owner: .None,
+            flush: false,
+        }, outbox, 4096)
+        dispatch_operation(io_header(6, 6), io_context(6), .OpenDir {
+            flags: bfuser.flags.OpenFlags { bits: 0 },
+        }, outbox, 4096)
+        dispatch_operation(io_header(7, 6), io_context(7), .ReadDir {
+            dir: io_dir_position(6, 1, 0),
+            size: 4096,
+        }, outbox, 4096)
+        dispatch_operation(io_header(8, 6), io_context(8), .ReadDirPlus {
+            dir: io_dir_position(6, 1, 0),
+            size: 4096,
+        }, outbox, 4096)
+        dispatch_operation(io_header(9, 6), io_context(9), .Lseek {
+            file: io_position(6, 1, 0),
+            whence: .Data,
+        }, outbox, 4096)
+        dispatch_operation(io_header(10, 6), io_context(10), range_copy_op(10, 5_000_000_000, false, 0), outbox, 4096)
+    }
+    let messages = outbox.take()
+    outbox.release()
+    assert messages.len() == 10
+    for message in move messages {
+        let unique = message.id.value
+        let frame = encode_io_message(message)?
+        let bytes = frame.to_bytes()
+        if unique == 1 {
+            assert frame.error == 0
+            assert std.bytes.load_u64_le(bytes, 16) == 0x33
+            assert std.bytes.load_u32_le(bytes, 24) == 1
+        } else if unique == 2 {
+            assert frame.error == 0 && frame.total_len == 18
+            assert bytes[16] == 9 && bytes[17] == 8
+        } else if unique == 3 {
+            assert frame.error == -11
+        } else if unique == 4 {
+            assert frame.error == -5
+        } else if unique == 5 {
+            assert frame.error == -28
+        } else if unique == 6 {
+            assert frame.error == 0
+            assert std.bytes.load_u64_le(bytes, 16) == 0x35
+            assert std.bytes.load_u32_le(bytes, 24) == 8
+        } else if unique == 7 {
+            assert frame.error == 0 && frame.total_len == 48
+            assert std.bytes.load_u64_le(bytes, 16) == 2
+        } else if unique == 8 {
+            assert frame.error == 0 && frame.total_len == 16 + 160
+            assert std.bytes.load_u64_le(bytes, 16) == 12
+        } else if unique == 9 {
+            assert frame.error == 0
+            assert std.bytes.load_u64_le(bytes, 16) == 77
+        } else if unique == 10 {
+            assert frame.error == 0
+            assert std.bytes.load_u32_le(bytes, 16) == 4_294_963_200u32
+        } else {
+            assert false
+        }
+    }
+}
+
+priv struct TypedIoState {
+    write_data: Vec<u8>,
+    copy_length: u64,
+    plus_lookups: u64,
+    readdir_cookie: u64,
+}
+
+priv fn new_typed_io_state() -> std.sync.Shared<std.sync.Mutex<TypedIoState>> {
+    std.sync.Shared.new_mutex(TypedIoState {
+        write_data: [],
+        copy_length: 0,
+        plus_lookups: 0,
+        readdir_cookie: 0,
+    })
+}
+
+priv layer TypedIoFs(move state: std.sync.Shared<std.sync.Mutex<TypedIoState>>): bfuser.filesystem.Filesystem {
+    fn open(
+        req: bfuser.filesystem.RequestContext,
+        ino_value: bfuser.values.INodeNo,
+        flags: bfuser.flags.OpenFlags,
+        kill_suid_gid: bool,
+    ) -> bfuser.filesystem.OpenReply fails { bfuser.errno.Errno } {
+        let _ = (req, ino_value, flags, kill_suid_gid)
+        bfuser.filesystem.OpenReply.ordinary(io_handle(0x77), bfuser.flags.FopenFlags.FOPEN_DIRECT_IO)?
+    }
+
+    fn read(
+        req: bfuser.filesystem.RequestContext,
+        file: bfuser.filesystem.FilePosition,
+        size: u32,
+        flags: bfuser.flags.OpenFlags,
+        lock_owner: Option<bfuser.values.LockOwner>,
+    ) -> bfuser.filesystem.DataReply fails { bfuser.errno.Errno } {
+        let _ = (req, file, flags, lock_owner)
+        bfuser.filesystem.ReadResponse.copy_of([1, 2, 3, 4, 5]).into_data_reply(size)
+    }
+
+    fn write(
+        req: bfuser.filesystem.RequestContext,
+        file: bfuser.filesystem.FilePosition,
+        data: [u8],
+        write_flags: bfuser.flags.WriteFlags,
+        flags: bfuser.flags.OpenFlags,
+        lock_owner: Option<bfuser.values.LockOwner>,
+    ) -> bfuser.filesystem.WriteReply fails { bfuser.errno.Errno } {
+        let _ = (req, file, write_flags, flags, lock_owner)
+        let owned = bfuser.filesystem.WriteData.copy_of(data)
+        std.sync.Shared.with_mutex(state, { mut s => s.write_data = owned.to_vec() })
+        bfuser.filesystem.WriteReply { count: 4 }
+    }
+
+    fn flush(
+        req: bfuser.filesystem.RequestContext,
+        ino_value: bfuser.values.INodeNo,
+        handle: bfuser.values.FileHandle,
+        lock_owner: bfuser.values.LockOwner,
+    ) -> () fails { bfuser.errno.Errno } {
+        let _ = (req, ino_value, handle, lock_owner)
+    }
+
+    fn release(
+        req: bfuser.filesystem.RequestContext,
+        ino_value: bfuser.values.INodeNo,
+        handle: bfuser.values.FileHandle,
+        flags: bfuser.flags.OpenFlags,
+        lock_owner: Option<bfuser.values.LockOwner>,
+        flush: bool,
+    ) -> () fails { bfuser.errno.Errno } {
+        let _ = (req, ino_value, handle, flags, lock_owner, flush)
+        fail bfuser.errno.Errno.EIO
+    }
+
+    fn fsync(
+        req: bfuser.filesystem.RequestContext,
+        ino_value: bfuser.values.INodeNo,
+        handle: bfuser.values.FileHandle,
+        datasync: bool,
+    ) -> () fails { bfuser.errno.Errno } {
+        let _ = (req, ino_value, handle, datasync)
+    }
+
+    fn opendir(
+        req: bfuser.filesystem.RequestContext,
+        ino_value: bfuser.values.INodeNo,
+        flags: bfuser.flags.OpenFlags,
+    ) -> bfuser.filesystem.OpenReply fails { bfuser.errno.Errno } {
+        let _ = (req, ino_value, flags)
+        bfuser.filesystem.OpenReply.ordinary(io_handle(0x79), bfuser.flags.FopenFlags.FOPEN_CACHE_DIR)?
+    }
+
+    fn readdir(
+        req: bfuser.filesystem.RequestContext,
+        dir: bfuser.filesystem.DirectoryPosition,
+        size: u32,
+    ) -> bfuser.filesystem.DirectoryReply fails { bfuser.errno.Errno } {
+        let _ = req
+        std.sync.Shared.with_mutex(state, { mut s => s.readdir_cookie = dir.cookie.value })
+        let builder = bfuser.filesystem.DirectoryBuilder.new(size)
+        for index in dir.cookie.value..4 {
+            let name = io_listed_name(index)
+            let added = builder.add(io_listed_ino(index), io_listed_kind(index), name, io_cookie(index + 1))
+            if added.is_err() { break }
+        }
+        builder.build()
+    }
+
+    fn readdirplus(
+        req: bfuser.filesystem.RequestContext,
+        dir: bfuser.filesystem.DirectoryPosition,
+        size: u32,
+    ) -> bfuser.filesystem.DirectoryPlusReply fails { bfuser.errno.Errno } {
+        let _ = (req, dir)
+        let builder = bfuser.filesystem.DirectoryPlusBuilder.new(size)
+        for index in dir.cookie.value..4 {
+            let name = io_listed_name(index)
+            let added = builder.add(name, io_cookie(index + 1), io_listed_entry(index))
+            if added.is_err() { break }
+        }
+        let lookups = builder.lookup_count()
+        std.sync.Shared.with_mutex(state, { mut s => s.plus_lookups = lookups })
+        builder.build()
+    }
+
+    fn releasedir(
+        req: bfuser.filesystem.RequestContext,
+        ino_value: bfuser.values.INodeNo,
+        handle: bfuser.values.FileHandle,
+        flags: bfuser.flags.OpenFlags,
+    ) -> () fails { bfuser.errno.Errno } {
+        let _ = (req, ino_value, handle, flags)
+    }
+
+    fn fsyncdir(
+        req: bfuser.filesystem.RequestContext,
+        ino_value: bfuser.values.INodeNo,
+        handle: bfuser.values.FileHandle,
+        datasync: bool,
+    ) -> () fails { bfuser.errno.Errno } {
+        let _ = (req, ino_value, handle, datasync)
+    }
+
+    fn fallocate(
+        req: bfuser.filesystem.RequestContext,
+        file: bfuser.filesystem.FilePosition,
+        length: u64,
+        mode: bfuser.flags.FallocateFlags,
+    ) -> () fails { bfuser.errno.Errno } {
+        let _ = (req, file, length, mode)
+    }
+
+    fn lseek(
+        req: bfuser.filesystem.RequestContext,
+        file: bfuser.filesystem.FilePosition,
+        whence: bfuser.flags.Whence,
+    ) -> bfuser.filesystem.SeekReply fails { bfuser.errno.Errno } {
+        let _ = (req, file, whence)
+        bfuser.filesystem.SeekReply { offset: 55 }
+    }
+
+    fn copy_file_range(
+        req: bfuser.filesystem.RequestContext,
+        source: bfuser.filesystem.FilePosition,
+        destination: bfuser.filesystem.FilePosition,
+        length: u64,
+        flags: bfuser.flags.CopyFileRangeFlags,
+    ) -> bfuser.filesystem.CopyReply fails { bfuser.errno.Errno } {
+        let _ = (req, source, destination, flags)
+        std.sync.Shared.with_mutex(state, { mut s => s.copy_length = length })
+        bfuser.filesystem.CopyReply { count: length }
+    }
+}
+
+priv fn dispatch_typed_io_ops(outbox: ReplyOutbox) -> () needs { SyncFilesystem } {
+        dispatch_operation(io_header(1, 6), io_context(1), .Open {
+            flags: bfuser.flags.OpenFlags { bits: 0 },
+            kill_suid_gid: false,
+        }, outbox, 4096)
+        dispatch_operation(io_header(2, 6), io_context(2), .Read {
+            file: io_position(6, 1, 0),
+            size: 3,
+            flags: bfuser.flags.OpenFlags { bits: 0 },
+            lock_owner: .None,
+        }, outbox, 4096)
+        dispatch_operation(io_header(3, 6), io_context(3), .Write {
+            file: io_position(6, 1, 0),
+            data: [1, 2, 3, 4, 5, 6, 7, 8],
+            write_flags: bfuser.flags.WriteFlags.FUSE_WRITE_CACHE,
+            flags: bfuser.flags.OpenFlags { bits: 0 },
+            lock_owner: .None,
+        }, outbox, 4096)
+        dispatch_operation(io_header(4, 6), io_context(4), .Flush {
+            handle: io_handle(0x77),
+            lock_owner: io_owner(1),
+        }, outbox, 4096)
+        dispatch_operation(io_header(5, 6), io_context(5), .Release {
+            handle: io_handle(0x77),
+            flags: bfuser.flags.OpenFlags { bits: 0 },
+            lock_owner: .None,
+            flush: false,
+        }, outbox, 4096)
+        dispatch_operation(io_header(6, 6), io_context(6), .FSync {
+            handle: io_handle(0x77),
+            datasync: true,
+        }, outbox, 4096)
+        dispatch_operation(io_header(7, 6), io_context(7), .OpenDir {
+            flags: bfuser.flags.OpenFlags { bits: 0 },
+        }, outbox, 4096)
+        dispatch_operation(io_header(8, 6), io_context(8), .ReadDir {
+            dir: io_dir_position(6, 0x79, 0),
+            size: 64,
+        }, outbox, 4096)
+        dispatch_operation(io_header(9, 6), io_context(9), .ReadDir {
+            dir: io_dir_position(6, 0x79, 2),
+            size: 64,
+        }, outbox, 4096)
+        dispatch_operation(io_header(10, 6), io_context(10), .ReadDirPlus {
+            dir: io_dir_position(6, 0x79, 0),
+            size: 648,
+        }, outbox, 4096)
+        dispatch_operation(io_header(11, 6), io_context(11), .ReleaseDir {
+            handle: io_handle(0x79),
+            flags: bfuser.flags.OpenFlags { bits: 0 },
+        }, outbox, 4096)
+        dispatch_operation(io_header(12, 6), io_context(12), .FSyncDir {
+            handle: io_handle(0x79),
+            datasync: false,
+        }, outbox, 4096)
+        dispatch_operation(io_header(13, 6), io_context(13), .FAllocate {
+            file: io_position(6, 1, 100),
+            length: 200,
+            mode: bfuser.flags.FallocateFlags.FALLOC_FL_ZERO_RANGE,
+        }, outbox, 4096)
+        dispatch_operation(io_header(14, 6), io_context(14), .Lseek {
+            file: io_position(6, 1, 10),
+            whence: .Hole,
+        }, outbox, 4096)
+        dispatch_operation(io_header(15, 6), io_context(15), range_copy_op(15, 5_000_000_000, false, 0), outbox, 4096)
+        dispatch_operation(io_header(16, 6), io_context(16), range_copy_op(16, 5_000_000_000, true, 0), outbox, 4096)
+}
+
+test "session-thread adapter runs file and directory callbacks with the shared seam" {
+    let state = new_typed_io_state()
+    defer std.sync.Shared.release_mutex(move state)
+    let control = SessionInterrupt.new_state()
+    defer SessionInterrupt.release_state(move control)
+    let outbox = ReplyOutbox.new()
+    provide {
+        TypedIoFs(state.share()),
+        SessionInterrupt.Live(control.share()),
+        SyncFilesystem.SessionThread,
+    } {
+        dispatch_typed_io_ops(outbox)
+    }
+    let messages = outbox.take()
+    outbox.release()
+    assert messages.len() == 16
+    for message in move messages {
+        let unique = message.id.value
+        let frame = encode_io_message(message)?
+        let bytes = frame.to_bytes()
+        if unique == 1 {
+            assert frame.error == 0
+            assert std.bytes.load_u64_le(bytes, 16) == 0x77
+            assert std.bytes.load_u32_le(bytes, 24) == 1
+        } else if unique == 2 {
+            assert frame.error == 0 && frame.total_len == 19
+            assert bytes[16] == 1 && bytes[17] == 2 && bytes[18] == 3
+        } else if unique == 3 {
+            assert frame.error == 0
+            assert std.bytes.load_u32_le(bytes, 16) == 4
+        } else if unique == 4 || unique == 6 {
+            assert frame.error == 0 && frame.total_len == 16
+        } else if unique == 5 {
+            assert frame.error == -5
+        } else if unique == 7 {
+            assert frame.error == 0
+            assert std.bytes.load_u64_le(bytes, 16) == 0x79
+            assert std.bytes.load_u32_le(bytes, 24) == 8
+        } else if unique == 8 {
+            assert frame.error == 0 && frame.total_len == 16 + 64
+            assert std.bytes.load_u64_le(bytes, 16) == 10
+        } else if unique == 9 {
+            assert frame.error == 0 && frame.total_len == 16 + 32
+            assert std.bytes.load_u64_le(bytes, 16) == 12
+        } else if unique == 10 {
+            assert frame.error == 0 && frame.total_len == 16 + 648
+            assert std.bytes.load_u64_le(bytes, 16) == 10
+            assert std.bytes.load_u64_le(bytes, 16 + 160) == 11
+        } else if unique == 11 || unique == 12 || unique == 13 {
+            assert frame.error == 0 && frame.total_len == 16
+        } else if unique == 14 {
+            assert frame.error == 0
+            assert std.bytes.load_u64_le(bytes, 16) == 55
+        } else if unique == 15 {
+            assert frame.error == 0
+            assert std.bytes.load_u32_le(bytes, 16) == 4_294_963_200u32
+        } else if unique == 16 {
+            assert frame.error == 0
+            assert std.bytes.load_u64_le(bytes, 16) == 5_000_000_000
+        } else {
+            assert false
+        }
+    }
+    let snapshot = std.sync.Shared.with_mutex(state, { s => s.clone() })
+    assert snapshot.write_data == [1, 2, 3, 4, 5, 6, 7, 8]
+    assert snapshot.copy_length == 5_000_000_000
+    assert snapshot.readdir_cookie == 2
+    assert snapshot.plus_lookups == 2
+}
+
+test "typed I/O replies match between sync and session-thread adapters" {
+    let control = SessionInterrupt.new_state()
+    defer SessionInterrupt.release_state(move control)
+
+    let sync_state = new_typed_io_state()
+    defer std.sync.Shared.release_mutex(move sync_state)
+    let sync_outbox = ReplyOutbox.new()
+    provide { TypedIoFs(sync_state.share()), SyncFilesystem.Adapter } {
+        dispatch_typed_io_ops(sync_outbox)
+    }
+    let sync_messages = sync_outbox.take()
+    sync_outbox.release()
+    let sync_bytes: Vec<Vec<u8>> = []
+    for message in move sync_messages {
+        let frame = encode_io_message(message)?
+        sync_bytes.push(frame.to_bytes())
+    }
+
+    let async_state = new_typed_io_state()
+    defer std.sync.Shared.release_mutex(move async_state)
+    let async_outbox = ReplyOutbox.new()
+    provide {
+        TypedIoFs(async_state.share()),
+        SessionInterrupt.Live(control.share()),
+        SyncFilesystem.SessionThread,
+    } {
+        dispatch_typed_io_ops(async_outbox)
+    }
+    let async_messages = async_outbox.take()
+    async_outbox.release()
+    let async_bytes: Vec<Vec<u8>> = []
+    for message in move async_messages {
+        let frame = encode_io_message(message)?
+        async_bytes.push(frame.to_bytes())
+    }
+
+    assert sync_bytes.len() == async_bytes.len()
+    for index in 0..sync_bytes.len() {
+        assert sync_bytes[index] == async_bytes[index]
+    }
+    let sync_snapshot = std.sync.Shared.with_mutex(sync_state, { s => s.clone() })
+    let async_snapshot = std.sync.Shared.with_mutex(async_state, { s => s.clone() })
+    assert sync_snapshot.write_data == async_snapshot.write_data
+    assert sync_snapshot.copy_length == async_snapshot.copy_length
+    assert sync_snapshot.readdir_cookie == async_snapshot.readdir_cookie
+    assert sync_snapshot.plus_lookups == async_snapshot.plus_lookups
+}
+
+priv layer OverflowSeekFs: SyncFilesystem {
+    fn lseek(
+        req: bfuser.filesystem.RequestContext,
+        file: bfuser.filesystem.FilePosition,
+        whence: bfuser.flags.Whence,
+        move reply: Reply<bfuser.filesystem.SeekReply>,
+    ) -> () {
+        let _ = (req, file, whence)
+        let _ = reply.complete(bfuser.filesystem.SeekReply { offset: std.i64.MAX.to_u64() + 1 })
+    }
+}
+
+test "lseek reply offsets above i64 max become EOVERFLOW" {
+    let outbox = ReplyOutbox.new()
+    defer outbox.release()
+    provide { OverflowSeekFs } {
+        dispatch_operation(io_header(1, 6), io_context(1), .Lseek {
+            file: io_position(6, 1, 0),
+            whence: .Data,
+        }, outbox, 4096)
+    }
+    let messages = outbox.take()
+    assert messages.len() == 1
+    for message in move messages {
+        let frame = encode_io_message(message)?
+        assert frame.error == -75
+        assert frame.total_len == 16
+    }
+    let max_seek = bfuser.filesystem.SeekReply { offset: std.i64.MAX.to_u64() }
+    let max_frame = bfuser.protocol.encode_response(io_id(2), .Seek(max_seek))?
+    assert max_frame.error == 0
+    assert std.bytes.load_u64_le(max_frame.to_bytes(), 16) == std.i64.MAX.to_u64()
+}
+
+priv layer FailingPlusFs: SyncFilesystem {
+    fn readdirplus(
+        req: bfuser.filesystem.RequestContext,
+        dir: bfuser.filesystem.DirectoryPosition,
+        size: u32,
+        move reply: Reply<bfuser.filesystem.DirectoryPlusReply>,
+    ) -> () {
+        let _ = (req, dir)
+        let builder = bfuser.filesystem.DirectoryPlusBuilder.new(size)
+        let _ = builder.add([46], io_cookie(1), io_listed_entry(0))
+        let _ = builder.lookup_count()
+        let _ = reply.error(bfuser.errno.Errno.EPERM)
+    }
+}
+
+test "a failing readdirplus sends an error and none of the accepted entries" {
+    let outbox = ReplyOutbox.new()
+    defer outbox.release()
+    provide { FailingPlusFs } {
+        dispatch_operation(io_header(1, 5), io_context(1), .ReadDirPlus {
+            dir: io_dir_position(5, 0x44, 0),
+            size: 4096,
+        }, outbox, 4096)
+    }
+    let messages = outbox.take()
+    assert messages.len() == 1
+    for message in move messages {
+        let frame = encode_io_message(message)?
+        assert frame.error == -1
+        assert frame.total_len == 16
+    }
+}

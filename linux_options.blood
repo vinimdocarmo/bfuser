@@ -1,0 +1,175 @@
+namespace bfuser.linux
+
+/// Where a mount option is consumed on Linux.
+@derive(Copy, Eq, Show)
+pub enum MountOptionGroup {
+    /// Passed in the comma-separated option string to `mount(2)` or a helper.
+    KernelOption,
+    /// Converted to a `mount(2)` flags bit.
+    KernelFlag,
+    /// Used only when formatting a mount helper invocation or mount table name.
+    Fusermount,
+}
+
+/// Linux `mount(2)` flag bits used by the direct mount path.
+pub const MS_RDONLY: u64 = 1
+pub const MS_NOSUID: u64 = 2
+pub const MS_NODEV: u64 = 4
+pub const MS_NOEXEC: u64 = 8
+pub const MS_SYNCHRONOUS: u64 = 16
+pub const MS_DIRSYNC: u64 = 128
+pub const MS_NOATIME: u64 = 1024
+
+/// Linux `umount2(2)` lazy detach flag.
+pub const MNT_DETACH: i32 = 2
+
+/// The mount option that carries a session ACL. Linux understands only `allow_other`;
+/// `RootAndOwner` adds caller filtering above the kernel mount.
+pub fn acl_mount_option(acl: SessionAcl) -> Option<str> {
+    match acl {
+        .Owner => .None,
+        .All => .Some("allow_other"),
+        .RootAndOwner => .Some("allow_other"),
+    }
+}
+
+priv fn conflicts_with(option: MountOption) -> Option<MountOption> {
+    match option {
+        .Dev => .Some(.NoDev),
+        .NoDev => .Some(.Dev),
+        .Suid => .Some(.NoSuid),
+        .NoSuid => .Some(.Suid),
+        .ReadOnly => .Some(.ReadWrite),
+        .ReadWrite => .Some(.ReadOnly),
+        .Exec => .Some(.NoExec),
+        .NoExec => .Some(.Exec),
+        .Atime => .Some(.NoAtime),
+        .NoAtime => .Some(.Atime),
+        .Sync => .Some(.Async),
+        .Async => .Some(.Sync),
+        _ => .None,
+    }
+}
+
+/// Refuses contradictory paired mount flags before any syscall is made.
+pub fn check_option_conflicts(config: view Config) -> () fails { bfuser.errno.Errno } {
+    for option in config.mount_options {
+        let opposite = conflicts_with(option)
+        if opposite is .Some(other) {
+            for candidate in config.mount_options {
+                if candidate == other {
+                    fail bfuser.errno.Errno.EINVAL
+                }
+            }
+        }
+    }
+    ()
+}
+
+priv fn has_byte(value: str, wanted: u8) -> bool {
+    for i in 0..value.len() {
+        if value.byte(i) == wanted {
+            return true
+        }
+    }
+    false
+}
+
+priv fn check_option_value(value: str, comma_and_backslash: bool) -> () fails { bfuser.errno.Errno } {
+    if has_byte(value, 0) {
+        fail bfuser.errno.Errno.EINVAL
+    }
+    if comma_and_backslash && (has_byte(value, ',') || has_byte(value, '\\')) {
+        fail bfuser.errno.Errno.EINVAL
+    }
+    ()
+}
+
+/// Linux accepts commas and backslashes in `fsname` because the direct path passes it
+/// verbatim and the helper path escapes it. Every other named value reaches a comma
+/// separated list without escaping, so NUL, comma, and backslash are refused.
+pub fn check_option_values(options: [MountOption]) -> () fails { bfuser.errno.Errno } {
+    for option in options {
+        match option {
+            .FsName(value) => check_option_value(value, false)?,
+            .Subtype(value) => check_option_value(value, true)?,
+            .Custom(value) => check_option_value(value, true)?,
+            _ => {}
+        }
+    }
+    ()
+}
+
+/// Validate all mount options at the mount boundary.
+pub fn validate_config(config: view Config) -> () fails { bfuser.errno.Errno } {
+    check_option_conflicts(config)?
+    check_option_values(config.mount_options)?
+}
+
+/// Format an option for the verbatim kernel option list.
+pub fn option_to_string(option: MountOption) -> str {
+    match option {
+        .FsName(name) => "fsname=$name",
+        .Subtype(subtype) => "subtype=$subtype",
+        .Custom(value) => value.clone(),
+        .AutoUnmount => "auto_unmount",
+        .DefaultPermissions => "default_permissions",
+        .Dev => "dev",
+        .NoDev => "nodev",
+        .Suid => "suid",
+        .NoSuid => "nosuid",
+        .ReadOnly => "ro",
+        .ReadWrite => "rw",
+        .Exec => "exec",
+        .NoExec => "noexec",
+        .Atime => "atime",
+        .NoAtime => "noatime",
+        .DirSync => "dirsync",
+        .Sync => "sync",
+        .Async => "async",
+    }
+}
+
+priv fn escape_option_value(value: str) -> str {
+    value.replace("\\", "\\\\").replace(",", "\\,")
+}
+
+/// Format an option for a `fusermount` helper, which decodes backslash escapes in
+/// `fsname` and `subtype`.
+pub fn option_to_escaped_string(option: MountOption) -> str {
+    match option {
+        .FsName(name) => "fsname=${escape_option_value(name)}",
+        other => option_to_string(other),
+    }
+}
+
+/// Select the consumer of an option on Linux.
+pub fn option_group(option: MountOption) -> MountOptionGroup {
+    match option {
+        .FsName(_) | .Subtype(_) | .AutoUnmount => .Fusermount,
+        .Custom(_) | .DefaultPermissions => .KernelOption,
+        .Dev | .NoDev | .Suid | .NoSuid | .ReadOnly | .ReadWrite | .Exec | .NoExec
+        | .Atime | .NoAtime | .DirSync | .Sync | .Async => .KernelFlag,
+    }
+}
+
+/// Convert a kernel-flag option into its `mount(2)` bit. Options that clear a kernel
+/// default map to `0`; options outside the kernel-flag group fail with `EINVAL`.
+pub fn option_to_flag(option: MountOption) -> u64 fails { bfuser.errno.Errno } {
+    match option {
+        .Dev => 0,
+        .NoDev => MS_NODEV,
+        .Suid => 0,
+        .NoSuid => MS_NOSUID,
+        .ReadWrite => 0,
+        .ReadOnly => MS_RDONLY,
+        .Exec => 0,
+        .NoExec => MS_NOEXEC,
+        .Atime => 0,
+        .NoAtime => MS_NOATIME,
+        .Async => 0,
+        .Sync => MS_SYNCHRONOUS,
+        .DirSync => MS_DIRSYNC,
+        _ => fail bfuser.errno.Errno.EINVAL,
+    }
+}

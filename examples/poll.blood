@@ -1,0 +1,357 @@
+namespace bfuser.examples.poll
+
+priv const NUM_FILES: u64 = 16
+priv const MAX_BYTES: u64 = 10
+priv const ROOT_INO: u64 = 1
+priv const ZERO_TTL: bfuser.filesystem.CacheTime = bfuser.filesystem.CacheTime { seconds: 0 }
+priv const EPOCH: bfuser.values.Timestamp = bfuser.values.Timestamp.EPOCH
+
+/// Per-file byte counters, open bits, poll handles, and producer rotation
+/// for the upstream poll example.
+pub struct PollState {
+    priv byte_counts: Vec<u64>,
+    priv poll_handles: Vec<Option<bfuser.filesystem.PollHandle>>,
+    priv open_mask: u32 = 0,
+    priv producer_index: u64 = 0,
+    priv producer_count: u64 = 1,
+    priv notifier: Option<bfuser.notifier.Notifier> = .None,
+}
+
+/// Notifier metadata captured during a mounted session's INIT, if available.
+pub fn PollState.notifier(state: Shared<Mutex<PollState>>) -> Option<bfuser.notifier.Notifier> {
+    Shared.with_mutex(state, { s => s.notifier.clone() })
+}
+
+pub fn PollState.new() -> PollState {
+    let byte_counts: Vec<u64> = []
+    let handles: Vec<Option<bfuser.filesystem.PollHandle>> = []
+    for _ in 0..NUM_FILES {
+        byte_counts.push(0)
+        handles.push(.None)
+    }
+    PollState { byte_counts, poll_handles: handles }
+}
+
+priv fn idx_to_ino(idx: u64) -> bfuser.values.INodeNo {
+    bfuser.values.INodeNo { value: ROOT_INO + idx + 1 }
+}
+
+priv fn ino_to_idx(ino: bfuser.values.INodeNo) -> Option<u64> {
+    if ino.value <= ROOT_INO || ino.value > ROOT_INO + NUM_FILES {
+        return .None
+    }
+    .Some(ino.value - ROOT_INO - 1)
+}
+
+priv fn selector(idx: u64) -> u8 {
+    std.enc.hex_digit_upper(idx)
+}
+
+priv fn root_attr() -> bfuser.values.FileAttr {
+    bfuser.values.FileAttr {
+        ino: bfuser.values.INodeNo.ROOT,
+        size: 0,
+        blocks: 0,
+        atime: EPOCH,
+        mtime: EPOCH,
+        ctime: EPOCH,
+        crtime: EPOCH,
+        kind: .Directory,
+        perm: bfuser.flags.Mode.permissions_of(0o555),
+        nlink: 2,
+        uid: 0,
+        gid: 0,
+        rdev: 0,
+        blksize: 0,
+        flags: 0,
+    }
+}
+
+priv fn file_attr(state: view PollState, idx: u64) -> bfuser.values.FileAttr {
+    bfuser.values.FileAttr {
+        ino: idx_to_ino(idx),
+        size: state.byte_counts[idx],
+        blocks: 0,
+        atime: EPOCH,
+        mtime: EPOCH,
+        ctime: EPOCH,
+        crtime: EPOCH,
+        kind: .RegularFile,
+        perm: bfuser.flags.Mode.permissions_of(0o444),
+        nlink: 1,
+        uid: 0,
+        gid: 0,
+        rdev: 0,
+        blksize: 0,
+        flags: 0,
+    }
+}
+
+priv fn entry_reply(attr: bfuser.values.FileAttr) -> bfuser.filesystem.EntryReply {
+    bfuser.filesystem.EntryReply {
+        attr: attr.clone(),
+        generation: bfuser.values.Generation { value: 0 },
+        entry_ttl: ZERO_TTL,
+        attr_ttl: ZERO_TTL,
+    }
+}
+
+priv fn attr_reply(attr: bfuser.values.FileAttr) -> bfuser.filesystem.AttrReply {
+    bfuser.filesystem.AttrReply { attr: attr.clone(), ttl: ZERO_TTL }
+}
+
+priv fn lookup(
+    state: view PollState,
+    parent: bfuser.values.INodeNo,
+    name: [u8],
+) -> bfuser.filesystem.EntryReply fails { bfuser.errno.Errno } {
+    if parent.value != ROOT_INO || name.len() != 1 {
+        fail bfuser.errno.Errno.ENOENT
+    }
+    let raw = name[0]
+    let idx = if raw >= '0' && raw <= '9' {
+        (raw - '0').to_u64()
+    } else if raw >= 'A' && raw <= 'F' {
+        (raw - 'A').to_u64() + 10
+    } else {
+        fail bfuser.errno.Errno.ENOENT
+    }
+    entry_reply(file_attr(state, idx))
+}
+
+priv fn getattr(
+    state: view PollState,
+    ino: bfuser.values.INodeNo,
+) -> bfuser.filesystem.AttrReply fails { bfuser.errno.Errno } {
+    if ino.value == ROOT_INO {
+        return attr_reply(root_attr())
+    }
+    let idx = match ino_to_idx(ino) {
+        .Some(idx) => idx,
+        .None => fail bfuser.errno.Errno.ENOENT,
+    }
+    attr_reply(file_attr(state, idx))
+}
+
+priv fn readdir(
+    dir: bfuser.filesystem.DirectoryPosition,
+) -> bfuser.filesystem.DirectoryReply fails { bfuser.errno.Errno } {
+    if dir.ino.value != ROOT_INO {
+        fail bfuser.errno.Errno.ENOTDIR
+    }
+    if dir.cookie.value > 255 {
+        fail bfuser.errno.Errno.EINVAL
+    }
+    let entries: Vec<bfuser.filesystem.DirectoryEntry> = []
+    let start = dir.cookie.value
+    if start < NUM_FILES {
+        for idx in start..NUM_FILES {
+            let name: Vec<u8> = []
+            name.push_byte(selector(idx))
+            entries.push(bfuser.filesystem.DirectoryEntry {
+                ino: idx_to_ino(idx),
+                kind: .RegularFile,
+                name,
+                next_cookie: bfuser.filesystem.DirectoryCookie { value: idx + 1 },
+            })
+        }
+    }
+    bfuser.filesystem.DirectoryReply { entries }
+}
+
+priv fn open(
+    mut state: PollState,
+    ino: bfuser.values.INodeNo,
+    flags: bfuser.flags.OpenFlags,
+) -> bfuser.filesystem.OpenReply fails { bfuser.errno.Errno } {
+    let idx = match ino_to_idx(ino) {
+        .Some(idx) => idx,
+        .None => fail bfuser.errno.Errno.ENOENT,
+    }
+    if flags.acc_mode() != .ReadOnly {
+        fail bfuser.errno.Errno.EACCES
+    }
+    let bit: u32 = 1 << idx.to_u32()
+    if state.open_mask & bit != 0 {
+        fail bfuser.errno.Errno.EBUSY
+    }
+    state.open_mask |= bit
+    let reply_flags = bfuser.flags.FopenFlags.FOPEN_DIRECT_IO.union(bfuser.flags.FopenFlags.FOPEN_NONSEEKABLE)
+    bfuser.filesystem.OpenReply.ordinary(bfuser.values.FileHandle { value: idx }, reply_flags)?
+}
+
+priv fn release(mut state: PollState, handle: bfuser.values.FileHandle) -> () fails { bfuser.errno.Errno } {
+    if handle.value >= NUM_FILES {
+        fail bfuser.errno.Errno.EBADF
+    }
+    let bit: u32 = 1 << handle.value.to_u32()
+    state.open_mask &= ~bit
+    ()
+}
+
+priv fn read(
+    mut state: PollState,
+    handle: bfuser.values.FileHandle,
+    size: u32,
+) -> bfuser.filesystem.DataReply fails { bfuser.errno.Errno } {
+    if handle.value > 255 {
+        fail bfuser.errno.Errno.EINVAL
+    }
+    if handle.value >= NUM_FILES {
+        fail bfuser.errno.Errno.EBADF
+    }
+    let idx = handle.value
+    let transferred = std.num.min(state.byte_counts[idx], size.to_u64())
+    state.byte_counts[idx] -= transferred
+    let data: Vec<u8> = []
+    data.resize_u8(transferred, selector(idx))
+    .Bytes(data)
+}
+
+priv fn poll_file(
+    mut state: PollState,
+    handle: bfuser.values.FileHandle,
+    wake_handle: Option<bfuser.filesystem.PollHandle>,
+) -> bfuser.flags.PollEvents fails { bfuser.errno.Errno } {
+    if handle.value > 255 {
+        fail bfuser.errno.Errno.EINVAL
+    }
+    if handle.value >= NUM_FILES {
+        fail bfuser.errno.Errno.EBADF
+    }
+    let idx = handle.value
+    if wake_handle is .Some(saved) {
+        state.poll_handles[idx] = .Some(saved)
+    }
+    if state.byte_counts[idx] != 0 {
+        bfuser.flags.PollEvents.POLLIN
+    } else {
+        bfuser.flags.PollEvents.empty()
+    }
+}
+
+priv fn producer_tick(mut state: PollState) -> Vec<bfuser.filesystem.PollHandle> {
+    let wake: Vec<bfuser.filesystem.PollHandle> = []
+    let count = state.producer_count
+    let step = if count == 0 { 0 } else { NUM_FILES / count }
+    let cursor = state.producer_index
+    for _ in 0..count {
+        let idx = cursor
+        if state.byte_counts[idx] != MAX_BYTES {
+            state.byte_counts[idx] += 1
+            let handle = state.poll_handles[idx]
+            if handle is .Some(saved) {
+                state.poll_handles[idx] = .None
+                wake.push(saved)
+            }
+        }
+        cursor = (cursor + step) % NUM_FILES
+    }
+    state.producer_index = (state.producer_index + 1) % NUM_FILES
+    if state.producer_index == 0 {
+        state.producer_count = (state.producer_count * 2) % 7
+    }
+    wake
+}
+
+/// Run one upstream producer tick and wake every handled file through the
+/// notifier's poll transport seam.
+pub fn produce(
+    state: Shared<Mutex<PollState>>,
+    notifier: bfuser.notifier.Notifier,
+    send: [u8] -> Result<(), std.sys.IoError>,
+) -> () fails { bfuser.notifier.NotifierError } {
+    let wake = Shared.with_mutex(state, { mut s => producer_tick(mut s) })
+    for handle in wake {
+        bfuser.notifier.Notifier.poll(notifier, handle, send)?
+    }
+}
+
+/// Run one upstream producer tick and wake every handled file through the
+/// connection-bound `PollNotifier` path.
+pub fn produce_connection(
+    state: Shared<Mutex<PollState>>,
+    notifier: bfuser.notifier.Notifier,
+) -> () needs { bfuser.session.Connection } fails { bfuser.notifier.NotifierError } {
+    let wake = Shared.with_mutex(state, { mut s => producer_tick(mut s) })
+    for handle in wake {
+        let poll_notifier = bfuser.notifier.PollNotifier.new(handle, notifier)
+        bfuser.notifier.PollNotifier.notify_connection(move poll_notifier)?
+    }
+}
+
+/// The upstream poll filesystem's author layer, including poll handle storage.
+pub layer Filesystem.Poll(move state: Shared<Mutex<PollState>>): bfuser.filesystem.Filesystem {
+    fn init(
+        _req: bfuser.filesystem.RequestContext,
+        mut config: bfuser.filesystem.KernelConfig,
+    ) -> () fails { bfuser.filesystem.InitError } {
+        Shared.with_mutex(state, { mut s => {
+            s.notifier = .Some(bfuser.notifier.Notifier.from_config(config))
+        } })
+    }
+
+    fn lookup(
+        _req: bfuser.filesystem.RequestContext,
+        parent: bfuser.values.INodeNo,
+        name: [u8],
+    ) -> bfuser.filesystem.EntryReply fails { bfuser.errno.Errno } {
+        Shared.with_mutex(state, { s => lookup(s, parent, name)? })
+    }
+
+    fn getattr(
+        _req: bfuser.filesystem.RequestContext,
+        ino: bfuser.values.INodeNo,
+        _handle: Option<bfuser.values.FileHandle>,
+    ) -> bfuser.filesystem.AttrReply fails { bfuser.errno.Errno } {
+        Shared.with_mutex(state, { s => getattr(s, ino)? })
+    }
+
+    fn readdir(
+        _req: bfuser.filesystem.RequestContext,
+        dir: bfuser.filesystem.DirectoryPosition,
+        _size: u32,
+    ) -> bfuser.filesystem.DirectoryReply fails { bfuser.errno.Errno } {
+        Shared.with_mutex(state, { _s => readdir(dir)? })
+    }
+
+    fn open(
+        _req: bfuser.filesystem.RequestContext,
+        ino: bfuser.values.INodeNo,
+        flags: bfuser.flags.OpenFlags,
+        _kill_suid_gid: bool,
+    ) -> bfuser.filesystem.OpenReply fails { bfuser.errno.Errno } {
+        Shared.with_mutex(state, { mut s => open(mut s, ino, flags)? })
+    }
+
+    fn release(
+        _req: bfuser.filesystem.RequestContext,
+        _ino: bfuser.values.INodeNo,
+        handle: bfuser.values.FileHandle,
+        _flags: bfuser.flags.OpenFlags,
+        _lock_owner: Option<bfuser.values.LockOwner>,
+        _flush: bool,
+    ) -> () fails { bfuser.errno.Errno } {
+        Shared.with_mutex(state, { mut s => release(mut s, handle)? })
+    }
+
+    fn read(
+        _req: bfuser.filesystem.RequestContext,
+        file: bfuser.filesystem.FilePosition,
+        size: u32,
+        _flags: bfuser.flags.OpenFlags,
+        _lock_owner: Option<bfuser.values.LockOwner>,
+    ) -> bfuser.filesystem.DataReply fails { bfuser.errno.Errno } {
+        Shared.with_mutex(state, { mut s => read(mut s, file.handle, size)? })
+    }
+
+    fn poll(
+        _req: bfuser.filesystem.RequestContext,
+        _ino: bfuser.values.INodeNo,
+        handle: bfuser.values.FileHandle,
+        _events: bfuser.flags.PollEvents,
+        wake_handle: Option<bfuser.filesystem.PollHandle>,
+    ) -> bfuser.flags.PollEvents fails { bfuser.errno.Errno } {
+        Shared.with_mutex(state, { mut s => poll_file(mut s, handle, wake_handle)? })
+    }
+}

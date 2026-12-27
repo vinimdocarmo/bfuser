@@ -1,0 +1,46 @@
+namespace bfuser.examples.hello_launcher
+
+priv fn args_of(values: [str]) -> Vec<str> {
+    let args: Vec<str> = []
+    for value in values {
+        args.push(value.clone())
+    }
+    args
+}
+
+test "shared hello config maps async_hello mount and worker flags" {
+    let default_cli = bfuser.examples.async_hello_cli.parse(args_of(["/mnt/default"]).view_of())
+    let .Serve(default_args) = move default_cli else {
+        assert false
+        return
+    };
+    let default_config = config_from(default_args)
+    assert default_config.mount_options.len() == 2
+    assert default_config.mount_options[0] == .FsName("hello")
+    assert default_config.mount_options[1] == .ReadOnly
+    assert default_config.acl == .Owner
+    assert default_config.n_threads == .Some(1)
+    assert !default_config.clone_fd
+
+    let configured_cli = bfuser.examples.async_hello_cli.parse(args_of([
+        "/mnt/configured",
+        "--auto-unmount",
+        "--allow-root",
+        "--n-threads",
+        "4",
+        "--clone-fd",
+        "-o",
+        "default_permissions",
+    ]).view_of())
+    let .Serve(configured_args) = move configured_cli else {
+        assert false
+        return
+    };
+    let configured = config_from(configured_args)
+    assert configured.acl == .RootAndOwner
+    assert configured.n_threads == .Some(4)
+    assert configured.clone_fd
+    assert configured.mount_options.len() == 4
+    assert configured.mount_options[2] == .AutoUnmount
+    assert configured.mount_options[3] == .Custom("default_permissions")
+}

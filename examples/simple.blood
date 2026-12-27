@@ -1,0 +1,3311 @@
+namespace bfuser.examples.simple
+
+priv const BLOCK_SIZE: u32 = 512
+priv const MAX_NAME_LENGTH: u64 = 255
+priv const MAX_SYMLINK_TARGET: u64 = 4095
+priv const MAX_FILE_SIZE: u64 = 1024 * 1024 * 1024 * 1024
+priv const TOTAL_BLOCKS: u64 = 2048
+priv const TOTAL_FILES: u64 = 1024
+// Upstream simple serves uncached attributes so immediate stat calls observe updates.
+priv const TTL: bfuser.filesystem.CacheTime = bfuser.filesystem.CacheTime { seconds: 0 }
+priv const EPOCH: bfuser.values.Timestamp = bfuser.values.Timestamp.EPOCH
+priv const CONTENTS_DIR: str = "contents"
+priv const CONTENT_COPY_CHUNK: u64 = 1024 * 1024
+priv const CONTENT_ZERO_CHUNK: u64 = 65536
+priv const CONTENT_TEMP_PREFIX: str = ".tmp-"
+priv const LINUX_FMODE_EXEC: i32 = 0x20
+priv const LINUX_O_TRUNC: i32 = 0x200
+
+@derive(Copy, Eq)
+priv struct SimpleHandle {
+    priv ino: u64,
+    priv read: bool,
+    priv write: bool,
+    priv directory: bool,
+    priv active: bool,
+}
+
+priv struct SimpleEntry {
+    priv name: Vec<u8>,
+    priv ino: u64,
+}
+
+priv struct SimpleXattr {
+    priv name: Vec<u8>,
+    priv value: Vec<u8>,
+}
+
+@derive(std.Json)
+priv struct StoredXattr {
+    name: str,
+    value: str,
+}
+
+priv struct SimpleNode {
+    priv ino: u64,
+    /// Parent inode for directories; zero for non-directories, which may have several links.
+    priv parent: u64,
+    priv kind: bfuser.values.FileType,
+    priv perm: bfuser.flags.Mode,
+    priv uid: u32,
+    priv gid: u32,
+    priv nlink: u32,
+    priv open_handles: u32 = 0,
+    priv size: u64,
+    priv atime: bfuser.values.Timestamp,
+    priv mtime: bfuser.values.Timestamp,
+    priv ctime: bfuser.values.Timestamp,
+    priv data: Vec<u8>,
+    priv children: Vec<SimpleEntry>,
+    priv live: bool,
+    priv rdev: u32 = 0,
+    priv crtime: bfuser.values.Timestamp = EPOCH,
+    priv xattrs: Vec<SimpleXattr> = [],
+    priv anonymous: bool = false,
+}
+
+@derive(std.Json)
+priv enum StoreRecord {
+    Setattr {
+        clock_seconds: i64,
+        ino: u64,
+        perm: bfuser.flags.Mode,
+        uid: u32,
+        gid: u32,
+        size: u64,
+        resize: bool,
+        atime: bfuser.values.Timestamp,
+        mtime: bfuser.values.Timestamp,
+        ctime: bfuser.values.Timestamp,
+        xattrs_changed: bool = false,
+        xattrs: Vec<StoredXattr> = [],
+    },
+    Write {
+        clock_seconds: i64,
+        ino: u64,
+        offset: u64,
+        size: u64,
+        perm: bfuser.flags.Mode,
+        mtime: bfuser.values.Timestamp,
+        ctime: bfuser.values.Timestamp,
+        data: str,
+        clear_capability: bool = false,
+    },
+    NewNode {
+        clock_seconds: i64,
+        parent_ino: u64,
+        parent_mtime: bfuser.values.Timestamp,
+        parent_ctime: bfuser.values.Timestamp,
+        parent_nlink: u32,
+        new_ino: u64,
+        name: str,
+        node_parent: u64,
+        kind: bfuser.values.FileType,
+        perm: bfuser.flags.Mode,
+        uid: u32,
+        gid: u32,
+        nlink: u32,
+        size: u64,
+        atime: bfuser.values.Timestamp,
+        mtime: bfuser.values.Timestamp,
+        ctime: bfuser.values.Timestamp,
+        data: str,
+        rdev: u32 = 0,
+        crtime: bfuser.values.Timestamp = EPOCH,
+        xattrs: Vec<StoredXattr> = [],
+        add_entry: bool = true,
+        node_anonymous: bool = false,
+    },
+    Setxattr {
+        clock_seconds: i64,
+        ino: u64,
+        name: str,
+        value: str,
+        remove: bool,
+        perm: bfuser.flags.Mode,
+        ctime: bfuser.values.Timestamp,
+    },
+    Fallocate {
+        clock_seconds: i64,
+        ino: u64,
+        offset: u64,
+        length: u64,
+        mode_bits: i32,
+        size: u64,
+        mtime: bfuser.values.Timestamp,
+        ctime: bfuser.values.Timestamp,
+        strip_suid_sgid: bool = false,
+        perm_bits: u32 = 0,
+        has_perm: bool = false,
+        clear_capability: bool = false,
+    },
+    CopyRange {
+        clock_seconds: i64,
+        src_ino: u64,
+        dst_ino: u64,
+        dst_offset: u64,
+        dst_size: u64,
+        data: str,
+        strip_suid_sgid: bool = false,
+        dst_perm_bits: u32 = 0,
+        has_dst_perm: bool = false,
+        clear_capability: bool = false,
+        dst_mtime: bfuser.values.Timestamp,
+        dst_ctime: bfuser.values.Timestamp,
+    },
+    CopyRangeDisk {
+        clock_seconds: i64,
+        src_ino: u64,
+        dst_ino: u64,
+        src_offset: u64,
+        dst_offset: u64,
+        copied: u64,
+        dst_size: u64,
+        strip_suid_sgid: bool = false,
+        dst_perm_bits: u32 = 0,
+        has_dst_perm: bool = false,
+        clear_capability: bool = false,
+        dst_mtime: bfuser.values.Timestamp,
+        dst_ctime: bfuser.values.Timestamp,
+    },
+    Link {
+        clock_seconds: i64,
+        target_ino: u64,
+        target_nlink: u32,
+        target_ctime: bfuser.values.Timestamp,
+        parent_ino: u64,
+        parent_mtime: bfuser.values.Timestamp,
+        parent_ctime: bfuser.values.Timestamp,
+        name: str,
+        clear_anonymous: bool = false,
+    },
+    Unlink {
+        clock_seconds: i64,
+        parent_ino: u64,
+        parent_mtime: bfuser.values.Timestamp,
+        parent_ctime: bfuser.values.Timestamp,
+        child_ino: u64,
+        child_nlink: u32,
+        child_ctime: bfuser.values.Timestamp,
+        name: str,
+    },
+    Rmdir {
+        clock_seconds: i64,
+        parent_ino: u64,
+        parent_nlink: u32,
+        parent_mtime: bfuser.values.Timestamp,
+        parent_ctime: bfuser.values.Timestamp,
+        child_ino: u64,
+        child_ctime: bfuser.values.Timestamp,
+        name: str,
+    },
+    Rename {
+        clock_seconds: i64,
+        old_parent_ino: u64,
+        old_name: str,
+        new_parent_ino: u64,
+        new_name: str,
+        child_ino: u64,
+        source_is_dir: bool,
+        child_parent: u64,
+        child_ctime: bfuser.values.Timestamp,
+        old_parent_nlink: u32,
+        old_parent_mtime: bfuser.values.Timestamp,
+        old_parent_ctime: bfuser.values.Timestamp,
+        new_parent_nlink: u32,
+        new_parent_mtime: bfuser.values.Timestamp,
+        new_parent_ctime: bfuser.values.Timestamp,
+        dest_ino: u64,
+        dest_nlink: u32,
+        dest_ctime: bfuser.values.Timestamp,
+    },
+    Clock {
+        clock_seconds: i64,
+    },
+}
+
+/// In-memory state shared by the simple filesystem's callback layer.
+pub struct SimpleState {
+    priv nodes: Vec<SimpleNode>,
+    priv handles: Vec<SimpleHandle>,
+    priv direct_io: bool,
+    priv clock_seconds: i64 = 0,
+    priv wall_clock: bool = false,
+    priv wall_base_ns: i64 = 0,
+    priv wall_mono_ns: u64 = 0,
+    priv store_dirty: bool = false,
+    /// Last durable log sequence incorporated into the base snapshot/state.
+    priv store_seq: u64 = 0,
+    /// End offset of the last complete durable log line.
+    priv store_log_end: u64 = 0,
+    priv idmapped: bool = false,
+    priv posix_acl: bool = false,
+    priv suid_support: bool = false,
+    priv killpriv_negotiated: bool = false,
+    /// Persistent stores keep regular-file and symlink content in per-inode files.
+    priv disk_backed: bool = false,
+    /// Full path of the content directory for a disk-backed store.
+    priv content_dir: str = "",
+}
+
+/// Configure mount-time kernel-checked access features before serving.
+pub fn SimpleState.configure_mount_features(move state: SimpleState, idmapped: bool, posix_acl: bool) -> SimpleState {
+    state.idmapped = idmapped
+    state.posix_acl = posix_acl
+    state
+}
+
+/// Configure whether setuid and setgid bits requested at creation are preserved.
+pub fn SimpleState.configure_suid_support(move state: SimpleState, suid: bool) -> SimpleState {
+    state.suid_support = suid
+    state
+}
+
+/// Use wall-clock timestamps for live serving while keeping timestamps monotonic.
+pub fn SimpleState.configure_wall_clock(move state: SimpleState) -> SimpleState needs { std.sys.Clock } {
+    state.wall_clock = true
+    state.wall_base_ns = std.time.wall_ns()
+    state.wall_mono_ns = std.perf.now_ns()
+    if state.nodes.len() > 0 && state.nodes[0].crtime == EPOCH {
+        let (_, root_now) = next_time(state)
+        state.nodes[0].crtime = root_now
+        state.store_dirty = true
+    }
+    state
+}
+
+priv fn node_has_content(kind: bfuser.values.FileType) -> bool {
+    kind == .RegularFile || kind == .Symlink
+}
+
+priv fn content_path(state: view SimpleState, ino: u64) -> str {
+    std.path.join(state.content_dir, "${ino}")
+}
+
+priv fn content_copy_temp_path(state: view SimpleState, ino: u64) -> str {
+    std.path.join(state.content_dir, "${CONTENT_TEMP_PREFIX}copy-${ino}")
+}
+
+priv fn content_ensure_dir(state: view SimpleState) -> () needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(state.content_dir)?
+}
+
+priv fn content_create_or_replace(state: view SimpleState, ino: u64, bytes: [u8]) -> () needs { std.sys.Fs } fails { std.sys.IoError } {
+    content_ensure_dir(state)?
+    let fd = std.sys.Fs.open(content_path(state, ino), .ReadWriteCreateNoFollow)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.truncate(fd, 0)?
+    std.sys.Fs.write_all(fd, bytes)?
+}
+
+priv fn content_write_range(state: view SimpleState, ino: u64, offset: u64, bytes: [u8], final_size: u64) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    if offset > MAX_FILE_SIZE || bytes.len() > MAX_FILE_SIZE - offset || final_size < offset + bytes.len() || final_size > MAX_FILE_SIZE {
+        return false
+    }
+    let fd = std.sys.Fs.open(content_path(state, ino), .ReadWriteNoFollow)?
+    defer std.sys.Fs.close_quiet(move fd)
+    if bytes.len() > 0 {
+        let wrote = std.sys.Fs.write_at(fd, offset, bytes)?
+        if wrote != bytes.len() {
+            return false
+        }
+    }
+    std.sys.Fs.truncate(fd, final_size)?
+    true
+}
+
+priv fn content_truncate_exact(state: view SimpleState, ino: u64, size: u64) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    if size > MAX_FILE_SIZE {
+        return false
+    }
+    let fd = std.sys.Fs.open(content_path(state, ino), .ReadWriteNoFollow)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.truncate(fd, size)?
+    true
+}
+
+priv fn content_zero_range(state: view SimpleState, ino: u64, offset: u64, end: u64) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    if offset >= end {
+        return true
+    }
+    if end > MAX_FILE_SIZE {
+        return false
+    }
+    let fd = std.sys.Fs.open(content_path(state, ino), .ReadWriteNoFollow)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let zeros: Vec<u8> = Vec.filled(CONTENT_ZERO_CHUNK, 0)
+    let pos = offset
+    while pos < end {
+        let remaining = end - pos
+        let chunk = if remaining > CONTENT_ZERO_CHUNK { CONTENT_ZERO_CHUNK } else { remaining }
+        let wrote = std.sys.Fs.write_at(fd, pos, zeros.view_of()[0..chunk])?
+        if wrote != chunk {
+            return false
+        }
+        pos += chunk
+    }
+    true
+}
+
+priv fn content_read_exact(state: view SimpleState, ino: u64, offset: u64, len: u64) -> Vec<u8> needs { std.sys.Fs } fails { bfuser.errno.Errno } {
+    if len == 0 {
+        return []
+    }
+    if offset > MAX_FILE_SIZE || len > MAX_FILE_SIZE - offset {
+        fail bfuser.errno.Errno.EIO
+    }
+    let opened: Result<std.os.Fd, std.sys.IoError> = try {
+        std.sys.Fs.open(content_path(state, ino), .ReadNonBlockNoFollow)?
+    };
+    let fd = match move opened {
+        .Ok(value) => value,
+        .Err(_) => fail bfuser.errno.Errno.EIO,
+    };
+    let read_result: Result<Vec<u8>, std.sys.IoError> = try {
+        std.sys.Fs.read_exact_at(fd, offset, len)?
+    };
+    std.sys.Fs.close_quiet(fd)
+    match move read_result {
+        .Ok(data) => data,
+        .Err(_) => fail bfuser.errno.Errno.EIO,
+    }
+}
+
+priv fn content_remove(state: view SimpleState, ino: u64) -> () needs { std.sys.Fs } {
+    let removed: Result<(), std.sys.IoError> = try { std.sys.Fs.remove(content_path(state, ino))? };
+    match move removed {
+        .Ok(_) => (),
+        .Err(_) => (),
+    }
+}
+
+priv fn cleanup_content_temp(temp: str) -> () needs { std.sys.Fs } {
+    let removed: Result<(), std.sys.IoError> = try { std.sys.Fs.remove(temp)? };
+    match move removed {
+        .Ok(_) => (),
+        .Err(_) => (),
+    }
+}
+
+priv fn content_file_size(state: view SimpleState, ino: u64) -> Option<u64> needs { std.sys.Fs } {
+    let stated: Result<std.sys.Stat, std.sys.IoError> = try {
+        std.sys.Fs.lstat(content_path(state, ino))?
+    };
+    match move stated {
+        .Ok(stat) => if stat.kind == std.sys.FileKind.File { .Some(stat.len) } else { .None },
+        .Err(_) => .None,
+    }
+}
+
+priv fn copy_fd_range(from: std.os.Fd, from_offset: u64, to: std.os.Fd, to_offset: u64, length: u64, error_path: str) -> () needs { std.sys.Fs } fails { std.sys.IoError } {
+    let pos = 0u64
+    while pos < length {
+        let remaining = length - pos
+        let chunk = if remaining > CONTENT_COPY_CHUNK { CONTENT_COPY_CHUNK } else { remaining }
+        let data = std.sys.Fs.read_exact_at(from, from_offset + pos, chunk)?
+        let wrote = std.sys.Fs.write_at(to, to_offset + pos, data.view_of())?
+        if wrote != chunk {
+            fail std.sys.io(.Other { code: 5 }, error_path)
+        }
+        pos += chunk
+    }
+}
+
+priv fn content_copy_range(state: view SimpleState, src_ino: u64, src_offset: u64, dst_ino: u64, dst_offset: u64, length: u64, final_size: u64) -> bool needs { std.sys.Fs } {
+    if src_ino == 0 || src_ino > state.nodes.len() || dst_ino == 0 || dst_ino > state.nodes.len() {
+        return false
+    }
+    if dst_offset > MAX_FILE_SIZE || length > MAX_FILE_SIZE - dst_offset || final_size > MAX_FILE_SIZE {
+        return false
+    }
+    if length > 0 && (src_offset > MAX_FILE_SIZE || length > MAX_FILE_SIZE - src_offset) {
+        return false
+    }
+    let temp = content_copy_temp_path(state, dst_ino)
+    cleanup_content_temp(temp)
+    let old_size = state.nodes[dst_ino - 1].size
+    let copied: Result<(), std.sys.IoError> = try {
+        let staging = std.sys.Fs.open(temp, .ReadWriteCreateNoFollow)?
+        defer std.sys.Fs.close_quiet(move staging)
+        std.sys.Fs.truncate(staging, 0)?
+        if old_size > 0 {
+            let old_fd = std.sys.Fs.open(content_path(state, dst_ino), .ReadNonBlockNoFollow)?
+            defer std.sys.Fs.close_quiet(move old_fd)
+            copy_fd_range(old_fd, 0, staging, 0, old_size, temp)?
+        }
+        if length > 0 {
+            let src_fd = std.sys.Fs.open(content_path(state, src_ino), .ReadNonBlockNoFollow)?
+            defer std.sys.Fs.close_quiet(move src_fd)
+            copy_fd_range(src_fd, src_offset, staging, dst_offset, length, temp)?
+        }
+        std.sys.Fs.truncate(staging, final_size)?
+        std.sys.Fs.rename(temp, content_path(state, dst_ino))?
+        ()
+    };
+    let .Ok(_) = copied else {
+        cleanup_content_temp(temp)
+        return false
+    };
+    true
+}
+
+pub fn SimpleState.new() -> SimpleState {
+    SimpleState.new_with(false)
+}
+
+pub fn SimpleState.new_with(direct_io: bool) -> SimpleState {
+    let root = SimpleNode {
+        ino: 1,
+        parent: 1,
+        kind: .Directory,
+        perm: bfuser.flags.Mode.permissions_of(0o777),
+        uid: 0,
+        gid: 0,
+        nlink: 2,
+        open_handles: 0,
+        size: 0,
+        atime: EPOCH,
+        mtime: EPOCH,
+        ctime: EPOCH,
+        data: [],
+        children: [],
+        live: true,
+    }
+    let nodes: Vec<SimpleNode> = []
+    nodes.push(root)
+    let handles: Vec<SimpleHandle> = []
+    SimpleState { nodes, handles, direct_io }
+}
+
+priv fn bytes_eq(data: [u8], text: [u8]) -> bool {
+    if data.len() != text.len() {
+        return false
+    }
+    for i in 0..data.len() {
+        if data[i] != text[i] {
+            return false
+        }
+    }
+    true
+}
+
+priv fn bytes_eq_text(data: [u8], text: str) -> bool {
+    if data.len() != text.len() {
+        return false
+    }
+    for i in 0..data.len() {
+        if data[i] != text.byte(i) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn bytes_less(left: [u8], right: [u8]) -> bool {
+    let limit = if left.len() < right.len() { left.len() } else { right.len() }
+    for i in 0..limit {
+        if left[i] < right[i] {
+            return true
+        }
+        if left[i] > right[i] {
+            return false
+        }
+    }
+    left.len() < right.len()
+}
+
+priv fn node_index(state: view SimpleState, ino: bfuser.values.INodeNo) -> Option<u64> {
+    if ino.value == 0 || ino.value > state.nodes.len() {
+        return .None
+    }
+    let index = ino.value - 1
+    if state.nodes[index].live {
+        .Some(index)
+    } else {
+        .None
+    }
+}
+
+priv fn require_node(state: view SimpleState, ino: bfuser.values.INodeNo) -> u64 fails { bfuser.errno.Errno } {
+    let .Some(index) = node_index(state, ino) else {
+        fail bfuser.errno.Errno.ENOENT
+    }
+    index
+}
+
+priv fn blocks_for(size: u64) -> u64 {
+    if size == 0 {
+        return 0
+    }
+    let block_size = BLOCK_SIZE.to_u64()
+    size / block_size + (if size % block_size == 0 { 0 } else { 1 })
+}
+
+priv fn node_attr(node: SimpleNode) -> bfuser.values.FileAttr {
+    bfuser.values.FileAttr {
+        ino: bfuser.values.INodeNo { value: node.ino },
+        size: node.size,
+        blocks: blocks_for(node.size),
+        atime: node.atime,
+        mtime: node.mtime,
+        ctime: node.ctime,
+        crtime: node.crtime,
+        kind: node.kind,
+        perm: node.perm,
+        nlink: node.nlink,
+        uid: node.uid,
+        gid: node.gid,
+        rdev: node.rdev,
+        blksize: BLOCK_SIZE,
+        flags: 0,
+    }
+}
+
+priv fn entry_reply(attr: bfuser.values.FileAttr) -> bfuser.filesystem.EntryReply {
+    bfuser.filesystem.EntryReply {
+        attr: attr.clone(),
+        generation: bfuser.values.Generation { value: 0 },
+        entry_ttl: TTL,
+        attr_ttl: TTL,
+    }
+}
+
+priv fn attr_reply(attr: bfuser.values.FileAttr) -> bfuser.filesystem.AttrReply {
+    bfuser.filesystem.AttrReply { attr: attr.clone(), ttl: TTL }
+}
+
+priv fn check_access(file_uid: u32, file_gid: u32, perm: bfuser.flags.Mode, caller_uid: u32, caller_gid: u32, mask: bfuser.flags.AccessFlags) -> bool {
+    if mask.bits == 0 {
+        return true
+    }
+    if caller_uid == 0 {
+        if mask.contains(bfuser.flags.AccessFlags.X_OK) {
+            return (perm.bits & 0o111) != 0
+        }
+        return true
+    }
+    let bits = if caller_uid == file_uid {
+        (perm.bits >> 6) & 7
+    } else if caller_gid == file_gid {
+        (perm.bits >> 3) & 7
+    } else {
+        perm.bits & 7
+    }
+    if mask.contains(bfuser.flags.AccessFlags.R_OK) && (bits & 4) == 0 {
+        return false
+    }
+    if mask.contains(bfuser.flags.AccessFlags.W_OK) && (bits & 2) == 0 {
+        return false
+    }
+    if mask.contains(bfuser.flags.AccessFlags.X_OK) && (bits & 1) == 0 {
+        return false
+    }
+    true
+}
+
+priv fn kernel_checks_access(state: view SimpleState) -> bool {
+    state.idmapped || state.posix_acl
+}
+
+priv fn allowed(state: view SimpleState, req: bfuser.filesystem.RequestContext, node: SimpleNode, mask: bfuser.flags.AccessFlags) -> bool {
+    if kernel_checks_access(state) {
+        return true
+    }
+    let .Some(caller_uid) = req.uid else {
+        return true
+    }
+    let .Some(caller_gid) = req.gid else {
+        return true
+    }
+    check_access(node.uid, node.gid, node.perm, caller_uid, caller_gid, mask)
+}
+
+priv fn is_root(state: view SimpleState, req: bfuser.filesystem.RequestContext) -> bool {
+    if kernel_checks_access(state) {
+        return true
+    }
+    match req.uid {
+        .None => true,
+        .Some(uid) => uid == 0,
+    }
+}
+
+priv fn is_owner(state: view SimpleState, req: bfuser.filesystem.RequestContext, uid: u32) -> bool {
+    if kernel_checks_access(state) {
+        return true
+    }
+    match req.uid {
+        .None => true,
+        .Some(caller) => caller == uid,
+    }
+}
+
+priv fn caller_groups(pid: u32) -> Vec<u32> needs { std.sys.Fs } {
+    let groups: Vec<u32> = []
+    let path = "/proc/${pid}/task/${pid}/status"
+    let content: str = try {
+        std.sys.Fs.read_text(path)?
+    } catch {
+        std.sys.IoError { .. } => return groups,
+        std.Malformed { .. } => return groups,
+    };
+    for line in content.lines() {
+        if line.starts_with("Groups:") {
+            let rest = line[7..].trim()
+            for token in rest.split(" ") {
+                if token.len() > 0 {
+                    let value = 0u64
+                    let valid = true
+                    for i in 0..token.len() {
+                        let byte = token.byte(i).to_u64()
+                        if byte >= 48 && byte <= 57 {
+                            value = value * 10 + (byte - 48)
+                        } else {
+                            valid = false
+                        }
+                    }
+                    if valid && value <= std.u32.MAX.to_u64() {
+                        groups.push(value.to_u32())
+                    }
+                }
+            }
+        }
+    }
+    groups
+}
+
+priv fn caller_in_group(state: view SimpleState, req: bfuser.filesystem.RequestContext, gid: u32) -> bool needs { std.sys.Fs } {
+    if kernel_checks_access(state) {
+        return true
+    }
+    if req.gid is .Some(primary) {
+        if primary == gid {
+            return true
+        }
+    }
+    let groups = caller_groups(req.pid)
+    for group in groups {
+        if group == gid {
+            return true
+        }
+    }
+    false
+}
+
+priv const CAP_FSETID_MASK: u64 = 1 << 4
+
+priv fn caller_has_fsetid(req: bfuser.filesystem.RequestContext) -> bool needs { std.sys.Fs } {
+    let path = "/proc/${req.pid}/task/${req.pid}/status"
+    let content: str = try {
+        std.sys.Fs.read_text(path)?
+    } catch {
+        std.sys.IoError { .. } => return req.uid is .Some(0),
+        std.Malformed { .. } => return req.uid is .Some(0),
+    };
+    for line in content.lines() {
+        if line.starts_with("CapEff:") {
+            let token = line[7..].trim()
+            if token.len() == 0 {
+                break
+            }
+            let value = 0u64
+            for i in 0..token.len() {
+                let c = token.byte(i)
+                let digit: u64 = if c >= 48 && c <= 57 {
+                    (c - 48).to_u64()
+                } else if c >= 97 && c <= 102 {
+                    (c - 87).to_u64()
+                } else if c >= 65 && c <= 70 {
+                    (c - 55).to_u64()
+                } else {
+                    return req.uid is .Some(0)
+                }
+                value = (value << 4) | digit
+            }
+            return (value & CAP_FSETID_MASK) != 0
+        }
+    }
+    req.uid is .Some(0)
+}
+
+priv fn strip_privileged_bits(state: view SimpleState, req: bfuser.filesystem.RequestContext, perm: bfuser.flags.Mode, file_gid: u32, lacking_fsetid: bool) -> bfuser.flags.Mode needs { std.sys.Fs } {
+    let bits: u16 = perm.bits & (0o7777 ^ bfuser.flags.Mode.S_ISUID.bits)
+    let sgid_exec = (bits & bfuser.flags.Mode.S_ISGID.bits) != 0 && (bits & bfuser.flags.Mode.S_IXGRP.bits) != 0
+    let outside_group = lacking_fsetid && !caller_in_group(state, req, file_gid)
+    if sgid_exec || outside_group {
+        bits = bits & (0o7777 ^ bfuser.flags.Mode.S_ISGID.bits)
+    }
+    bfuser.flags.Mode.permissions_of(bits.to_u32())
+}
+
+priv fn clear_privileges_unprompted(state: view SimpleState, req: bfuser.filesystem.RequestContext, perm: bfuser.flags.Mode, file_gid: u32) -> bfuser.flags.Mode needs { std.sys.Fs } {
+    if caller_has_fsetid(req) {
+        return perm
+    }
+    strip_privileged_bits(state, req, perm, file_gid, true)
+}
+
+priv fn directory_searchable(state: view SimpleState, req: bfuser.filesystem.RequestContext, dir_index: u64) -> bool {
+    let current_ino = dir_index + 1
+    let searchable = true
+    while current_ino != 0 {
+        if current_ino == 0 || current_ino > state.nodes.len() {
+            searchable = false
+            current_ino = 0
+        } else {
+            let node = state.nodes[current_ino - 1]
+            if !node.live || node.kind != .Directory || !allowed(state, req, node, bfuser.flags.AccessFlags.X_OK) {
+                searchable = false
+                current_ino = 0
+            } else if node.ino == 1 {
+                current_ino = 0
+            } else if node.parent == 0 || node.parent > state.nodes.len() {
+                searchable = false
+                current_ino = 0
+            } else {
+                current_ino = node.parent
+            }
+        }
+    }
+    searchable
+}
+
+priv fn inode_searchable(state: view SimpleState, req: bfuser.filesystem.RequestContext, ino: bfuser.values.INodeNo) -> bool {
+    if ino.value == 1 {
+        return true
+    }
+    let found = false
+    let accessible = false
+    let node_count = state.nodes.len()
+    for i in 0..node_count {
+        if state.nodes[i].live && state.nodes[i].kind == .Directory {
+            let child_count = state.nodes[i].children.len()
+            for j in 0..child_count {
+                if state.nodes[i].children[j].ino == ino.value {
+                    found = true
+                    if directory_searchable(state, req, i) {
+                        accessible = true
+                    }
+                }
+            }
+        }
+    }
+    if !found {
+        return true
+    }
+    accessible
+}
+
+priv fn sticky_denied(state: view SimpleState, req: bfuser.filesystem.RequestContext, parent_node: SimpleNode, child_node: SimpleNode) -> bool {
+    if !parent_node.perm.contains(bfuser.flags.Mode.S_ISVTX) {
+        return false
+    }
+    if is_root(state, req) {
+        return false
+    }
+    if is_owner(state, req, parent_node.uid) || is_owner(state, req, child_node.uid) {
+        return false
+    }
+    true
+}
+
+priv fn validate_time_change(state: view SimpleState, req: bfuser.filesystem.RequestContext, node: SimpleNode, value: bfuser.values.TimeOrNow) -> () fails { bfuser.errno.Errno } {
+    if !is_owner(state, req, node.uid) {
+        let specific = match value {
+            .Now => false,
+            .SpecificTime(_) => true,
+        }
+        if specific && !is_root(state, req) {
+            fail bfuser.errno.Errno.EPERM
+        }
+        if !allowed(state, req, node, bfuser.flags.AccessFlags.W_OK) {
+            fail bfuser.errno.Errno.EACCES
+        }
+    }
+    ()
+}
+
+priv fn validate_name(name: [u8]) -> () fails { bfuser.errno.Errno } {
+    if name.len() > MAX_NAME_LENGTH {
+        fail bfuser.errno.Errno.ENAMETOOLONG
+    }
+    if name.len() == 0 || bytes_eq_text(name, ".") || bytes_eq_text(name, "..") {
+        fail bfuser.errno.Errno.EINVAL
+    }
+    ()
+}
+
+priv fn validate_symlink_target(target: [u8]) -> () fails { bfuser.errno.Errno } {
+    if target.len() == 0 {
+        fail bfuser.errno.Errno.ENOENT
+    }
+    if target.len() > MAX_SYMLINK_TARGET {
+        fail bfuser.errno.Errno.ENAMETOOLONG
+    }
+    for i in 0..target.len() {
+        if target[i] == 0 {
+            fail bfuser.errno.Errno.EINVAL
+        }
+    }
+    ()
+}
+
+priv fn acl_u16(bytes: [u8], offset: u64) -> u16 {
+    let lo = bytes[offset].to_u16()
+    let hi = bytes[offset + 1].to_u16()
+    lo | (hi << 8)
+}
+
+priv fn acl_u32(bytes: [u8], offset: u64) -> u32 {
+    let b0 = bytes[offset].to_u32()
+    let b1 = bytes[offset + 1].to_u32()
+    let b2 = bytes[offset + 2].to_u32()
+    let b3 = bytes[offset + 3].to_u32()
+    b0 | (b1 << 8) | (b2 << 16) | (b3 << 24)
+}
+
+priv fn acl_valid(value: [u8]) -> bool {
+    if value.len() < 4 || (value.len() - 4) % 8 != 0 {
+        return false
+    }
+    acl_u32(value, 0) == 2
+}
+
+priv fn acl_mode(value: [u8]) -> (u16, bool) {
+    let mode: u16 = 0
+    let equivalent = true
+    let count = (value.len() - 4) / 8
+    for i in 0..count {
+        let off = 4 + i * 8
+        let tag = acl_u16(value, off)
+        let perm = acl_u16(value, off + 2) & 7
+        if tag == 1 {
+            mode = mode | (perm << 6)
+        } else if tag == 4 {
+            mode = mode | (perm << 3)
+        } else if tag == 32 {
+            mode = mode | perm
+        } else if tag == 16 {
+            mode = (mode & (0o7777 ^ 0o070)) | (perm << 3)
+            equivalent = false
+        } else {
+            equivalent = false
+        }
+    }
+    (mode, equivalent)
+}
+
+priv fn acl_chmod(value: [u8], new_mode: u16) -> Vec<u8> {
+    let out = value.to_vec()
+    let count = (value.len() - 4) / 8
+    let has_mask = false
+    for i in 0..count {
+        if acl_u16(value, 4 + i * 8) == 16 {
+            has_mask = true
+        }
+    }
+    let group_tag: u16 = if has_mask { 16 } else { 4 }
+    for i in 0..count {
+        let off = 4 + i * 8
+        let tag = acl_u16(value, off)
+        let new_perm: u16 = if tag == 1 {
+            (new_mode >> 6) & 7
+        } else if tag == 32 {
+            new_mode & 7
+        } else if tag == group_tag {
+            (new_mode >> 3) & 7
+        } else {
+            acl_u16(value, off + 2)
+        }
+        out[off + 2] = new_perm.to_u8()
+        out[off + 3] = (new_perm >> 8).to_u8()
+    }
+    out
+}
+
+priv fn acl_inherit(value: [u8], mode: u16) -> (u16, Option<Vec<u8>>) {
+    let count = (value.len() - 4) / 8
+    let tags: Vec<u16> = []
+    let perms: Vec<u16> = []
+    for i in 0..count {
+        let off = 4 + i * 8
+        tags.push(acl_u16(value, off))
+        perms.push(acl_u16(value, off + 2))
+    }
+    let bits: u16 = mode & 0o777
+    let equivalent = true
+    let group_class: Option<u64> = .None
+    for i in 0..count {
+        let tag = tags[i]
+        if tag == 1 {
+            let p = perms[i] & (bits >> 6)
+            perms[i] = p
+            bits = bits & ((p << 6) | 0o077)
+        } else if tag == 32 {
+            let p = perms[i] & (bits & 7)
+            perms[i] = p
+            bits = bits & (p | 0o770)
+        } else if tag == 4 {
+            if group_class is .None {
+                group_class = .Some(i)
+            }
+        } else if tag == 16 {
+            group_class = .Some(i)
+            equivalent = false
+        } else {
+            equivalent = false
+        }
+    }
+    if group_class is .Some(index) {
+        let p = perms[index] & ((bits >> 3) & 7)
+        perms[index] = p
+        bits = bits & ((p << 3) | 0o707)
+    }
+    let access: Option<Vec<u8>> = .None
+    if !equivalent {
+        let out = value.to_vec()
+        for i in 0..count {
+            let off = 4 + i * 8
+            let p = perms[i]
+            out[off + 2] = p.to_u8()
+            out[off + 3] = (p >> 8).to_u8()
+        }
+        access = .Some(out)
+    }
+    let new_mode = (mode & (0o7777 ^ 0o777)) | (bits & 0o777)
+    (new_mode, access)
+}
+
+priv fn stored_xattr_text(name: str, value: [u8]) -> StoredXattr {
+    let name_bytes = std.bytes.of_str(name)
+    StoredXattr {
+        name: std.enc.base64_str(name_bytes.view_of(), .Standard),
+        value: std.enc.base64_str(value, .Standard),
+    }
+}
+
+priv fn prepare_creation_mode(state: view SimpleState, req: bfuser.filesystem.RequestContext, parent_index: u64, creation: bfuser.filesystem.Creation, kind: bfuser.values.FileType) -> (bfuser.flags.Mode, Vec<StoredXattr>) {
+    let mode: u16 = creation.mode.bits
+    let bits = if is_root(state, req) { mode } else { mode & (0o7777 ^ 0o6000) }
+    let xattrs: Vec<StoredXattr> = []
+    if kind != .Symlink {
+        let default_acl: Option<Vec<u8>> = if xattr_index(state, parent_index, std.bytes.of_str("system.posix_acl_default").view_of()) is .Some(i) {
+            .Some(state.nodes[parent_index].xattrs[i].value.clone())
+        } else {
+            .None
+        };
+        let inherited = match default_acl {
+            .Some(value) => if acl_valid(value.view_of()) {
+                let (new_mode, access) = acl_inherit(value.view_of(), bits)
+                mode = new_mode
+                if access is .Some(acl_value) {
+                    if state.posix_acl {
+                        xattrs.push(stored_xattr_text("system.posix_acl_access", acl_value.view_of()))
+                    }
+                }
+                if kind == .Directory {
+                    xattrs.push(stored_xattr_text("system.posix_acl_default", value.view_of()))
+                }
+                true
+            } else {
+                false
+            },
+            .None => false,
+        };
+        if !inherited {
+            mode = bits & (0o7777 ^ creation.umask.bits)
+        }
+    } else {
+        mode = bits
+    }
+    if !state.suid_support {
+        mode = mode & (0o7777 ^ 0o6000)
+    }
+    let perm = bfuser.flags.Mode.permissions_of(mode.to_u32())
+    (perm, xattrs)
+}
+
+priv fn child_gid(parent: SimpleNode, owner: bfuser.values.Owner) -> u32 {
+    if parent.perm.contains(bfuser.flags.Mode.S_ISGID) {
+        parent.gid
+    } else {
+        owner.gid
+    }
+}
+
+priv fn open_access(flags: bfuser.flags.OpenFlags) -> (bool, bool) {
+    match flags.acc_mode() {
+        .ReadOnly => (true, false),
+        .WriteOnly => (false, true),
+        .ReadWrite => (true, true),
+    }
+}
+
+priv fn access_mask(read: bool, write: bool) -> bfuser.flags.AccessFlags {
+    if read && write {
+        bfuser.flags.AccessFlags.R_OK.union(bfuser.flags.AccessFlags.W_OK)
+    } else if write {
+        bfuser.flags.AccessFlags.W_OK
+    } else {
+        bfuser.flags.AccessFlags.R_OK
+    }
+}
+
+priv fn reply_flags(state: view SimpleState) -> bfuser.flags.FopenFlags {
+    if state.direct_io {
+        bfuser.flags.FopenFlags.FOPEN_DIRECT_IO
+    } else {
+        bfuser.flags.FopenFlags.empty()
+    }
+}
+
+priv fn find_child(state: view SimpleState, parent_index: u64, name: [u8]) -> Option<u64> {
+    let children_len = state.nodes[parent_index].children.len()
+    for i in 0..children_len {
+        if bytes_eq(state.nodes[parent_index].children[i].name, name) {
+            let child_ino = state.nodes[parent_index].children[i].ino
+            let child_index = child_ino - 1
+            if state.nodes[child_index].live {
+                return .Some(child_ino)
+            }
+        }
+    }
+    .None
+}
+
+priv fn insert_child_sorted(mut state: SimpleState, parent_index: u64, name: [u8], child_ino: u64) {
+    let children_len = state.nodes[parent_index].children.len()
+    let position = children_len
+    for i in 0..children_len {
+        if bytes_less(name, state.nodes[parent_index].children[i].name) {
+            position = i
+            break
+        }
+    }
+    state.nodes[parent_index].children.push(SimpleEntry { name: name.to_vec(), ino: child_ino })
+    let i = state.nodes[parent_index].children.len() - 1
+    while i > position {
+        let previous_name = state.nodes[parent_index].children[i - 1].name.clone()
+        let previous_ino = state.nodes[parent_index].children[i - 1].ino
+        state.nodes[parent_index].children[i].name = move previous_name
+        state.nodes[parent_index].children[i].ino = previous_ino
+        i -= 1
+    }
+    state.nodes[parent_index].children[position].name = name.to_vec()
+    state.nodes[parent_index].children[position].ino = child_ino
+}
+
+priv fn remove_child(mut children: Vec<SimpleEntry>, name: [u8]) {
+    for i in 0..children.len() {
+        if bytes_eq(children[i].name, name) {
+            for j in i..children.len() - 1 {
+                let next_name = children[j + 1].name.clone()
+                let next_ino = children[j + 1].ino
+                children[j].name = move next_name
+                children[j].ino = next_ino
+            }
+            children.truncate(children.len() - 1)
+            return
+        }
+    }
+}
+
+priv fn handle_lookup(state: view SimpleState, handle: bfuser.values.FileHandle, ino: bfuser.values.INodeNo) -> Option<SimpleHandle> {
+    if handle.value == 0 || handle.value > state.handles.len() {
+        return .None
+    }
+    let entry = state.handles[handle.value - 1]
+    if !entry.active || entry.ino != ino.value {
+        return .None
+    }
+    .Some(entry)
+}
+
+priv fn allocate_handle(mut state: SimpleState, ino: u64, read: bool, write: bool, directory: bool) -> bfuser.values.FileHandle {
+    let handle = bfuser.values.FileHandle { value: state.handles.len() + 1 }
+    state.handles.push(SimpleHandle { ino, read, write, directory, active: true })
+    if ino > 0 && ino <= state.nodes.len() {
+        let index = ino - 1
+        if state.nodes[index].live {
+            state.nodes[index].open_handles += 1
+        }
+    }
+    handle
+}
+
+priv fn release_handle(mut state: SimpleState, handle: bfuser.values.FileHandle, ino: bfuser.values.INodeNo) needs { std.sys.Fs } {
+    if handle.value == 0 || handle.value > state.handles.len() {
+        return
+    }
+    let handle_index = handle.value - 1
+    if state.handles[handle_index].active && state.handles[handle_index].ino == ino.value {
+        state.handles[handle_index].active = false
+        if ino.value > 0 && ino.value <= state.nodes.len() {
+            let node_index = ino.value - 1
+            if state.nodes[node_index].live {
+                if state.nodes[node_index].open_handles > 0 {
+                    state.nodes[node_index].open_handles -= 1
+                }
+                gc_node(mut state, node_index)
+            }
+        }
+    }
+}
+
+priv fn clear_suid_sgid(perm: bfuser.flags.Mode) -> bfuser.flags.Mode {
+    bfuser.flags.Mode.permissions_of((perm.bits & 0o1777).to_u32())
+}
+
+priv fn time_value(value: bfuser.values.TimeOrNow, now: bfuser.values.Timestamp) -> bfuser.values.Timestamp {
+    match value {
+        .SpecificTime(time) => time,
+        .Now => now,
+    }
+}
+
+priv fn next_time(state: view SimpleState) -> (i64, bfuser.values.Timestamp) {
+    if state.wall_clock {
+        let now_mono = std.perf.now_ns()
+        let elapsed = if now_mono >= state.wall_mono_ns { now_mono - state.wall_mono_ns } else { 0 }
+        let ns = state.wall_base_ns + elapsed.to_i64()
+        let seconds = if ns >= 0 { ns / 1_000_000_000 } else { let positive = -ns; let whole = positive / 1_000_000_000; let part = positive % 1_000_000_000; if part == 0 { -whole } else { -(whole + 1) } }
+        let remainder: u32 = if ns >= 0 { (ns % 1_000_000_000).to_u32() } else { let positive = -ns; let part = positive % 1_000_000_000; if part == 0 { 0 } else { (1_000_000_000 - part).to_u32() } }
+        let now = bfuser.values.Timestamp { seconds, nanoseconds: std.time.Nano(remainder) }
+        (seconds, now)
+    } else {
+        let seconds = state.clock_seconds + 1
+        (seconds, bfuser.values.Timestamp { seconds, nanoseconds: std.time.Nano(0) })
+    }
+}
+
+priv fn decode_record_bytes(raw: str) -> Option<Vec<u8>> {
+    let decoded: Vec<u8> = std.enc.base64_decode_vec(raw, .Standard) catch {
+        std.Malformed { .. } => return .None,
+    };
+    .Some(decoded)
+}
+
+priv fn encode_xattrs(xattrs: [SimpleXattr]) -> Vec<StoredXattr> {
+    let out: Vec<StoredXattr> = []
+    for i in 0..xattrs.len() {
+        out.push(StoredXattr {
+            name: std.enc.base64_str(xattrs[i].name.view_of(), .Standard),
+            value: std.enc.base64_str(xattrs[i].value.view_of(), .Standard),
+        })
+    }
+    out
+}
+
+priv fn decode_xattrs(stored: [StoredXattr]) -> Option<Vec<SimpleXattr>> {
+    let out: Vec<SimpleXattr> = []
+    for i in 0..stored.len() {
+        let .Some(name) = decode_record_bytes(stored[i].name) else {
+            return .None
+        };
+        let .Some(value) = decode_record_bytes(stored[i].value) else {
+            return .None
+        };
+        out.push(SimpleXattr { name, value })
+    }
+    .Some(out)
+}
+
+priv fn xattr_index(state: view SimpleState, index: u64, name: [u8]) -> Option<u64> {
+    let xattrs_len = state.nodes[index].xattrs.len()
+    for i in 0..xattrs_len {
+        if bytes_eq(state.nodes[index].xattrs[i].name, name) {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn xattr_get(state: view SimpleState, index: u64, name: [u8]) -> Option<Vec<u8>> {
+    let .Some(i) = xattr_index(state, index, name) else {
+        return .None
+    }
+    .Some(state.nodes[index].xattrs[i].value.clone())
+}
+
+priv fn xattr_set(mut state: SimpleState, index: u64, name: [u8], value: [u8]) {
+    let .Some(i) = xattr_index(state, index, name) else {
+        let position = state.nodes[index].xattrs.len()
+        for j in 0..state.nodes[index].xattrs.len() {
+            if bytes_less(name, state.nodes[index].xattrs[j].name) {
+                position = j
+                break
+            }
+        }
+        state.nodes[index].xattrs.push(SimpleXattr { name: name.to_vec(), value: value.to_vec() })
+        let last = state.nodes[index].xattrs.len() - 1
+        let j = last
+        while j > position {
+            let prev_name = state.nodes[index].xattrs[j - 1].name.clone()
+            let prev_value = state.nodes[index].xattrs[j - 1].value.clone()
+            state.nodes[index].xattrs[j].name = move prev_name
+            state.nodes[index].xattrs[j].value = move prev_value
+            j -= 1
+        }
+        state.nodes[index].xattrs[position].name = name.to_vec()
+        state.nodes[index].xattrs[position].value = value.to_vec()
+        return
+    }
+    state.nodes[index].xattrs[i].value = value.to_vec()
+}
+
+priv fn clone_xattrs_without(xattrs: [SimpleXattr], remove_name: [u8]) -> (Vec<SimpleXattr>, bool) {
+    let out: Vec<SimpleXattr> = []
+    let found = false
+    for i in 0..xattrs.len() {
+        if bytes_eq(xattrs[i].name, remove_name) {
+            found = true
+        } else {
+            out.push(SimpleXattr { name: xattrs[i].name.clone(), value: xattrs[i].value.clone() })
+        }
+    }
+    (out, found)
+}
+
+priv fn clone_xattrs_with_acl_chmod(xattrs: [SimpleXattr], mode: u16) -> (Vec<SimpleXattr>, bool) {
+    let out: Vec<SimpleXattr> = []
+    let found = false
+    for i in 0..xattrs.len() {
+        let name = xattrs[i].name.clone()
+        if bytes_eq_text(name.view_of(), "system.posix_acl_access") && acl_valid(xattrs[i].value.view_of()) {
+            out.push(SimpleXattr { name, value: acl_chmod(xattrs[i].value.view_of(), mode) })
+            found = true
+        } else {
+            out.push(SimpleXattr { name, value: xattrs[i].value.clone() })
+        }
+    }
+    (out, found)
+}
+
+priv fn xattr_remove(mut state: SimpleState, index: u64, name: [u8]) -> bool {
+    let .Some(i) = xattr_index(state, index, name) else {
+        return false
+    }
+    let len = state.nodes[index].xattrs.len()
+    for j in i..len - 1 {
+        let next_name = state.nodes[index].xattrs[j + 1].name.clone()
+        let next_value = state.nodes[index].xattrs[j + 1].value.clone()
+        state.nodes[index].xattrs[j].name = move next_name
+        state.nodes[index].xattrs[j].value = move next_value
+    }
+    state.nodes[index].xattrs.truncate(len - 1)
+    true
+}
+
+priv fn apply_record(mut state: SimpleState, move record: StoreRecord) -> bool needs { std.sys.Fs } {
+    match move record {
+        .Setattr { clock_seconds, ino, perm, uid, gid, size, resize, atime, mtime, ctime, xattrs_changed, xattrs } => {
+            if ino == 0 || ino > state.nodes.len() || (resize && size > MAX_FILE_SIZE) {
+                return false
+            }
+            let new_xattrs: Option<Vec<SimpleXattr>> = if xattrs_changed {
+                decode_xattrs(xattrs.view_of())
+            } else {
+                .Some([])
+            };
+            let .Some(decoded_xattrs) = new_xattrs else {
+                return false
+            };
+            let index = ino - 1
+            if resize {
+                if state.disk_backed {
+                    if state.nodes[index].kind == .RegularFile {
+                        let truncated = content_truncate_exact(state, ino, size) ?? false
+                        if !truncated {
+                            return false
+                        }
+                    }
+                } else {
+                    state.nodes[index].data.resize_u8(size, 0)
+                }
+            }
+            state.clock_seconds = clock_seconds
+            state.nodes[index].perm = perm
+            state.nodes[index].uid = uid
+            state.nodes[index].gid = gid
+            state.nodes[index].size = size
+            state.nodes[index].atime = atime
+            state.nodes[index].mtime = mtime
+            state.nodes[index].ctime = ctime
+            if xattrs_changed {
+                state.nodes[index].xattrs = move decoded_xattrs
+            }
+            true
+        },
+        .Write { clock_seconds, ino, offset, size, perm, mtime, ctime, data, clear_capability } => {
+            if ino == 0 || ino > state.nodes.len() {
+                return false
+            }
+            let .Some(bytes) = decode_record_bytes(data) else {
+                return false
+            }
+            if offset > MAX_FILE_SIZE || bytes.len() > MAX_FILE_SIZE - offset || size > MAX_FILE_SIZE {
+                return false
+            }
+            let index = ino - 1
+            let end = offset + bytes.len()
+            if end > size {
+                return false
+            }
+            if state.disk_backed {
+                if state.nodes[index].kind != .RegularFile {
+                    return false
+                }
+                let written = content_write_range(state, ino, offset, bytes.view_of(), size) ?? false
+                if !written {
+                    return false
+                }
+            } else {
+                if end > state.nodes[index].data.len() || size > state.nodes[index].data.len() {
+                    let target_size = if size > end { size } else { end }
+                    state.nodes[index].data.resize_u8(target_size, 0)
+                }
+                for i in 0..bytes.len() {
+                    state.nodes[index].data[offset + i] = bytes[i]
+                }
+            }
+            state.nodes[index].size = size
+            state.nodes[index].perm = perm
+            state.nodes[index].mtime = mtime
+            state.nodes[index].ctime = ctime
+            if clear_capability {
+                let cap_name = std.bytes.of_str("security.capability")
+                let _ = xattr_remove(mut state, index, cap_name.view_of())
+            }
+            state.clock_seconds = clock_seconds
+            true
+        },
+        .NewNode {
+            clock_seconds, parent_ino, parent_mtime, parent_ctime, parent_nlink,
+            new_ino, name, node_parent, kind, perm, uid, gid, nlink, size,
+            atime, mtime, ctime, data, rdev, crtime, xattrs, add_entry, node_anonymous,
+        } => {
+            if new_ino != state.nodes.len() + 1 || parent_ino == 0 || parent_ino > state.nodes.len() {
+                return false
+            }
+            let .Some(name_bytes) = decode_record_bytes(name) else {
+                return false
+            };
+            if add_entry && (name_bytes.len() == 0 || name_bytes.len() > MAX_NAME_LENGTH || bytes_eq_text(name_bytes.view_of(), ".") || bytes_eq_text(name_bytes.view_of(), "..")) {
+                return false
+            }
+            let .Some(node_data) = decode_record_bytes(data) else {
+                return false
+            };
+            if (kind == .RegularFile || kind == .Symlink) && node_data.len() != size {
+                return false
+            }
+            if kind == .Directory && node_data.len() != 0 {
+                return false
+            }
+            let .Some(decoded_xattrs) = decode_xattrs(xattrs.view_of()) else {
+                return false
+            };
+            let parent_index = parent_ino - 1
+            if !state.nodes[parent_index].live || state.nodes[parent_index].kind != .Directory {
+                return false
+            }
+            if add_entry && find_child(state, parent_index, name_bytes.view_of()) is .Some(_) {
+                return false
+            }
+            if state.disk_backed {
+                if node_has_content(kind) {
+                    let created: Result<(), std.sys.IoError> = try { content_create_or_replace(state, new_ino, node_data.view_of())? };
+                    let .Ok(_) = created else {
+                        return false
+                    };
+                } else {
+                    content_remove(state, new_ino)
+                }
+            }
+            state.clock_seconds = clock_seconds
+            state.nodes[parent_index].nlink = parent_nlink
+            state.nodes[parent_index].mtime = parent_mtime
+            state.nodes[parent_index].ctime = parent_ctime
+            state.nodes.push(SimpleNode {
+                ino: new_ino,
+                parent: node_parent,
+                kind,
+                perm,
+                uid,
+                gid,
+                nlink,
+                open_handles: 0,
+                size,
+                atime,
+                mtime,
+                ctime,
+                data: if state.disk_backed { [] } else { node_data },
+                children: [],
+                live: true,
+                rdev,
+                crtime,
+                xattrs: decoded_xattrs,
+                anonymous: node_anonymous,
+            })
+            if add_entry {
+                insert_child_sorted(mut state, parent_index, name_bytes.view_of(), new_ino)
+            }
+            true
+        },
+        .Setxattr { clock_seconds, ino, name, value, remove, perm, ctime } => {
+            if ino == 0 || ino > state.nodes.len() {
+                return false
+            }
+            let .Some(name_bytes) = decode_record_bytes(name) else {
+                return false
+            };
+            let .Some(value_bytes) = decode_record_bytes(value) else {
+                return false
+            };
+            let index = ino - 1
+            state.clock_seconds = clock_seconds
+            if remove {
+                let _ = xattr_remove(mut state, index, name_bytes.view_of())
+            } else {
+                xattr_set(mut state, index, name_bytes.view_of(), value_bytes.view_of())
+            }
+            state.nodes[index].perm = perm
+            state.nodes[index].ctime = ctime
+            true
+        },
+        .Fallocate { clock_seconds, ino, offset, length, mode_bits, size, mtime, ctime, strip_suid_sgid, perm_bits, has_perm, clear_capability } => {
+            if ino == 0 || ino > state.nodes.len() || size > MAX_FILE_SIZE || offset > MAX_FILE_SIZE {
+                return false
+            }
+            let index = ino - 1
+            if !state.nodes[index].live || state.nodes[index].kind != .RegularFile {
+                return false
+            }
+            let keep_size = (mode_bits & 0x01) != 0
+            let punch = (mode_bits & 0x02) != 0
+            let zero_range = (mode_bits & 0x10) != 0
+            let end = if length > MAX_FILE_SIZE - offset { MAX_FILE_SIZE } else { offset + length }
+            let old_size = state.nodes[index].size
+            let final_size = if keep_size { old_size } else { size }
+            if state.disk_backed {
+                if punch || zero_range {
+                    let zero_end = if end > old_size { old_size } else { end }
+                    if offset < zero_end {
+                        let zeroed = content_zero_range(state, ino, offset, zero_end) ?? false
+                        if !zeroed {
+                            return false
+                        }
+                    }
+                }
+                if !keep_size {
+                    let truncated = content_truncate_exact(state, ino, final_size) ?? false
+                    if !truncated {
+                        return false
+                    }
+                }
+            } else {
+                if final_size > state.nodes[index].data.len() {
+                    state.nodes[index].data.resize_u8(final_size, 0)
+                } else if final_size < state.nodes[index].data.len() {
+                    state.nodes[index].data.truncate(final_size)
+                }
+                if punch || zero_range {
+                    let zero_end = if end > state.nodes[index].data.len() { state.nodes[index].data.len() } else { end }
+                    if offset < zero_end {
+                        for i in offset..zero_end {
+                            state.nodes[index].data[i] = 0
+                        }
+                    }
+                }
+            }
+            state.nodes[index].size = final_size
+            if has_perm {
+                state.nodes[index].perm = bfuser.flags.Mode.permissions_of(perm_bits)
+            } else if strip_suid_sgid {
+                state.nodes[index].perm = clear_suid_sgid(state.nodes[index].perm)
+            }
+            if clear_capability {
+                let cap_name = std.bytes.of_str("security.capability")
+                let _ = xattr_remove(mut state, index, cap_name.view_of())
+            }
+            state.nodes[index].mtime = mtime
+            state.nodes[index].ctime = ctime
+            state.clock_seconds = clock_seconds
+            true
+        },
+        .CopyRange { clock_seconds, src_ino, dst_ino, dst_offset, dst_size, data, strip_suid_sgid, dst_perm_bits, has_dst_perm, clear_capability, dst_mtime, dst_ctime } => {
+            if src_ino == 0 || src_ino > state.nodes.len() || dst_ino == 0 || dst_ino > state.nodes.len() {
+                return false
+            }
+            let src_index = src_ino - 1
+            let dst_index = dst_ino - 1
+            if !state.nodes[src_index].live || !state.nodes[dst_index].live {
+                return false
+            }
+            if state.nodes[src_index].kind != .RegularFile || state.nodes[dst_index].kind != .RegularFile {
+                return false
+            }
+            let .Some(bytes) = decode_record_bytes(data) else {
+                return false
+            }
+            if dst_offset > MAX_FILE_SIZE || bytes.len() > MAX_FILE_SIZE - dst_offset || dst_size > MAX_FILE_SIZE {
+                return false
+            }
+            let end = dst_offset + bytes.len()
+            if end > dst_size {
+                return false
+            }
+            if state.disk_backed {
+                let written = content_write_range(state, dst_ino, dst_offset, bytes.view_of(), dst_size) ?? false
+                if !written {
+                    return false
+                }
+            } else {
+                if end > state.nodes[dst_index].data.len() || dst_size > state.nodes[dst_index].data.len() {
+                    let target_size = if dst_size > end { dst_size } else { end }
+                    state.nodes[dst_index].data.resize_u8(target_size, 0)
+                }
+                for i in 0..bytes.len() {
+                    state.nodes[dst_index].data[dst_offset + i] = bytes[i]
+                }
+            }
+            state.nodes[dst_index].size = dst_size
+            if has_dst_perm {
+                state.nodes[dst_index].perm = bfuser.flags.Mode.permissions_of(dst_perm_bits)
+            } else if strip_suid_sgid {
+                state.nodes[dst_index].perm = clear_suid_sgid(state.nodes[dst_index].perm)
+            }
+            if clear_capability {
+                let cap_name = std.bytes.of_str("security.capability")
+                let _ = xattr_remove(mut state, dst_index, cap_name.view_of())
+            }
+            state.nodes[dst_index].mtime = dst_mtime
+            state.nodes[dst_index].ctime = dst_ctime
+            state.clock_seconds = clock_seconds
+            true
+        },
+        .CopyRangeDisk { clock_seconds, src_ino, dst_ino, src_offset, dst_offset, copied, dst_size, strip_suid_sgid, dst_perm_bits, has_dst_perm, clear_capability, dst_mtime, dst_ctime } => {
+            if !state.disk_backed {
+                return false
+            }
+            if src_ino == 0 || src_ino > state.nodes.len() || dst_ino == 0 || dst_ino > state.nodes.len() {
+                return false
+            }
+            let src_index = src_ino - 1
+            let dst_index = dst_ino - 1
+            if !state.nodes[src_index].live || !state.nodes[dst_index].live {
+                return false
+            }
+            if state.nodes[src_index].kind != .RegularFile || state.nodes[dst_index].kind != .RegularFile {
+                return false
+            }
+            if dst_offset > MAX_FILE_SIZE || copied > MAX_FILE_SIZE - dst_offset || dst_size > MAX_FILE_SIZE {
+                return false
+            }
+            if dst_offset + copied > dst_size {
+                return false
+            }
+            if copied > 0 {
+                let src_size = state.nodes[src_index].size
+                if src_offset > src_size || copied > src_size - src_offset {
+                    return false
+                }
+            }
+            let applied = content_copy_range(state, src_ino, src_offset, dst_ino, dst_offset, copied, dst_size)
+            if !applied {
+                return false
+            }
+            state.nodes[dst_index].size = dst_size
+            if has_dst_perm {
+                state.nodes[dst_index].perm = bfuser.flags.Mode.permissions_of(dst_perm_bits)
+            } else if strip_suid_sgid {
+                state.nodes[dst_index].perm = clear_suid_sgid(state.nodes[dst_index].perm)
+            }
+            if clear_capability {
+                let cap_name = std.bytes.of_str("security.capability")
+                let _ = xattr_remove(mut state, dst_index, cap_name.view_of())
+            }
+            state.nodes[dst_index].mtime = dst_mtime
+            state.nodes[dst_index].ctime = dst_ctime
+            state.clock_seconds = clock_seconds
+            true
+        },
+        .Link { clock_seconds, target_ino, target_nlink, target_ctime, parent_ino, parent_mtime, parent_ctime, name, clear_anonymous } => {
+            if target_ino == 0 || target_ino > state.nodes.len() || parent_ino == 0 || parent_ino > state.nodes.len() {
+                return false
+            }
+            let .Some(name_bytes) = decode_record_bytes(name) else {
+                return false
+            };
+            let target_index = target_ino - 1
+            let parent_index = parent_ino - 1
+            if !state.nodes[target_index].live || !state.nodes[parent_index].live || state.nodes[parent_index].kind != .Directory {
+                return false
+            }
+            if find_child(state, parent_index, name_bytes.view_of()) is .Some(_) {
+                return false
+            }
+            state.clock_seconds = clock_seconds
+            state.nodes[target_index].nlink = target_nlink
+            state.nodes[target_index].ctime = target_ctime
+            if clear_anonymous {
+                state.nodes[target_index].anonymous = false
+            }
+            state.nodes[parent_index].mtime = parent_mtime
+            state.nodes[parent_index].ctime = parent_ctime
+            insert_child_sorted(mut state, parent_index, name_bytes.view_of(), target_ino)
+            true
+        },
+        .Unlink { clock_seconds, parent_ino, parent_mtime, parent_ctime, child_ino, child_nlink, child_ctime, name } => {
+            if parent_ino == 0 || parent_ino > state.nodes.len() || child_ino == 0 || child_ino > state.nodes.len() {
+                return false
+            }
+            let .Some(name_bytes) = decode_record_bytes(name) else {
+                return false
+            };
+            let parent_index = parent_ino - 1
+            if !state.nodes[parent_index].live || state.nodes[parent_index].kind != .Directory {
+                return false
+            }
+            if find_child(state, parent_index, name_bytes.view_of()) != .Some(child_ino) {
+                return false
+            }
+            let child_index = child_ino - 1
+            state.clock_seconds = clock_seconds
+            remove_child(mut state.nodes[parent_index].children, name_bytes.view_of())
+            state.nodes[parent_index].mtime = parent_mtime
+            state.nodes[parent_index].ctime = parent_ctime
+            state.nodes[child_index].nlink = child_nlink
+            state.nodes[child_index].ctime = child_ctime
+            gc_node(mut state, child_index)
+            true
+        },
+        .Rmdir { clock_seconds, parent_ino, parent_nlink, parent_mtime, parent_ctime, child_ino, child_ctime, name } => {
+            if parent_ino == 0 || parent_ino > state.nodes.len() || child_ino == 0 || child_ino > state.nodes.len() {
+                return false
+            }
+            let .Some(name_bytes) = decode_record_bytes(name) else {
+                return false
+            };
+            let parent_index = parent_ino - 1
+            if !state.nodes[parent_index].live || state.nodes[parent_index].kind != .Directory {
+                return false
+            }
+            if find_child(state, parent_index, name_bytes.view_of()) != .Some(child_ino) {
+                return false
+            }
+            let child_index = child_ino - 1
+            if state.nodes[child_index].kind != .Directory {
+                return false
+            }
+            state.clock_seconds = clock_seconds
+            remove_child(mut state.nodes[parent_index].children, name_bytes.view_of())
+            state.nodes[parent_index].nlink = parent_nlink
+            state.nodes[parent_index].mtime = parent_mtime
+            state.nodes[parent_index].ctime = parent_ctime
+            state.nodes[child_index].nlink = 0
+            state.nodes[child_index].ctime = child_ctime
+            gc_node(mut state, child_index)
+            true
+        },
+        .Rename {
+            clock_seconds, old_parent_ino, old_name, new_parent_ino, new_name,
+            child_ino, source_is_dir, child_parent, child_ctime,
+            old_parent_nlink, old_parent_mtime, old_parent_ctime,
+            new_parent_nlink, new_parent_mtime, new_parent_ctime,
+            dest_ino, dest_nlink, dest_ctime,
+        } => {
+            if old_parent_ino == 0 || old_parent_ino > state.nodes.len() || new_parent_ino == 0 || new_parent_ino > state.nodes.len() || child_ino == 0 || child_ino > state.nodes.len() {
+                return false
+            }
+            let .Some(old_name_bytes) = decode_record_bytes(old_name) else {
+                return false
+            };
+            let .Some(new_name_bytes) = decode_record_bytes(new_name) else {
+                return false
+            };
+            let old_parent_index = old_parent_ino - 1
+            let new_parent_index = new_parent_ino - 1
+            if !state.nodes[old_parent_index].live || state.nodes[old_parent_index].kind != .Directory ||
+                !state.nodes[new_parent_index].live || state.nodes[new_parent_index].kind != .Directory {
+                return false
+            }
+            if find_child(state, old_parent_index, old_name_bytes.view_of()) != .Some(child_ino) {
+                return false
+            }
+            if dest_ino != 0 {
+                if dest_ino > state.nodes.len() {
+                    return false
+                }
+                if find_child(state, new_parent_index, new_name_bytes.view_of()) != .Some(dest_ino) {
+                    return false
+                }
+            }
+            let child_index = child_ino - 1
+            if source_is_dir != (state.nodes[child_index].kind == .Directory) {
+                return false
+            }
+            state.clock_seconds = clock_seconds
+            if dest_ino != 0 {
+                let dest_index = dest_ino - 1
+                remove_child(mut state.nodes[new_parent_index].children, new_name_bytes.view_of())
+                state.nodes[dest_index].nlink = dest_nlink
+                state.nodes[dest_index].ctime = dest_ctime
+                gc_node(mut state, dest_index)
+            }
+            remove_child(mut state.nodes[old_parent_index].children, old_name_bytes.view_of())
+            state.nodes[old_parent_index].nlink = old_parent_nlink
+            state.nodes[old_parent_index].mtime = old_parent_mtime
+            state.nodes[old_parent_index].ctime = old_parent_ctime
+            if old_parent_index != new_parent_index {
+                state.nodes[new_parent_index].nlink = new_parent_nlink
+                state.nodes[new_parent_index].mtime = new_parent_mtime
+                state.nodes[new_parent_index].ctime = new_parent_ctime
+            }
+            state.nodes[child_index].ctime = child_ctime
+            if source_is_dir {
+                state.nodes[child_index].parent = child_parent
+            }
+            insert_child_sorted(mut state, new_parent_index, new_name_bytes.view_of(), child_ino)
+            true
+        },
+        .Clock { clock_seconds } => {
+            state.clock_seconds = clock_seconds
+            true
+        },
+    }
+}
+
+priv fn gc_node(mut state: SimpleState, index: u64) needs { std.sys.Fs } {
+    let node = state.nodes[index]
+    if node.live && node.nlink == 0 && node.open_handles == 0 {
+        if state.disk_backed && node_has_content(node.kind) {
+            content_remove(state, node.ino)
+        }
+        state.nodes[index].live = false
+        state.nodes[index].data.clear()
+        state.nodes[index].children.clear()
+        state.nodes[index].xattrs.clear()
+    }
+}
+
+priv fn discard_unlinked(mut state: SimpleState) needs { std.sys.Fs } {
+    for i in 0..state.nodes.len() {
+        gc_node(mut state, i)
+    }
+}
+
+priv fn read_range(bytes: view Vec<u8>, offset: u64, size: u32) -> Vec<u8> {
+    let len = bytes.len()
+    let start = if offset > len { len } else { offset }
+    let end = if start + size.to_u64() > len { len } else { start + size.to_u64() }
+    bytes.view_of()[start..end].to_vec()
+}
+
+priv fn lookup(state: view SimpleState, req: bfuser.filesystem.RequestContext, parent: bfuser.values.INodeNo, name: [u8]) -> bfuser.filesystem.EntryReply fails { bfuser.errno.Errno } {
+    if name.len() > MAX_NAME_LENGTH {
+        fail bfuser.errno.Errno.ENAMETOOLONG
+    }
+    let parent_index = require_node(state, parent)?
+    let parent_node = state.nodes[parent_index]
+    if parent_node.kind != .Directory {
+        fail bfuser.errno.Errno.ENOTDIR
+    }
+    if !directory_searchable(state, req, parent_index) {
+        fail bfuser.errno.Errno.EACCES
+    }
+    if bytes_eq_text(name, ".") {
+        return entry_reply(node_attr(parent_node))
+    }
+    if bytes_eq_text(name, "..") {
+        if parent.value == 1 {
+            fail bfuser.errno.Errno.ENOENT
+        }
+        let ancestor_index = require_node(state, bfuser.values.INodeNo { value: parent_node.parent })?
+        return entry_reply(node_attr(state.nodes[ancestor_index]))
+    }
+    let .Some(child_ino) = find_child(state, parent_index, name) else {
+        fail bfuser.errno.Errno.ENOENT
+    }
+    entry_reply(node_attr(state.nodes[child_ino - 1]))
+}
+
+priv fn getattr(state: view SimpleState, req: bfuser.filesystem.RequestContext, ino: bfuser.values.INodeNo, handle: Option<bfuser.values.FileHandle>) -> bfuser.filesystem.AttrReply fails { bfuser.errno.Errno } {
+    let index = require_node(state, ino)?
+    if handle is .None && !inode_searchable(state, req, ino) {
+        fail bfuser.errno.Errno.EACCES
+    }
+    attr_reply(node_attr(state.nodes[index]))
+}
+
+priv fn readlink(state: view SimpleState, req: bfuser.filesystem.RequestContext, ino: bfuser.values.INodeNo) -> bfuser.filesystem.DataReply needs { std.sys.Fs } fails { bfuser.errno.Errno } {
+    let index = require_node(state, ino)?
+    if !inode_searchable(state, req, ino) {
+        fail bfuser.errno.Errno.EACCES
+    }
+    let node = state.nodes[index]
+    if node.kind != .Symlink {
+        fail bfuser.errno.Errno.EINVAL
+    }
+    if state.disk_backed {
+        .Bytes(content_read_exact(state, node.ino, 0, node.size)?)
+    } else {
+        .Bytes(node.data.clone())
+    }
+}
+
+priv fn prepare_setattr(state: view SimpleState, req: bfuser.filesystem.RequestContext, ino: bfuser.values.INodeNo, handle: Option<bfuser.values.FileHandle>, changes: bfuser.values.SetAttr, kill_suid_gid: bool) -> StoreRecord needs { std.sys.Fs } fails { bfuser.errno.Errno } {
+    let index = require_node(state, ino)?
+    if handle is .None && !inode_searchable(state, req, ino) {
+        fail bfuser.errno.Errno.EACCES
+    }
+    let (clock_seconds, now) = next_time(state)
+    let perm = state.nodes[index].perm
+    let uid = state.nodes[index].uid
+    let gid = state.nodes[index].gid
+    let size = state.nodes[index].size
+    let resize = false
+    let atime = state.nodes[index].atime
+    let mtime = state.nodes[index].mtime
+    let ctime = state.nodes[index].ctime
+    let metadata_changed = false
+    if changes.size is .Some(new_size) {
+        let kind = state.nodes[index].kind
+        if kind == .Directory {
+            fail bfuser.errno.Errno.EISDIR
+        }
+        if kind != .RegularFile {
+            fail bfuser.errno.Errno.EINVAL
+        }
+        if handle is .Some(file_handle) {
+            let .Some(opened) = handle_lookup(state, file_handle, ino) else {
+                fail bfuser.errno.Errno.EACCES
+            }
+            if !opened.write {
+                fail bfuser.errno.Errno.EACCES
+            }
+        } else if !allowed(state, req, state.nodes[index], bfuser.flags.AccessFlags.W_OK) {
+            fail bfuser.errno.Errno.EACCES
+        }
+        if new_size > MAX_FILE_SIZE {
+            fail bfuser.errno.Errno.EFBIG
+        }
+        size = new_size
+        resize = true
+        mtime = now
+        metadata_changed = true
+    }
+    if changes.mode is .Some(mode) {
+        let owner = state.nodes[index].uid
+        if !is_root(state, req) && !is_owner(state, req, owner) {
+            fail bfuser.errno.Errno.EPERM
+        }
+        let requested = mode
+        if kill_suid_gid {
+            requested = strip_privileged_bits(state, req, requested, state.nodes[index].gid, true)
+        } else if !is_root(state, req) && !caller_in_group(state, req, state.nodes[index].gid) {
+            requested = bfuser.flags.Mode.permissions_of((requested.bits & (0o7777 ^ bfuser.flags.Mode.S_ISGID.bits)).to_u32())
+        }
+        perm = requested
+        metadata_changed = true
+    }
+    if changes.uid is .Some(new_uid) {
+        let old_uid = state.nodes[index].uid
+        let no_op_by_owner = new_uid == old_uid && is_owner(state, req, old_uid)
+        if !is_root(state, req) && !no_op_by_owner {
+            fail bfuser.errno.Errno.EPERM
+        }
+    }
+    if changes.gid is .Some(new_gid) {
+        if !is_root(state, req) {
+            if !is_owner(state, req, state.nodes[index].uid) {
+                fail bfuser.errno.Errno.EPERM
+            }
+            if !caller_in_group(state, req, new_gid) {
+                fail bfuser.errno.Errno.EPERM
+            }
+        }
+    }
+    if (changes.uid is .Some(_) || changes.gid is .Some(_) || resize) && kill_suid_gid {
+        let lacking = resize || !caller_has_fsetid(req)
+        perm = strip_privileged_bits(state, req, perm, state.nodes[index].gid, lacking)
+    }
+    if changes.uid is .Some(new_uid) {
+        uid = new_uid
+        metadata_changed = true
+    }
+    if changes.gid is .Some(new_gid) {
+        gid = new_gid
+        metadata_changed = true
+    }
+    if changes.atime is .Some(atime_change) {
+        validate_time_change(state, req, state.nodes[index], atime_change)?
+    }
+    if changes.mtime is .Some(mtime_change) {
+        validate_time_change(state, req, state.nodes[index], mtime_change)?
+    }
+    if changes.atime is .Some(atime_change) {
+        atime = time_value(atime_change, now)
+        metadata_changed = true
+    }
+    if changes.mtime is .Some(mtime_change) {
+        mtime = time_value(mtime_change, now)
+        metadata_changed = true
+    }
+    if changes.ctime is .Some(new_ctime) {
+        ctime = new_ctime
+    } else if metadata_changed {
+        ctime = now
+    }
+    let acl_access_name = std.bytes.of_str("system.posix_acl_access")
+    let capability_name = std.bytes.of_str("security.capability")
+    let clear_capability = (changes.size is .Some(_) || changes.uid is .Some(_) || changes.gid is .Some(_))
+        && xattr_index(state, index, capability_name.view_of()) is .Some(_)
+    let chmod_acl = state.posix_acl && changes.mode is .Some(_)
+        && xattr_index(state, index, acl_access_name.view_of()) is .Some(_)
+    let xattrs_changed = clear_capability || chmod_acl
+    let stored_xattrs: Vec<StoredXattr> = []
+    if xattrs_changed {
+        let current: Vec<SimpleXattr> = []
+        for i in 0..state.nodes[index].xattrs.len() {
+            current.push(SimpleXattr {
+                name: state.nodes[index].xattrs[i].name.clone(),
+                value: state.nodes[index].xattrs[i].value.clone(),
+            })
+        }
+        let after: Vec<SimpleXattr> = current
+        if clear_capability {
+            let (filtered, _) = clone_xattrs_without(after.view_of(), capability_name.view_of())
+            after = filtered
+        }
+        if chmod_acl {
+            let (updated, _) = clone_xattrs_with_acl_chmod(after.view_of(), perm.bits)
+            after = updated
+        }
+        stored_xattrs = encode_xattrs(after.view_of())
+    }
+    StoreRecord.Setattr {
+        clock_seconds,
+        ino: ino.value,
+        perm,
+        uid,
+        gid,
+        size,
+        resize,
+        atime,
+        mtime,
+        ctime,
+        xattrs_changed,
+        xattrs: stored_xattrs,
+    }
+}
+
+priv fn setattr(mut state: SimpleState, req: bfuser.filesystem.RequestContext, ino: bfuser.values.INodeNo, handle: Option<bfuser.values.FileHandle>, changes: bfuser.values.SetAttr, kill_suid_gid: bool) -> bfuser.filesystem.AttrReply needs { std.sys.Fs } fails { bfuser.errno.Errno } {
+    let record = prepare_setattr(state, req, ino, handle, changes, kill_suid_gid)?
+    let _ = apply_record(mut state, move record)
+    attr_reply(node_attr(state.nodes[ino.value - 1]))
+}
+
+priv fn access(state: view SimpleState, req: bfuser.filesystem.RequestContext, ino: bfuser.values.INodeNo, mask: bfuser.flags.AccessFlags) -> () fails { bfuser.errno.Errno } {
+    let index = require_node(state, ino)?
+    if !inode_searchable(state, req, ino) {
+        fail bfuser.errno.Errno.EACCES
+    }
+    if !allowed(state, req, state.nodes[index], mask) {
+        fail bfuser.errno.Errno.EACCES
+    }
+    ()
+}
+
+priv fn prepare_create(state: view SimpleState, req: bfuser.filesystem.RequestContext, creation: bfuser.filesystem.Creation, name: [u8], flags: bfuser.flags.OpenFlags) -> StoreRecord fails { bfuser.errno.Errno } {
+    validate_name(name)?
+    let parent_index = require_node(state, creation.parent)?
+    let parent_node = state.nodes[parent_index]
+    if parent_node.kind != .Directory {
+        fail bfuser.errno.Errno.ENOTDIR
+    }
+    if !allowed(state, req, parent_node, bfuser.flags.AccessFlags.W_OK) || !directory_searchable(state, req, parent_index) {
+        fail bfuser.errno.Errno.EACCES
+    }
+    if find_child(state, parent_index, name) is .Some(_) {
+        fail bfuser.errno.Errno.EEXIST
+    }
+    if flags.bits & 3 == 3 {
+        fail bfuser.errno.Errno.EINVAL
+    }
+    let (clock_seconds, now) = next_time(state)
+    let (perm, xattrs) = prepare_creation_mode(state, req, parent_index, creation, .RegularFile)
+    StoreRecord.NewNode {
+        clock_seconds,
+        parent_ino: creation.parent.value,
+        parent_mtime: now,
+        parent_ctime: now,
+        parent_nlink: parent_node.nlink,
+        new_ino: state.nodes.len() + 1,
+        name: std.enc.base64_str(name, .Standard),
+        node_parent: 0,
+        kind: .RegularFile,
+        perm,
+        uid: creation.owner.uid,
+        gid: child_gid(parent_node, creation.owner),
+        nlink: 1,
+        size: 0,
+        atime: now,
+        mtime: now,
+        ctime: now,
+        data: "",
+        crtime: now,
+        xattrs,
+    }
+}
+
+priv fn finish_create(mut state: SimpleState, flags: bfuser.flags.OpenFlags) -> bfuser.filesystem.CreateReply fails { bfuser.errno.Errno } {
+    let new_ino = state.nodes.len()
+    let attr = node_attr(state.nodes[new_ino - 1])
+    let (read, write) = open_access(flags)
+    let handle = allocate_handle(mut state, new_ino, read, write, false)
+    let opened = bfuser.filesystem.OpenReply.ordinary(handle, reply_flags(state))?
+    bfuser.filesystem.CreateReply { entry: entry_reply(attr), opened }
+}
+
+priv fn create(mut state: SimpleState, req: bfuser.filesystem.RequestContext, creation: bfuser.filesystem.Creation, name: [u8], flags: bfuser.flags.OpenFlags) -> bfuser.filesystem.CreateReply needs { std.sys.Fs } fails { bfuser.errno.Errno } {
+    let record = prepare_create(state, req, creation, name, flags)?
+    let _ = apply_record(mut state, move record)
+    finish_create(mut state, flags)?
+}
+
+priv fn prepare_mkdir(state: view SimpleState, req: bfuser.filesystem.RequestContext, creation: bfuser.filesystem.Creation, name: [u8]) -> StoreRecord fails { bfuser.errno.Errno } {
+    validate_name(name)?
+    let parent_index = require_node(state, creation.parent)?
+    let parent_node = state.nodes[parent_index]
+    if parent_node.kind != .Directory {
+        fail bfuser.errno.Errno.ENOTDIR
+    }
+    if !allowed(state, req, parent_node, bfuser.flags.AccessFlags.W_OK) || !directory_searchable(state, req, parent_index) {
+        fail bfuser.errno.Errno.EACCES
+    }
+    if find_child(state, parent_index, name) is .Some(_) {
+        fail bfuser.errno.Errno.EEXIST
+    }
+    let (clock_seconds, now) = next_time(state)
+    let (base_perm, xattrs) = prepare_creation_mode(state, req, parent_index, creation, .Directory)
+    let perm = if parent_node.perm.contains(bfuser.flags.Mode.S_ISGID) {
+        base_perm.union(bfuser.flags.Mode.S_ISGID)
+    } else {
+        base_perm
+    }
+    StoreRecord.NewNode {
+        clock_seconds,
+        parent_ino: creation.parent.value,
+        parent_mtime: now,
+        parent_ctime: now,
+        parent_nlink: parent_node.nlink + 1,
+        new_ino: state.nodes.len() + 1,
+        name: std.enc.base64_str(name, .Standard),
+        node_parent: creation.parent.value,
+        kind: .Directory,
+        perm,
+        uid: creation.owner.uid,
+        gid: child_gid(parent_node, creation.owner),
+        nlink: 2,
+        size: BLOCK_SIZE.to_u64(),
+        atime: now,
+        mtime: now,
+        ctime: now,
+        data: "",
+        crtime: now,
+        xattrs,
+    }
+}
+
+priv fn finish_entry(state: view SimpleState) -> bfuser.filesystem.EntryReply {
+    let new_ino = state.nodes.len()
+    entry_reply(node_attr(state.nodes[new_ino - 1]))
+}
+
+priv fn mkdir(mut state: SimpleState, req: bfuser.filesystem.RequestContext, creation: bfuser.filesystem.Creation, name: [u8]) -> bfuser.filesystem.EntryReply needs { std.sys.Fs } fails { bfuser.errno.Errno } {
+    let record = prepare_mkdir(state, req, creation, name)?
+    let _ = apply_record(mut state, move record)
+    finish_entry(state)
+}
+
+priv fn prepare_symlink(state: view SimpleState, req: bfuser.filesystem.RequestContext, parent: bfuser.values.INodeNo, name: [u8], target: [u8], owner: bfuser.values.Owner) -> StoreRecord fails { bfuser.errno.Errno } {
+    validate_name(name)?
+    validate_symlink_target(target)?
+    let parent_index = require_node(state, parent)?
+    let parent_node = state.nodes[parent_index]
+    if parent_node.kind != .Directory {
+        fail bfuser.errno.Errno.ENOTDIR
+    }
+    if !allowed(state, req, parent_node, bfuser.flags.AccessFlags.W_OK) || !directory_searchable(state, req, parent_index) {
+        fail bfuser.errno.Errno.EACCES
+    }
+    if find_child(state, parent_index, name) is .Some(_) {
+        fail bfuser.errno.Errno.EEXIST
+    }
+    let (clock_seconds, now) = next_time(state)
+    StoreRecord.NewNode {
+        clock_seconds,
+        parent_ino: parent.value,
+        parent_mtime: now,
+        parent_ctime: now,
+        parent_nlink: parent_node.nlink,
+        new_ino: state.nodes.len() + 1,
+        name: std.enc.base64_str(name, .Standard),
+        node_parent: 0,
+        kind: .Symlink,
+        perm: bfuser.flags.Mode.permissions_of(0o777),
+        uid: owner.uid,
+        gid: child_gid(parent_node, owner),
+        nlink: 1,
+        size: target.len(),
+        atime: now,
+        mtime: now,
+        ctime: now,
+        data: std.enc.base64_str(target, .Standard),
+        crtime: now,
+    }
+}
+
+priv fn symlink(mut state: SimpleState, req: bfuser.filesystem.RequestContext, parent: bfuser.values.INodeNo, name: [u8], target: [u8], owner: bfuser.values.Owner, _security_contexts: [bfuser.filesystem.SecurityContext]) -> bfuser.filesystem.EntryReply needs { std.sys.Fs } fails { bfuser.errno.Errno } {
+    let record = prepare_symlink(state, req, parent, name, target, owner)?
+    let _ = apply_record(mut state, move record)
+    finish_entry(state)
+}
+
+priv fn prepare_link(state: view SimpleState, req: bfuser.filesystem.RequestContext, ino: bfuser.values.INodeNo, new_parent: bfuser.values.INodeNo, new_name: [u8]) -> StoreRecord fails { bfuser.errno.Errno } {
+    validate_name(new_name)?
+    let index = require_node(state, ino)?
+    if !inode_searchable(state, req, ino) {
+        fail bfuser.errno.Errno.EACCES
+    }
+    let target = state.nodes[index]
+    if target.nlink == 0 && !target.anonymous {
+        fail bfuser.errno.Errno.ENOENT
+    }
+    if target.kind == .Directory {
+        fail bfuser.errno.Errno.EPERM
+    }
+    let new_parent_index = require_node(state, new_parent)?
+    let parent_node = state.nodes[new_parent_index]
+    if parent_node.kind != .Directory {
+        fail bfuser.errno.Errno.ENOTDIR
+    }
+    if !allowed(state, req, parent_node, bfuser.flags.AccessFlags.W_OK) || !directory_searchable(state, req, new_parent_index) {
+        fail bfuser.errno.Errno.EACCES
+    }
+    if find_child(state, new_parent_index, new_name) is .Some(_) {
+        fail bfuser.errno.Errno.EEXIST
+    }
+    let (clock_seconds, now) = next_time(state)
+    StoreRecord.Link {
+        clock_seconds,
+        target_ino: ino.value,
+        target_nlink: target.nlink + 1,
+        target_ctime: now,
+        parent_ino: new_parent.value,
+        parent_mtime: now,
+        parent_ctime: now,
+        name: std.enc.base64_str(new_name, .Standard),
+        clear_anonymous: target.anonymous,
+    }
+}
+
+priv fn link(mut state: SimpleState, req: bfuser.filesystem.RequestContext, ino: bfuser.values.INodeNo, new_parent: bfuser.values.INodeNo, new_name: [u8]) -> bfuser.filesystem.EntryReply needs { std.sys.Fs } fails { bfuser.errno.Errno } {
+    let record = prepare_link(state, req, ino, new_parent, new_name)?
+    let _ = apply_record(mut state, move record)
+    entry_reply(node_attr(state.nodes[ino.value - 1]))
+}
+
+priv fn open(mut state: SimpleState, req: bfuser.filesystem.RequestContext, ino: bfuser.values.INodeNo, flags: bfuser.flags.OpenFlags) -> bfuser.filesystem.OpenReply fails { bfuser.errno.Errno } {
+    let index = require_node(state, ino)?
+    if !inode_searchable(state, req, ino) {
+        fail bfuser.errno.Errno.EACCES
+    }
+    let node = state.nodes[index]
+    if node.kind == .Directory {
+        fail bfuser.errno.Errno.EISDIR
+    }
+    if node.kind != .RegularFile {
+        fail bfuser.errno.Errno.EINVAL
+    }
+    let acc = flags.acc_mode()
+    let truncating = (flags.bits & LINUX_O_TRUNC) != 0
+    if acc is .ReadOnly && truncating {
+        fail bfuser.errno.Errno.EACCES
+    }
+    let (read, write) = open_access(flags)
+    let mask = if acc is .ReadOnly && (flags.bits & LINUX_FMODE_EXEC) != 0 {
+        bfuser.flags.AccessFlags.X_OK
+    } else {
+        access_mask(read, write)
+    }
+    if !allowed(state, req, node, mask) {
+        fail bfuser.errno.Errno.EACCES
+    }
+    let handle = allocate_handle(mut state, ino.value, read, write, false)
+    bfuser.filesystem.OpenReply.ordinary(handle, reply_flags(state))?
+}
+
+priv fn opendir(mut state: SimpleState, req: bfuser.filesystem.RequestContext, ino: bfuser.values.INodeNo, flags: bfuser.flags.OpenFlags) -> bfuser.filesystem.OpenReply fails { bfuser.errno.Errno } {
+    let index = require_node(state, ino)?
+    if !inode_searchable(state, req, ino) {
+        fail bfuser.errno.Errno.EACCES
+    }
+    let node = state.nodes[index]
+    if node.kind != .Directory {
+        fail bfuser.errno.Errno.ENOTDIR
+    }
+    let (read, write) = open_access(flags)
+    if !allowed(state, req, node, access_mask(read, write)) {
+        fail bfuser.errno.Errno.EACCES
+    }
+    let handle = allocate_handle(mut state, ino.value, read, write, true)
+    bfuser.filesystem.OpenReply.ordinary(handle, reply_flags(state))?
+}
+
+priv fn read(mut state: SimpleState, file: bfuser.filesystem.FilePosition, size: u32) -> bfuser.filesystem.DataReply needs { std.sys.Fs } fails { bfuser.errno.Errno } {
+    let .Some(opened) = handle_lookup(state, file.handle, file.ino) else {
+        fail bfuser.errno.Errno.EACCES
+    }
+    if !opened.read || opened.directory {
+        fail bfuser.errno.Errno.EACCES
+    }
+    let index = require_node(state, file.ino)?
+    let node = state.nodes[index]
+    if node.kind == .Directory {
+        fail bfuser.errno.Errno.EISDIR
+    }
+    if node.kind != .RegularFile {
+        fail bfuser.errno.Errno.EINVAL
+    }
+    let reply: bfuser.filesystem.DataReply = if state.disk_backed {
+        let available = if file.offset >= node.size { 0u64 } else { node.size - file.offset }
+        let wanted = size.to_u64()
+        let count = if wanted > available { available } else { wanted }
+        .Bytes(content_read_exact(state, node.ino, file.offset, count)?)
+    } else {
+        .Bytes(read_range(node.data, file.offset, size))
+    };
+    let (clock_seconds, now) = next_time(state)
+    state.clock_seconds = clock_seconds
+    state.nodes[index].atime = now
+    state.store_dirty = true
+    reply
+}
+
+priv fn prepare_write(state: view SimpleState, req: bfuser.filesystem.RequestContext, file: bfuser.filesystem.FilePosition, data: [u8], write_flags: bfuser.flags.WriteFlags) -> StoreRecord needs { std.sys.Fs } fails { bfuser.errno.Errno } {
+    let .Some(opened) = handle_lookup(state, file.handle, file.ino) else {
+        fail bfuser.errno.Errno.EACCES
+    }
+    if !opened.write || opened.directory {
+        fail bfuser.errno.Errno.EACCES
+    }
+    let index = require_node(state, file.ino)?
+    let kind = state.nodes[index].kind
+    if kind == .Directory {
+        fail bfuser.errno.Errno.EISDIR
+    }
+    if kind != .RegularFile {
+        fail bfuser.errno.Errno.EINVAL
+    }
+    if data.len() > std.u32.MAX.to_u64() {
+        fail bfuser.errno.Errno.EINVAL
+    }
+    if file.offset > MAX_FILE_SIZE || data.len() > MAX_FILE_SIZE - file.offset {
+        fail bfuser.errno.Errno.EFBIG
+    }
+    let end = file.offset + data.len()
+    let current_size = if state.disk_backed { state.nodes[index].size } else { state.nodes[index].data.len() }
+    let next_size = if end > current_size { end } else { current_size }
+    let perm = if write_flags.contains(bfuser.flags.WriteFlags.FUSE_WRITE_KILL_SUIDGID) {
+        strip_privileged_bits(state, req, state.nodes[index].perm, state.nodes[index].gid, true)
+    } else {
+        state.nodes[index].perm
+    }
+    let (clock_seconds, now) = next_time(state)
+    let capability_name = std.bytes.of_str("security.capability")
+    let clear_capability = xattr_index(state, index, capability_name.view_of()) is .Some(_)
+    StoreRecord.Write {
+        clock_seconds,
+        ino: file.ino.value,
+        offset: file.offset,
+        size: next_size,
+        perm,
+        mtime: now,
+        ctime: now,
+        data: std.enc.base64_str(data, .Standard),
+        clear_capability,
+    }
+}
+
+priv fn write(mut state: SimpleState, req: bfuser.filesystem.RequestContext, file: bfuser.filesystem.FilePosition, data: [u8], write_flags: bfuser.flags.WriteFlags) -> bfuser.filesystem.WriteReply needs { std.sys.Fs } fails { bfuser.errno.Errno } {
+    let record = prepare_write(state, req, file, data, write_flags)?
+    let count = data.len().to_u32()
+    let _ = apply_record(mut state, move record)
+    bfuser.filesystem.WriteReply { count }
+}
+
+priv fn prepare_unlink(state: view SimpleState, req: bfuser.filesystem.RequestContext, parent: bfuser.values.INodeNo, name: [u8]) -> StoreRecord fails { bfuser.errno.Errno } {
+    validate_name(name)?
+    let parent_index = require_node(state, parent)?
+    let parent_node = state.nodes[parent_index]
+    if parent_node.kind != .Directory {
+        fail bfuser.errno.Errno.ENOTDIR
+    }
+    if !allowed(state, req, parent_node, bfuser.flags.AccessFlags.W_OK) || !directory_searchable(state, req, parent_index) {
+        fail bfuser.errno.Errno.EACCES
+    }
+    let .Some(child_ino) = find_child(state, parent_index, name) else {
+        fail bfuser.errno.Errno.ENOENT
+    }
+    let child_index = child_ino - 1
+    if state.nodes[child_index].kind == .Directory {
+        fail bfuser.errno.Errno.EISDIR
+    }
+    if sticky_denied(state, req, parent_node, state.nodes[child_index]) {
+        fail bfuser.errno.Errno.EACCES
+    }
+    let child_nlink = if state.nodes[child_index].nlink > 0 { state.nodes[child_index].nlink - 1 } else { 0 }
+    let (clock_seconds, now) = next_time(state)
+    StoreRecord.Unlink {
+        clock_seconds,
+        parent_ino: parent.value,
+        parent_mtime: now,
+        parent_ctime: now,
+        child_ino,
+        child_nlink,
+        child_ctime: now,
+        name: std.enc.base64_str(name, .Standard),
+    }
+}
+
+priv fn unlink(mut state: SimpleState, req: bfuser.filesystem.RequestContext, parent: bfuser.values.INodeNo, name: [u8]) -> () needs { std.sys.Fs } fails { bfuser.errno.Errno } {
+    let record = prepare_unlink(state, req, parent, name)?
+    let _ = apply_record(mut state, move record)
+    ()
+}
+
+priv fn prepare_rmdir(state: view SimpleState, req: bfuser.filesystem.RequestContext, parent: bfuser.values.INodeNo, name: [u8]) -> StoreRecord fails { bfuser.errno.Errno } {
+    validate_name(name)?
+    let parent_index = require_node(state, parent)?
+    let parent_node = state.nodes[parent_index]
+    if parent_node.kind != .Directory {
+        fail bfuser.errno.Errno.ENOTDIR
+    }
+    if !allowed(state, req, parent_node, bfuser.flags.AccessFlags.W_OK) || !directory_searchable(state, req, parent_index) {
+        fail bfuser.errno.Errno.EACCES
+    }
+    let .Some(child_ino) = find_child(state, parent_index, name) else {
+        fail bfuser.errno.Errno.ENOENT
+    }
+    let child_index = child_ino - 1
+    let child = state.nodes[child_index]
+    if child.kind != .Directory {
+        fail bfuser.errno.Errno.ENOTDIR
+    }
+    if child.children.len() > 0 {
+        fail bfuser.errno.Errno.ENOTEMPTY
+    }
+    if sticky_denied(state, req, parent_node, child) {
+        fail bfuser.errno.Errno.EACCES
+    }
+    let (clock_seconds, now) = next_time(state)
+    StoreRecord.Rmdir {
+        clock_seconds,
+        parent_ino: parent.value,
+        parent_nlink: parent_node.nlink - 1,
+        parent_mtime: now,
+        parent_ctime: now,
+        child_ino,
+        child_ctime: now,
+        name: std.enc.base64_str(name, .Standard),
+    }
+}
+
+priv fn rmdir(mut state: SimpleState, req: bfuser.filesystem.RequestContext, parent: bfuser.values.INodeNo, name: [u8]) -> () needs { std.sys.Fs } fails { bfuser.errno.Errno } {
+    let record = prepare_rmdir(state, req, parent, name)?
+    let _ = apply_record(mut state, move record)
+    ()
+}
+
+priv fn prepare_rename(state: view SimpleState, req: bfuser.filesystem.RequestContext, parent: bfuser.values.INodeNo, name: [u8], new_parent: bfuser.values.INodeNo, new_name: [u8], flags: bfuser.flags.RenameFlags) -> Option<StoreRecord> fails { bfuser.errno.Errno } {
+    validate_name(name)?
+    validate_name(new_name)?
+    let no_replace = flags.contains(bfuser.flags.RenameFlags.RENAME_NOREPLACE)
+    if flags.bits != 0 && flags.bits != bfuser.flags.RenameFlags.RENAME_NOREPLACE.bits {
+        fail bfuser.errno.Errno.EINVAL
+    }
+    let parent_index = require_node(state, parent)?
+    let parent_node = state.nodes[parent_index]
+    if parent_node.kind != .Directory {
+        fail bfuser.errno.Errno.ENOTDIR
+    }
+    let new_parent_index = require_node(state, new_parent)?
+    let new_parent_node = state.nodes[new_parent_index]
+    if new_parent_node.kind != .Directory {
+        fail bfuser.errno.Errno.ENOTDIR
+    }
+    if !allowed(state, req, parent_node, bfuser.flags.AccessFlags.W_OK) || !directory_searchable(state, req, parent_index) {
+        fail bfuser.errno.Errno.EACCES
+    }
+    if !allowed(state, req, new_parent_node, bfuser.flags.AccessFlags.W_OK) || !directory_searchable(state, req, new_parent_index) {
+        fail bfuser.errno.Errno.EACCES
+    }
+    let .Some(child_ino) = find_child(state, parent_index, name) else {
+        fail bfuser.errno.Errno.ENOENT
+    }
+    let child_index = child_ino - 1
+    let source_node = state.nodes[child_index]
+    if parent.value == new_parent.value && bytes_eq(name, new_name) {
+        return .None
+    }
+    if sticky_denied(state, req, parent_node, source_node) {
+        fail bfuser.errno.Errno.EACCES
+    }
+    let source_is_dir = source_node.kind == .Directory
+    if source_is_dir && parent.value != new_parent.value && !allowed(state, req, source_node, bfuser.flags.AccessFlags.W_OK) {
+        fail bfuser.errno.Errno.EACCES
+    }
+    let dest_ino = find_child(state, new_parent_index, new_name) ?? 0
+    let dest_is_dir = false
+    if dest_ino != 0 {
+        let dest_index = dest_ino - 1
+        let dest_node = state.nodes[dest_index]
+        if sticky_denied(state, req, new_parent_node, dest_node) {
+            fail bfuser.errno.Errno.EACCES
+        }
+        if no_replace {
+            fail bfuser.errno.Errno.EEXIST
+        }
+        if dest_ino == child_ino {
+            let (clock_seconds, _now) = next_time(state)
+            return .Some(StoreRecord.Clock { clock_seconds })
+        }
+        dest_is_dir = dest_node.kind == .Directory
+        if dest_is_dir {
+            if state.nodes[dest_index].children.len() > 0 {
+                fail bfuser.errno.Errno.ENOTEMPTY
+            }
+            if !source_is_dir {
+                fail bfuser.errno.Errno.EISDIR
+            }
+        } else if source_is_dir {
+            fail bfuser.errno.Errno.ENOTDIR
+        }
+    }
+    let (clock_seconds, now) = next_time(state)
+    let final_old_nlink = parent_node.nlink
+    let final_new_nlink = new_parent_node.nlink
+    if parent.value == new_parent.value {
+        if dest_ino != 0 && dest_is_dir {
+            final_old_nlink -= 1
+            final_new_nlink -= 1
+        }
+    } else {
+        if dest_ino != 0 && dest_is_dir {
+            final_new_nlink -= 1
+        }
+        if source_is_dir {
+            final_old_nlink -= 1
+            final_new_nlink += 1
+        }
+    }
+    let dest_nlink = if dest_ino != 0 {
+        if dest_is_dir {
+            0u32
+        } else {
+            let current = state.nodes[dest_ino - 1].nlink
+            if current > 0 { current - 1 } else { 0 }
+        }
+    } else {
+        0u32
+    }
+    .Some(StoreRecord.Rename {
+        clock_seconds,
+        old_parent_ino: parent.value,
+        old_name: std.enc.base64_str(name, .Standard),
+        new_parent_ino: new_parent.value,
+        new_name: std.enc.base64_str(new_name, .Standard),
+        child_ino,
+        source_is_dir,
+        child_parent: if source_is_dir { new_parent.value } else { 0 },
+        child_ctime: now,
+        old_parent_nlink: final_old_nlink,
+        old_parent_mtime: now,
+        old_parent_ctime: now,
+        new_parent_nlink: final_new_nlink,
+        new_parent_mtime: now,
+        new_parent_ctime: now,
+        dest_ino,
+        dest_nlink,
+        dest_ctime: now,
+    })
+}
+
+priv fn rename(mut state: SimpleState, req: bfuser.filesystem.RequestContext, parent: bfuser.values.INodeNo, name: [u8], new_parent: bfuser.values.INodeNo, new_name: [u8], flags: bfuser.flags.RenameFlags, _owner: Option<bfuser.values.Owner>) -> () needs { std.sys.Fs } fails { bfuser.errno.Errno } {
+    let record = prepare_rename(state, req, parent, name, new_parent, new_name, flags)?
+    match move record {
+        .Some(rec) => { let _ = apply_record(mut state, move rec) },
+        .None => (),
+    }
+    ()
+}
+
+priv fn prepare_mknod(state: view SimpleState, req: bfuser.filesystem.RequestContext, creation: bfuser.filesystem.Creation, name: [u8], kind: bfuser.values.FileType, rdev: u32) -> StoreRecord fails { bfuser.errno.Errno } {
+    validate_name(name)?
+    if kind == .Symlink {
+        fail bfuser.errno.Errno.EPERM
+    }
+    let parent_index = require_node(state, creation.parent)?
+    let parent_node = state.nodes[parent_index]
+    if parent_node.kind != .Directory {
+        fail bfuser.errno.Errno.ENOTDIR
+    }
+    if !allowed(state, req, parent_node, bfuser.flags.AccessFlags.W_OK) || !directory_searchable(state, req, parent_index) {
+        fail bfuser.errno.Errno.EACCES
+    }
+    if find_child(state, parent_index, name) is .Some(_) {
+        fail bfuser.errno.Errno.EEXIST
+    }
+    let (clock_seconds, now) = next_time(state)
+    let is_dir = kind == .Directory
+    let device_rdev = if kind == .CharDevice || kind == .BlockDevice { rdev } else { 0 }
+    let node_size = 0
+    let node_nlink = if is_dir { 2 } else { 1 }
+    let parent_nlink = if is_dir { parent_node.nlink + 1 } else { parent_node.nlink }
+    let (perm, xattrs) = prepare_creation_mode(state, req, parent_index, creation, kind)
+    StoreRecord.NewNode {
+        clock_seconds,
+        parent_ino: creation.parent.value,
+        parent_mtime: now,
+        parent_ctime: now,
+        parent_nlink,
+        new_ino: state.nodes.len() + 1,
+        name: std.enc.base64_str(name, .Standard),
+        node_parent: if is_dir { creation.parent.value } else { 0 },
+        kind,
+        perm,
+        uid: creation.owner.uid,
+        gid: child_gid(parent_node, creation.owner),
+        nlink: node_nlink,
+        size: node_size,
+        atime: now,
+        mtime: now,
+        ctime: now,
+        data: "",
+        rdev: device_rdev,
+        crtime: now,
+        xattrs,
+        add_entry: true,
+        node_anonymous: false,
+    }
+}
+
+priv fn mknod(mut state: SimpleState, req: bfuser.filesystem.RequestContext, creation: bfuser.filesystem.Creation, name: [u8], kind: bfuser.values.FileType, rdev: u32) -> bfuser.filesystem.EntryReply needs { std.sys.Fs } fails { bfuser.errno.Errno } {
+    let record = prepare_mknod(state, req, creation, name, kind, rdev)?
+    let _ = apply_record(mut state, move record)
+    finish_entry(state)
+}
+
+priv fn prepare_tmpfile(state: view SimpleState, req: bfuser.filesystem.RequestContext, creation: bfuser.filesystem.Creation, flags: bfuser.flags.OpenFlags) -> StoreRecord fails { bfuser.errno.Errno } {
+    match flags.acc_mode() {
+        .WriteOnly => (),
+        .ReadWrite => (),
+        .ReadOnly => fail bfuser.errno.Errno.EINVAL,
+    }
+    let parent_index = require_node(state, creation.parent)?
+    let parent_node = state.nodes[parent_index]
+    if parent_node.kind != .Directory {
+        fail bfuser.errno.Errno.ENOTDIR
+    }
+    if !allowed(state, req, parent_node, bfuser.flags.AccessFlags.W_OK.union(bfuser.flags.AccessFlags.X_OK)) || !directory_searchable(state, req, parent_index) {
+        fail bfuser.errno.Errno.EACCES
+    }
+    let (clock_seconds, now) = next_time(state)
+    let (perm, xattrs) = prepare_creation_mode(state, req, parent_index, creation, .RegularFile)
+    StoreRecord.NewNode {
+        clock_seconds,
+        parent_ino: creation.parent.value,
+        parent_mtime: parent_node.mtime,
+        parent_ctime: parent_node.ctime,
+        parent_nlink: parent_node.nlink,
+        new_ino: state.nodes.len() + 1,
+        name: "",
+        node_parent: 0,
+        kind: .RegularFile,
+        perm,
+        uid: creation.owner.uid,
+        gid: child_gid(parent_node, creation.owner),
+        nlink: 0,
+        size: 0,
+        atime: now,
+        mtime: now,
+        ctime: now,
+        data: "",
+        rdev: 0,
+        crtime: now,
+        xattrs,
+        add_entry: false,
+        node_anonymous: true,
+    }
+}
+
+priv fn finish_tmpfile(mut state: SimpleState, flags: bfuser.flags.OpenFlags) -> bfuser.filesystem.CreateReply fails { bfuser.errno.Errno } {
+    let new_ino = state.nodes.len()
+    let attr = node_attr(state.nodes[new_ino - 1])
+    let (read, write) = open_access(flags)
+    let handle = allocate_handle(mut state, new_ino, read, write, false)
+    let opened = bfuser.filesystem.OpenReply.ordinary(handle, reply_flags(state))?
+    bfuser.filesystem.CreateReply { entry: entry_reply(attr), opened }
+}
+
+priv fn tmpfile(mut state: SimpleState, req: bfuser.filesystem.RequestContext, creation: bfuser.filesystem.Creation, flags: bfuser.flags.OpenFlags) -> bfuser.filesystem.CreateReply needs { std.sys.Fs } fails { bfuser.errno.Errno } {
+    let record = prepare_tmpfile(state, req, creation, flags)?
+    let _ = apply_record(mut state, move record)
+    finish_tmpfile(mut state, flags)?
+}
+
+priv fn statx(state: view SimpleState, req: bfuser.filesystem.RequestContext, ino: bfuser.values.INodeNo, handle: Option<bfuser.values.FileHandle>) -> bfuser.filesystem.StatxReply fails { bfuser.errno.Errno } {
+    let index = require_node(state, ino)?
+    if handle is .None && !inode_searchable(state, req, ino) {
+        fail bfuser.errno.Errno.EACCES
+    }
+    let attr = node_attr(state.nodes[index])
+    bfuser.filesystem.StatxReply {
+        attr: bfuser.values.StatxAttr {
+            attr,
+            btime: .Some(state.nodes[index].crtime),
+            attributes: bfuser.flags.StatxAttributes.empty(),
+            attributes_mask: bfuser.flags.StatxAttributes.IMMUTABLE
+                .union(bfuser.flags.StatxAttributes.APPEND)
+                .union(bfuser.flags.StatxAttributes.NODUMP),
+        },
+        ttl: TTL,
+    }
+}
+
+priv fn readdirplus(state: view SimpleState, dir: bfuser.filesystem.DirectoryPosition) -> bfuser.filesystem.DirectoryPlusReply fails { bfuser.errno.Errno } {
+    let reply = readdir(state, dir)?
+    let entries: Vec<bfuser.filesystem.DirectoryPlusEntry> = []
+    for i in 0..reply.entries.len() {
+        let entry = reply.entries[i]
+        let ino = entry.ino
+        if node_index(state, ino) is .Some(index) {
+            entries.push(bfuser.filesystem.DirectoryPlusEntry.WithAttr {
+                name: entry.name.clone(),
+                next_cookie: entry.next_cookie,
+                entry: entry_reply(node_attr(state.nodes[index])),
+            })
+        } else {
+            entries.push(bfuser.filesystem.DirectoryPlusEntry.WithoutAttr(bfuser.filesystem.DirectoryEntry {
+                ino: entry.ino,
+                kind: entry.kind,
+                name: entry.name.clone(),
+                next_cookie: entry.next_cookie,
+            }))
+        }
+    }
+    bfuser.filesystem.DirectoryPlusReply { entries }
+}
+
+priv fn lseek(state: view SimpleState, file: bfuser.filesystem.FilePosition, whence: bfuser.flags.Whence) -> bfuser.filesystem.SeekReply fails { bfuser.errno.Errno } {
+    let .Some(opened) = handle_lookup(state, file.handle, file.ino) else {
+        fail bfuser.errno.Errno.EBADF
+    }
+    if opened.directory {
+        fail bfuser.errno.Errno.EISDIR
+    }
+    let index = require_node(state, file.ino)?
+    if state.nodes[index].kind != .RegularFile {
+        fail bfuser.errno.Errno.EINVAL
+    }
+    let size = state.nodes[index].size
+    if file.offset >= size {
+        fail bfuser.errno.Errno.ENXIO
+    }
+    let offset = match whence {
+        .Data => file.offset,
+        .Hole => size,
+    }
+    bfuser.filesystem.SeekReply { offset }
+}
+
+priv fn prepare_fallocate(state: view SimpleState, req: bfuser.filesystem.RequestContext, file: bfuser.filesystem.FilePosition, length: u64, mode: bfuser.flags.FallocateFlags) -> StoreRecord needs { std.sys.Fs } fails { bfuser.errno.Errno } {
+    let .Some(opened) = handle_lookup(state, file.handle, file.ino) else {
+        fail bfuser.errno.Errno.EBADF
+    }
+    if !opened.write || opened.directory {
+        fail bfuser.errno.Errno.EACCES
+    }
+    let index = require_node(state, file.ino)?
+    if state.nodes[index].kind != .RegularFile {
+        fail bfuser.errno.Errno.EINVAL
+    }
+    if (mode.bits & 0x13) != mode.bits {
+        fail bfuser.errno.Errno.EOPNOTSUPP
+    }
+    if mode.contains(bfuser.flags.FallocateFlags.FALLOC_FL_PUNCH_HOLE) && !mode.contains(bfuser.flags.FallocateFlags.FALLOC_FL_KEEP_SIZE) {
+        fail bfuser.errno.Errno.EINVAL
+    }
+    if file.offset > MAX_FILE_SIZE || length > MAX_FILE_SIZE - file.offset {
+        fail bfuser.errno.Errno.EFBIG
+    }
+    let end = file.offset + length
+    let current_size = state.nodes[index].size
+    let new_size = if !mode.contains(bfuser.flags.FallocateFlags.FALLOC_FL_KEEP_SIZE) && end > current_size { end } else { current_size }
+    let (clock_seconds, now) = next_time(state)
+    let final_perm = if state.killpriv_negotiated {
+        clear_privileges_unprompted(state, req, state.nodes[index].perm, state.nodes[index].gid)
+    } else {
+        state.nodes[index].perm
+    }
+    StoreRecord.Fallocate {
+        clock_seconds,
+        ino: file.ino.value,
+        offset: file.offset,
+        length,
+        mode_bits: mode.bits,
+        size: new_size,
+        mtime: now,
+        ctime: now,
+        perm_bits: final_perm.bits.to_u32(),
+        has_perm: true,
+        clear_capability: state.killpriv_negotiated,
+    }
+}
+
+priv fn fallocate(mut state: SimpleState, req: bfuser.filesystem.RequestContext, file: bfuser.filesystem.FilePosition, length: u64, mode: bfuser.flags.FallocateFlags) -> () needs { std.sys.Fs } fails { bfuser.errno.Errno } {
+    let record = prepare_fallocate(state, req, file, length, mode)?
+    let _ = apply_record(mut state, move record)
+    ()
+}
+
+priv struct CopyRangePlan {
+    priv src_ino: u64,
+    priv dst_ino: u64,
+    priv src_offset: u64,
+    priv dst_offset: u64,
+    priv copied: u64,
+    priv next_size: u64,
+    priv clock_seconds: i64,
+    priv dst_perm: bfuser.flags.Mode,
+    priv clear_capability: bool,
+    priv mtime: bfuser.values.Timestamp,
+    priv ctime: bfuser.values.Timestamp,
+}
+
+priv fn plan_copy_file_range(state: view SimpleState, req: bfuser.filesystem.RequestContext, source: bfuser.filesystem.FilePosition, destination: bfuser.filesystem.FilePosition, length: u64, flags: bfuser.flags.CopyFileRangeFlags) -> CopyRangePlan needs { std.sys.Fs } fails { bfuser.errno.Errno } {
+    if flags.bits != 0 {
+        fail bfuser.errno.Errno.EINVAL
+    }
+    let .Some(src_opened) = handle_lookup(state, source.handle, source.ino) else {
+        fail bfuser.errno.Errno.EACCES
+    }
+    if !src_opened.read || src_opened.directory {
+        fail bfuser.errno.Errno.EACCES
+    }
+    let .Some(dst_opened) = handle_lookup(state, destination.handle, destination.ino) else {
+        fail bfuser.errno.Errno.EACCES
+    }
+    if !dst_opened.write || dst_opened.directory {
+        fail bfuser.errno.Errno.EACCES
+    }
+    let src_index = require_node(state, source.ino)?
+    let dst_index = require_node(state, destination.ino)?
+    if state.nodes[src_index].kind == .Directory || state.nodes[dst_index].kind == .Directory {
+        fail bfuser.errno.Errno.EISDIR
+    }
+    if state.nodes[src_index].kind != .RegularFile || state.nodes[dst_index].kind != .RegularFile {
+        fail bfuser.errno.Errno.EINVAL
+    }
+    let src_size = state.nodes[src_index].size
+    let available = if source.offset >= src_size { 0 } else { src_size - source.offset }
+    let copied = if length > available { available } else { length }
+    if destination.offset > MAX_FILE_SIZE || copied > MAX_FILE_SIZE - destination.offset {
+        fail bfuser.errno.Errno.EFBIG
+    }
+    let end = destination.offset + copied
+    let current_size = state.nodes[dst_index].size
+    let next_size = if end > current_size { end } else { current_size }
+    let (clock_seconds, now) = next_time(state)
+    let dst_perm = if state.killpriv_negotiated {
+        clear_privileges_unprompted(state, req, state.nodes[dst_index].perm, state.nodes[dst_index].gid)
+    } else {
+        state.nodes[dst_index].perm
+    }
+    CopyRangePlan {
+        src_ino: source.ino.value,
+        dst_ino: destination.ino.value,
+        src_offset: source.offset,
+        dst_offset: destination.offset,
+        copied,
+        next_size,
+        clock_seconds,
+        dst_perm,
+        clear_capability: state.killpriv_negotiated,
+        mtime: now,
+        ctime: now,
+    }
+}
+
+priv fn prepare_copy_file_range(state: view SimpleState, req: bfuser.filesystem.RequestContext, source: bfuser.filesystem.FilePosition, destination: bfuser.filesystem.FilePosition, length: u64, flags: bfuser.flags.CopyFileRangeFlags) -> (StoreRecord, u64) needs { std.sys.Fs } fails { bfuser.errno.Errno } {
+    let plan = plan_copy_file_range(state, req, source, destination, length, flags)?
+    let record = if state.disk_backed {
+        StoreRecord.CopyRangeDisk {
+            clock_seconds: plan.clock_seconds,
+            src_ino: plan.src_ino,
+            dst_ino: plan.dst_ino,
+            src_offset: plan.src_offset,
+            dst_offset: plan.dst_offset,
+            copied: plan.copied,
+            dst_size: plan.next_size,
+            dst_perm_bits: plan.dst_perm.bits.to_u32(),
+            has_dst_perm: true,
+            clear_capability: plan.clear_capability,
+            dst_mtime: plan.mtime,
+            dst_ctime: plan.ctime,
+        }
+    } else {
+        let data: Vec<u8> = if plan.copied == 0 {
+            []
+        } else {
+            let src_index = plan.src_ino - 1
+            state.nodes[src_index].data.view_of()[plan.src_offset .. plan.src_offset + plan.copied].to_vec()
+        }
+        StoreRecord.CopyRange {
+            clock_seconds: plan.clock_seconds,
+            src_ino: plan.src_ino,
+            dst_ino: plan.dst_ino,
+            dst_offset: plan.dst_offset,
+            dst_size: plan.next_size,
+            data: std.enc.base64_str(data.view_of(), .Standard),
+            dst_perm_bits: plan.dst_perm.bits.to_u32(),
+            has_dst_perm: true,
+            clear_capability: plan.clear_capability,
+            dst_mtime: plan.mtime,
+            dst_ctime: plan.ctime,
+        }
+    }
+    (record, plan.copied)
+}
+
+priv fn copy_file_range(mut state: SimpleState, req: bfuser.filesystem.RequestContext, source: bfuser.filesystem.FilePosition, destination: bfuser.filesystem.FilePosition, length: u64, flags: bfuser.flags.CopyFileRangeFlags) -> bfuser.filesystem.CopyReply needs { std.sys.Fs } fails { bfuser.errno.Errno } {
+    let (record, copied) = prepare_copy_file_range(state, req, source, destination, length, flags)?
+    let _ = apply_record(mut state, move record)
+    bfuser.filesystem.CopyReply { count: copied }
+}
+
+priv fn xattr_namespace_code(name: [u8]) -> u8 {
+    if name.len() >= 5 && bytes_eq_text(name[0..5], "user.") { return 1 }
+    if name.len() >= 7 && bytes_eq_text(name[0..7], "system.") { return 2 }
+    if name.len() >= 8 && bytes_eq_text(name[0..8], "trusted.") { return 3 }
+    if name.len() >= 8 && bytes_eq_text(name[0..8], "security") { return 4 }
+    0
+}
+
+priv fn xattr_access_check(state: view SimpleState, req: bfuser.filesystem.RequestContext, node: SimpleNode, name: [u8], write: bool) -> () fails { bfuser.errno.Errno } {
+    let ns = xattr_namespace_code(name)
+    if ns == 0 {
+        fail bfuser.errno.Errno.ENOTSUP
+    }
+    let mask = if write { bfuser.flags.AccessFlags.W_OK } else { bfuser.flags.AccessFlags.R_OK }
+    if ns == 1 {
+        if !allowed(state, req, node, mask) {
+            fail bfuser.errno.Errno.EPERM
+        }
+    } else if ns == 2 {
+        if bytes_eq_text(name, "system.posix_acl_access") {
+            if !allowed(state, req, node, mask) {
+                fail bfuser.errno.Errno.EPERM
+            }
+        } else if !is_root(state, req) {
+            fail bfuser.errno.Errno.EPERM
+        }
+    } else if ns == 3 {
+        if !is_root(state, req) {
+            fail bfuser.errno.Errno.EPERM
+        }
+    } else if ns == 4 {
+        if write && !is_root(state, req) {
+            fail bfuser.errno.Errno.EPERM
+        }
+    }
+    ()
+}
+
+priv fn prepare_setxattr(state: view SimpleState, req: bfuser.filesystem.RequestContext, ino: bfuser.values.INodeNo, name: [u8], value: [u8], flags: bfuser.flags.XattrFlags, kill_sgid: bool) -> StoreRecord fails { bfuser.errno.Errno } {
+    let index = require_node(state, ino)?
+    if !inode_searchable(state, req, ino) {
+        fail bfuser.errno.Errno.EACCES
+    }
+    let node = state.nodes[index]
+    xattr_access_check(state, req, node, name, true)?
+    let exists = xattr_index(state, index, name) is .Some(_)
+    if flags.contains(bfuser.flags.XattrFlags.XATTR_CREATE) && exists {
+        fail bfuser.errno.Errno.EEXIST
+    }
+    if flags.contains(bfuser.flags.XattrFlags.XATTR_REPLACE) && !exists {
+        fail bfuser.errno.Errno.ENODATA
+    }
+    let (clock_seconds, now) = next_time(state)
+    let perm = node.perm
+    let remove = false
+    let stored_value = value
+    if state.posix_acl && bytes_eq_text(name, "system.posix_acl_access") {
+        if !acl_valid(value) {
+            fail bfuser.errno.Errno.EINVAL
+        }
+        let (acl_mode_value, equivalent) = acl_mode(value)
+        let combined: u16 = (node.perm.bits & (0o7777 ^ 0o777)) | acl_mode_value
+        let updated = if kill_sgid { combined & (0o7777 ^ 0o2000) } else { combined }
+        perm = bfuser.flags.Mode.permissions_of(updated.to_u32())
+        remove = equivalent
+        stored_value = if equivalent { [] } else { value }
+    }
+    StoreRecord.Setxattr {
+        clock_seconds,
+        ino: ino.value,
+        name: std.enc.base64_str(name, .Standard),
+        value: std.enc.base64_str(stored_value, .Standard),
+        remove,
+        perm,
+        ctime: now,
+    }
+}
+
+priv fn setxattr(mut state: SimpleState, req: bfuser.filesystem.RequestContext, ino: bfuser.values.INodeNo, name: [u8], value: [u8], flags: bfuser.flags.XattrFlags, kill_sgid: bool) -> () needs { std.sys.Fs } fails { bfuser.errno.Errno } {
+    let record = prepare_setxattr(state, req, ino, name, value, flags, kill_sgid)?
+    let _ = apply_record(mut state, move record)
+    ()
+}
+
+priv fn getxattr(state: view SimpleState, req: bfuser.filesystem.RequestContext, ino: bfuser.values.INodeNo, name: [u8], size: u32) -> bfuser.filesystem.XattrReply fails { bfuser.errno.Errno } {
+    let index = require_node(state, ino)?
+    if !inode_searchable(state, req, ino) {
+        fail bfuser.errno.Errno.EACCES
+    }
+    let node = state.nodes[index]
+    xattr_access_check(state, req, node, name, false)?
+    let .Some(value) = xattr_get(state, index, name) else {
+        fail bfuser.errno.Errno.ENODATA
+    };
+    bfuser.filesystem.XattrReply.from_bytes(value, size)?
+}
+
+priv fn listxattr(state: view SimpleState, req: bfuser.filesystem.RequestContext, ino: bfuser.values.INodeNo, size: u32) -> bfuser.filesystem.XattrReply fails { bfuser.errno.Errno } {
+    let index = require_node(state, ino)?
+    if !inode_searchable(state, req, ino) {
+        fail bfuser.errno.Errno.EACCES
+    }
+    let names: Vec<Vec<u8>> = []
+    for i in 0..state.nodes[index].xattrs.len() {
+        names.push(state.nodes[index].xattrs[i].name.clone())
+    }
+    bfuser.filesystem.XattrReply.from_names(names, size)?
+}
+
+priv fn prepare_removexattr(state: view SimpleState, req: bfuser.filesystem.RequestContext, ino: bfuser.values.INodeNo, name: [u8]) -> StoreRecord fails { bfuser.errno.Errno } {
+    let index = require_node(state, ino)?
+    if !inode_searchable(state, req, ino) {
+        fail bfuser.errno.Errno.EACCES
+    }
+    let node = state.nodes[index]
+    if !bytes_eq_text(name, "security.capability") {
+        xattr_access_check(state, req, node, name, true)?
+    } else if xattr_namespace_code(name) == 0 {
+        fail bfuser.errno.Errno.ENOTSUP
+    }
+    if xattr_index(state, index, name) is .None {
+        fail bfuser.errno.Errno.ENODATA
+    }
+    let (clock_seconds, now) = next_time(state)
+    StoreRecord.Setxattr {
+        clock_seconds,
+        ino: ino.value,
+        name: std.enc.base64_str(name, .Standard),
+        value: "",
+        remove: true,
+        perm: node.perm,
+        ctime: now,
+    }
+}
+
+priv fn removexattr(mut state: SimpleState, req: bfuser.filesystem.RequestContext, ino: bfuser.values.INodeNo, name: [u8]) -> () needs { std.sys.Fs } fails { bfuser.errno.Errno } {
+    let record = prepare_removexattr(state, req, ino, name)?
+    let _ = apply_record(mut state, move record)
+    ()
+}
+
+priv fn readdir(state: view SimpleState, dir: bfuser.filesystem.DirectoryPosition) -> bfuser.filesystem.DirectoryReply fails { bfuser.errno.Errno } {
+    let index = require_node(state, dir.ino)?
+    let node = state.nodes[index]
+    if node.kind != .Directory {
+        fail bfuser.errno.Errno.ENOTDIR
+    }
+    let cutoff = dir.cookie.value
+    let entries: Vec<bfuser.filesystem.DirectoryEntry> = []
+    let cookie = 1
+    if cookie > cutoff {
+        entries.push(bfuser.filesystem.DirectoryEntry {
+            ino: bfuser.values.INodeNo { value: node.ino },
+            kind: .Directory,
+            name: std.bytes.of_str("."),
+            next_cookie: bfuser.filesystem.DirectoryCookie { value: cookie },
+        })
+    }
+    cookie += 1
+    if node.ino != 1 {
+        if cookie > cutoff {
+            entries.push(bfuser.filesystem.DirectoryEntry {
+                ino: bfuser.values.INodeNo { value: node.parent },
+                kind: .Directory,
+                name: std.bytes.of_str(".."),
+                next_cookie: bfuser.filesystem.DirectoryCookie { value: cookie },
+            })
+        }
+        cookie += 1
+    }
+    let child_count = node.children.len()
+    for i in 0..child_count {
+        let child_ino = node.children[i].ino
+        let entry_name = node.children[i].name.clone()
+        let child = state.nodes[child_ino - 1]
+        if cookie > cutoff {
+            entries.push(bfuser.filesystem.DirectoryEntry {
+                ino: bfuser.values.INodeNo { value: child.ino },
+                kind: child.kind,
+                name: entry_name,
+                next_cookie: bfuser.filesystem.DirectoryCookie { value: cookie },
+            })
+        }
+        cookie += 1
+    }
+    bfuser.filesystem.DirectoryReply { entries }
+}
+
+priv fn statfs(state: view SimpleState) -> bfuser.filesystem.StatfsReply {
+    let used_files: u64 = 0
+    let used_blocks: u64 = 0
+    for node in state.nodes {
+        if node.live {
+            used_files += 1
+            used_blocks += blocks_for(node.size)
+        }
+    }
+    let files_free = if used_files >= TOTAL_FILES { 0 } else { TOTAL_FILES - used_files }
+    let blocks_free = if used_blocks >= TOTAL_BLOCKS { 0 } else { TOTAL_BLOCKS - used_blocks }
+    bfuser.filesystem.StatfsReply {
+        blocks: TOTAL_BLOCKS,
+        blocks_free,
+        blocks_available: blocks_free,
+        files: TOTAL_FILES,
+        files_free,
+        block_size: BLOCK_SIZE,
+        name_limit: MAX_NAME_LENGTH.to_u32(),
+        fragment_size: BLOCK_SIZE,
+    }
+}
+
+priv fn init_features(idmapped: bool, posix_acl: bool, suid_support: bool, mut config: bfuser.filesystem.KernelConfig) -> (bool, bool) fails { bfuser.filesystem.InitError } {
+    if posix_acl {
+        let caps = bfuser.flags.InitFlags.FUSE_POSIX_ACL.union(bfuser.flags.InitFlags.FUSE_DONT_MASK)
+        let added: Result<(), bfuser.filesystem.CapabilitiesError> = try { config.add_capabilities(caps)? };
+        match added {
+            .Ok(_) => (),
+            .Err(_) => fail bfuser.filesystem.InitError {
+                error: std.sys.IoError { path: "simple posix acl init", kind: .Other { code: bfuser.errno.Errno.EOPNOTSUPP.code() } },
+                native_errno: .Some(bfuser.errno.Errno.EOPNOTSUPP),
+            },
+        }
+    } else {
+        // Leave umask application to the filesystem on every mount so a
+        // directory's stored default ACL still controls inherited group bits
+        // on main and idmapped mounts that did not negotiate FUSE_POSIX_ACL.
+        let added: Result<(), bfuser.filesystem.CapabilitiesError> = try {
+            config.add_capabilities(bfuser.flags.InitFlags.FUSE_DONT_MASK)?
+        };
+        match added {
+            .Ok(_) => (),
+            .Err(_) => (),
+        }
+    }
+    if idmapped {
+        let added: Result<(), bfuser.filesystem.CapabilitiesError> = try { config.add_capabilities(bfuser.flags.InitFlags.FUSE_ALLOW_IDMAP)? };
+        match added {
+            .Ok(_) => (),
+            .Err(_) => fail bfuser.filesystem.InitError {
+                error: std.sys.IoError { path: "simple idmap init", kind: .Other { code: bfuser.errno.Errno.EOPNOTSUPP.code() } },
+                native_errno: .Some(bfuser.errno.Errno.EOPNOTSUPP),
+            },
+        }
+    }
+    let killpriv_negotiated = false
+    let suid = suid_support
+    if idmapped || posix_acl {
+        suid = false
+    } else {
+        let added: Result<(), bfuser.filesystem.CapabilitiesError> = try {
+            config.add_capabilities(bfuser.flags.InitFlags.FUSE_HANDLE_KILLPRIV_V2)?
+        };
+        match added {
+            .Ok(_) => killpriv_negotiated = true,
+            .Err(_) => suid = false,
+        }
+    }
+    (killpriv_negotiated, suid)
+}
+
+/// The upstream simple filesystem reduced to the in-memory basic author workflows.
+pub layer Filesystem.Simple(move state: Shared<Mutex<SimpleState>>): bfuser.filesystem.Filesystem needs { std.sys.Fs } {
+    fn init(_req: bfuser.filesystem.RequestContext, mut config: bfuser.filesystem.KernelConfig) -> () fails { bfuser.filesystem.InitError } {
+        let features = Shared.with_mutex(state, { s => (s.idmapped, s.posix_acl, s.suid_support) })
+        let (idmapped, posix_acl, suid_support) = features
+        let (killpriv_negotiated, suid) = init_features(idmapped, posix_acl, suid_support, mut config)?
+        Shared.with_mutex(state, { mut s => {
+            s.killpriv_negotiated = killpriv_negotiated
+            s.suid_support = suid
+            ()
+        } })
+    }
+
+    fn lookup(req: bfuser.filesystem.RequestContext, parent: bfuser.values.INodeNo, name: [u8]) -> bfuser.filesystem.EntryReply fails { bfuser.errno.Errno } {
+        Shared.with_mutex(state, { s => lookup(s, req, parent, name)? })
+    }
+
+    fn getattr(req: bfuser.filesystem.RequestContext, ino: bfuser.values.INodeNo, handle: Option<bfuser.values.FileHandle>) -> bfuser.filesystem.AttrReply fails { bfuser.errno.Errno } {
+        Shared.with_mutex(state, { s => getattr(s, req, ino, handle)? })
+    }
+
+    fn readlink(req: bfuser.filesystem.RequestContext, ino: bfuser.values.INodeNo) -> bfuser.filesystem.DataReply fails { bfuser.errno.Errno } {
+        Shared.with_mutex(state, { s => readlink(s, req, ino)? })
+    }
+
+    fn setattr(req: bfuser.filesystem.RequestContext, ino: bfuser.values.INodeNo, handle: Option<bfuser.values.FileHandle>, changes: bfuser.values.SetAttr, kill_suid_gid: bool) -> bfuser.filesystem.AttrReply fails { bfuser.errno.Errno } {
+        Shared.with_mutex(state, { mut s => setattr(mut s, req, ino, handle, changes, kill_suid_gid)? })
+    }
+
+    fn access(req: bfuser.filesystem.RequestContext, ino: bfuser.values.INodeNo, mask: bfuser.flags.AccessFlags) -> () fails { bfuser.errno.Errno } {
+        Shared.with_mutex(state, { s => access(s, req, ino, mask)? })
+    }
+
+    fn create(req: bfuser.filesystem.RequestContext, creation: bfuser.filesystem.Creation, name: [u8], flags: bfuser.flags.OpenFlags, _kill_suid_gid: bool) -> bfuser.filesystem.CreateReply fails { bfuser.errno.Errno } {
+        Shared.with_mutex(state, { mut s => create(mut s, req, creation, name, flags)? })
+    }
+
+    fn mkdir(req: bfuser.filesystem.RequestContext, creation: bfuser.filesystem.Creation, name: [u8]) -> bfuser.filesystem.EntryReply fails { bfuser.errno.Errno } {
+        Shared.with_mutex(state, { mut s => mkdir(mut s, req, creation, name)? })
+    }
+
+    fn symlink(req: bfuser.filesystem.RequestContext, parent: bfuser.values.INodeNo, name: [u8], target: [u8], owner: bfuser.values.Owner, security_contexts: [bfuser.filesystem.SecurityContext]) -> bfuser.filesystem.EntryReply fails { bfuser.errno.Errno } {
+        Shared.with_mutex(state, { mut s => symlink(mut s, req, parent, name, target, owner, security_contexts)? })
+    }
+
+    fn link(req: bfuser.filesystem.RequestContext, ino: bfuser.values.INodeNo, new_parent: bfuser.values.INodeNo, new_name: [u8]) -> bfuser.filesystem.EntryReply fails { bfuser.errno.Errno } {
+        Shared.with_mutex(state, { mut s => link(mut s, req, ino, new_parent, new_name)? })
+    }
+
+    fn unlink(req: bfuser.filesystem.RequestContext, parent: bfuser.values.INodeNo, name: [u8]) -> () fails { bfuser.errno.Errno } {
+        Shared.with_mutex(state, { mut s => unlink(mut s, req, parent, name)? })
+    }
+
+    fn rmdir(req: bfuser.filesystem.RequestContext, parent: bfuser.values.INodeNo, name: [u8]) -> () fails { bfuser.errno.Errno } {
+        Shared.with_mutex(state, { mut s => rmdir(mut s, req, parent, name)? })
+    }
+
+    fn rename(req: bfuser.filesystem.RequestContext, parent: bfuser.values.INodeNo, name: [u8], new_parent: bfuser.values.INodeNo, new_name: [u8], flags: bfuser.flags.RenameFlags, owner: Option<bfuser.values.Owner>) -> () fails { bfuser.errno.Errno } {
+        Shared.with_mutex(state, { mut s => rename(mut s, req, parent, name, new_parent, new_name, flags, owner)? })
+    }
+
+    fn open(req: bfuser.filesystem.RequestContext, ino: bfuser.values.INodeNo, flags: bfuser.flags.OpenFlags, _kill_suid_gid: bool) -> bfuser.filesystem.OpenReply fails { bfuser.errno.Errno } {
+        Shared.with_mutex(state, { mut s => open(mut s, req, ino, flags)? })
+    }
+
+    fn read(_req: bfuser.filesystem.RequestContext, file: bfuser.filesystem.FilePosition, size: u32, _flags: bfuser.flags.OpenFlags, _lock_owner: Option<bfuser.values.LockOwner>) -> bfuser.filesystem.DataReply fails { bfuser.errno.Errno } {
+        Shared.with_mutex(state, { mut s => read(mut s, file, size)? })
+    }
+
+    fn write(req: bfuser.filesystem.RequestContext, file: bfuser.filesystem.FilePosition, data: [u8], write_flags: bfuser.flags.WriteFlags, _flags: bfuser.flags.OpenFlags, _lock_owner: Option<bfuser.values.LockOwner>) -> bfuser.filesystem.WriteReply fails { bfuser.errno.Errno } {
+        Shared.with_mutex(state, { mut s => write(mut s, req, file, data, write_flags)? })
+    }
+
+    fn release(_req: bfuser.filesystem.RequestContext, ino: bfuser.values.INodeNo, handle: bfuser.values.FileHandle, _flags: bfuser.flags.OpenFlags, _lock_owner: Option<bfuser.values.LockOwner>, _flush: bool) -> () fails { bfuser.errno.Errno } {
+        Shared.with_mutex(state, { mut s => release_handle(mut s, handle, ino) })
+    }
+
+    fn opendir(req: bfuser.filesystem.RequestContext, ino: bfuser.values.INodeNo, flags: bfuser.flags.OpenFlags) -> bfuser.filesystem.OpenReply fails { bfuser.errno.Errno } {
+        Shared.with_mutex(state, { mut s => opendir(mut s, req, ino, flags)? })
+    }
+
+    fn readdir(_req: bfuser.filesystem.RequestContext, dir: bfuser.filesystem.DirectoryPosition, _size: u32) -> bfuser.filesystem.DirectoryReply fails { bfuser.errno.Errno } {
+        Shared.with_mutex(state, { s => readdir(s, dir)? })
+    }
+
+    fn releasedir(_req: bfuser.filesystem.RequestContext, ino: bfuser.values.INodeNo, handle: bfuser.values.FileHandle, _flags: bfuser.flags.OpenFlags) -> () fails { bfuser.errno.Errno } {
+        Shared.with_mutex(state, { mut s => release_handle(mut s, handle, ino) })
+    }
+
+    fn statx(req: bfuser.filesystem.RequestContext, ino: bfuser.values.INodeNo, handle: Option<bfuser.values.FileHandle>, _mask: bfuser.flags.StatxMask) -> bfuser.filesystem.StatxReply fails { bfuser.errno.Errno } {
+        Shared.with_mutex(state, { s => statx(s, req, ino, handle)? })
+    }
+
+    fn mknod(req: bfuser.filesystem.RequestContext, creation: bfuser.filesystem.Creation, name: [u8], kind: bfuser.values.FileType, rdev: u32) -> bfuser.filesystem.EntryReply fails { bfuser.errno.Errno } {
+        Shared.with_mutex(state, { mut s => mknod(mut s, req, creation, name, kind, rdev)? })
+    }
+
+    fn tmpfile(req: bfuser.filesystem.RequestContext, creation: bfuser.filesystem.Creation, flags: bfuser.flags.OpenFlags, _kill_suid_gid: bool) -> bfuser.filesystem.CreateReply fails { bfuser.errno.Errno } {
+        Shared.with_mutex(state, { mut s => tmpfile(mut s, req, creation, flags)? })
+    }
+
+    fn readdirplus(_req: bfuser.filesystem.RequestContext, dir: bfuser.filesystem.DirectoryPosition, _size: u32) -> bfuser.filesystem.DirectoryPlusReply fails { bfuser.errno.Errno } {
+        Shared.with_mutex(state, { s => readdirplus(s, dir)? })
+    }
+
+    fn lseek(_req: bfuser.filesystem.RequestContext, file: bfuser.filesystem.FilePosition, whence: bfuser.flags.Whence) -> bfuser.filesystem.SeekReply fails { bfuser.errno.Errno } {
+        Shared.with_mutex(state, { s => lseek(s, file, whence)? })
+    }
+
+    fn fallocate(req: bfuser.filesystem.RequestContext, file: bfuser.filesystem.FilePosition, length: u64, mode: bfuser.flags.FallocateFlags) -> () fails { bfuser.errno.Errno } {
+        Shared.with_mutex(state, { mut s => fallocate(mut s, req, file, length, mode)? })
+    }
+
+    fn copy_file_range(req: bfuser.filesystem.RequestContext, source: bfuser.filesystem.FilePosition, destination: bfuser.filesystem.FilePosition, length: u64, flags: bfuser.flags.CopyFileRangeFlags) -> bfuser.filesystem.CopyReply fails { bfuser.errno.Errno } {
+        Shared.with_mutex(state, { mut s => copy_file_range(mut s, req, source, destination, length, flags)? })
+    }
+
+    fn setxattr(req: bfuser.filesystem.RequestContext, ino: bfuser.values.INodeNo, name: [u8], value: [u8], flags: bfuser.flags.XattrFlags, kill_sgid: bool) -> () fails { bfuser.errno.Errno } {
+        Shared.with_mutex(state, { mut s => setxattr(mut s, req, ino, name, value, flags, kill_sgid)? })
+    }
+
+    fn getxattr(req: bfuser.filesystem.RequestContext, ino: bfuser.values.INodeNo, name: [u8], size: u32) -> bfuser.filesystem.XattrReply fails { bfuser.errno.Errno } {
+        Shared.with_mutex(state, { s => getxattr(s, req, ino, name, size)? })
+    }
+
+    fn listxattr(req: bfuser.filesystem.RequestContext, ino: bfuser.values.INodeNo, size: u32) -> bfuser.filesystem.XattrReply fails { bfuser.errno.Errno } {
+        Shared.with_mutex(state, { s => listxattr(s, req, ino, size)? })
+    }
+
+    fn removexattr(req: bfuser.filesystem.RequestContext, ino: bfuser.values.INodeNo, name: [u8]) -> () fails { bfuser.errno.Errno } {
+        Shared.with_mutex(state, { mut s => removexattr(mut s, req, ino, name)? })
+    }
+
+    fn flush(_req: bfuser.filesystem.RequestContext, _ino: bfuser.values.INodeNo, _handle: bfuser.values.FileHandle, _lock_owner: bfuser.values.LockOwner) -> () fails { bfuser.errno.Errno } {
+        ()
+    }
+
+    fn fsync(_req: bfuser.filesystem.RequestContext, _ino: bfuser.values.INodeNo, _handle: bfuser.values.FileHandle, _datasync: bool) -> () fails { bfuser.errno.Errno } {
+        ()
+    }
+
+    fn fsyncdir(_req: bfuser.filesystem.RequestContext, _ino: bfuser.values.INodeNo, _handle: bfuser.values.FileHandle, _datasync: bool) -> () fails { bfuser.errno.Errno } {
+        ()
+    }
+
+    fn syncfs(_req: bfuser.filesystem.RequestContext, _ino: bfuser.values.INodeNo) -> () fails { bfuser.errno.Errno } {
+        ()
+    }
+
+    fn statfs(_req: bfuser.filesystem.RequestContext, _ino: bfuser.values.INodeNo) -> bfuser.filesystem.StatfsReply fails { bfuser.errno.Errno } {
+        Shared.with_mutex(state, { s => statfs(s) })
+    }
+}

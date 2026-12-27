@@ -1,0 +1,188 @@
+namespace bfuser_example_poll
+
+priv const SESSION_ID: u64 = 1
+priv const TICK_NS: u64 = 250_000_000
+
+priv fn config_from(args: view bfuser.examples.poll_cli.PollArgs) -> bfuser.linux.Config {
+    let mount_options: Vec<bfuser.linux.MountOption> = []
+    mount_options.push(.FsName("fsel"))
+    mount_options.push(.ReadOnly)
+    if args.auto_unmount {
+        mount_options.push(.AutoUnmount)
+    }
+    for option in args.options {
+        mount_options.push(.Custom(option.clone()))
+    }
+    let acl: bfuser.linux.SessionAcl = if args.allow_root { .RootAndOwner } else { .Owner }
+    if args.auto_unmount && !args.allow_root {
+        acl = .All
+    }
+    bfuser.linux.Config {
+        mount_options,
+        acl,
+        n_threads: .None,
+        clone_fd: false,
+    }
+}
+
+priv fn run_producer(
+    state: std.sync.Shared<std.sync.Mutex<bfuser.examples.poll.PollState>>,
+    control: bfuser.session.SessionControl,
+) -> u64 needs { bfuser.session.Connection, std.sys.Stdio } {
+    let .Some(notifier) = bfuser.examples.poll.PollState.notifier(state) else {
+        std.sys.Stdio.eprintln(
+            "bfuser-example-poll: session INIT did not expose notifier metadata",
+        )
+        return 1
+    };
+    let code = 0u64
+    while bfuser.session.SessionControl.is_ready(control) {
+        let updated: Result<(), bfuser.notifier.NotifierError> = try {
+            bfuser.examples.poll.produce_connection(state, notifier)?
+        }
+        match move updated {
+            .Ok(_) => (),
+            .Err(error) => {
+                if bfuser.session.SessionControl.is_ready(control) {
+                    std.sys.Stdio.eprintln(
+                        "bfuser-example-poll: poll notification failed with errno ${error.errno().code()}",
+                    )
+                    code = 1
+                }
+            },
+        }
+        if !bfuser.examples.live_effects.wait_while_serving(control, TICK_NS) {
+            break
+        }
+    }
+    code
+}
+
+priv fn serve(move args: bfuser.examples.poll_cli.PollArgs) -> u8 needs {
+    bfuser.linux.Kernel,
+    bfuser.linux.MountHelperHost,
+    bfuser.linux.ProcessIdentity,
+    std.sys.Stdio,
+    std.tasks.Tasks,
+} {
+    let mountpoint = args.mountpoint.clone()
+    let config = config_from(args)
+    let init_result: Result<bfuser.protocol.InitOptions, bfuser.errno.Errno> =
+        try { bfuser.linux.init_options(config)? }
+    let init = match move init_result {
+        .Ok(init) => init,
+        .Err(error) => return bfuser.examples.launcher.serve_error(
+            "bfuser-example-poll",
+            bfuser.linux.ServeError.InitOptions(error),
+        ),
+    };
+    let mounted_result: Result<bfuser.linux.Mounted, bfuser.errno.Errno> =
+        try { bfuser.linux.mount(mountpoint, config)? }
+    let mounted = match move mounted_result {
+        .Ok(mounted) => mounted,
+        .Err(error) => return bfuser.examples.launcher.serve_error(
+            "bfuser-example-poll",
+            bfuser.linux.ServeError.Mount(error),
+        ),
+    };
+    let bfuser.linux.Mounted { connection, owner } = move mounted
+    let transport = bfuser.linux.LinuxTransport.new(connection)
+    let state = std.sync.Shared.new_mutex(bfuser.examples.poll.PollState.new())
+    defer std.sync.Shared.release_mutex(move state)
+    let session = bfuser.session.Session.new_with_owner(
+        SESSION_ID,
+        bfuser.linux.ProcessIdentity.effective_uid(),
+    )
+    let run_result = provide {
+        bfuser.session.Connection.Linux(transport.state()),
+        bfuser.examples.poll.Filesystem.Poll(std.sync.Shared.share(state)),
+        bfuser.session.SyncFilesystem.Adapter,
+    } {
+        let result: Result<
+            bfuser.session.BackgroundResult<u64>,
+            bfuser.session.SessionFailure,
+        > = try {
+            bfuser.session.Session.with_background_context(
+                session,
+                init,
+                (),
+                |control, _context| run_producer(state, control),
+            )?
+        }
+        result
+    };
+    let background = match move run_result {
+        .Ok(background) => background,
+        .Err(failure) => bfuser.session.BackgroundResult<u64> {
+            value: 0u64,
+            outcome: Result<bfuser.session.SessionOutcome, bfuser.session.SessionFailure>.Err(
+                move failure,
+            ),
+        },
+    };
+    let bfuser.session.BackgroundResult { value: body_code, outcome: session_outcome } =
+        move background
+    let restored = bfuser.linux.LinuxTransport.take_connection(move transport)
+    let unmount_result: Result<bfuser.linux.UnmountOutcome, bfuser.errno.Errno> =
+        match move restored {
+            .Some(connection) => {
+                let result: Result<bfuser.linux.UnmountOutcome, bfuser.errno.Errno> =
+                    try { owner.unmount(connection)? }
+                bfuser.linux.LinuxConnection.close(move connection)
+                result
+            },
+            .None => .Err(bfuser.errno.Errno.EIO),
+        }
+    match move session_outcome {
+        .Ok(_) => match move unmount_result {
+            .Ok(_) => if body_code == 0 { 0 } else { 1 },
+            .Err(error) => bfuser.examples.launcher.serve_error(
+                "bfuser-example-poll",
+                bfuser.linux.ServeError.Unmount(error),
+            ),
+        },
+        .Err(failure) => {
+            match move unmount_result {
+                .Ok(_) => (),
+                .Err(error) => std.sys.Stdio.eprintln(
+                    "bfuser-example-poll: unmount cleanup failed with errno ${error.code()}",
+                ),
+            }
+            bfuser.examples.launcher.serve_error(
+                "bfuser-example-poll",
+                bfuser.linux.ServeError.Session(move failure),
+            )
+        },
+    }
+}
+
+pub fn main() -> u8 {
+    provide {
+        std.sys.Host,
+        std.os.Libc,
+        bfuser.linux.NativeMountSyscalls,
+        bfuser.linux.NativeWritevSys,
+        bfuser.linux.NativeProcessIdentity,
+        bfuser.mount_helper.Native,
+        bfuser.linux.MountSyscalls.Native,
+        bfuser.linux.Kernel.Libc,
+        bfuser.linux.MountHelperHost.Live,
+        bfuser.linux.ProcessIdentity.Native,
+        std.tasks.PoolTasks,
+    } {
+        let raw_args = std.os.args()
+        let cli = bfuser.examples.poll_cli.parse(raw_args.view_of())
+        match move cli {
+            .Help => {
+                bfuser.examples.launcher.print_stdout(bfuser.examples.poll_cli.USAGE)
+                0
+            },
+            .Error(message) => bfuser.examples.launcher.usage_error(
+                "bfuser-example-poll",
+                message,
+                bfuser.examples.poll_cli.USAGE,
+            ),
+            .Serve(args) => serve(move args),
+        }
+    }
+}

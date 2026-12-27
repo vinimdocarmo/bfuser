@@ -1,0 +1,90 @@
+name: Mount-free CI
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  mount-free:
+    name: mount-free (${{ matrix.target }})
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # Official GitHub-hosted runner labels and private-repository prerequisites:
+          # docs/ci.md
+          - target: linux-x64
+            runner: ubuntu-24.04
+            host: linux-x86_64
+            machine: x86_64
+            sha256: 22bc7b4896607dfc0d69dab91db54416b94367b81646e77d12054f682866ec9a
+          - target: linux-arm64
+            runner: ubuntu-24.04-arm
+            host: linux-arm64
+            machine: aarch64
+            sha256: d91624e00ac7560d213b17b6e0e44bd147710971a15a4fbd6985bf6efb506d7e
+    env:
+      BLOOD_VERSION: "0.0.23"
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Install Blood v0.0.23
+        shell: bash
+        env:
+          BLOOD_HOST: ${{ matrix.host }}
+          BLOOD_SHA256: ${{ matrix.sha256 }}
+        run: |
+          set -euo pipefail
+          archive="blood-${BLOOD_VERSION}-${BLOOD_HOST}.tar.gz"
+          base="https://github.com/anomalyco/blood/releases/download/v${BLOOD_VERSION}"
+          download="${RUNNER_TEMP}/blood-download"
+          toolchain="${RUNNER_TEMP}/blood-toolchain"
+          rm -rf "$download" "$toolchain"
+          mkdir -p "$download" "$toolchain"
+          curl -fsSL "$base/$archive" -o "$download/$archive"
+          curl -fsSL "$base/SHA256SUMS.txt" -o "$download/SHA256SUMS.txt"
+          (
+            cd "$download"
+            grep -Fx "${BLOOD_SHA256}  ${archive}" SHA256SUMS.txt > "${archive}.sha256"
+            sha256sum -c "${archive}.sha256"
+          )
+          tar -xzf "$download/$archive" -C "$toolchain"
+          test -x "$toolchain/blood"
+          test -s "$toolchain/std-store/sysroot.k2"
+          echo "$toolchain" >> "$GITHUB_PATH"
+          rm -rf "$download"
+
+      - name: Verify native Linux host and Blood version
+        shell: bash
+        env:
+          EXPECTED_MACHINE: ${{ matrix.machine }}
+          EXPECTED_TARGET: ${{ matrix.target }}
+        run: |
+          set -euo pipefail
+          test "$(uname -s)" = "Linux"
+          test "$(uname -m)" = "$EXPECTED_MACHINE"
+          version="$(blood --version)"
+          printf '%s\n' "$version"
+          case "$version" in
+            "blood ${BLOOD_VERSION} "*) ;;
+            *) echo "unexpected Blood version: $version" >&2; exit 1 ;;
+          esac
+          clang --version | head -n 1
+          ldd --version | head -n 1
+          printf 'target=%s runner=%s machine=%s\n' "$EXPECTED_TARGET" "${{ matrix.runner }}" "$(uname -m)"
+
+      - name: Blood check
+        run: blood check
+
+      - name: Blood lint
+        run: blood lint
+
+      - name: Blood test (mount-free)
+        run: blood test --skip-tag live

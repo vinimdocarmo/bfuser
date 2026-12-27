@@ -1,0 +1,60 @@
+namespace bfuser.linux
+
+priv fn parse_effective_uid(status: str) -> Option<u32> {
+    for line in status.lines() {
+        if !line.starts_with("Uid:") {
+            continue
+        }
+        let bytes = std.bytes.of_str(line)
+        let index = 4u64
+        while index < bytes.len() && (bytes[index] == 32 || bytes[index] == 9) {
+            index += 1
+        }
+        while index < bytes.len() && bytes[index] != 32 && bytes[index] != 9 {
+            index += 1
+        }
+        while index < bytes.len() && (bytes[index] == 32 || bytes[index] == 9) {
+            index += 1
+        }
+        let start = index
+        while index < bytes.len() && bytes[index] >= 48 && bytes[index] <= 57 {
+            index += 1
+        }
+        if index == start {
+            return .None
+        }
+        let text: str = try {
+            std.text.from_utf8_slice(bytes.view_range(start, index))?
+        } catch {
+            std.Malformed { .. } => return .None,
+        };
+        let parsed: u64 = try {
+            std.num.parse_u64(text)?
+        } catch {
+            std.Malformed { .. } | std.Overflow { .. } => return .None,
+        };
+        if parsed > 4294967295 {
+            return .None
+        }
+        return .Some(parsed.to_u32())
+    }
+    .None
+}
+
+test "Linux process identity reports the effective UID from /proc status" {
+    if !std.os.linux() {
+        return
+    }
+    provide {
+        std.sys.Host,
+        bfuser.linux.NativeProcessIdentity,
+        bfuser.linux.ProcessIdentity.Native,
+    } {
+        let status = std.sys.Fs.read_text("/proc/self/status")?
+        let .Some(effective) = parse_effective_uid(status) else {
+            assert false
+            return
+        };
+        assert bfuser.linux.ProcessIdentity.effective_uid() == effective
+    }
+}

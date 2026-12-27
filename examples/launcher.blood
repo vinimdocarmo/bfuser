@@ -1,0 +1,105 @@
+namespace bfuser.examples.launcher
+
+/// Write help text to stdout and ignore a closed standard output.
+pub fn print_stdout(text: str) needs { std.sys.Stdio } {
+    let result: Result<(), std.sys.IoError> = try {
+        std.sys.Stdio.write_out(std.bytes.of_str("$text\n"))?
+    }
+    match result {
+        .Ok(_) => (),
+        .Err(_) => (),
+    }
+}
+
+/// Report an argument error with the program prefix and usage, returning exit code 2.
+pub fn usage_error(program: str, message: str, usage: str) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("$program: $message")
+    std.sys.Stdio.eprintln(usage)
+    2
+}
+
+/// Forwarding filesystem wrapper that wakes `stop` after the inner destroy callback runs.
+pub layer Filesystem.StopSignal(move stop: std.sync.Shared<std.sync.WaitFlag>): bfuser.filesystem.Filesystem needs { bfuser.filesystem.Filesystem } {
+    fn destroy() -> () {
+        bfuser.filesystem.Filesystem.destroy()
+        std.sync.Shared.with(stop, { flag => std.sync.WaitFlag.notify_all(flag) })
+    }
+    ..
+}
+
+/// Report one mount/serve failure with the program prefix, returning exit code 1.
+pub fn serve_error(program: str, error: bfuser.linux.ServeError) -> u8 needs { std.sys.Stdio } {
+    serve_error_with_mount_code(program, error, 1)
+}
+
+/// Report one mount/serve failure, returning `mount_denied` for a permission-denied mount
+/// (EACCES) and 1 otherwise. Upstream simple exits 2 when user_allow_other is missing.
+pub fn serve_error_with_mount_code(
+    program: str,
+    error: bfuser.linux.ServeError,
+    mount_denied: u8,
+) -> u8 needs { std.sys.Stdio } {
+    match error {
+        .Mount(errno) => {
+            std.sys.Stdio.eprintln("$program: mount failed with errno ${errno.code()}")
+            if errno == bfuser.errno.Errno.EACCES {
+                mount_denied
+            } else {
+                1
+            }
+        },
+        .UnsupportedConfig(errno) => {
+            std.sys.Stdio.eprintln("$program: unsupported config errno ${errno.code()}")
+            1
+        },
+        .InitOptions(errno) => {
+            std.sys.Stdio.eprintln("$program: init options failed with errno ${errno.code()}")
+            1
+        },
+        .Session(_) => {
+            std.sys.Stdio.eprintln("$program: session failed")
+            1
+        },
+        .Unmount(errno) => {
+            std.sys.Stdio.eprintln("$program: unmount failed with errno ${errno.code()}")
+            1
+        },
+    }
+}
+
+/// Report a background mount result whose body returns whether it observed the destroy signal.
+pub fn background_status(program: str, move background: bfuser.linux.BackgroundMountResult<bool>) -> u8 needs { std.sys.Stdio } {
+    let bfuser.linux.BackgroundMountResult { value, session, unmount } = move background
+    if !value {
+        match unmount {
+            .Ok(_) => (),
+            .Err(error) => std.sys.Stdio.eprintln(
+                "$program: unmount cleanup failed with errno ${error.code()}",
+            ),
+        }
+        return serve_error(
+            program,
+            bfuser.linux.ServeError.Session(bfuser.session.SessionFailure.Protocol),
+        )
+    }
+    match (move session, move unmount) {
+        (.Ok(_), .Ok(_)) => 0,
+        (.Ok(_), .Err(error)) => serve_error(
+            program,
+            bfuser.linux.ServeError.Unmount(error),
+        ),
+        (.Err(failure), .Ok(_)) => serve_error(
+            program,
+            bfuser.linux.ServeError.Session(failure),
+        ),
+        (.Err(failure), .Err(cleanup_error)) => {
+            std.sys.Stdio.eprintln(
+                "$program: unmount cleanup failed with errno ${cleanup_error.code()}",
+            )
+            serve_error(
+                program,
+                bfuser.linux.ServeError.Session(failure),
+            )
+        },
+    }
+}

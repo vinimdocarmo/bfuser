@@ -1,0 +1,33 @@
+namespace bfuser.examples.poll_client
+
+priv const NUM_FILES: u64 = 16
+
+/// The upstream poll client's file name for slot `index` (`0`-`9`, `A`-`F`).
+pub fn selector(index: u64) -> str {
+    if index >= NUM_FILES {
+        return ""
+    }
+    let name = ""
+    std.text.push_char(mut name, std.text.Char(std.enc.hex_digit_upper(index).to_u32()))
+    name
+}
+
+/// Format one upstream poll client iteration from per-slot read counts.
+/// `None` marks a slot whose revents lacked `POLLIN`; `Some(bytes)` marks a
+/// ready read that returned `bytes` bytes.
+pub fn format_line(read_counts: [Option<u64>; 16]) -> str {
+    let out = ""
+    for index in 0..NUM_FILES {
+        match read_counts[index] {
+            .None => out.push("_:   "),
+            .Some(bytes) => {
+                std.text.push_char(mut out, std.text.Char(std.enc.hex_digit_upper(index).to_u32()))
+                out.push(":")
+                std.text.push_u64_pad_start(mut out, bytes, 2, std.text.Char(48))
+                out.push(" ")
+            },
+        }
+    }
+    out.push("\n")
+    out
+}

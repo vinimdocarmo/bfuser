@@ -1,0 +1,329 @@
+namespace bfuser.linux
+
+/// Shared ownership state for one Linux device connection lent to the session through
+/// `bfuser.session.Connection`. `None` means the connection was closed or taken out.
+pub struct LinuxTransportState {
+    priv connection: Option<LinuxConnection>,
+}
+
+/// Owns one Linux FUSE device connection and adapts it to the session transport seam.
+/// The descriptor stays owned here; a session ending or disconnecting never closes it.
+/// Call `close` after the `provide` block that serves the connection finishes.
+///
+/// This pure transport adapter does not construct a `Session`. After the #4 session
+/// owner-ACL work is integrated, the future Linux mount/start entrypoint must supply the
+/// process effective UID (`geteuid`, not `getuid`) to the session before serving, so the
+/// default `SessionAcl.Owner` and `SessionAcl.RootAndOwner` checks do not reject callers
+/// with an absent owner UID.
+pub linear struct LinuxTransport {
+    priv state: std.sync.Shared<std.sync.Mutex<LinuxTransportState>>,
+}
+
+pub fn LinuxTransport.new(move connection: LinuxConnection) -> LinuxTransport {
+    LinuxTransport {
+        state: std.sync.Shared.new_mutex(LinuxTransportState {
+            connection: .Some(move connection),
+        }),
+    }
+}
+
+/// A shared handle for `Connection.Linux`. The layer releases its reference when its
+/// `provide` block ends.
+pub fn LinuxTransport.state(transport: LinuxTransport) -> std.sync.Shared<std.sync.Mutex<LinuxTransportState>> {
+    transport.state.share()
+}
+
+/// The raw descriptor while it is owned here, or `None` after `close`.
+pub fn LinuxTransport.raw_fd(transport: LinuxTransport) -> Option<i32> {
+    std.sync.Shared.with_mutex(transport.state, { state =>
+        if state.connection is .Some(connection) {
+            .Some(connection.raw_fd())
+        } else {
+            .None
+        }
+    })
+}
+
+priv fn release_state(move state: std.sync.Shared<std.sync.Mutex<LinuxTransportState>>) needs { Kernel } {
+    std.sync.Shared.release_mutex_with<LinuxTransportState>(move state, |move current| {
+        let LinuxTransportState { connection } = move current
+        match move connection {
+            .Some(owned) => LinuxConnection.close(move owned),
+            .None => (),
+        }
+    })
+}
+
+/// Take the owned descriptor back without closing it. The caller becomes responsible for
+/// closing it through `LinuxConnection.close`; a later `receive` reports `.Disconnected`
+/// and a later `send` fails with `EBADF`.
+pub fn LinuxTransport.take_connection(move transport: LinuxTransport) -> Option<LinuxConnection> needs { Kernel } {
+    let LinuxTransport { state } = move transport
+    let connection: Option<LinuxConnection> = std.sync.Shared.with_mutex(state, { mut current =>
+        let taken = move current.connection
+        current.connection = .None
+        taken
+    })
+    release_state(move state)
+    connection
+}
+
+/// Closes the owned descriptor once and releases the shared state. Calling this after
+/// the serving `provide` block drops the layer's reference is the normal path; a later
+/// `receive` reports `.Disconnected` and a later `send` fails with `EBADF`.
+pub fn LinuxTransport.close(move transport: LinuxTransport) -> () needs { Kernel } {
+    let connection: Option<LinuxConnection> = LinuxTransport.take_connection(move transport)
+    match move connection {
+        .Some(owned) => owned.close(),
+        .None => (),
+    }
+}
+
+priv fn incoming_from_event(move outcome: ReadEvent) -> bfuser.session.Incoming {
+    match move outcome {
+        .Request(frame) => .Request(move frame),
+        .EndOfStream => .EndOfStream,
+        .Disconnected => .Disconnected,
+    }
+}
+
+/// Take a strong handle over the currently owned connection without holding the transport
+/// state lock across blocking I/O. The handle keeps the descriptor alive even if ownership
+/// is taken or closed while a read or write is in flight.
+priv fn shared_connection(
+    state: view std.sync.Shared<std.sync.Mutex<LinuxTransportState>>,
+) -> Option<LinuxConnection> {
+    std.sync.Shared.with_mutex(state, { current =>
+        if current.connection is .Some(connection) {
+            .Some(connection.share())
+        } else {
+            .None
+        }
+    })
+}
+
+priv fn receive_event(
+    state: view std.sync.Shared<std.sync.Mutex<LinuxTransportState>>,
+) -> ReadEvent needs { Kernel } fails { bfuser.errno.Errno } {
+    let shared = shared_connection(state)
+    let .Some(connection) = shared else {
+        return .Disconnected
+    };
+    defer LinuxConnection.close(move connection)
+    let event: Result<ReadEvent, bfuser.errno.Errno> = try connection.read_request()
+    match event {
+        .Ok(event) => event,
+        .Err(error) => fail error,
+    }
+}
+
+priv fn receive_timeout_event(
+    state: view std.sync.Shared<std.sync.Mutex<LinuxTransportState>>,
+    timeout_ns: u64,
+) -> bfuser.session.ReceiveResult needs { Kernel } fails { bfuser.errno.Errno } {
+    let shared = shared_connection(state)
+    let .Some(connection) = shared else {
+        return .Incoming(.Disconnected)
+    };
+    defer LinuxConnection.close(move connection)
+    let timed: Result<Option<ReadEvent>, bfuser.errno.Errno> =
+        try connection.read_request_timeout(timeout_ns)
+    match timed {
+        .Ok(.Some(event)) => .Incoming(incoming_from_event(move event)),
+        .Ok(.None) => .Timeout,
+        .Err(error) => fail error,
+    }
+}
+
+priv fn send_frame(
+    state: view std.sync.Shared<std.sync.Mutex<LinuxTransportState>>,
+    frame: bfuser.protocol.ReplyFrame,
+) -> u64 needs { Kernel } fails { bfuser.errno.Errno } {
+    let shared = shared_connection(state)
+    let .Some(connection) = shared else {
+        fail bfuser.errno.Errno.EBADF
+    };
+    defer LinuxConnection.close(move connection)
+    let written: Result<u64, bfuser.errno.Errno> = try connection.write_frame(frame)
+    match written {
+        .Ok(written) => written,
+        .Err(error) => fail error,
+    }
+}
+
+/// Adapt the Linux device connection to the session's shareable `Connection` seam.
+/// Requests, end-of-stream, disconnect, and transport errors pass through unchanged;
+/// replies keep their vectored `ReplyFrame.parts` through `write_frame`.
+pub layer bfuser.session.Connection.Linux(
+    move state: std.sync.Shared<std.sync.Mutex<LinuxTransportState>>,
+): bfuser.session.Connection needs { Kernel } {
+    defer release_state(move state)
+
+    fn receive() -> bfuser.session.Incoming fails { bfuser.errno.Errno } {
+        let outcome: ReadEvent = receive_event(state)?
+        incoming_from_event(move outcome)
+    }
+
+    fn receive_timeout(timeout_ns: u64) -> bfuser.session.ReceiveResult fails { bfuser.errno.Errno } {
+        receive_timeout_event(state, timeout_ns)?
+    }
+
+    fn send(move frame: bfuser.protocol.ReplyFrame) fails { bfuser.errno.Errno } {
+        let expected = frame.total_len.to_u64()
+        let actual: u64 = send_frame(state, frame)?
+        if actual != expected {
+            fail bfuser.errno.Errno.EIO
+        }
+        ()
+    }
+}
+
+/// Clone a worker descriptor from the currently owned connection after INIT has completed.
+/// The original descriptor stays owned and open; the returned connection owns its own fd.
+pub fn LinuxTransport.clone_connection(
+    transport: LinuxTransport,
+) -> LinuxConnection needs { Kernel } fails { bfuser.errno.Errno } {
+    let shared = shared_connection(transport.state)
+    let .Some(connection) = shared else {
+        fail bfuser.errno.Errno.EBADF
+    }
+    defer LinuxConnection.close(move connection)
+    LinuxConnection.clone_fd(connection)?
+}
+
+@derive(Copy)
+priv struct LinuxWorkerAssignment {
+    worker: u64,
+    index: u64,
+}
+
+/// Shared pool of one Linux transport per scoped session worker. The original transport
+/// plus `n - 1` cloned connections are resolved by the current worker job id so replies
+/// and reads stay on that worker's own descriptor.
+pub struct LinuxWorkerConnectionsState {
+    priv transports: Vec<std.sync.Shared<std.sync.Mutex<LinuxTransportState>>>,
+    priv assignments: Vec<LinuxWorkerAssignment>,
+    priv next: u64,
+}
+
+pub fn LinuxWorkerConnections.new() -> std.sync.Shared<std.sync.Mutex<LinuxWorkerConnectionsState>> {
+    std.sync.Shared.new_mutex(LinuxWorkerConnectionsState {
+        transports: [],
+        assignments: [],
+        next: 0u64,
+    })
+}
+
+/// Add one transport state share to the worker pool in worker-assignment order.
+pub fn LinuxWorkerConnections.add(
+    pool: std.sync.Shared<std.sync.Mutex<LinuxWorkerConnectionsState>>,
+    move state: std.sync.Shared<std.sync.Mutex<LinuxTransportState>>,
+) {
+    std.sync.Shared.with_mutex(pool, { mut current =>
+        current.transports.push(move state)
+    })
+}
+
+priv fn release_worker_pool(
+    move pool: std.sync.Shared<std.sync.Mutex<LinuxWorkerConnectionsState>>,
+) needs { Kernel } {
+    std.sync.Shared.release_mutex_with<LinuxWorkerConnectionsState>(move pool, |move current| {
+        let LinuxWorkerConnectionsState { transports, .. } = move current
+        transports.drain_with(|move state| release_state(move state))
+    })
+}
+
+priv fn resolve_worker_transport(
+    pool: view std.sync.Shared<std.sync.Mutex<LinuxWorkerConnectionsState>>,
+) -> Option<std.sync.Shared<std.sync.Mutex<LinuxTransportState>>> {
+    let worker = std.tasks.job_id()
+    std.sync.Shared.with_mutex(pool, { mut current =>
+        for i in 0..current.assignments.len() {
+            if current.assignments[i].worker == worker {
+                return .Some(current.transports[current.assignments[i].index].share())
+            }
+        }
+        if current.next >= current.transports.len() {
+            return .None
+        }
+        let index = current.next
+        current.next += 1u64
+        current.assignments.push(LinuxWorkerAssignment { worker, index })
+        .Some(current.transports[index].share())
+    })
+}
+
+priv fn lookup_worker_transport(
+    pool: view std.sync.Shared<std.sync.Mutex<LinuxWorkerConnectionsState>>,
+    worker: u64,
+) -> Option<std.sync.Shared<std.sync.Mutex<LinuxTransportState>>> {
+    std.sync.Shared.with_mutex(pool, { current =>
+        for i in 0..current.assignments.len() {
+            if current.assignments[i].worker == worker {
+                return .Some(current.transports[current.assignments[i].index].share())
+            }
+        }
+        .None
+    })
+}
+
+/// Worker-local Linux connection pool for cloned-FD background sessions. Each worker task
+/// claims one transport state on first use by `std.tasks.job_id()`; the pool releases its
+/// transport-state references when the `provide` block ends.
+pub layer bfuser.session.Connection.LinuxWorkerPool(
+    move pool: std.sync.Shared<std.sync.Mutex<LinuxWorkerConnectionsState>>,
+): bfuser.session.Connection needs { Kernel } {
+    defer release_worker_pool(move pool)
+
+    fn receive() -> bfuser.session.Incoming fails { bfuser.errno.Errno } {
+        let resolved = resolve_worker_transport(pool)
+        let .Some(state) = resolved else {
+            return .Disconnected
+        };
+        defer release_state(move state)
+        let outcome: ReadEvent = receive_event(state)?
+        incoming_from_event(move outcome)
+    }
+
+    fn receive_timeout(timeout_ns: u64) -> bfuser.session.ReceiveResult fails { bfuser.errno.Errno } {
+        let resolved = resolve_worker_transport(pool)
+        let .Some(state) = resolved else {
+            return .Incoming(.Disconnected)
+        };
+        defer release_state(move state)
+        let result: bfuser.session.ReceiveResult = receive_timeout_event(state, timeout_ns)?
+        result
+    }
+
+    fn send(move frame: bfuser.protocol.ReplyFrame) fails { bfuser.errno.Errno } {
+        let resolved = resolve_worker_transport(pool)
+        let .Some(state) = resolved else {
+            fail bfuser.errno.Errno.EBADF
+        };
+        defer release_state(move state)
+        let expected = frame.total_len.to_u64()
+        let actual: u64 = send_frame(state, frame)?
+        if actual != expected {
+            fail bfuser.errno.Errno.EIO
+        }
+        ()
+    }
+
+    fn send_routed(route: u64, move frame: bfuser.protocol.ReplyFrame) fails { bfuser.errno.Errno } {
+        let resolved = if route == 0u64 {
+            resolve_worker_transport(pool)
+        } else {
+            lookup_worker_transport(pool, route)
+        }
+        let .Some(state) = resolved else {
+            fail bfuser.errno.Errno.EBADF
+        };
+        defer release_state(move state)
+        let expected = frame.total_len.to_u64()
+        let actual: u64 = send_frame(state, frame)?
+        if actual != expected {
+            fail bfuser.errno.Errno.EIO
+        }
+        ()
+    }
+}

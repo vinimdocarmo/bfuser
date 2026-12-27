@@ -1,0 +1,635 @@
+namespace bfuser.linux
+
+/// Process identity used for session caller ACL filtering. The Linux adapter supplies the
+/// effective UID (`geteuid`), which can differ from the real UID used by `getuid`.
+pub service ProcessIdentity {
+    fn effective_uid() -> u32;
+}
+
+/// Direct named FFI for the effective UID call missing from Blood's `std.os`.
+pub shareable extern service NativeProcessIdentity {
+    fn geteuid() -> u32 = "geteuid";
+}
+
+/// Production process identity over the narrow effective-UID FFI.
+pub layer ProcessIdentity.Native: ProcessIdentity needs { NativeProcessIdentity } {
+    fn effective_uid() -> u32 {
+        NativeProcessIdentity.geteuid()
+    }
+}
+
+/// Why a mount/serve entrypoint call stopped. Mount ownership is released before any
+/// cleanup failure is reported.
+pub enum ServeError {
+    Mount(bfuser.errno.Errno),
+    UnsupportedConfig(bfuser.errno.Errno),
+    InitOptions(bfuser.errno.Errno),
+    Session(bfuser.session.SessionFailure),
+    Unmount(bfuser.errno.Errno),
+}
+
+@derive(Copy, Eq)
+pub struct ServeOutcome {
+    pub session: bfuser.session.SessionOutcome,
+    pub unmount: UnmountOutcome,
+}
+
+priv fn serve_session(
+    move session: bfuser.session.Session,
+    transport: LinuxTransport,
+    options: bfuser.protocol.InitOptions,
+) -> bfuser.session.SessionOutcome needs {
+    Kernel,
+    bfuser.session.SyncFilesystem,
+    std.sys.Stdio,
+} fails { bfuser.session.SessionFailure } {
+    defer bfuser.session.Session.release(move session)
+    provide { bfuser.session.Connection.Linux(transport.state()) } {
+        bfuser.session.Session.run(session, options)?
+    }
+}
+
+priv fn validate_single_worker(config: view Config) -> () fails { ServeError } {
+    if config.clone_fd {
+        fail ServeError.UnsupportedConfig(bfuser.errno.Errno.ENOTSUP)
+    }
+    match config.n_threads {
+        .None => (),
+        .Some(count) => {
+            if count != 1 {
+                fail ServeError.UnsupportedConfig(bfuser.errno.Errno.ENOTSUP)
+            }
+        },
+    }
+    ()
+}
+
+priv fn validate_background_workers(config: view Config) -> u64 fails { ServeError } {
+    match config.n_threads {
+        .None => 1u64,
+        .Some(count) => {
+            if count == 0u64 {
+                fail ServeError.UnsupportedConfig(bfuser.errno.Errno.ENOTSUP)
+            }
+            count
+        },
+    }
+}
+
+priv fn background_options(
+    config: view Config,
+) -> (bfuser.protocol.InitOptions, u64) needs { Kernel } fails { ServeError } {
+    let workers = validate_background_workers(config)?
+    let options: Result<bfuser.protocol.InitOptions, bfuser.errno.Errno> =
+        try { init_options(config)? }
+    match options {
+        .Ok(options) => (options, workers),
+        .Err(error) => fail ServeError.InitOptions(error),
+    }
+}
+
+priv fn serving_options(
+    config: view Config,
+) -> bfuser.protocol.InitOptions needs { Kernel } fails { ServeError } {
+    validate_single_worker(config)?
+    let options: Result<bfuser.protocol.InitOptions, bfuser.errno.Errno> =
+        try { init_options(config)? }
+    match options {
+        .Ok(options) => options,
+        .Err(error) => fail ServeError.InitOptions(error),
+    }
+}
+
+priv fn stop_mounted(
+    mut owner: MountOwner,
+    move transport: LinuxTransport,
+) -> UnmountOutcome needs { Kernel, MountHelperHost } fails { bfuser.errno.Errno } {
+    let restored = LinuxTransport.take_connection(move transport)
+    let .Some(connection) = restored else {
+        fail bfuser.errno.Errno.EIO
+    };
+    defer LinuxConnection.close(move connection)
+    owner.unmount(connection)?
+}
+
+/// Serve one existing mounted connection with the synchronous session and release the
+/// mount after serving ends or fails. The session owner UID is the process effective UID.
+pub fn serve_mounted(
+    move mounted: Mounted,
+    config: view Config,
+    session_id: u64,
+) -> ServeOutcome needs {
+    Kernel,
+    MountHelperHost,
+    ProcessIdentity,
+    bfuser.session.SyncFilesystem,
+    std.sys.Stdio,
+} fails { ServeError } {
+    let Mounted { connection, owner } = move mounted
+    let transport = LinuxTransport.new(move connection)
+    let options: Result<bfuser.protocol.InitOptions, ServeError> =
+        try { serving_options(config)? }
+    let primary: Result<bfuser.session.SessionOutcome, ServeError> = match options {
+        .Ok(options) => {
+            let session = bfuser.session.Session.new_with_owner(
+                session_id,
+                ProcessIdentity.effective_uid(),
+            )
+            let result: Result<
+                bfuser.session.SessionOutcome,
+                bfuser.session.SessionFailure,
+            > = try { serve_session(move session, transport, options)? }
+            match move result {
+                .Ok(outcome) => .Ok(outcome),
+                .Err(failure) => .Err(ServeError.Session(move failure)),
+            }
+        },
+        .Err(error) => .Err(error),
+    }
+    let unmount: Result<UnmountOutcome, bfuser.errno.Errno> =
+        try { stop_mounted(mut owner, move transport)? }
+    match primary {
+        .Ok(outcome) => match unmount {
+            .Ok(unmount) => ServeOutcome { session: outcome, unmount },
+            .Err(error) => fail ServeError.Unmount(error),
+        },
+        .Err(error) => {
+            match unmount {
+                .Ok(_) => (),
+                .Err(cleanup_error) => {
+                    std.sys.Stdio.eprintln(
+                        "bfuser: unmount cleanup failed with errno ${cleanup_error.code()}",
+                    )
+                },
+            }
+            fail error
+        },
+    }
+}
+
+/// Serve an externally supplied FUSE device descriptor without mount ownership. The
+/// descriptor is owned by the transport and closed after serving ends or fails.
+pub fn serve_device_fd(
+    fd: i32,
+    config: view Config,
+    session_id: u64,
+) -> bfuser.session.SessionOutcome needs {
+    Kernel,
+    ProcessIdentity,
+    bfuser.session.SyncFilesystem,
+    std.sys.Stdio,
+} fails { ServeError } {
+    let connection = LinuxConnection.from_external_fd(fd)
+    let transport = LinuxTransport.new(move connection)
+    let options: Result<bfuser.protocol.InitOptions, ServeError> =
+        try { serving_options(config)? }
+    let primary: Result<bfuser.session.SessionOutcome, ServeError> = match options {
+        .Ok(options) => {
+            let session = bfuser.session.Session.new_with_owner(
+                session_id,
+                ProcessIdentity.effective_uid(),
+            )
+            let result: Result<
+                bfuser.session.SessionOutcome,
+                bfuser.session.SessionFailure,
+            > = try { serve_session(move session, transport, options)? }
+            match move result {
+                .Ok(outcome) => .Ok(outcome),
+                .Err(failure) => .Err(ServeError.Session(move failure)),
+            }
+        },
+        .Err(error) => .Err(error),
+    }
+    LinuxTransport.close(move transport)
+    match primary {
+        .Ok(outcome) => outcome,
+        .Err(error) => fail error,
+    }
+}
+
+/// Establish an owned Linux mount from the caller's `Config` and block serving it until
+/// the session ends, then unmount and close the connection.
+pub fn mount_and_serve(
+    mountpoint: str,
+    config: view Config,
+    session_id: u64,
+) -> ServeOutcome needs {
+    Kernel,
+    MountHelperHost,
+    ProcessIdentity,
+    bfuser.session.SyncFilesystem,
+    std.sys.Stdio,
+} fails { ServeError } {
+    validate_single_worker(config)?
+    let mounted: Result<Mounted, bfuser.errno.Errno> = try { mount(mountpoint, config)? }
+    let mounted = match move mounted {
+        .Ok(mounted) => mounted,
+        .Err(error) => fail ServeError.Mount(error),
+    }
+    serve_mounted(move mounted, config, session_id)?
+}
+
+priv fn close_cloned_transports(move clones: Vec<LinuxTransport>) needs { Kernel } {
+    clones.drain_with(|move transport| LinuxTransport.close(move transport))
+}
+
+priv fn abort_prepared_session(move session: bfuser.session.Session) needs { bfuser.session.SyncFilesystem } {
+    bfuser.session.Session.stop_delivery(session)
+    let _ = bfuser.session.Session.run_destroy(session)
+    bfuser.session.Session.release(move session)
+}
+
+priv fn clone_worker_transports(
+    transport: LinuxTransport,
+    workers: u64,
+) -> Result<Vec<LinuxTransport>, bfuser.errno.Errno> needs { Kernel } {
+    let clones = Vec.new_linear<LinuxTransport>()
+    let failure: Option<bfuser.errno.Errno> = .None
+    let index = 0u64
+    while index < (workers - 1u64) {
+        if failure is .Some(_) {
+            break
+        }
+        let attempt: Result<LinuxConnection, bfuser.errno.Errno> = try {
+            LinuxTransport.clone_connection(transport)?
+        }
+        match attempt {
+            .Ok(connection) => clones.push_linear(LinuxTransport.new(move connection)),
+            .Err(error) => failure = .Some(error),
+        }
+        index += 1u64
+    }
+    match failure {
+        .None => .Ok(move clones),
+        .Some(error) => {
+            close_cloned_transports(move clones)
+            .Err(error)
+        },
+    }
+}
+
+/// Result of a scoped background device-fd session: the caller's value plus the worker's
+/// session outcome (including runtime failures). The descriptor is closed once after the
+/// worker is joined.
+pub struct BackgroundServeResult<T> {
+    pub value: T,
+    pub session: Result<bfuser.session.SessionOutcome, bfuser.session.SessionFailure>,
+}
+
+/// Result of a scoped background mounted session: the caller's value, the worker's session
+/// outcome, and the final unmount result after the worker was stopped and joined.
+pub struct BackgroundMountResult<T> {
+    pub value: T,
+    pub session: Result<bfuser.session.SessionOutcome, bfuser.session.SessionFailure>,
+    pub unmount: Result<UnmountOutcome, bfuser.errno.Errno>,
+}
+
+/// Independent unmount action for a scoped background mounted session. It shares the mount
+/// owner, so `unmount` can detach the mount while the serving worker is blocked in a read
+/// without taking the transport state lock. The caller keeps the control value alive across
+/// the background call; `serve_mounted_background` releases the shared owner after joining.
+pub struct LinuxMountControl {
+    priv owner: std.sync.Shared<std.sync.Mutex<MountOwner>>,
+    priv fd: i32,
+}
+
+pub fn LinuxMountControl.unmount(
+    control: LinuxMountControl,
+) -> UnmountOutcome needs { Kernel } fails { bfuser.errno.Errno } {
+    let alive: bool = background_fd_alive(control.fd)?
+    let outcome: Result<UnmountOutcome, bfuser.errno.Errno> =
+        std.sync.Shared.with_mutex(control.owner, { mut owner =>
+            try { owner.try_unmount_alive(alive)? }
+        })
+    match outcome {
+        .Ok(result) => result,
+        .Err(error) => fail error,
+    }
+}
+
+priv fn background_fd_alive(fd: i32) -> bool needs { Kernel } fails { bfuser.errno.Errno } {
+    loop {
+        let events: Option<i16> = try {
+            .Some(Kernel.poll_events(fd, 0)?)
+        } catch {
+            std.os.Errno { code } => {
+                if code == std.os.EINTR {
+                    .None
+                } else {
+                    fail bfuser.errno.Errno.from_i32(code)
+                }
+            },
+        };
+        if events is .Some(ready) {
+            return (ready & std.os.POLLERR) == 0
+        }
+    }
+}
+
+priv fn stop_mounted_shared(
+    move owner_shared: std.sync.Shared<std.sync.Mutex<MountOwner>>,
+    move transport: LinuxTransport,
+) -> UnmountOutcome needs { Kernel, MountHelperHost } fails { bfuser.errno.Errno } {
+    let restored = LinuxTransport.take_connection(move transport)
+    let .Some(connection) = restored else {
+        std.sync.Shared.release_mutex(move owner_shared)
+        fail bfuser.errno.Errno.EIO
+    };
+    defer LinuxConnection.close(move connection)
+    let outcome: Result<UnmountOutcome, bfuser.errno.Errno> =
+        std.sync.Shared.with_mutex(owner_shared, { mut owner =>
+            try { owner.unmount(connection)? }
+        })
+    std.sync.Shared.release_mutex(move owner_shared)
+    match outcome {
+        .Ok(value) => value,
+        .Err(error) => fail error,
+    }
+}
+
+/// Serve an externally supplied FUSE device descriptor on one scoped background worker while
+/// `body` runs on the caller's thread. INIT runs synchronously before the worker starts; the
+/// caller's `SessionControl` can request stop at any time. The worker is stopped and joined
+/// once and the descriptor is closed once afterwards. This is one worker; multi-worker
+/// configurations remain unsupported.
+pub fn serve_device_fd_background<T: ?Discard>(
+    fd: i32,
+    config: view Config,
+    session_id: u64,
+    body: |bfuser.session.SessionControl| -> T from { body },
+) -> BackgroundServeResult<T> needs {
+    Kernel,
+    ProcessIdentity,
+    bfuser.session.SyncFilesystem,
+    std.sys.Stdio,
+    std.tasks.Tasks,
+} fails { ServeError } {
+    serve_device_fd_background_impl(fd, config, session_id, body)?
+}
+
+priv fn serve_device_fd_background_impl<T: ?Discard>(
+    fd: i32,
+    config: view Config,
+    session_id: u64,
+    body: |bfuser.session.SessionControl| -> T from { body },
+) -> BackgroundServeResult<T> needs {
+    Kernel,
+    ProcessIdentity,
+    bfuser.session.SyncFilesystem,
+    std.sys.Stdio,
+    std.tasks.Tasks,
+} fails { ServeError } {
+    let connection = LinuxConnection.from_external_fd(fd)
+    let transport = LinuxTransport.new(move connection)
+    let options: Result<(bfuser.protocol.InitOptions, u64), ServeError> =
+        try { background_options(config)? }
+    let primary: Result<BackgroundServeResult<T>, ServeError> = match options {
+        .Ok(selected) => {
+            let (options, workers) = selected
+            let session = bfuser.session.Session.new_with_owner(
+                session_id,
+                ProcessIdentity.effective_uid(),
+            )
+            if config.clone_fd {
+                let prepare_result: Result<(), bfuser.session.SessionFailure> = try {
+                    provide { bfuser.session.Connection.Linux(transport.state()) } {
+                        bfuser.session.Session.prepare(session, options)?
+                    }
+                }
+                match move prepare_result {
+                    .Ok(()) => {
+                        let cloned = clone_worker_transports(transport, workers)
+                        match move cloned {
+                            .Ok(clones) => {
+                                let pool = LinuxWorkerConnections.new()
+                                LinuxWorkerConnections.add(pool, transport.state())
+                                for i in 0..clones.len_linear() {
+                                    LinuxWorkerConnections.add(pool, clones.view_linear()[i].state())
+                                }
+                                let result: Result<
+                                    bfuser.session.BackgroundResult<T>,
+                                    bfuser.session.SessionFailure,
+                                > = try {
+                                    provide { bfuser.session.Connection.LinuxWorkerPool(pool) } {
+                                        bfuser.session.Session.with_prepared_background_workers(
+                                            session,
+                                            options,
+                                            workers,
+                                            body,
+                                        )?
+                                    }
+                                }
+                                close_cloned_transports(move clones)
+                                match move result {
+                                    .Ok(background) => .Ok(BackgroundServeResult {
+                                        value: background.value,
+                                        session: background.outcome,
+                                    }),
+                                    .Err(failure) => .Err(ServeError.Session(move failure)),
+                                }
+                            },
+                            .Err(error) => {
+                                abort_prepared_session(move session)
+                                .Err(ServeError.Session(bfuser.session.SessionFailure.Connection(error)))
+                            },
+                        }
+                    },
+                    .Err(failure) => {
+                        abort_prepared_session(move session)
+                        .Err(ServeError.Session(move failure))
+                    },
+                }
+            } else {
+                let connection_state = transport.state()
+                let result: Result<
+                    bfuser.session.BackgroundResult<T>,
+                    bfuser.session.SessionFailure,
+                > = try {
+                    provide { bfuser.session.Connection.Linux(connection_state) } {
+                        bfuser.session.Session.with_background_workers(
+                            session,
+                            options,
+                            workers,
+                            body,
+                        )?
+                    }
+                }
+                match move result {
+                    .Ok(background) => .Ok(BackgroundServeResult {
+                        value: background.value,
+                        session: background.outcome,
+                    }),
+                    .Err(failure) => .Err(ServeError.Session(move failure)),
+                }
+            }
+        },
+        .Err(error) => .Err(error),
+    }
+    LinuxTransport.close(move transport)
+    match primary {
+        .Ok(result) => result,
+        .Err(error) => fail error,
+    }
+}
+
+/// Mount/serve a scoped background session over an owned mount. INIT runs synchronously
+/// before the worker starts. While the worker serves, `body` receives independent stop and
+/// unmount actions; after `body` returns the worker is stopped and joined once, then the
+/// mount is unmounted if still attached and the connection is closed once. When the session
+/// or setup itself fails before a value exists, cleanup still runs before the error returns.
+pub fn serve_mounted_background<T: ?Discard>(
+    move mounted: Mounted,
+    config: view Config,
+    session_id: u64,
+    body: |bfuser.session.SessionControl, LinuxMountControl| -> T from { body },
+) -> BackgroundMountResult<T> needs {
+    Kernel,
+    MountHelperHost,
+    ProcessIdentity,
+    bfuser.session.SyncFilesystem,
+    std.sys.Stdio,
+    std.tasks.Tasks,
+} fails { ServeError } {
+    let Mounted { connection, owner } = move mounted
+    let fd = LinuxConnection.raw_fd(connection)
+    let transport = LinuxTransport.new(move connection)
+    let mount_control = LinuxMountControl {
+        owner: std.sync.Shared.new_mutex(owner),
+        fd,
+    }
+    let options: Result<(bfuser.protocol.InitOptions, u64), ServeError> =
+        try { background_options(config)? }
+    let primary: Result<bfuser.session.BackgroundResult<T>, ServeError> = match options {
+        .Ok(selected) => {
+            let (options, workers) = selected
+            let session = bfuser.session.Session.new_with_owner(
+                session_id,
+                ProcessIdentity.effective_uid(),
+            )
+            if config.clone_fd {
+                let prepare_result: Result<(), bfuser.session.SessionFailure> = try {
+                    provide { bfuser.session.Connection.Linux(transport.state()) } {
+                        bfuser.session.Session.prepare(session, options)?
+                    }
+                }
+                match move prepare_result {
+                    .Ok(()) => {
+                        let cloned = clone_worker_transports(transport, workers)
+                        match move cloned {
+                            .Ok(clones) => {
+                                let pool = LinuxWorkerConnections.new()
+                                LinuxWorkerConnections.add(pool, transport.state())
+                                for i in 0..clones.len_linear() {
+                                    LinuxWorkerConnections.add(pool, clones.view_linear()[i].state())
+                                }
+                                let result: Result<
+                                    bfuser.session.BackgroundResult<T>,
+                                    bfuser.session.SessionFailure,
+                                > = try {
+                                    provide { bfuser.session.Connection.LinuxWorkerPool(pool) } {
+                                        bfuser.session.Session.with_prepared_background_workers_context(
+                                            session,
+                                            options,
+                                            workers,
+                                            mount_control,
+                                            body,
+                                        )?
+                                    }
+                                }
+                                close_cloned_transports(move clones)
+                                match move result {
+                                    .Ok(background) => .Ok(background),
+                                    .Err(failure) => .Err(ServeError.Session(move failure)),
+                                }
+                            },
+                            .Err(error) => {
+                                abort_prepared_session(move session)
+                                .Err(ServeError.Session(bfuser.session.SessionFailure.Connection(error)))
+                            },
+                        }
+                    },
+                    .Err(failure) => {
+                        abort_prepared_session(move session)
+                        .Err(ServeError.Session(move failure))
+                    },
+                }
+            } else {
+                let connection_state = transport.state()
+                let result: Result<
+                    bfuser.session.BackgroundResult<T>,
+                    bfuser.session.SessionFailure,
+                > = try {
+                    provide { bfuser.session.Connection.Linux(connection_state) } {
+                        bfuser.session.Session.with_background_workers_context(
+                            session,
+                            options,
+                            workers,
+                            mount_control,
+                            body,
+                        )?
+                    }
+                }
+                match move result {
+                    .Ok(background) => .Ok(background),
+                    .Err(failure) => .Err(ServeError.Session(move failure)),
+                }
+            }
+        },
+        .Err(error) => .Err(error),
+    }
+    let unmount_result: Result<UnmountOutcome, bfuser.errno.Errno> = try {
+        stop_mounted_control(move mount_control, move transport)?
+    }
+    match move primary {
+        .Ok(background) => {
+            let bfuser.session.BackgroundResult { value, outcome } = move background
+            BackgroundMountResult { value, session: outcome, unmount: unmount_result }
+        },
+        .Err(error) => {
+            match unmount_result {
+                .Ok(_) => (),
+                .Err(cleanup_error) => {
+                    std.sys.Stdio.eprintln(
+                        "bfuser: unmount cleanup failed with errno ${cleanup_error.code()}",
+                    )
+                },
+            }
+            fail error
+        },
+    }
+}
+
+priv fn stop_mounted_control(
+    move control: LinuxMountControl,
+    move transport: LinuxTransport,
+) -> UnmountOutcome needs { Kernel, MountHelperHost } fails { bfuser.errno.Errno } {
+    let LinuxMountControl { owner, fd } = move control
+    let _ = fd
+    stop_mounted_shared(owner, move transport)?
+}
+
+/// Establish an owned Linux mount from `config` and serve it on one scoped background
+/// worker while `body` runs on the caller's thread with independent stop and unmount
+/// actions. Cleanup always joins the worker, unmounts if still attached, and closes the
+/// connection once. Multi-worker configurations remain unsupported.
+pub fn mount_and_serve_background<T: ?Discard>(
+    mountpoint: str,
+    config: view Config,
+    session_id: u64,
+    body: |bfuser.session.SessionControl, LinuxMountControl| -> T from { body },
+) -> BackgroundMountResult<T> needs {
+    Kernel,
+    MountHelperHost,
+    ProcessIdentity,
+    bfuser.session.SyncFilesystem,
+    std.sys.Stdio,
+    std.tasks.Tasks,
+} fails { ServeError } {
+    let _workers = validate_background_workers(config)?
+    let mounted: Result<Mounted, bfuser.errno.Errno> = try { mount(mountpoint, config)? }
+    let mounted = match move mounted {
+        .Ok(mounted) => mounted,
+        .Err(error) => fail ServeError.Mount(error),
+    }
+    serve_mounted_background(move mounted, config, session_id, body)?
+}

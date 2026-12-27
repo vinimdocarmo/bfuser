@@ -1,0 +1,531 @@
+namespace bfuser.session
+
+priv fn acl_id(value: u64) -> bfuser.values.RequestId {
+    bfuser.values.RequestId { value }
+}
+
+priv fn acl_ino(value: u64) -> bfuser.values.INodeNo {
+    bfuser.values.INodeNo { value }
+}
+
+priv fn acl_frame_full(
+    opcode: u32,
+    unique: u64,
+    nodeid: u64,
+    uid: u32,
+    payload: [u8],
+) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(40 + payload.len())
+    out.push_u32_le((40 + payload.len()).to_u32())
+    out.push_u32_le(opcode)
+    out.push_u64_le(unique)
+    out.push_u64_le(nodeid)
+    out.push_u32_le(uid)
+    out.push_u32_le(uid)
+    out.push_u32_le(42)
+    out.push_u16_le(0)
+    out.push_u16_le(0)
+    out.push_bytes(payload)
+    out.into_vec()
+}
+
+priv fn acl_frame(opcode: u32, unique: u64, nodeid: u64, uid: u32, payload: [u8]) -> Vec<u8> {
+    acl_frame_full(opcode, unique, nodeid, uid, payload)
+}
+
+priv fn acl_init_frame(unique: u64, uid: u32) -> Vec<u8> {
+    let payload = std.bytes.Bytes.with_capacity(16)
+    payload.push_u32_le(7)
+    payload.push_u32_le(47)
+    payload.push_u32_le(0x20000)
+    payload.push_u32_le((bfuser.filesystem.DEFAULT_INIT_FLAGS.bits & 0xffff_ffff).to_u32())
+    acl_frame(26, unique, 0, uid, payload.into_vec())
+}
+
+priv fn acl_lookup_frame(unique: u64, parent: u64, uid: u32, name: [u8]) -> Vec<u8> {
+    let payload = std.bytes.Bytes.new()
+    payload.push_bytes(name)
+    payload.push_byte(0)
+    acl_frame(1, unique, parent, uid, payload.into_vec())
+}
+
+priv fn acl_getattr_frame(unique: u64, ino_value: u64, uid: u32) -> Vec<u8> {
+    let payload = std.bytes.Bytes.with_capacity(16)
+    payload.push_u32_le(0)
+    payload.push_u32_le(0)
+    payload.push_u64_le(0)
+    acl_frame(3, unique, ino_value, uid, payload.into_vec())
+}
+
+priv fn acl_open_frame(unique: u64, ino_value: u64, uid: u32) -> Vec<u8> {
+    let payload = std.bytes.Bytes.with_capacity(8)
+    payload.push_u32_le(0)
+    payload.push_u32_le(0)
+    acl_frame(14, unique, ino_value, uid, payload.into_vec())
+}
+
+priv fn acl_read_frame(unique: u64, ino_value: u64, uid: u32) -> Vec<u8> {
+    let payload = std.bytes.Bytes.new()
+    payload.push_u64_le(0)
+    payload.push_u64_le(0)
+    payload.push_u32_le(3)
+    payload.push_u32_le(0)
+    payload.push_u64_le(0)
+    payload.push_u32_le(0)
+    payload.push_u32_le(0)
+    acl_frame(15, unique, ino_value, uid, payload.into_vec())
+}
+
+priv fn acl_flush_frame(unique: u64, ino_value: u64, uid: u32) -> Vec<u8> {
+    let payload = std.bytes.Bytes.with_capacity(24)
+    payload.push_u64_le(1)
+    payload.push_u32_le(0)
+    payload.push_u32_le(0)
+    payload.push_u64_le(9)
+    acl_frame(25, unique, ino_value, uid, payload.into_vec())
+}
+
+priv fn acl_syncfs_frame(unique: u64, ino_value: u64, uid: u32) -> Vec<u8> {
+    let payload = std.bytes.Bytes.with_capacity(8)
+    payload.push_u64_le(0)
+    acl_frame(50, unique, ino_value, uid, payload.into_vec())
+}
+
+priv fn acl_forget_frame(unique: u64, nodeid: u64, uid: u32, lookups: u64) -> Vec<u8> {
+    let payload = std.bytes.Bytes.with_capacity(8)
+    payload.push_u64_le(lookups)
+    acl_frame(2, unique, nodeid, uid, payload.into_vec())
+}
+
+priv fn acl_batch_forget_frame(unique: u64, uid: u32, nodes: [bfuser.filesystem.Forget]) -> Vec<u8> {
+    let payload = std.bytes.Bytes.new()
+    payload.push_u32_le(nodes.len().to_u32())
+    payload.push_u32_le(0)
+    for node in nodes {
+        payload.push_u64_le(node.ino.value)
+        payload.push_u64_le(node.lookups)
+    }
+    acl_frame(42, unique, 0, uid, payload.into_vec())
+}
+
+priv fn acl_interrupt_frame(unique: u64, uid: u32, target: u64) -> Vec<u8> {
+    let payload = std.bytes.Bytes.with_capacity(8)
+    payload.push_u64_le(target)
+    acl_frame(36, unique, 0, uid, payload.into_vec())
+}
+
+priv fn acl_destroy_frame(unique: u64, uid: u32) -> Vec<u8> {
+    acl_frame(38, unique, 0, uid, [])
+}
+
+priv fn acl_options(acl: bfuser.linux.SessionAcl) -> bfuser.protocol.InitOptions {
+    bfuser.protocol.InitOptions {
+        default_permissions: false,
+        acl,
+        page_size: 4096,
+    }
+}
+
+priv fn acl_negotiated(session: Session) -> bfuser.flags.InitFlags {
+    let value = Session.negotiated(session)
+    let .Some(neg) = value else { return bfuser.flags.InitFlags.empty() }
+    neg.negotiated
+}
+
+priv fn acl_attr(ino_value: u64) -> bfuser.values.FileAttr {
+    bfuser.values.FileAttr {
+        ino: acl_ino(ino_value),
+        size: 0,
+        blocks: 0,
+        atime: bfuser.values.Timestamp.EPOCH,
+        mtime: bfuser.values.Timestamp.EPOCH,
+        ctime: bfuser.values.Timestamp.EPOCH,
+        crtime: bfuser.values.Timestamp.EPOCH,
+        kind: .RegularFile,
+        perm: bfuser.flags.Mode.permissions_of(0o644),
+        nlink: 1,
+        uid: 1000,
+        gid: 1000,
+        rdev: 0,
+        blksize: 4096,
+        flags: 0,
+    }
+}
+
+priv fn acl_entry(ino_value: u64) -> bfuser.filesystem.EntryReply {
+    bfuser.filesystem.EntryReply {
+        attr: acl_attr(ino_value),
+        generation: bfuser.values.Generation { value: 1 },
+        entry_ttl: bfuser.filesystem.CacheTime { seconds: 1 },
+        attr_ttl: bfuser.filesystem.CacheTime { seconds: 1 },
+    }
+}
+
+priv layer AclFilesystem(move events: std.sync.Shared<std.sync.Mutex<Vec<u8>>>): bfuser.filesystem.Filesystem {
+    fn init(req: bfuser.filesystem.RequestContext, mut config: bfuser.filesystem.KernelConfig) -> () fails { bfuser.filesystem.InitError } {
+        let _ = (req, config)
+        std.sync.Shared.with_mutex(events, { mut v => v.push(1) })
+    }
+
+    fn destroy() -> () {
+        std.sync.Shared.with_mutex(events, { mut v => v.push(11) })
+    }
+
+    fn interrupt(req: bfuser.filesystem.RequestContext, target: bfuser.values.RequestId) -> () fails { bfuser.errno.Errno } {
+        let _ = (req, target)
+        std.sync.Shared.with_mutex(events, { mut v => v.push(12) })
+        fail bfuser.errno.Errno.ENOSYS
+    }
+
+    fn lookup(req: bfuser.filesystem.RequestContext, parent: bfuser.values.INodeNo, name: [u8]) -> bfuser.filesystem.EntryReply fails { bfuser.errno.Errno } {
+        let _ = (req, name)
+        std.sync.Shared.with_mutex(events, { mut v => v.push(2) })
+        acl_entry(parent.value + 1)
+    }
+
+    fn getattr(req: bfuser.filesystem.RequestContext, ino_value: bfuser.values.INodeNo, handle: Option<bfuser.values.FileHandle>) -> bfuser.filesystem.AttrReply fails { bfuser.errno.Errno } {
+        let _ = (req, ino_value, handle)
+        std.sync.Shared.with_mutex(events, { mut v => v.push(3) })
+        bfuser.filesystem.AttrReply { attr: acl_attr(3), ttl: bfuser.filesystem.CacheTime { seconds: 1 } }
+    }
+
+    fn open(req: bfuser.filesystem.RequestContext, ino_value: bfuser.values.INodeNo, flags: bfuser.flags.OpenFlags, kill_suid_gid: bool) -> bfuser.filesystem.OpenReply fails { bfuser.errno.Errno } {
+        let _ = (req, ino_value, flags, kill_suid_gid)
+        std.sync.Shared.with_mutex(events, { mut v => v.push(4) })
+        bfuser.filesystem.OpenReply.STATELESS
+    }
+
+    fn read(
+        req: bfuser.filesystem.RequestContext,
+        file: bfuser.filesystem.FilePosition,
+        size: u32,
+        flags: bfuser.flags.OpenFlags,
+        lock_owner: Option<bfuser.values.LockOwner>,
+    ) -> bfuser.filesystem.DataReply fails { bfuser.errno.Errno } {
+        let _ = (req, file, size, flags, lock_owner)
+        std.sync.Shared.with_mutex(events, { mut v => v.push(5) })
+        bfuser.filesystem.DataReply.Bytes([1, 2, 3])
+    }
+
+    fn flush(
+        req: bfuser.filesystem.RequestContext,
+        ino_value: bfuser.values.INodeNo,
+        handle: bfuser.values.FileHandle,
+        lock_owner: bfuser.values.LockOwner,
+    ) -> () fails { bfuser.errno.Errno } {
+        let _ = (req, ino_value, handle, lock_owner)
+        std.sync.Shared.with_mutex(events, { mut v => v.push(7) })
+    }
+
+    fn syncfs(req: bfuser.filesystem.RequestContext, ino_value: bfuser.values.INodeNo) -> () fails { bfuser.errno.Errno } {
+        let _ = (req, ino_value)
+        std.sync.Shared.with_mutex(events, { mut v => v.push(9) })
+    }
+
+    fn forget(req: bfuser.filesystem.RequestContext, node: bfuser.filesystem.Forget) -> () {
+        let _ = (req, node)
+        std.sync.Shared.with_mutex(events, { mut v => v.push(10) })
+    }
+}
+
+priv fn acl_options_owner() -> bfuser.protocol.InitOptions {
+    acl_options(.Owner)
+}
+
+priv fn acl_options_root_owner() -> bfuser.protocol.InitOptions {
+    acl_options(.RootAndOwner)
+}
+
+priv fn acl_events(events: std.sync.Shared<std.sync.Mutex<Vec<u8>>>) -> Vec<u8> {
+    std.sync.Shared.with_mutex(events, { v => v.clone() })
+}
+
+priv fn acl_error(code: i32) -> i32 {
+    code
+}
+
+test "sync session enforces Owner ACL, admits maintenance and open-handle exceptions, and orders INIT before filtering" {
+    let events = std.sync.Shared.new_mutex(Vec.new<u8>())
+    defer std.sync.Shared.release_mutex(move events)
+    let link = MemoryConnection.new()
+    defer link.release()
+    link.push(acl_init_frame(100, 0))
+    link.push(acl_lookup_frame(101, 1, 1000, [97]))
+    link.push(acl_lookup_frame(102, 1, 1001, [98]))
+    link.push(acl_getattr_frame(103, 1, 0))
+    link.push(acl_getattr_frame(104, 1, 0xffff_ffff))
+    link.push(acl_open_frame(105, 1, 1001))
+    link.push(acl_read_frame(106, 1, 1001))
+    link.push(acl_flush_frame(107, 1, 1001))
+    link.push(acl_syncfs_frame(108, 1, 1001))
+    link.push(acl_forget_frame(109, 5, 1001, 2))
+    let nodes: Vec<bfuser.filesystem.Forget> = [
+        bfuser.filesystem.Forget { ino: acl_ino(6), lookups: 1 },
+        bfuser.filesystem.Forget { ino: acl_ino(7), lookups: 3 },
+    ]
+    link.push(acl_batch_forget_frame(110, 1001, nodes))
+    link.push(acl_interrupt_frame(111, 1001, 999))
+    link.push(acl_init_frame(112, 1001))
+    link.push(acl_destroy_frame(113, 1001))
+    link.close()
+    let session = Session.new_with_owner(60, 1000)
+    defer session.release()
+    let outcome = provide {
+        Connection.Memory(link.state()),
+        AclFilesystem(events.share()),
+        SyncFilesystem.Adapter,
+        std.sys.Stdio.Null,
+    } {
+        Session.run(session, acl_options_owner())?
+    }
+    assert outcome.destroyed
+    let sent = link.sent_frames()
+    assert sent.len() == 11
+    assert sent[0].unique == acl_id(100) && sent[0].error == 0
+    assert sent[1].unique == acl_id(101) && sent[1].error == 0
+    assert sent[2].unique == acl_id(102) && sent[2].error == acl_error(-13)
+    assert sent[3].unique == acl_id(103) && sent[3].error == acl_error(-13)
+    assert sent[4].unique == acl_id(104) && sent[4].error == acl_error(-13)
+    assert sent[5].unique == acl_id(105) && sent[5].error == acl_error(-13)
+    assert sent[6].unique == acl_id(106) && sent[6].error == 0
+    assert sent[7].unique == acl_id(107) && sent[7].error == 0
+    assert sent[8].unique == acl_id(108) && sent[8].error == 0
+    assert sent[9].unique == acl_id(112) && sent[9].error == -5
+    assert sent[10].unique == acl_id(113) && sent[10].error == 0
+    assert acl_events(events) == [1, 2, 5, 7, 9, 10, 10, 10, 11]
+}
+
+test "SessionThread adapter enforces RootAndOwner ACL and root identity" {
+    let events = std.sync.Shared.new_mutex(Vec.new<u8>())
+    defer std.sync.Shared.release_mutex(move events)
+    let control = SessionInterrupt.new_state()
+    defer SessionInterrupt.release_state(move control)
+    let link = MemoryConnection.new()
+    defer link.release()
+    link.push(acl_init_frame(200, 0))
+    link.push(acl_lookup_frame(201, 1, 1000, [97]))
+    link.push(acl_lookup_frame(202, 1, 0, [98]))
+    link.push(acl_lookup_frame(203, 1, 1001, [99]))
+    link.push(acl_getattr_frame(204, 1, 0xffff_ffff))
+    link.push(acl_read_frame(205, 1, 1001))
+    link.push(acl_open_frame(206, 1, 1001))
+    link.push(acl_destroy_frame(207, 1001))
+    link.close()
+    let session = Session.new_with_owner(61, 1000)
+    defer session.release()
+    let outcome = provide {
+        Connection.Memory(link.state()),
+        AclFilesystem(events.share()),
+        SessionInterrupt.Live(control.share()),
+        SyncFilesystem.SessionThread,
+        std.sys.Stdio.Null,
+    } {
+        Session.run(session, acl_options_root_owner())?
+    }
+    assert outcome.destroyed
+    let sent = link.sent_frames()
+    assert sent.len() == 8
+    assert sent[0].unique == acl_id(200) && sent[0].error == 0
+    assert sent[1].unique == acl_id(201) && sent[1].error == 0
+    assert sent[2].unique == acl_id(202) && sent[2].error == 0
+    assert sent[3].unique == acl_id(203) && sent[3].error == acl_error(-13)
+    assert sent[4].unique == acl_id(204) && sent[4].error == acl_error(-13)
+    assert sent[5].unique == acl_id(205) && sent[5].error == 0
+    assert sent[6].unique == acl_id(206) && sent[6].error == acl_error(-13)
+    assert sent[7].unique == acl_id(207) && sent[7].error == 0
+    assert acl_events(events) == [1, 2, 2, 5, 11]
+}
+
+test "missing owner UID fails closed until the adapter supplies the narrow owner seam" {
+    let events = std.sync.Shared.new_mutex(Vec.new<u8>())
+    defer std.sync.Shared.release_mutex(move events)
+    let link = MemoryConnection.new()
+    defer link.release()
+    let session = Session.new(62)
+    defer session.release()
+    provide {
+        Connection.Memory(link.state()),
+        AclFilesystem(events.share()),
+        SyncFilesystem.Adapter,
+        std.sys.Stdio.Null,
+    } {
+        let _ = Session.handshake_frame(session, acl_init_frame(300, 0), acl_options_owner())?
+        let _ = Session.flush_replies(session)
+        assert Session.caller_acl(session) == .Owner
+        assert Session.owner_uid(session) is .None
+
+        let denied = bfuser.protocol.parse_request(
+            acl_lookup_frame(301, 1, 1000, [97]),
+            acl_negotiated(session),
+        )?
+        assert Session.dispatch(session, move denied, 0) == .RefusedEacces
+        let _ = Session.flush_replies(session)
+
+        Session.set_owner_uid(session, 1000)
+        assert Session.owner_uid(session) == .Some(1000)
+        let allowed = bfuser.protocol.parse_request(
+            acl_lookup_frame(302, 1, 1000, [97]),
+            acl_negotiated(session),
+        )?
+        assert Session.dispatch(session, move allowed, 1) == .Dispatched
+        let _ = Session.flush_replies(session)
+
+        let root_denied = bfuser.protocol.parse_request(
+            acl_lookup_frame(303, 1, 0, [97]),
+            acl_negotiated(session),
+        )?
+        assert Session.dispatch(session, move root_denied, 2) == .RefusedEacces
+        let _ = Session.flush_replies(session)
+
+        let destroy = bfuser.protocol.parse_request(
+            acl_destroy_frame(304, 0),
+            acl_negotiated(session),
+        )?
+        assert Session.dispatch(session, move destroy, 3) == .Destroyed
+        let _ = Session.flush_replies(session)
+    }
+    let sent = link.sent_frames()
+    assert sent.len() == 5
+    assert sent[0].unique == acl_id(300) && sent[0].error == 0
+    assert sent[1].unique == acl_id(301) && sent[1].error == acl_error(-13)
+    assert sent[2].unique == acl_id(302) && sent[2].error == 0
+    assert sent[3].unique == acl_id(303) && sent[3].error == acl_error(-13)
+    assert sent[4].unique == acl_id(304) && sent[4].error == 0
+    assert acl_events(events) == [1, 2, 11]
+}
+
+test "caller ACL policy covers every maintenance and open-handle exception plus missing identities" {
+    let file = bfuser.filesystem.FilePosition {
+        ino: acl_ino(1),
+        handle: bfuser.values.FileHandle { value: 1 },
+        offset: 0,
+    }
+    let dir = bfuser.filesystem.DirectoryPosition {
+        ino: acl_ino(1),
+        handle: bfuser.values.FileHandle { value: 1 },
+        cookie: bfuser.filesystem.DirectoryCookie { value: 0 },
+    }
+    let handle = bfuser.values.FileHandle { value: 1 }
+    let owner = bfuser.values.LockOwner { value: 2 }
+    let range = bfuser.filesystem.LockRange { start: 0, end: 10 }
+    let lock = bfuser.filesystem.SetLock {
+        owner,
+        range,
+        lock_type: .Read,
+        pid: 3,
+        wait: false,
+    }
+    let exceptions: Vec<bfuser.protocol.Operation> = []
+    exceptions.push(bfuser.protocol.Operation.Init(bfuser.protocol.InitRequest {
+        version: bfuser.values.Version { major: 7, minor: 47 },
+        max_readahead: 0,
+        offered: bfuser.flags.InitFlags.empty(),
+    }))
+    exceptions.push(bfuser.protocol.Operation.Destroy)
+    exceptions.push(bfuser.protocol.Operation.Interrupt { target: acl_id(2) })
+    exceptions.push(bfuser.protocol.Operation.Forget { lookups: 1 })
+    exceptions.push(bfuser.protocol.Operation.BatchForget { nodes: [] })
+    exceptions.push(bfuser.protocol.Operation.SyncFs)
+    exceptions.push(bfuser.protocol.Operation.Read {
+        file,
+        size: 0,
+        flags: bfuser.flags.OpenFlags { bits: 0 },
+        lock_owner: .None,
+    })
+    exceptions.push(bfuser.protocol.Operation.ReadDir { dir, size: 0 })
+    exceptions.push(bfuser.protocol.Operation.ReadDirPlus { dir, size: 0 })
+    exceptions.push(bfuser.protocol.Operation.Write {
+        file,
+        data: [],
+        write_flags: bfuser.flags.WriteFlags.empty(),
+        flags: bfuser.flags.OpenFlags { bits: 0 },
+        lock_owner: .None,
+    })
+    exceptions.push(bfuser.protocol.Operation.Flush { handle, lock_owner: owner })
+    exceptions.push(bfuser.protocol.Operation.FSync { handle, datasync: false })
+    exceptions.push(bfuser.protocol.Operation.FSyncDir { handle, datasync: false })
+    exceptions.push(bfuser.protocol.Operation.Release {
+        handle,
+        flags: bfuser.flags.OpenFlags { bits: 0 },
+        lock_owner: .None,
+        flush: false,
+    })
+    exceptions.push(bfuser.protocol.Operation.ReleaseDir {
+        handle,
+        flags: bfuser.flags.OpenFlags { bits: 0 },
+    })
+    exceptions.push(bfuser.protocol.Operation.Lseek { file, whence: .Data })
+    exceptions.push(bfuser.protocol.Operation.GetLk {
+        handle,
+        owner,
+        range,
+        lock_type: .Read,
+    })
+    exceptions.push(bfuser.protocol.Operation.SetLk { handle, lock, flock: false })
+    exceptions.push(bfuser.protocol.Operation.FAllocate {
+        file,
+        length: 0,
+        mode: bfuser.flags.FallocateFlags.empty(),
+    })
+    exceptions.push(bfuser.protocol.Operation.CopyFileRange {
+        source: file,
+        destination: file,
+        length: 0,
+        flags: bfuser.flags.CopyFileRangeFlags.empty(),
+        wide: false,
+    })
+    exceptions.push(bfuser.protocol.Operation.IoCtl {
+        handle,
+        flags: bfuser.flags.IoctlFlags.empty(),
+        cmd: 0,
+        input: [],
+        out_size: 0,
+    })
+    exceptions.push(bfuser.protocol.Operation.Poll {
+        handle,
+        events: bfuser.flags.PollEvents.empty(),
+        wake_handle: .None,
+    })
+    for op in exceptions {
+        assert operation_exempt_from_caller_acl(op)
+        assert caller_allowed(op, .Owner, .Some(1000), .Some(1001))
+        assert caller_allowed(op, .Owner, .None, .None)
+    }
+
+    let protected: Vec<bfuser.protocol.Operation> = []
+    protected.push(bfuser.protocol.Operation.Lookup { name: [97] })
+    protected.push(bfuser.protocol.Operation.GetAttr { handle: .None })
+    protected.push(bfuser.protocol.Operation.SetAttr {
+        handle: .None,
+        changes: bfuser.values.SetAttr.default(),
+        kill_suid_gid: false,
+    })
+    protected.push(bfuser.protocol.Operation.Open {
+        flags: bfuser.flags.OpenFlags { bits: 0 },
+        kill_suid_gid: false,
+    })
+    protected.push(bfuser.protocol.Operation.StatFs)
+    protected.push(bfuser.protocol.Operation.Access { mask: bfuser.flags.AccessFlags.empty() })
+    protected.push(bfuser.protocol.Operation.NotifyReply { data: [] })
+    for op in protected {
+        assert !operation_exempt_from_caller_acl(op)
+        assert !caller_allowed(op, .Owner, .Some(1000), .Some(1001))
+        assert caller_allowed(op, .Owner, .Some(1000), .Some(1000))
+        assert caller_allowed(op, .All, .None, .None)
+        assert caller_allowed(op, .RootAndOwner, .Some(1000), .Some(0))
+    }
+
+    assert caller_identity_allowed(.All, .None, .None)
+    assert caller_identity_allowed(.All, .Some(1000), .Some(1001))
+    assert caller_identity_allowed(.Owner, .Some(1000), .Some(1000))
+    assert !caller_identity_allowed(.Owner, .Some(1000), .Some(1001))
+    assert !caller_identity_allowed(.Owner, .Some(1000), .Some(0))
+    assert !caller_identity_allowed(.Owner, .None, .Some(1000))
+    assert !caller_identity_allowed(.Owner, .Some(1000), .None)
+    assert caller_identity_allowed(.RootAndOwner, .Some(1000), .Some(1000))
+    assert caller_identity_allowed(.RootAndOwner, .Some(1000), .Some(0))
+    assert !caller_identity_allowed(.RootAndOwner, .Some(1000), .Some(1001))
+    assert !caller_identity_allowed(.RootAndOwner, .Some(1000), .None)
+    assert !caller_identity_allowed(.RootAndOwner, .None, .Some(1000))
+    assert caller_identity_allowed(.RootAndOwner, .None, .Some(0))
+}

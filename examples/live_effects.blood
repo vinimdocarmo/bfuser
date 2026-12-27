@@ -1,0 +1,36 @@
+namespace bfuser.examples.live_effects
+
+/// Wall-clock seconds used by the deterministic clock examples.
+pub fn wall_seconds() -> u64 needs { std.sys.Clock } {
+    let ns = std.time.wall_ns()
+    if ns <= 0 {
+        0
+    } else {
+        (ns / 1_000_000_000i64).to_u64()
+    }
+}
+
+/// Wait up to `interval_ns` in short slices while the background session is serving.
+/// Returns `true` when a full update interval elapsed and the session is still ready.
+pub fn wait_while_serving(
+    control: bfuser.session.SessionControl,
+    interval_ns: u64,
+) -> bool {
+    let deadline_ns = std.perf.now_ns() + interval_ns
+    while bfuser.session.SessionControl.is_ready(control) {
+        let now_ns = std.perf.now_ns()
+        if now_ns >= deadline_ns {
+            return true
+        }
+        let remaining_ns = deadline_ns - now_ns
+        let slice_ns = if remaining_ns < 50_000_000u64 {
+            remaining_ns
+        } else {
+            50_000_000u64
+        }
+        let pause = std.sync.WaitFlag.new()
+        let _ = pause.wait_timeout(slice_ns)
+        pause.close()
+    }
+    false
+}

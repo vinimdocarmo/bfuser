@@ -1,0 +1,257 @@
+namespace bfuser_example_simple
+
+priv const SESSION_ID: u64 = 1
+
+priv fn fuse_allow_other_enabled() -> bool needs { std.sys.Fs } {
+    let content: str = try {
+        std.sys.Fs.read_text("/etc/fuse.conf")?
+    } catch {
+        std.sys.IoError { .. } => return false,
+        std.Malformed { .. } => return false,
+    };
+    for line in content.lines() {
+        if line.trim_start().starts_with("user_allow_other") {
+            return true
+        }
+    }
+    false
+}
+
+priv fn config_from(args: view bfuser.examples.simple_cli.SimpleArgs) -> bfuser.linux.Config needs { std.sys.Fs } {
+    let mount_options: Vec<bfuser.linux.MountOption> = []
+    mount_options.push(.FsName("fuser"))
+    if args.suid {
+        mount_options.push(.Suid)
+    }
+    if args.dev {
+        mount_options.push(.Dev)
+    }
+    if args.idmap {
+        mount_options.push(.DefaultPermissions)
+    }
+    if args.auto_unmount {
+        mount_options.push(.AutoUnmount)
+    }
+    for option in args.options {
+        mount_options.push(.Custom(option.clone()))
+    }
+    let acl: bfuser.linux.SessionAcl = if fuse_allow_other_enabled() { .All } else { .Owner }
+    if args.idmap {
+        acl = .All
+    }
+    if args.auto_unmount && acl != .RootAndOwner {
+        acl = .All
+    }
+    bfuser.linux.Config {
+        mount_options,
+        acl,
+        n_threads: .Some(args.n_threads),
+        clone_fd: args.clone_fd,
+    }
+}
+
+priv fn load_state(args: view bfuser.examples.simple_cli.SimpleArgs) -> (bfuser.examples.simple.SimpleState, Option<std.sys.Fs.Lock>) needs { std.sys.Fs, std.sys.Clock } fails { bfuser.examples.simple.SimpleStoreError } {
+    match args.data_dir {
+        .None => {
+            let state = bfuser.examples.simple.SimpleState.new_with(args.direct_io)
+            let state = bfuser.examples.simple.SimpleState.configure_mount_features(state, args.idmap, args.posix_acl)
+            let state = bfuser.examples.simple.SimpleState.configure_suid_support(state, args.suid)
+            let state = bfuser.examples.simple.SimpleState.configure_wall_clock(state)
+            (state, .None)
+        },
+        .Some(data_dir) => {
+            let opened = bfuser.examples.simple.SimpleState.load_persistent(data_dir, args.direct_io)?
+            let (state, lock) = opened
+            let state = bfuser.examples.simple.SimpleState.configure_mount_features(state, args.idmap, args.posix_acl)
+            let state = bfuser.examples.simple.SimpleState.configure_suid_support(state, args.suid)
+            let state = bfuser.examples.simple.SimpleState.configure_wall_clock(state)
+            (state, .Some(move lock))
+        },
+    }
+}
+
+priv fn store_error(error: bfuser.examples.simple.SimpleStoreError) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("bfuser-example-simple: ${bfuser.examples.simple.SimpleStoreError.message(error)}")
+    1
+}
+
+priv fn serve_run(move args: bfuser.examples.simple_cli.SimpleArgs, move stop: std.sync.Shared<std.sync.WaitFlag>) -> u8 needs {
+    bfuser.linux.Kernel,
+    bfuser.linux.MountHelperHost,
+    bfuser.linux.ProcessIdentity,
+    bfuser.session.SyncFilesystem,
+    std.os.Libc,
+    std.sys.Fs,
+    std.sys.Stdio,
+    std.tasks.Tasks,
+} {
+    defer std.sync.Shared.release(move stop)
+    let mountpoint = args.mountpoint.clone()
+    let background = args.n_threads > 1u64 || args.clone_fd
+    let config = config_from(args)
+    if background {
+        let result: Result<bfuser.linux.BackgroundMountResult<bool>, bfuser.linux.ServeError> =
+            try {
+                bfuser.linux.mount_and_serve_background(
+                    mountpoint,
+                    config,
+                    SESSION_ID,
+                    |_session_control, _mount_control| {
+                        std.sync.Shared.with(stop, { flag => std.sync.WaitFlag.wait_cancel(flag, .None) })
+                    },
+                )?
+            };
+        return match move result {
+            .Ok(background) => bfuser.examples.launcher.background_status(
+                "bfuser-example-simple",
+                background,
+            ),
+            .Err(error) => bfuser.examples.launcher.serve_error_with_mount_code(
+                "bfuser-example-simple",
+                error,
+                2,
+            ),
+        }
+    }
+    let outcome: Result<bfuser.linux.ServeOutcome, bfuser.linux.ServeError> =
+        try { bfuser.linux.mount_and_serve(mountpoint, config, SESSION_ID)? }
+    match move outcome {
+        .Ok(_) => 0,
+        .Err(error) => bfuser.examples.launcher.serve_error_with_mount_code(
+            "bfuser-example-simple",
+            error,
+            2,
+        ),
+    }
+}
+
+priv fn serve_sync(move args: bfuser.examples.simple_cli.SimpleArgs) -> u8 needs {
+    bfuser.linux.Kernel,
+    bfuser.linux.MountHelperHost,
+    bfuser.linux.ProcessIdentity,
+    std.os.Libc,
+    std.sys.Clock,
+    std.sys.Fs,
+    std.sys.Stdio,
+    std.tasks.Tasks,
+} {
+    let loaded: Result<(bfuser.examples.simple.SimpleState, Option<std.sys.Fs.Lock>), bfuser.examples.simple.SimpleStoreError> =
+        try { load_state(args)? }
+    let opened = match move loaded {
+        .Ok(value) => value,
+        .Err(error) => return store_error(error),
+    };
+    let (initial, lease) = opened
+    defer {
+        match move lease {
+            .Some(lock) => std.sys.Fs.Lock.release(move lock),
+            .None => (),
+        }
+    }
+    let state = std.sync.Shared.new_mutex(initial)
+    defer std.sync.Shared.release_mutex(move state)
+    let stop = std.sync.Shared.new(std.sync.WaitFlag.new())
+    defer std.sync.Shared.release(move stop)
+    let persistent = args.data_dir.clone()
+    match move persistent {
+        .Some(data_dir) => provide {
+            bfuser.examples.simple.Filesystem.PersistentSimple(std.sync.Shared.share(state), data_dir),
+            bfuser.examples.launcher.Filesystem.StopSignal(std.sync.Shared.share(stop)),
+            bfuser.session.SyncFilesystem.Adapter,
+        } {
+            serve_run(move args, std.sync.Shared.share(stop))
+        },
+        .None => provide {
+            bfuser.examples.simple.Filesystem.Simple(std.sync.Shared.share(state)),
+            bfuser.examples.launcher.Filesystem.StopSignal(std.sync.Shared.share(stop)),
+            bfuser.session.SyncFilesystem.Adapter,
+        } {
+            serve_run(move args, std.sync.Shared.share(stop))
+        },
+    }
+}
+
+priv fn serve_async(move args: bfuser.examples.simple_cli.SimpleArgs) -> u8 needs {
+    bfuser.linux.Kernel,
+    bfuser.linux.MountHelperHost,
+    bfuser.linux.ProcessIdentity,
+    std.os.Libc,
+    std.sys.Clock,
+    std.sys.Fs,
+    std.sys.Stdio,
+    std.tasks.Tasks,
+} {
+    let loaded: Result<(bfuser.examples.simple.SimpleState, Option<std.sys.Fs.Lock>), bfuser.examples.simple.SimpleStoreError> =
+        try { load_state(args)? }
+    let opened = match move loaded {
+        .Ok(value) => value,
+        .Err(error) => return store_error(error),
+    };
+    let (initial, lease) = opened
+    defer {
+        match move lease {
+            .Some(lock) => std.sys.Fs.Lock.release(move lock),
+            .None => (),
+        }
+    }
+    let state = std.sync.Shared.new_mutex(initial)
+    defer std.sync.Shared.release_mutex(move state)
+    let control = bfuser.session.SessionInterrupt.new_state()
+    defer bfuser.session.SessionInterrupt.release_state(move control)
+    let stop = std.sync.Shared.new(std.sync.WaitFlag.new())
+    defer std.sync.Shared.release(move stop)
+    let persistent = args.data_dir.clone()
+    match move persistent {
+        .Some(data_dir) => provide {
+            bfuser.examples.simple.Filesystem.PersistentSimple(std.sync.Shared.share(state), data_dir),
+            bfuser.examples.launcher.Filesystem.StopSignal(std.sync.Shared.share(stop)),
+            bfuser.session.SessionInterrupt.Live(std.sync.Shared.share(control)),
+            bfuser.session.SyncFilesystem.SessionThread,
+        } {
+            serve_run(move args, std.sync.Shared.share(stop))
+        },
+        .None => provide {
+            bfuser.examples.simple.Filesystem.Simple(std.sync.Shared.share(state)),
+            bfuser.examples.launcher.Filesystem.StopSignal(std.sync.Shared.share(stop)),
+            bfuser.session.SessionInterrupt.Live(std.sync.Shared.share(control)),
+            bfuser.session.SyncFilesystem.SessionThread,
+        } {
+            serve_run(move args, std.sync.Shared.share(stop))
+        },
+    }
+}
+
+pub fn main() -> u8 {
+    provide {
+        std.sys.Host,
+        std.os.Libc,
+        bfuser.linux.NativeMountSyscalls,
+        bfuser.linux.NativeWritevSys,
+        bfuser.linux.NativeProcessIdentity,
+        bfuser.mount_helper.Native,
+        bfuser.linux.MountSyscalls.Native,
+        bfuser.linux.Kernel.Libc,
+        bfuser.linux.MountHelperHost.Live,
+        bfuser.linux.ProcessIdentity.Native,
+        std.tasks.PoolTasks,
+    } {
+        let raw_args = std.os.args()
+        let cli = bfuser.examples.simple_cli.parse(raw_args.view_of())
+        match move cli {
+            .Help => {
+                bfuser.examples.launcher.print_stdout(bfuser.examples.simple_cli.USAGE)
+                0
+            },
+            .Error(message) => bfuser.examples.launcher.usage_error(
+                "bfuser-example-simple",
+                message,
+                bfuser.examples.simple_cli.USAGE,
+            ),
+            .Serve(args) => if args.async_mode {
+                serve_async(move args)
+            } else {
+                serve_sync(move args)
+            },
+        }
+    }
+}

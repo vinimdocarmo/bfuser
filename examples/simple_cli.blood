@@ -1,0 +1,188 @@
+namespace bfuser.examples.simple_cli
+
+pub const USAGE: str = "usage: bfuser-example-simple [--mount-point DIR | DIR] [--data-dir DIR] [--direct-io] [--async] [--auto-unmount] [--n-threads N] [--clone-fd] [--suid] [--dev] [--idmap] [--posix-acl] [-o OPTION]"
+
+pub struct SimpleArgs {
+    pub mountpoint: str,
+    pub data_dir: Option<str>,
+    pub direct_io: bool,
+    pub async_mode: bool,
+    pub auto_unmount: bool,
+    pub n_threads: u64,
+    pub clone_fd: bool,
+    pub suid: bool,
+    pub dev: bool,
+    pub idmap: bool,
+    pub posix_acl: bool,
+    pub options: Vec<str>,
+}
+
+pub enum SimpleCli {
+    Help,
+    Serve(SimpleArgs),
+    Error(str),
+}
+
+priv fn parse_worker_count(text: str) -> Option<u64> {
+    let parsed: u64 = try {
+        std.num.parse_u64(text)?
+    } catch {
+        std.Malformed { .. } | std.Overflow { .. } => return .None,
+    };
+    .Some(parsed)
+}
+
+priv fn is_option(arg: str) -> bool {
+    arg.len() > 1 && arg.byte(0) == 45
+}
+
+pub fn parse(args: [str]) -> SimpleCli {
+    let mountpoint: Option<str> = .None
+    let data_dir: Option<str> = .None
+    let direct_io = false
+    let async_mode = false
+    let auto_unmount = false
+    let n_threads = 1u64
+    let clone_fd = false
+    let suid = false
+    let dev = false
+    let idmap = false
+    let posix_acl = false
+    let options: Vec<str> = []
+    let index = 0u64
+    while index < args.len() {
+        let arg = args[index]
+        if arg == "-h" || arg == "--help" {
+            return .Help
+        } else if arg == "--mount-point" {
+            if index + 1 >= args.len() {
+                return .Error("--mount-point requires a directory")
+            }
+            if mountpoint is .Some(_) {
+                return .Error("mount point given more than once")
+            }
+            let value = args[index + 1]
+            if value.len() == 0 {
+                return .Error("--mount-point requires a directory")
+            }
+            mountpoint = .Some(value.clone())
+            index += 2
+        } else if arg.starts_with("--mount-point=") {
+            let value = arg[14..]
+            if value.len() == 0 {
+                return .Error("--mount-point requires a directory")
+            }
+            if mountpoint is .Some(_) {
+                return .Error("mount point given more than once")
+            }
+            mountpoint = .Some(value.clone())
+            index += 1
+        } else if arg == "--data-dir" {
+            if index + 1 >= args.len() {
+                return .Error("--data-dir requires a directory")
+            }
+            if data_dir is .Some(_) {
+                return .Error("data directory given more than once")
+            }
+            let value = args[index + 1]
+            if value.len() == 0 {
+                return .Error("--data-dir requires a directory")
+            }
+            data_dir = .Some(value.clone())
+            index += 2
+        } else if arg.starts_with("--data-dir=") {
+            let value = arg[11..]
+            if value.len() == 0 {
+                return .Error("--data-dir requires a directory")
+            }
+            if data_dir is .Some(_) {
+                return .Error("data directory given more than once")
+            }
+            data_dir = .Some(value.clone())
+            index += 1
+        } else if arg == "--direct-io" {
+            direct_io = true
+            index += 1
+        } else if arg == "--async" {
+            async_mode = true
+            index += 1
+        } else if arg == "--auto-unmount" {
+            auto_unmount = true
+            index += 1
+        } else if arg == "-o" || arg == "--option" {
+            if index + 1 >= args.len() {
+                return .Error("--option requires a value")
+            }
+            options.push(args[index + 1].clone())
+            index += 2
+        } else if arg.starts_with("--option=") {
+            options.push(arg[9..].clone())
+            index += 1
+        } else if arg == "--n-threads" || arg.starts_with("--n-threads=") {
+            let text: str = ""
+            if arg == "--n-threads" {
+                if index + 1 >= args.len() {
+                    return .Error("--n-threads requires a worker count")
+                }
+                text = args[index + 1]
+                index += 2
+            } else {
+                text = arg[12..]
+                index += 1
+            }
+            let count = parse_worker_count(text)
+            let .Some(value) = count else {
+                return .Error("--n-threads requires a positive integer")
+            };
+            if value == 0u64 {
+                return .Error("--n-threads requires at least one worker")
+            }
+            n_threads = value
+        } else if arg == "--clone-fd" {
+            clone_fd = true
+            index += 1
+        } else if arg == "--suid" {
+            suid = true
+            index += 1
+        } else if arg == "--dev" {
+            dev = true
+            index += 1
+        } else if arg == "--fsck" {
+            return .Error("--fsck is not supported: the simple example has no consistency checker")
+        } else if arg == "--idmap" {
+            idmap = true
+            index += 1
+        } else if arg == "--posix-acl" {
+            posix_acl = true
+            index += 1
+        } else if is_option(arg) {
+            return .Error("unsupported option: $arg")
+        } else {
+            if arg.len() == 0 {
+                return .Error("mount point must not be empty")
+            }
+            if mountpoint is .Some(_) {
+                return .Error("mount point given more than once")
+            }
+            mountpoint = .Some(arg.clone())
+            index += 1
+        }
+    }
+    let .Some(mountpoint) = mountpoint else {
+        return .Error("missing mount point")
+    };
+    .Serve(SimpleArgs {
+        mountpoint,
+        data_dir,
+        direct_io,
+        async_mode,
+        auto_unmount,
+        n_threads,
+        clone_fd,
+        suid,
+        dev,
+        idmap,
+        posix_acl,
+        options,
+    })
+}

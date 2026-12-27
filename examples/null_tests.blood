@@ -1,0 +1,66 @@
+namespace bfuser.examples.null
+
+priv const REQUEST: bfuser.filesystem.RequestContext = bfuser.filesystem.RequestContext {
+    id: bfuser.values.RequestId { value: 1 },
+    pid: 7,
+}
+
+priv const ROOT: bfuser.values.INodeNo = bfuser.values.INodeNo.ROOT
+
+test "null filesystem reports the default unsupported and permission outcomes" {
+    provide { Filesystem.Null } {
+        let name: Vec<u8> = [104, 105]
+        let target: Vec<u8> = [47, 116, 109, 112]
+        let owner = bfuser.values.Owner { uid: 1000, gid: 1000, supplementary_gid: .None }
+        let labels: Vec<bfuser.filesystem.SecurityContext> = []
+        assert (try bfuser.filesystem.Filesystem.lookup(REQUEST, ROOT, name)).err() == .Some(bfuser.errno.Errno.ENOSYS)
+        assert (try bfuser.filesystem.Filesystem.getattr(REQUEST, ROOT, .None)).err() == .Some(bfuser.errno.Errno.ENOSYS)
+        assert (try bfuser.filesystem.Filesystem.readlink(REQUEST, ROOT)).err() == .Some(bfuser.errno.Errno.ENOSYS)
+        assert (try bfuser.filesystem.Filesystem.link(REQUEST, ROOT, ROOT, name)).err() == .Some(bfuser.errno.Errno.EPERM)
+        assert (try bfuser.filesystem.Filesystem.symlink(REQUEST, ROOT, name, target, owner, labels)).err() == .Some(bfuser.errno.Errno.EPERM)
+        assert (try bfuser.filesystem.Filesystem.interrupt(REQUEST, REQUEST.id)).err() == .Some(bfuser.errno.Errno.ENOSYS)
+        assert (try bfuser.filesystem.Filesystem.ioctl(REQUEST, ROOT, bfuser.values.FileHandle.STATELESS, bfuser.flags.IoctlFlags.empty(), 1, [], 0)).err() == .Some(bfuser.errno.Errno.ENOSYS)
+    }
+}
+
+test "null filesystem keeps stateless defaults for open, directory, release, and forget" {
+    provide { Filesystem.Null } {
+        let flags = bfuser.flags.OpenFlags { bits: 0 }
+        let opened = bfuser.filesystem.Filesystem.open(REQUEST, ROOT, flags, false)?
+        let directory = bfuser.filesystem.Filesystem.opendir(REQUEST, ROOT, flags)?
+        assert opened.handle == bfuser.values.FileHandle.STATELESS
+        assert directory.handle == bfuser.values.FileHandle.STATELESS
+        let .Ordinary(open_flags) = opened.mode() else {
+            assert false
+            return
+        }
+        let .Ordinary(directory_flags) = directory.mode() else {
+            assert false
+            return
+        }
+        assert open_flags == bfuser.flags.FopenFlags.empty()
+        assert directory_flags == bfuser.flags.FopenFlags.empty()
+        bfuser.filesystem.Filesystem.release(REQUEST, ROOT, opened.handle, flags, .None, false)?
+        bfuser.filesystem.Filesystem.releasedir(REQUEST, ROOT, directory.handle, flags)?
+        bfuser.filesystem.Filesystem.destroy()
+        bfuser.filesystem.Filesystem.forget(REQUEST, bfuser.filesystem.Forget { ino: ROOT, lookups: 1 })
+        let nodes: Vec<bfuser.filesystem.Forget> = [
+            bfuser.filesystem.Forget { ino: ROOT, lookups: 2 },
+        ]
+        bfuser.filesystem.Filesystem.batch_forget(REQUEST, nodes)
+    }
+}
+
+test "null filesystem leaves statfs at the upstream defaults" {
+    provide { Filesystem.Null } {
+        let reply = bfuser.filesystem.Filesystem.statfs(REQUEST, ROOT)?
+        assert reply.blocks == 0
+        assert reply.blocks_free == 0
+        assert reply.blocks_available == 0
+        assert reply.files == 0
+        assert reply.files_free == 0
+        assert reply.block_size == 512
+        assert reply.name_limit == 255
+        assert reply.fragment_size == 0
+    }
+}

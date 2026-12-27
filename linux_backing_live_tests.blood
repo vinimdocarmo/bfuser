@@ -1,0 +1,900 @@
+namespace bfuser.linux
+
+priv const LIVE_ROOT: bfuser.values.INodeNo = bfuser.values.INodeNo.ROOT
+priv const LIVE_FILE: bfuser.values.INodeNo = bfuser.values.INodeNo { value: 2 }
+priv const LIVE_NAME: str = "backing"
+priv const LIVE_CREATE_NAME: str = "created"
+priv const LIVE_INITIAL: str = "backing-bytes-v1"
+priv const LIVE_UPDATED: str = "backing-updated!"
+priv const LIVE_TAIL: str = "TAIL"
+priv const LIVE_REPORTED_SIZE: u64 = 16
+priv const LIVE_TTL: bfuser.filesystem.CacheTime = bfuser.filesystem.CacheTime { seconds: 0 }
+priv const LIVE_RELEASE_WAIT_NS: u64 = 5_000_000_000
+
+priv struct LiveAuthorState {
+    priv channel: BackingChannel,
+    priv backing: Vec<BackingId>,
+    priv backing_fd: i32,
+    priv backing_raw: u32 = 0,
+    priv opens: u64 = 0,
+    priv releases: u64 = 0,
+    priv creates: u64 = 0,
+    priv reads: u64 = 0,
+    priv writes: u64 = 0,
+    priv getattrs: u64 = 0,
+    priv backing_creates: u64 = 0,
+    priv negotiated_minor: u32 = 0,
+    priv passthrough: bool = false,
+    priv stack_depth: u32 = 0,
+}
+
+@derive(Copy)
+priv struct LiveClientOutcome {
+    priv stage: u64 = 0,
+    priv worker_code: u64 = 0,
+    priv read1_ok: bool = false,
+    priv read2_ok: bool = false,
+    priv write_count: u64 = 0,
+    priv after_write_ok: bool = false,
+    priv backing_after_write_ok: bool = false,
+    priv tail_count: u64 = 0,
+    priv stat_before: u64 = 0,
+    priv stat_after: u64 = 0,
+    priv releases_seen: u64 = 0,
+    priv release_wait_ok: bool = false,
+}
+
+priv fn live_close_quiet(fd: i32) needs { Kernel } {
+    let _ = try {
+        Kernel.close(fd)?
+        true
+    } catch {
+        std.os.Errno { code } => {
+            let _ = code
+            false
+        }
+    }
+}
+
+priv fn release_live_author(move state: Shared<Mutex<LiveAuthorState>>) needs { Kernel } {
+    Shared.release_mutex_with(move state, |move current| {
+        let LiveAuthorState { channel, backing, .. } = move current
+        backing.drain_with(|move id| BackingId.close(move id))
+        BackingChannel.close(move channel)
+    })
+}
+
+priv fn close_live_author(move state: Shared<Mutex<LiveAuthorState>>) -> Option<bfuser.errno.Errno> needs { Kernel } {
+    match Shared.try_unwrap_mutex(move state) {
+        .Ok(current) => {
+            let LiveAuthorState { channel, backing, backing_raw, .. } = move current
+            backing.drain_with(|move id| BackingId.close(move id))
+            let still_open: Option<bfuser.errno.Errno> = if backing_raw == 0 {
+                .None
+            } else {
+                let probe: Result<(), bfuser.errno.Errno> = try BackingId.close_raw(
+                    BackingChannel.raw_fd(channel),
+                    backing_raw,
+                )
+                match probe {
+                    .Ok(()) => .None,
+                    .Err(error) => .Some(error),
+                }
+            };
+            BackingChannel.close(move channel)
+            still_open
+        },
+        .Err(handle) => {
+            release_live_author(move handle)
+            .Some(bfuser.errno.Errno.EIO)
+        },
+    }
+}
+
+priv fn live_bytes_eq(data: [u8], text: str) -> bool {
+    if data.len() != text.len() {
+        return false
+    }
+    for i in 0..data.len() {
+        if data[i] != text.byte(i) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn live_attr(ino: u64, size: u64, kind: bfuser.values.FileType, perm: u32, nlink: u32) -> bfuser.values.FileAttr {
+    bfuser.values.FileAttr {
+        ino: bfuser.values.INodeNo { value: ino },
+        size,
+        blocks: 1,
+        atime: bfuser.values.Timestamp.EPOCH,
+        mtime: bfuser.values.Timestamp.EPOCH,
+        ctime: bfuser.values.Timestamp.EPOCH,
+        crtime: bfuser.values.Timestamp.EPOCH,
+        kind,
+        perm: bfuser.flags.Mode.permissions_of(perm),
+        nlink,
+        uid: 0,
+        gid: 0,
+        rdev: 0,
+        blksize: 4096,
+        flags: 0,
+    }
+}
+
+priv fn live_root_attr() -> bfuser.values.FileAttr {
+    live_attr(LIVE_ROOT.value, 0, .Directory, 0o755, 2)
+}
+
+priv fn live_file_attr() -> bfuser.values.FileAttr {
+    live_attr(LIVE_FILE.value, LIVE_REPORTED_SIZE, .RegularFile, 0o644, 1)
+}
+
+priv fn live_entry_reply() -> bfuser.filesystem.EntryReply {
+    bfuser.filesystem.EntryReply {
+        attr: live_file_attr(),
+        generation: bfuser.values.Generation { value: 0 },
+        entry_ttl: LIVE_TTL,
+        attr_ttl: LIVE_TTL,
+    }
+}
+
+priv fn live_attr_reply(attr: bfuser.values.FileAttr) -> bfuser.filesystem.AttrReply {
+    bfuser.filesystem.AttrReply { attr: attr.clone(), ttl: LIVE_TTL }
+}
+
+priv fn live_open_author(
+    state: view Shared<Mutex<LiveAuthorState>>,
+    ino: bfuser.values.INodeNo,
+) -> bfuser.filesystem.OpenReply needs { Kernel } fails { bfuser.errno.Errno } {
+    if ino != LIVE_FILE {
+        fail bfuser.errno.Errno.ENOENT
+    }
+    let outcome: Result<bfuser.filesystem.OpenReply, bfuser.errno.Errno> =
+        Shared.with_mutex(state, { mut s => {
+            let created: Result<(), bfuser.errno.Errno> = if s.backing.is_empty() {
+                match try BackingId.create(s.channel, s.backing_fd) {
+                    .Ok(id) => {
+                        s.backing_raw = BackingId.raw(id)
+                        s.backing.push_linear(move id)
+                        s.backing_creates += 1
+                        .Ok(())
+                    },
+                    .Err(error) => .Err(error),
+                }
+            } else {
+                .Ok(())
+            };
+            match created {
+                .Err(error) => .Err(error),
+                .Ok(()) => {
+                    s.opens += 1
+                    let managed = s.backing.view_linear()[0]
+                    let wire = BackingId.wire(managed)
+                    let handle = bfuser.values.FileHandle { value: s.opens }
+                    .Ok(bfuser.filesystem.OpenReply.passthrough(
+                        handle,
+                        bfuser.flags.FopenFlags.empty(),
+                        wire,
+                    ))
+                },
+            }
+        } })
+    match outcome {
+        .Ok(reply) => reply,
+        .Err(error) => fail error,
+    }
+}
+
+priv layer Filesystem.LiveBacking(
+    state: view Shared<Mutex<LiveAuthorState>>,
+    release_signal: view std.sync.WaitFlag,
+): bfuser.filesystem.Filesystem needs { Kernel } {
+    fn init(
+        _req: bfuser.filesystem.RequestContext,
+        mut config: bfuser.filesystem.KernelConfig,
+    ) -> () fails { bfuser.filesystem.InitError } {
+        let passthrough = bfuser.flags.InitFlags.FUSE_PASSTHROUGH
+        let added: Result<(), bfuser.filesystem.CapabilitiesError> = try {
+            config.add_capabilities(passthrough)?
+        };
+        match added {
+            .Ok(()) => (),
+            .Err(_) => fail bfuser.filesystem.InitError {
+                error: std.sys.IoError {
+                    path: "backing passthrough",
+                    kind: .Other { code: bfuser.errno.Errno.EOPNOTSUPP.code() },
+                },
+                native_errno: .Some(bfuser.errno.Errno.EOPNOTSUPP),
+            },
+        }
+        let _ = config.set_max_stack_depth(2)
+        Shared.with_mutex(state, { mut s => {
+            s.negotiated_minor = config.version.minor
+            s.passthrough = bfuser.filesystem.KernelConfig.reply_flags(config).contains(passthrough)
+            s.stack_depth = config.max_stack_depth
+        } })
+    }
+
+    fn lookup(
+        _req: bfuser.filesystem.RequestContext,
+        parent: bfuser.values.INodeNo,
+        name: [u8],
+    ) -> bfuser.filesystem.EntryReply fails { bfuser.errno.Errno } {
+        if parent != LIVE_ROOT {
+            fail bfuser.errno.Errno.ENOENT
+        }
+        if live_bytes_eq(name, LIVE_NAME) {
+            return live_entry_reply()
+        }
+        if live_bytes_eq(name, LIVE_CREATE_NAME) {
+            let created = Shared.with_mutex(state, { s => s.creates > 0 })
+            if created {
+                return live_entry_reply()
+            }
+        }
+        fail bfuser.errno.Errno.ENOENT
+    }
+
+    fn getattr(
+        _req: bfuser.filesystem.RequestContext,
+        ino: bfuser.values.INodeNo,
+        _handle: Option<bfuser.values.FileHandle>,
+    ) -> bfuser.filesystem.AttrReply fails { bfuser.errno.Errno } {
+        let attr = if ino == LIVE_ROOT {
+            live_root_attr()
+        } else if ino == LIVE_FILE {
+            live_file_attr()
+        } else {
+            fail bfuser.errno.Errno.ENOENT
+        };
+        Shared.with_mutex(state, { mut s => s.getattrs += 1 })
+        live_attr_reply(attr)
+    }
+
+    fn open(
+        _req: bfuser.filesystem.RequestContext,
+        ino: bfuser.values.INodeNo,
+        _flags: bfuser.flags.OpenFlags,
+        _kill_suid_gid: bool,
+    ) -> bfuser.filesystem.OpenReply fails { bfuser.errno.Errno } {
+        live_open_author(state, ino)?
+    }
+
+    fn create(
+        _req: bfuser.filesystem.RequestContext,
+        creation: bfuser.filesystem.Creation,
+        name: [u8],
+        _flags: bfuser.flags.OpenFlags,
+        _kill_suid_gid: bool,
+    ) -> bfuser.filesystem.CreateReply fails { bfuser.errno.Errno } {
+        if creation.parent != LIVE_ROOT || !live_bytes_eq(name, LIVE_CREATE_NAME) {
+            fail bfuser.errno.Errno.EEXIST
+        }
+        let outcome: Result<bfuser.filesystem.CreateReply, bfuser.errno.Errno> =
+            Shared.with_mutex(state, { mut s => {
+                let created: Result<(), bfuser.errno.Errno> = if s.backing.is_empty() {
+                    match try BackingId.create(s.channel, s.backing_fd) {
+                        .Ok(id) => {
+                            s.backing_raw = BackingId.raw(id)
+                            s.backing.push_linear(move id)
+                            s.backing_creates += 1
+                            .Ok(())
+                        },
+                        .Err(error) => .Err(error),
+                    }
+                } else {
+                    .Ok(())
+                };
+                match created {
+                    .Err(error) => .Err(error),
+                    .Ok(()) => {
+                        s.opens += 1
+                        s.creates += 1
+                        let managed = s.backing.view_linear()[0]
+                        let handle = bfuser.values.FileHandle { value: s.opens }
+                        let entry = live_entry_reply()
+                        .Ok(BackingId.create_reply(
+                            managed,
+                            move entry,
+                            handle,
+                            bfuser.flags.FopenFlags.empty(),
+                        ))
+                    },
+                }
+            } })
+        match outcome {
+            .Ok(reply) => reply,
+            .Err(error) => fail error,
+        }
+    }
+
+    fn read(
+        _req: bfuser.filesystem.RequestContext,
+        _file: bfuser.filesystem.FilePosition,
+        _size: u32,
+        _flags: bfuser.flags.OpenFlags,
+        _lock_owner: Option<bfuser.values.LockOwner>,
+    ) -> bfuser.filesystem.DataReply fails { bfuser.errno.Errno } {
+        Shared.with_mutex(state, { mut s => s.reads += 1 })
+        fail bfuser.errno.Errno.EIO
+    }
+
+    fn write(
+        _req: bfuser.filesystem.RequestContext,
+        _file: bfuser.filesystem.FilePosition,
+        _data: [u8],
+        _write_flags: bfuser.flags.WriteFlags,
+        _flags: bfuser.flags.OpenFlags,
+        _lock_owner: Option<bfuser.values.LockOwner>,
+    ) -> bfuser.filesystem.WriteReply fails { bfuser.errno.Errno } {
+        Shared.with_mutex(state, { mut s => s.writes += 1 })
+        fail bfuser.errno.Errno.EIO
+    }
+
+    fn flush(
+        _req: bfuser.filesystem.RequestContext,
+        _ino: bfuser.values.INodeNo,
+        _handle: bfuser.values.FileHandle,
+        _lock_owner: bfuser.values.LockOwner,
+    ) -> () fails { bfuser.errno.Errno } {
+        ()
+    }
+
+    fn release(
+        _req: bfuser.filesystem.RequestContext,
+        _ino: bfuser.values.INodeNo,
+        _handle: bfuser.values.FileHandle,
+        _flags: bfuser.flags.OpenFlags,
+        _lock_owner: Option<bfuser.values.LockOwner>,
+        _flush: bool,
+    ) -> () fails { bfuser.errno.Errno } {
+        let done = Shared.with_mutex(state, { mut s => {
+            s.releases += 1
+            s.releases >= 2
+        } })
+        if done {
+            std.sync.WaitFlag.notify_all(release_signal)
+        }
+        ()
+    }
+}
+
+priv fn live_stage(obs: Shared<Mutex<LiveClientOutcome>>, stage: u64) {
+    Shared.with_mutex(obs, { mut o => o.stage = stage })
+}
+
+priv fn live_io_code(kind: std.sys.IoKind) -> u64 {
+    match kind {
+        .NotFound => 2u64,
+        .Denied => 3u64,
+        .Invalid => 4u64,
+        .UnexpectedEof => 5u64,
+        .Other { code } => if code > 0 { code.to_u64() } else { 6u64 },
+        _ => 7u64,
+    }
+}
+
+priv fn live_client_ops(
+    mountpoint: str,
+    backing_path: str,
+    obs: Shared<Mutex<LiveClientOutcome>>,
+) -> () needs { std.sys.Fs } fails { std.sys.IoError } {
+    let file_path = std.path.join(mountpoint, LIVE_NAME)
+    live_stage(obs, 1)
+    let first_fd = std.sys.Fs.open(file_path, .ReadWrite)?
+    defer std.sys.Fs.close_quiet(move first_fd)
+    live_stage(obs, 2)
+    let second_fd = std.sys.Fs.open(file_path, .ReadWrite)?
+    defer std.sys.Fs.close_quiet(move second_fd)
+
+    live_stage(obs, 3)
+    let initial: Vec<u8> = std.bytes.of_str(LIVE_INITIAL)
+    let read_first = std.sys.Fs.read_exact_at(first_fd, 0, initial.len())?
+    let read_second = std.sys.Fs.read_exact_at(second_fd, 0, initial.len())?
+    live_stage(obs, 4)
+    let stat_before = std.sys.Fs.stat(file_path)?.len
+    Shared.with_mutex(obs, { mut o => {
+        o.read1_ok = read_first == initial
+        o.read2_ok = read_second == initial
+        o.stat_before = stat_before
+    } })
+
+    live_stage(obs, 5)
+    let updated: Vec<u8> = std.bytes.of_str(LIVE_UPDATED)
+    let written = std.sys.Fs.write_at(second_fd, 0, updated)?
+    live_stage(obs, 6)
+    let after_write = std.sys.Fs.read_exact_at(first_fd, 0, updated.len())?
+    Shared.with_mutex(obs, { mut o => {
+        o.write_count = written
+        o.after_write_ok = after_write == updated
+    } })
+
+    live_stage(obs, 7)
+    let tail: Vec<u8> = std.bytes.of_str(LIVE_TAIL)
+    let tail_written = std.sys.Fs.write_at(second_fd, LIVE_UPDATED.len(), tail)?
+    let final_expected = std.bytes.Bytes.with_capacity(LIVE_UPDATED.len() + LIVE_TAIL.len())
+    final_expected.push_str(LIVE_UPDATED)
+    final_expected.push_str(LIVE_TAIL)
+    let backing_bytes = std.sys.Fs.read(backing_path)?
+    live_stage(obs, 8)
+    let stat_after = std.sys.Fs.stat(file_path)?.len
+    Shared.with_mutex(obs, { mut o => {
+        o.tail_count = tail_written
+        o.backing_after_write_ok = backing_bytes == final_expected.into_vec()
+        o.stat_after = stat_after
+        o.stage = 9
+    } })
+    ()
+}
+
+priv fn live_create_client_ops(
+    mountpoint: str,
+    backing_path: str,
+    obs: Shared<Mutex<LiveClientOutcome>>,
+) -> () needs { std.sys.Fs } fails { std.sys.IoError } {
+    let file_path = std.path.join(mountpoint, LIVE_CREATE_NAME)
+    live_stage(obs, 1)
+    let created_fd = std.sys.Fs.open(file_path, .ReadWriteCreate)?
+    defer std.sys.Fs.close_quiet(move created_fd)
+    live_stage(obs, 2)
+    let second_fd = std.sys.Fs.open(file_path, .ReadWrite)?
+    defer std.sys.Fs.close_quiet(move second_fd)
+
+    live_stage(obs, 3)
+    let initial: Vec<u8> = std.bytes.of_str(LIVE_INITIAL)
+    let read_first = std.sys.Fs.read_exact_at(created_fd, 0, initial.len())?
+    let read_second = std.sys.Fs.read_exact_at(second_fd, 0, initial.len())?
+    let stat_before = std.sys.Fs.stat(file_path)?.len
+    Shared.with_mutex(obs, { mut o => {
+        o.read1_ok = read_first == initial
+        o.read2_ok = read_second == initial
+        o.stat_before = stat_before
+    } })
+
+    live_stage(obs, 5)
+    let updated: Vec<u8> = std.bytes.of_str(LIVE_UPDATED)
+    let written = std.sys.Fs.write_at(second_fd, 0, updated)?
+    live_stage(obs, 6)
+    let after_write = std.sys.Fs.read_exact_at(created_fd, 0, updated.len())?
+    Shared.with_mutex(obs, { mut o => {
+        o.write_count = written
+        o.after_write_ok = after_write == updated
+    } })
+
+    live_stage(obs, 7)
+    let tail: Vec<u8> = std.bytes.of_str(LIVE_TAIL)
+    let tail_written = std.sys.Fs.write_at(second_fd, LIVE_UPDATED.len(), tail)?
+    let final_expected = std.bytes.Bytes.with_capacity(LIVE_UPDATED.len() + LIVE_TAIL.len())
+    final_expected.push_str(LIVE_UPDATED)
+    final_expected.push_str(LIVE_TAIL)
+    let backing_bytes = std.sys.Fs.read(backing_path)?
+    let stat_after = std.sys.Fs.stat(file_path)?.len
+    Shared.with_mutex(obs, { mut o => {
+        o.tail_count = tail_written
+        o.backing_after_write_ok = backing_bytes == final_expected.into_vec()
+        o.stat_after = stat_after
+        o.stage = 9
+    } })
+    ()
+}
+
+priv fn live_wait_for_releases(
+    author_state: view Shared<Mutex<LiveAuthorState>>,
+    obs: Shared<Mutex<LiveClientOutcome>>,
+    release_signal: view std.sync.WaitFlag,
+) -> bool {
+    let deadline = std.perf.now_ns() + LIVE_RELEASE_WAIT_NS
+    loop {
+        let released = Shared.with_mutex(author_state, { s => s.releases })
+        Shared.with_mutex(obs, { mut o => o.releases_seen = released })
+        if released >= 2 {
+            return true
+        }
+        let now = std.perf.now_ns()
+        if now >= deadline {
+            return false
+        }
+        let remaining = deadline - now
+        let _ = std.sync.WaitFlag.wait_timeout(release_signal, remaining)
+    }
+}
+
+priv fn live_unmount(mountpoint: str) needs { Kernel } {
+    let _ = try {
+        Kernel.umount2(mountpoint, MNT_DETACH)?
+        true
+    } catch {
+        std.os.Errno { code } => {
+            let _ = code
+            false
+        }
+    }
+}
+
+priv fn live_client_worker(
+    mountpoint: str,
+    backing_path: str,
+    obs: Shared<Mutex<LiveClientOutcome>>,
+    author_state: view Shared<Mutex<LiveAuthorState>>,
+    release_signal: view std.sync.WaitFlag,
+) -> u64 needs { std.sys.Fs, Kernel } {
+    let code: u64 = try {
+        live_client_ops(mountpoint, backing_path, obs)?
+        0u64
+    } catch {
+        std.sys.IoError { kind, .. } => live_io_code(kind),
+    };
+    let final_code = if code != 0 {
+        code
+    } else if live_wait_for_releases(author_state, obs, release_signal) {
+        Shared.with_mutex(obs, { mut o => o.release_wait_ok = true })
+        0u64
+    } else {
+        Shared.with_mutex(obs, { mut o => o.release_wait_ok = false })
+        8u64
+    };
+    live_unmount(mountpoint)
+    final_code
+}
+
+priv fn live_create_client_worker(
+    mountpoint: str,
+    backing_path: str,
+    obs: Shared<Mutex<LiveClientOutcome>>,
+    author_state: view Shared<Mutex<LiveAuthorState>>,
+    release_signal: view std.sync.WaitFlag,
+) -> u64 needs { std.sys.Fs, Kernel } {
+    let code: u64 = try {
+        live_create_client_ops(mountpoint, backing_path, obs)?
+        0u64
+    } catch {
+        std.sys.IoError { kind, .. } => live_io_code(kind),
+    };
+    let final_code = if code != 0 {
+        code
+    } else if live_wait_for_releases(author_state, obs, release_signal) {
+        Shared.with_mutex(obs, { mut o => o.release_wait_ok = true })
+        0u64
+    } else {
+        Shared.with_mutex(obs, { mut o => o.release_wait_ok = false })
+        8u64
+    };
+    live_unmount(mountpoint)
+    final_code
+}
+
+@tag("live")
+@target(os: "linux")
+test "live Linux passthrough holds one owned backing through release and serves backing bytes" {
+    provide {
+        std.sys.Host,
+        std.os.Libc,
+        MountSyscalls.Native,
+        NativeWritevSys,
+        Kernel.Libc,
+        std.tasks.PoolTasks,
+    } {
+        let dir = std.test.TempDir.with_prefix("bfuser-live-backing")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let mountpoint = std.path.join(dir.path().clone(), "mnt")
+        std.sys.Fs.create_dir(mountpoint)?
+        let backing_path = std.path.join(dir.path().clone(), "backing")
+        let initial: Vec<u8> = std.bytes.of_str(LIVE_INITIAL)
+        std.sys.Fs.write(backing_path, initial)?
+
+        let options: Vec<MountOption> = []
+        options.push(.FsName("bfuser-live-backing"))
+        options.push(.DefaultPermissions)
+        let config = Config {
+            mount_options: options,
+            acl: .Owner,
+            n_threads: .None,
+            clone_fd: false,
+        }
+        let init = init_options(config)?
+        let backing_fd = Kernel.open(backing_path, O_RDWR, 0)?
+        defer live_close_quiet(backing_fd)
+        let direct: DirectMountResult = try {
+            mount_direct(mountpoint, config)?
+        } catch {
+            err => {
+                if err == bfuser.errno.Errno.ENOENT
+                    || err == bfuser.errno.Errno.EACCES
+                    || err == bfuser.errno.Errno.EPERM
+                    || err == bfuser.errno.Errno.ENODEV {
+                    std.test.skip("requires privileged direct /dev/fuse mount")
+                    return
+                }
+                fail err
+            },
+        };
+        let mounted_opt: Option<Mounted> = match move direct {
+            .Fallback(_) => .None,
+            .Mounted { connection, owner } => .Some(Mounted { connection, owner }),
+        };
+        let .Some(mounted) = mounted_opt else {
+            std.test.skip("requires privileged direct /dev/fuse mount")
+            return
+        };
+        let Mounted { connection, owner } = move mounted
+        let channel = connection.backing_channel()
+        let author_state = Shared.new_mutex(LiveAuthorState {
+            channel,
+            backing: Vec.new_linear<BackingId>(),
+            backing_fd,
+        })
+        let client_obs = Shared.new_mutex(LiveClientOutcome {})
+        defer Shared.release_mutex(move client_obs)
+        let release_signal = std.sync.WaitFlag.new()
+        defer std.sync.WaitFlag.close(move release_signal)
+        let transport = LinuxTransport.new(connection)
+        let owner_uid = std.os.current_euid() ?? Kernel.getuid()
+        let session = bfuser.session.Session.new_with_owner(71, owner_uid)
+        defer bfuser.session.Session.release(move session)
+        let outcome_result: Result<bfuser.session.SessionOutcome, bfuser.session.SessionFailure> =
+            scope {
+                let client = fork {
+                    live_client_worker(mountpoint, backing_path, client_obs, author_state, release_signal)
+                }
+                let run_session = provide {
+                    bfuser.session.Connection.Linux(transport.state()),
+                    Filesystem.LiveBacking(author_state, release_signal),
+                    bfuser.session.SyncFilesystem.Adapter,
+                    std.sys.Stdio.Null,
+                } {
+                    try bfuser.session.Session.run(session, init)
+                }
+                if run_session.is_err() {
+                    live_unmount(mountpoint)
+                }
+                let client_code = client.join_ok()
+                Shared.with_mutex(client_obs, { mut o => o.worker_code = client_code })
+                run_session
+            };
+        let session_ran = outcome_result.is_ok()
+        let outcome = match move outcome_result {
+            .Ok(value) => value,
+            .Err(failure) => {
+                let _ = failure
+                bfuser.session.SessionOutcome { session_id: 0, negotiated: .None, destroyed: false }
+            },
+        };
+        let client = Shared.with_mutex(client_obs, { o => o })
+        let negotiated_ok = match outcome.negotiated {
+            .Some(value) => value.version.minor >= 40
+                && value.negotiated.contains(bfuser.flags.InitFlags.FUSE_PASSTHROUGH),
+            .None => false,
+        }
+        let author = Shared.with_mutex(author_state, { s => (
+            s.negotiated_minor,
+            s.passthrough,
+            s.stack_depth,
+            s.backing_creates,
+            s.backing_raw,
+            s.opens,
+            s.releases,
+            s.getattrs,
+            s.reads,
+            s.writes,
+        ) })
+        let close_probe = close_live_author(move author_state)
+        let taken = LinuxTransport.take_connection(move transport)
+        let connection_present = taken.is_some()
+        let detached_ok = match move taken {
+            .Some(connection) => {
+                let attempt: Result<UnmountOutcome, bfuser.errno.Errno> = try {
+                    owner.try_unmount(connection)?
+                };
+                let ok = match attempt {
+                    .Ok(detached) => detached == .ConnectionGone || detached == .Detached,
+                    .Err(error) => {
+                        let _ = error
+                        false
+                    },
+                };
+                LinuxConnection.close(move connection)
+                ok
+            },
+            .None => false,
+        };
+        let still_attached = owner.is_attached()
+        assert session_ran
+        assert negotiated_ok
+        assert client.worker_code == 0
+        assert client.stage == 9
+        assert client.read1_ok
+        assert client.read2_ok
+        assert client.write_count == LIVE_UPDATED.len()
+        assert client.after_write_ok
+        assert client.tail_count == LIVE_TAIL.len()
+        assert client.backing_after_write_ok
+        assert client.stat_before == LIVE_REPORTED_SIZE
+        assert client.stat_after == LIVE_REPORTED_SIZE
+        assert client.releases_seen == 2
+        assert client.release_wait_ok
+        assert author.0 >= 40
+        assert author.1
+        assert author.2 == 2
+        assert author.3 == 1
+        assert author.4 > 0
+        assert author.5 == 2
+        assert author.6 == 2
+        assert author.7 > 0
+        assert author.8 == 0
+        assert author.9 == 0
+        assert close_probe == .Some(bfuser.errno.Errno.ENOENT)
+        assert connection_present
+        assert detached_ok
+        assert !still_attached
+    }
+}
+
+@tag("live")
+@target(os: "linux")
+test "live Linux passthrough create reply registers backing and serves bytes" {
+    provide {
+        std.sys.Host,
+        std.os.Libc,
+        MountSyscalls.Native,
+        NativeWritevSys,
+        Kernel.Libc,
+        std.tasks.PoolTasks,
+    } {
+        let dir = std.test.TempDir.with_prefix("bfuser-live-backing-create")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let mountpoint = std.path.join(dir.path().clone(), "mnt")
+        std.sys.Fs.create_dir(mountpoint)?
+        let backing_path = std.path.join(dir.path().clone(), "created-backing")
+        let initial: Vec<u8> = std.bytes.of_str(LIVE_INITIAL)
+        std.sys.Fs.write(backing_path, initial)?
+
+        let options: Vec<MountOption> = []
+        options.push(.FsName("bfuser-live-backing-create"))
+        options.push(.DefaultPermissions)
+        let config = Config {
+            mount_options: options,
+            acl: .Owner,
+            n_threads: .None,
+            clone_fd: false,
+        }
+        let init = init_options(config)?
+        let backing_fd = Kernel.open(backing_path, O_RDWR, 0)?
+        defer live_close_quiet(backing_fd)
+        let direct: DirectMountResult = try {
+            mount_direct(mountpoint, config)?
+        } catch {
+            err => {
+                if err == bfuser.errno.Errno.ENOENT
+                    || err == bfuser.errno.Errno.EACCES
+                    || err == bfuser.errno.Errno.EPERM
+                    || err == bfuser.errno.Errno.ENODEV {
+                    std.test.skip("requires privileged direct /dev/fuse mount")
+                    return
+                }
+                fail err
+            },
+        };
+        let mounted_opt: Option<Mounted> = match move direct {
+            .Fallback(_) => .None,
+            .Mounted { connection, owner } => .Some(Mounted { connection, owner }),
+        };
+        let .Some(mounted) = mounted_opt else {
+            std.test.skip("requires privileged direct /dev/fuse mount")
+            return
+        };
+        let Mounted { connection, owner } = move mounted
+        let channel = connection.backing_channel()
+        let author_state = Shared.new_mutex(LiveAuthorState {
+            channel,
+            backing: Vec.new_linear<BackingId>(),
+            backing_fd,
+        })
+        let client_obs = Shared.new_mutex(LiveClientOutcome {})
+        defer Shared.release_mutex(move client_obs)
+        let release_signal = std.sync.WaitFlag.new()
+        defer std.sync.WaitFlag.close(move release_signal)
+        let transport = LinuxTransport.new(connection)
+        let owner_uid = std.os.current_euid() ?? Kernel.getuid()
+        let session = bfuser.session.Session.new_with_owner(73, owner_uid)
+        defer bfuser.session.Session.release(move session)
+        let outcome_result: Result<bfuser.session.SessionOutcome, bfuser.session.SessionFailure> =
+            scope {
+                let client = fork {
+                    live_create_client_worker(mountpoint, backing_path, client_obs, author_state, release_signal)
+                }
+                let run_session = provide {
+                    bfuser.session.Connection.Linux(transport.state()),
+                    Filesystem.LiveBacking(author_state, release_signal),
+                    bfuser.session.SyncFilesystem.Adapter,
+                    std.sys.Stdio.Null,
+                } {
+                    try bfuser.session.Session.run(session, init)
+                }
+                if run_session.is_err() {
+                    live_unmount(mountpoint)
+                }
+                let client_code = client.join_ok()
+                Shared.with_mutex(client_obs, { mut o => o.worker_code = client_code })
+                run_session
+            };
+        let session_ran = outcome_result.is_ok()
+        let outcome = match move outcome_result {
+            .Ok(value) => value,
+            .Err(failure) => {
+                let _ = failure
+                bfuser.session.SessionOutcome { session_id: 0, negotiated: .None, destroyed: false }
+            },
+        };
+        let client = Shared.with_mutex(client_obs, { o => o })
+        let negotiated_ok = match outcome.negotiated {
+            .Some(value) => value.version.minor >= 40
+                && value.negotiated.contains(bfuser.flags.InitFlags.FUSE_PASSTHROUGH),
+            .None => false,
+        }
+        let author = Shared.with_mutex(author_state, { s => (
+            s.negotiated_minor,
+            s.passthrough,
+            s.stack_depth,
+            s.backing_creates,
+            s.backing_raw,
+            s.opens,
+            s.releases,
+            s.creates,
+            s.getattrs,
+            s.reads,
+            s.writes,
+        ) })
+        let close_probe = close_live_author(move author_state)
+        let taken = LinuxTransport.take_connection(move transport)
+        let connection_present = taken.is_some()
+        let detached_ok = match move taken {
+            .Some(connection) => {
+                let attempt: Result<UnmountOutcome, bfuser.errno.Errno> = try {
+                    owner.try_unmount(connection)?
+                };
+                let ok = match attempt {
+                    .Ok(detached) => detached == .ConnectionGone || detached == .Detached,
+                    .Err(error) => {
+                        let _ = error
+                        false
+                    },
+                };
+                LinuxConnection.close(move connection)
+                ok
+            },
+            .None => false,
+        };
+        let still_attached = owner.is_attached()
+        assert session_ran
+        assert negotiated_ok
+        assert client.worker_code == 0
+        assert client.stage == 9
+        assert client.read1_ok
+        assert client.read2_ok
+        assert client.write_count == LIVE_UPDATED.len()
+        assert client.after_write_ok
+        assert client.tail_count == LIVE_TAIL.len()
+        assert client.backing_after_write_ok
+        assert client.stat_before == LIVE_REPORTED_SIZE
+        assert client.stat_after == LIVE_REPORTED_SIZE
+        assert client.releases_seen == 2
+        assert client.release_wait_ok
+        assert author.0 >= 40
+        assert author.1
+        assert author.2 == 2
+        assert author.3 == 1
+        assert author.4 > 0
+        assert author.5 == 2
+        assert author.6 == 2
+        assert author.7 == 1
+        assert author.8 > 0
+        assert author.9 == 0
+        assert author.10 == 0
+        assert close_probe == .Some(bfuser.errno.Errno.ENOENT)
+        assert connection_present
+        assert detached_ok
+        assert !still_attached
+    }
+}

@@ -1,0 +1,54 @@
+namespace bfuser.session
+
+/// Operations the session always lets through regardless of the caller ACL. These are the
+/// kernel maintenance operations and requests on handles that were already checked at open.
+pub fn operation_exempt_from_caller_acl(operation: bfuser.protocol.Operation) -> bool {
+    match operation {
+        .Init(_) | .Destroy | .Interrupt { .. } | .Forget { .. } | .BatchForget { .. } => true,
+        .SyncFs | .Read { .. } | .ReadDir { .. } | .ReadDirPlus { .. } | .Write { .. } => true,
+        .Flush { .. } | .FSync { .. } | .FSyncDir { .. } | .Release { .. } | .ReleaseDir { .. } => true,
+        .Lseek { .. } | .GetLk { .. } | .SetLk { .. } | .FAllocate { .. } => true,
+        .CopyFileRange { .. } | .IoCtl { .. } | .Poll { .. } => true,
+        _ => false,
+    }
+}
+
+/// Apply the pinned fuser session ACL identity rule. `Owner` admits only the session owner
+/// (root is not special); `RootAndOwner` also admits root (`uid == 0`); `All` admits every
+/// caller. A missing caller or owner identity never matches a restricted ACL.
+pub fn caller_identity_allowed(
+    acl: bfuser.linux.SessionAcl,
+    owner_uid: Option<u32>,
+    caller_uid: Option<u32>,
+) -> bool {
+    match acl {
+        .All => true,
+        .Owner => match (owner_uid, caller_uid) {
+            (.Some(owner), .Some(caller)) => owner == caller,
+            _ => false,
+        },
+        .RootAndOwner => match caller_uid {
+            .Some(0u32) => true,
+            .Some(caller) => match owner_uid {
+                .Some(owner) => owner == caller,
+                .None => false,
+            },
+            .None => false,
+        },
+    }
+}
+
+/// Whether `operation` from `caller_uid` reaches the filesystem under `acl` and
+/// `owner_uid`. Exempt kernel maintenance and already-open handle operations bypass the
+/// identity check; every other operation is denied with `EACCES` when identity fails.
+pub fn caller_allowed(
+    operation: bfuser.protocol.Operation,
+    acl: bfuser.linux.SessionAcl,
+    owner_uid: Option<u32>,
+    caller_uid: Option<u32>,
+) -> bool {
+    if operation_exempt_from_caller_acl(operation) {
+        return true
+    }
+    caller_identity_allowed(acl, owner_uid, caller_uid)
+}

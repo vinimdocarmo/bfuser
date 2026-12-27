@@ -1,0 +1,184 @@
+namespace bfuser.examples.notify_inval_inode
+
+priv const REQUEST: bfuser.filesystem.RequestContext = bfuser.filesystem.RequestContext {
+    id: bfuser.values.RequestId { value: 1 },
+    pid: 7,
+}
+
+priv const ROOT: bfuser.values.INodeNo = bfuser.values.INodeNo.ROOT
+priv const FILE: bfuser.values.INodeNo = bfuser.values.INodeNo { value: 2 }
+priv const READ_FLAGS: bfuser.flags.OpenFlags = bfuser.flags.OpenFlags { bits: 0 }
+priv const WRITE_FLAGS: bfuser.flags.OpenFlags = bfuser.flags.OpenFlags { bits: 1 }
+
+priv fn dir_at(ino: bfuser.values.INodeNo, cookie: u64) -> bfuser.filesystem.DirectoryPosition {
+    bfuser.filesystem.DirectoryPosition {
+        ino,
+        handle: bfuser.values.FileHandle.STATELESS,
+        cookie: bfuser.filesystem.DirectoryCookie { value: cookie },
+    }
+}
+
+priv fn file_at(offset: u64) -> bfuser.filesystem.FilePosition {
+    bfuser.filesystem.FilePosition {
+        ino: FILE,
+        handle: bfuser.values.FileHandle.STATELESS,
+        offset,
+    }
+}
+
+test "notify_inval_inode layer serves the clock file and tracks lookups" {
+    let state = Shared.new_mutex(InodeClockState.new(100))
+    defer Shared.release_mutex(move state)
+    provide { Filesystem.InodeClock(Shared.share(state)) } {
+        let root = bfuser.filesystem.Filesystem.getattr(REQUEST, ROOT, .None)?
+        assert root.attr.kind == .Directory
+        assert root.attr.perm.bits == 0o755
+        assert root.attr.nlink == 1
+        assert root.attr.size == 0
+        assert root.attr.atime.seconds == 100
+        assert root.ttl == TTL
+
+        let entry = bfuser.filesystem.Filesystem.lookup(REQUEST, ROOT, std.bytes.of_str("current_time"))?
+        assert entry.attr.ino == FILE
+        assert entry.attr.kind == .RegularFile
+        assert entry.attr.perm.bits == 0o444
+        assert entry.attr.size == std.bytes.of_str("The current time is 100\n").len()
+        assert entry.attr.nlink == 1
+        assert entry.attr.blksize == 0
+        assert entry.entry_ttl == TTL
+        assert entry.attr_ttl == TTL
+        assert (try bfuser.filesystem.Filesystem.lookup(REQUEST, ROOT, std.bytes.of_str("missing"))).err() == .Some(bfuser.errno.Errno.ENOENT)
+        assert (try bfuser.filesystem.Filesystem.lookup(REQUEST, FILE, std.bytes.of_str("current_time"))).err() == .Some(bfuser.errno.Errno.ENOENT)
+        assert (try bfuser.filesystem.Filesystem.getattr(REQUEST, bfuser.values.INodeNo { value: 9 }, .None)).err() == .Some(bfuser.errno.Errno.ENOENT)
+
+        let listing = bfuser.filesystem.Filesystem.readdir(REQUEST, dir_at(ROOT, 0), 4096)?
+        assert listing.entries.len() == 1
+        assert listing.entries[0].ino == FILE
+        assert listing.entries[0].kind == .RegularFile
+        assert listing.entries[0].name == std.bytes.of_str("current_time")
+        assert listing.entries[0].next_cookie.value == 1
+        assert (bfuser.filesystem.Filesystem.readdir(REQUEST, dir_at(ROOT, 1), 4096)?).entries.len() == 0
+        assert (try bfuser.filesystem.Filesystem.readdir(REQUEST, dir_at(FILE, 0), 4096)).err() == .Some(bfuser.errno.Errno.ENOTDIR)
+
+        let opened = bfuser.filesystem.Filesystem.open(REQUEST, FILE, READ_FLAGS, false)?
+        assert opened.handle == bfuser.values.FileHandle { value: 2 }
+        let .Ordinary(open_flags) = opened.mode() else {
+            assert false
+            return
+        }
+        assert open_flags == bfuser.flags.FopenFlags.FOPEN_KEEP_CACHE
+        assert (try bfuser.filesystem.Filesystem.open(REQUEST, FILE, WRITE_FLAGS, false)).err() == .Some(bfuser.errno.Errno.EACCES)
+        assert (try bfuser.filesystem.Filesystem.open(REQUEST, ROOT, READ_FLAGS, false)).err() == .Some(bfuser.errno.Errno.EISDIR)
+        assert (try bfuser.filesystem.Filesystem.open(REQUEST, bfuser.values.INodeNo { value: 9 }, READ_FLAGS, false)).err() == .Some(bfuser.errno.Errno.ENOENT)
+
+        let whole = bfuser.examples.support.read_bytes(bfuser.filesystem.Filesystem.read(REQUEST, file_at(0), 4096, READ_FLAGS, .None)?)
+        assert whole == std.bytes.of_str("The current time is 100\n")
+        let tail = bfuser.examples.support.read_bytes(bfuser.filesystem.Filesystem.read(REQUEST, file_at(23), 10, READ_FLAGS, .None)?)
+        assert tail == std.bytes.of_str("\n")
+        let eof = bfuser.examples.support.read_bytes(bfuser.filesystem.Filesystem.read(REQUEST, file_at(100), 6, READ_FLAGS, .None)?)
+        assert eof.len() == 0
+
+        bfuser.filesystem.Filesystem.forget(REQUEST, bfuser.filesystem.Forget { ino: FILE, lookups: 1 })
+    }
+}
+
+test "notify_inval_inode update emits invalidation and store frames through the notifier seam" {
+    let state = Shared.new_mutex(InodeClockState.new(100))
+    defer Shared.release_mutex(move state)
+    provide { Filesystem.InodeClock(Shared.share(state)) } {
+        let notifier = bfuser.notifier.Notifier.new(bfuser.flags.InitFlags.empty(), .None)
+        let sent: Vec<Vec<u8>> = []
+        update_clock(state, 200, .Invalidate, notifier, {
+            bytes => {
+                sent.push(bytes.to_vec())
+                .Ok(())
+            }
+        })?
+        assert sent.len() == 0
+        let after_unlooked = bfuser.examples.support.read_bytes(bfuser.filesystem.Filesystem.read(REQUEST, file_at(0), 4096, READ_FLAGS, .None)?)
+        assert after_unlooked == std.bytes.of_str("The current time is 200\n")
+
+        let _ = bfuser.filesystem.Filesystem.lookup(REQUEST, ROOT, std.bytes.of_str("current_time"))?
+        let old_len = std.bytes.of_str("The current time is 200\n").len()
+        update_clock(state, 300, .Invalidate, notifier, {
+            bytes => {
+                sent.push(bytes.to_vec())
+                .Ok(())
+            }
+        })?
+        assert sent.len() == 1
+        assert sent[0] == bfuser.protocol.encode_notification(.InvalidateInode {
+            ino: FILE,
+            offset: 0,
+            length: old_len.to_i64(),
+        })?.to_bytes()
+        let after_invalidate = bfuser.examples.support.read_bytes(bfuser.filesystem.Filesystem.read(REQUEST, file_at(0), 4096, READ_FLAGS, .None)?)
+        assert after_invalidate == std.bytes.of_str("The current time is 300\n")
+
+        update_clock(state, 400, .Store, notifier, {
+            bytes => {
+                sent.push(bytes.to_vec())
+                .Ok(())
+            }
+        })?
+        assert sent.len() == 2
+        assert sent[1] == bfuser.protocol.encode_notification(.Store {
+            ino: FILE,
+            offset: 0,
+            data: std.bytes.of_str("The current time is 400\n"),
+        })?.to_bytes()
+        let after_store = bfuser.examples.support.read_bytes(bfuser.filesystem.Filesystem.read(REQUEST, file_at(0), 4096, READ_FLAGS, .None)?)
+        assert after_store == std.bytes.of_str("The current time is 400\n")
+
+        update_clock(state, 500, .Disabled, notifier, {
+            bytes => {
+                sent.push(bytes.to_vec())
+                .Ok(())
+            }
+        })?
+        assert sent.len() == 2
+        let after_disabled = bfuser.examples.support.read_bytes(bfuser.filesystem.Filesystem.read(REQUEST, file_at(0), 4096, READ_FLAGS, .None)?)
+        assert after_disabled == std.bytes.of_str("The current time is 500\n")
+
+        bfuser.filesystem.Filesystem.forget(REQUEST, bfuser.filesystem.Forget { ino: FILE, lookups: 1 })
+        update_clock(state, 600, .Invalidate, notifier, {
+            bytes => {
+                sent.push(bytes.to_vec())
+                .Ok(())
+            }
+        })?
+        assert sent.len() == 2
+        let after_forget = bfuser.examples.support.read_bytes(bfuser.filesystem.Filesystem.read(REQUEST, file_at(0), 4096, READ_FLAGS, .None)?)
+        assert after_forget == std.bytes.of_str("The current time is 600\n")
+    }
+}
+
+test "notify_inval_inode connection update sends invalidation and store frames" {
+    let state = Shared.new_mutex(InodeClockState.new(100))
+    defer Shared.release_mutex(move state)
+    let link = bfuser.session.MemoryConnection.new()
+    defer link.release()
+    let old_len = std.bytes.of_str("The current time is 100\n").len()
+    provide {
+        Filesystem.InodeClock(Shared.share(state)),
+        bfuser.session.Connection.Memory(link.state()),
+    } {
+        let _ = bfuser.filesystem.Filesystem.lookup(REQUEST, ROOT, std.bytes.of_str("current_time"))?
+        let notifier = bfuser.notifier.Notifier.new(bfuser.flags.InitFlags.empty(), .None)
+        update_clock_connection(state, 200, .Invalidate, notifier)?
+        update_clock_connection(state, 300, .Store, notifier)?
+        update_clock_connection(state, 400, .Disabled, notifier)?
+    }
+    let sent = link.sent_frames()
+    assert sent.len() == 2
+    assert sent[0].to_bytes() == bfuser.protocol.encode_notification(.InvalidateInode {
+        ino: FILE,
+        offset: 0,
+        length: old_len.to_i64(),
+    })?.to_bytes()
+    assert sent[1].to_bytes() == bfuser.protocol.encode_notification(.Store {
+        ino: FILE,
+        offset: 0,
+        data: std.bytes.of_str("The current time is 300\n"),
+    })?.to_bytes()
+}

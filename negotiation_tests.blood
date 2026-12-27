@@ -1,0 +1,345 @@
+namespace bfuser.negotiation_tests
+
+priv fn linux_defaults() -> bfuser.flags.InitFlags {
+    bfuser.flags.InitFlags.FUSE_ASYNC_READ
+        .union(bfuser.flags.InitFlags.FUSE_BIG_WRITES)
+        .union(bfuser.flags.InitFlags.FUSE_ASYNC_DIO)
+        .union(bfuser.flags.InitFlags.FUSE_SETXATTR_EXT)
+}
+
+priv fn config_for(
+    minor: u32,
+    offered: bfuser.flags.InitFlags,
+    default_permissions: bool,
+    acl: bfuser.linux.SessionAcl,
+) -> bfuser.filesystem.KernelConfig {
+    bfuser.filesystem.KernelConfig.from_init(
+        bfuser.values.Version { major: 7, minor },
+        offered,
+        0x20000,
+        default_permissions,
+        acl,
+        4096,
+    )
+}
+
+test "INIT defaults request the Linux flags and integrate with the offer" {
+    let offered = linux_defaults()
+        .union(bfuser.flags.InitFlags.FUSE_MAX_PAGES)
+        .union(bfuser.flags.InitFlags.FUSE_INIT_EXT)
+        .union(bfuser.flags.InitFlags { bits: 1 << 63 })
+    let config = config_for(47, offered, false, .Owner)
+    assert config.version == bfuser.values.Version { major: 7, minor: 47 }
+    assert config.offered == offered
+    assert config.requested == linux_defaults().union(bfuser.flags.InitFlags.FUSE_MAX_PAGES)
+    assert config.max_readahead == 0x20000
+    assert config.max_write == bfuser.protocol.MAX_WRITE_SIZE
+    assert config.max_background == 16
+    assert config.congestion_threshold.is_none()
+    assert config.effective_congestion_threshold() == 12
+    assert config.time_granularity_ns == 1
+    assert config.max_stack_depth == 0
+    assert config.request_timeout_seconds == 0
+    assert config.kernel_abi() == bfuser.values.Version { major: 7, minor: 47 }
+    assert config.capabilities() == offered.difference(bfuser.flags.InitFlags.FUSE_INIT_EXT)
+    assert config.negotiated() == config.requested
+    assert config.reply_flags() == config.requested.union(bfuser.flags.InitFlags.FUSE_INIT_EXT)
+    assert bfuser.filesystem.DEFAULT_INIT_FLAGS == linux_defaults()
+    assert bfuser.filesystem.UNSUPPORTED_CAPABILITIES ==
+        bfuser.flags.InitFlags.FUSE_SUBMOUNTS
+            .union(bfuser.flags.InitFlags.FUSE_MAP_ALIGNMENT)
+            .union(bfuser.flags.InitFlags.FUSE_HAS_INODE_DAX)
+            .union(bfuser.flags.InitFlags.FUSE_OVER_IO_URING)
+            .union(bfuser.flags.InitFlags.FUSE_HAS_IO_URING_BUFPOOL)
+            .union(bfuser.flags.InitFlags.FUSE_PASSTHROUGH_V2)
+
+    let minimal = config_for(6, linux_defaults(), false, .Owner)
+    assert minimal.requested == linux_defaults()
+    assert minimal.negotiated() == linux_defaults()
+    assert minimal.reply_flags() == linux_defaults()
+    assert minimal.max_write == 16 * 1024 * 1024
+    let small_pages = bfuser.filesystem.KernelConfig.from_init(
+        bfuser.values.Version { major: 7, minor: 47 },
+        linux_defaults(),
+        4096,
+        false,
+        .All,
+        65536,
+    )
+    assert small_pages.max_pages() == 256
+    let fallback_pages = bfuser.filesystem.KernelConfig.from_init(
+        bfuser.values.Version { major: 7, minor: 47 },
+        linux_defaults(),
+        4096,
+        false,
+        .All,
+        0,
+    )
+    assert fallback_pages.max_pages() == 4096
+}
+
+test "INIT handshake retries newer majors, rejects below 7.6, and accepts 7.6" {
+    let options = bfuser.protocol.InitOptions {
+        default_permissions: false,
+        acl: .Owner,
+        page_size: 4096,
+    }
+    let newer = bfuser.protocol.start_init(bfuser.protocol.InitRequest {
+        version: bfuser.values.Version { major: 8, minor: 0 },
+        max_readahead: 0,
+        offered: bfuser.flags.InitFlags.empty(),
+    }, options)
+    let .RetryNewerMajor = newer else {
+        assert false
+        return
+    }
+    let old_minor = bfuser.protocol.start_init(bfuser.protocol.InitRequest {
+        version: bfuser.values.Version { major: 7, minor: 5 },
+        max_readahead: 0,
+        offered: bfuser.flags.InitFlags.empty(),
+    }, options)
+    let .UnsupportedVersion = old_minor else {
+        assert false
+        return
+    }
+    let old_major = bfuser.protocol.start_init(bfuser.protocol.InitRequest {
+        version: bfuser.values.Version { major: 6, minor: 9 },
+        max_readahead: 0,
+        offered: bfuser.flags.InitFlags.empty(),
+    }, options)
+    let .UnsupportedVersion = old_major else {
+        assert false
+        return
+    }
+    let accepted = bfuser.protocol.start_init(bfuser.protocol.InitRequest {
+        version: bfuser.values.Version { major: 7, minor: 6 },
+        max_readahead: 0x10000,
+        offered: linux_defaults(),
+    }, options)
+    let .Config(config) = accepted else {
+        assert false
+        return
+    }
+    assert config.version == bfuser.values.Version { major: 7, minor: 6 }
+    assert config.max_readahead == 0x10000
+    assert config.kernel_abi() == bfuser.values.Version { major: 7, minor: 6 }
+    let unsupported_reply = bfuser.protocol.encode_init_unsupported(bfuser.values.RequestId { value: 0x55 }).to_bytes()
+    assert unsupported_reply.len() == 16
+    assert std.bytes.load_i32_le(unsupported_reply, 4) == -71
+}
+
+test "INIT reply and version-only reply follow the negotiated fields and sizes" {
+    let unique = bfuser.values.RequestId { value: 0x55 }
+    let version_only = bfuser.protocol.encode_init_version_only(unique).to_bytes()
+    assert version_only.len() == 80
+    assert std.bytes.load_u32_le(version_only, 16) == 7
+    assert std.bytes.load_u32_le(version_only, 20) == 47
+    assert std.bytes.load_u32_le(version_only, 24) == 0
+    assert std.bytes.load_u32_le(version_only, 28) == 0
+    assert std.bytes.load_u32_le(version_only, 56) == 0
+
+    let offered = linux_defaults()
+        .union(bfuser.flags.InitFlags.FUSE_MAX_PAGES)
+        .union(bfuser.flags.InitFlags.FUSE_INIT_EXT)
+        .union(bfuser.flags.InitFlags.FUSE_PASSTHROUGH)
+        .union(bfuser.flags.InitFlags.FUSE_REQUEST_TIMEOUT)
+    let config = config_for(47, offered, false, .Owner)
+    assert config.set_max_stack_depth(2).ok() == .Some(0)
+    assert (try config.add_capabilities(bfuser.flags.InitFlags.FUSE_PASSTHROUGH)).ok() == .Some(())
+    assert (config.set_request_timeout_seconds(30)).ok() == .Some(0)
+    let reply = bfuser.protocol.encode_init_reply(unique, config).to_bytes()
+    assert reply.len() == 80
+    assert std.bytes.load_u32_le(reply, 16) == 7
+    assert std.bytes.load_u32_le(reply, 20) == 47
+    assert std.bytes.load_u32_le(reply, 24) == 0x20000
+    let expected_low = (linux_defaults().bits | (1 << 22) | (1 << 30)).to_u32()
+    assert std.bytes.load_u32_le(reply, 28) == expected_low
+    assert std.bytes.load_u16_le(reply, 32) == 16
+    assert std.bytes.load_u16_le(reply, 34) == 12
+    assert std.bytes.load_u32_le(reply, 36) == bfuser.protocol.MAX_WRITE_SIZE
+    assert std.bytes.load_u32_le(reply, 40) == 1
+    assert std.bytes.load_u16_le(reply, 44) == 4096
+    assert std.bytes.load_u16_le(reply, 46) == 0
+    let expected_high: u32 = (1 << 5) | (1 << 10)
+    assert std.bytes.load_u32_le(reply, 48) == expected_high
+    assert std.bytes.load_u32_le(reply, 52) == 2
+    assert std.bytes.load_u16_le(reply, 56) == 30
+    assert std.bytes.load_u16_le(reply, 58) == 0
+
+    let compat = config_for(22, linux_defaults(), false, .Owner)
+    let compat_reply = bfuser.protocol.encode_init_reply(unique, compat).to_bytes()
+    assert compat_reply.len() == 16 + 24
+    assert std.bytes.load_u32_le(compat_reply, 16) == 7
+    assert std.bytes.load_u32_le(compat_reply, 20) == 47
+    assert std.bytes.load_u32_le(compat_reply, 36) == bfuser.protocol.MAX_WRITE_SIZE
+
+    assert bfuser.protocol.init_out_size(4, 47) == 8
+    assert bfuser.protocol.init_out_size(5, 47) == 24
+    assert bfuser.protocol.init_out_size(22, 47) == 24
+    assert bfuser.protocol.init_out_size(23, 47) == 64
+    assert bfuser.protocol.init_out_size(47, 47) == 64
+    assert bfuser.protocol.init_out_size(47, 20) == 24
+}
+
+test "capability additions are atomic and refuse unoffered, unsupported, and gated bits" {
+    let offered = linux_defaults()
+        .union(bfuser.flags.InitFlags.FUSE_CACHE_SYMLINKS)
+        .union(bfuser.flags.InitFlags.FUSE_SECURITY_CTX)
+        .union(bfuser.flags.InitFlags.FUSE_SUBMOUNTS)
+        .union(bfuser.flags.InitFlags.FUSE_POSIX_ACL)
+        .union(bfuser.flags.InitFlags.FUSE_ALLOW_IDMAP)
+    let config = config_for(47, offered, false, .Owner)
+    let unknown = bfuser.flags.InitFlags { bits: 1 << 63 }
+    let unknown_result = try config.add_capabilities(unknown)
+    assert unknown_result.err() == .Some(bfuser.filesystem.CapabilitiesError { refused: unknown })
+    assert config.requested == linux_defaults()
+
+    let unsupported = bfuser.flags.InitFlags.FUSE_SUBMOUNTS
+    let unsupported_result = try config.add_capabilities(unsupported)
+    assert unsupported_result.err() == .Some(bfuser.filesystem.CapabilitiesError { refused: unsupported })
+    assert config.requested == linux_defaults()
+
+    let not_offered = bfuser.flags.InitFlags.FUSE_NO_OPEN_SUPPORT
+    let missing_result = try config.add_capabilities(not_offered)
+    assert missing_result.err() == .Some(bfuser.filesystem.CapabilitiesError { refused: not_offered })
+    assert config.requested == linux_defaults()
+
+    assert (try config.add_capabilities(bfuser.flags.InitFlags.FUSE_CACHE_SYMLINKS)).ok() == .Some(())
+    assert config.requested.contains(bfuser.flags.InitFlags.FUSE_CACHE_SYMLINKS)
+
+    let old = config_for(37, offered.difference(bfuser.flags.InitFlags.FUSE_ALLOW_IDMAP), false, .Owner)
+    let security = bfuser.flags.InitFlags.FUSE_SECURITY_CTX.union(bfuser.flags.InitFlags.FUSE_CACHE_SYMLINKS)
+    let old_result = try old.add_capabilities(security)
+    assert old_result.err() == .Some(bfuser.filesystem.CapabilitiesError { refused: bfuser.flags.InitFlags.FUSE_SECURITY_CTX })
+    assert old.requested == linux_defaults()
+    assert !old.requested.contains(bfuser.flags.InitFlags.FUSE_CACHE_SYMLINKS)
+    let modern = config_for(38, offered.difference(bfuser.flags.InitFlags.FUSE_ALLOW_IDMAP), false, .Owner)
+    assert (try modern.add_capabilities(security)).ok() == .Some(())
+    assert modern.requested.contains(security)
+}
+
+test "idmap requires allowing other users and effective default permissions" {
+    let offered = linux_defaults()
+        .union(bfuser.flags.InitFlags.FUSE_POSIX_ACL)
+        .union(bfuser.flags.InitFlags.FUSE_ALLOW_IDMAP)
+    let owner_acl = config_for(47, offered, true, .Owner)
+    let owner_refused = try owner_acl.add_capabilities(bfuser.flags.InitFlags.FUSE_ALLOW_IDMAP)
+    assert owner_refused.err() == .Some(bfuser.filesystem.CapabilitiesError { refused: bfuser.flags.InitFlags.FUSE_ALLOW_IDMAP })
+    let root_owner_acl = config_for(47, offered, true, .RootAndOwner)
+    let root_refused = try root_owner_acl.add_capabilities(bfuser.flags.InitFlags.FUSE_ALLOW_IDMAP)
+    assert root_refused.err() == .Some(bfuser.filesystem.CapabilitiesError { refused: bfuser.flags.InitFlags.FUSE_ALLOW_IDMAP })
+
+    let no_permissions = config_for(47, offered, false, .All)
+    let refused_without_perms = try no_permissions.add_capabilities(bfuser.flags.InitFlags.FUSE_ALLOW_IDMAP)
+    assert refused_without_perms.err() == .Some(bfuser.filesystem.CapabilitiesError { refused: bfuser.flags.InitFlags.FUSE_ALLOW_IDMAP })
+    let with_acl = bfuser.flags.InitFlags.FUSE_POSIX_ACL.union(bfuser.flags.InitFlags.FUSE_ALLOW_IDMAP)
+    assert (try no_permissions.add_capabilities(with_acl)).ok() == .Some(())
+    assert no_permissions.requested.contains(with_acl)
+    no_permissions.remove_capabilities(bfuser.flags.InitFlags.FUSE_POSIX_ACL)
+    assert !no_permissions.requested.contains(bfuser.flags.InitFlags.FUSE_POSIX_ACL)
+    assert !no_permissions.requested.contains(bfuser.flags.InitFlags.FUSE_ALLOW_IDMAP)
+
+    let with_permissions = config_for(47, offered, true, .All)
+    assert (try with_permissions.add_capabilities(bfuser.flags.InitFlags.FUSE_ALLOW_IDMAP)).ok() == .Some(())
+    with_permissions.remove_capabilities(bfuser.flags.InitFlags.FUSE_POSIX_ACL)
+    assert with_permissions.requested.contains(bfuser.flags.InitFlags.FUSE_ALLOW_IDMAP)
+
+    let sequential = config_for(47, offered, false, .All)
+    assert (try sequential.add_capabilities(bfuser.flags.InitFlags.FUSE_POSIX_ACL)).ok() == .Some(())
+    assert (try sequential.add_capabilities(bfuser.flags.InitFlags.FUSE_ALLOW_IDMAP)).ok() == .Some(())
+    sequential.remove_capabilities(bfuser.flags.InitFlags.FUSE_POSIX_ACL)
+    assert !sequential.requested.contains(bfuser.flags.InitFlags.FUSE_ALLOW_IDMAP)
+
+    let unoffered = config_for(47, linux_defaults().union(bfuser.flags.InitFlags.FUSE_POSIX_ACL), true, .All)
+    let refused_unoffered = try unoffered.add_capabilities(bfuser.flags.InitFlags.FUSE_ALLOW_IDMAP)
+    assert refused_unoffered.err() == .Some(bfuser.filesystem.CapabilitiesError { refused: bfuser.flags.InitFlags.FUSE_ALLOW_IDMAP })
+    assert !unoffered.requested.contains(bfuser.flags.InitFlags.FUSE_ALLOW_IDMAP)
+}
+
+test "removing capabilities takes back defaults and additions" {
+    let offered = linux_defaults()
+        .union(bfuser.flags.InitFlags.FUSE_CACHE_SYMLINKS)
+        .union(bfuser.flags.InitFlags.FUSE_REQUEST_TIMEOUT)
+    let config = config_for(47, offered, false, .Owner)
+    assert (try config.add_capabilities(bfuser.flags.InitFlags.FUSE_CACHE_SYMLINKS)).ok() == .Some(())
+    assert config.set_request_timeout_seconds(12).ok() == .Some(0)
+    config.remove_capabilities(bfuser.flags.InitFlags.FUSE_ASYNC_READ)
+    assert !config.requested.contains(bfuser.flags.InitFlags.FUSE_ASYNC_READ)
+    assert config.requested.contains(bfuser.flags.InitFlags.FUSE_BIG_WRITES)
+    config.remove_capabilities(bfuser.flags.InitFlags.FUSE_CACHE_SYMLINKS)
+    assert !config.requested.contains(bfuser.flags.InitFlags.FUSE_CACHE_SYMLINKS)
+    config.remove_capabilities(bfuser.flags.InitFlags.FUSE_REQUEST_TIMEOUT)
+    assert config.request_timeout_seconds == 0
+    assert !config.requested.contains(bfuser.flags.InitFlags.FUSE_REQUEST_TIMEOUT)
+    config.remove_capabilities(bfuser.flags.InitFlags.FUSE_POSIX_ACL)
+    assert config.requested.contains(bfuser.flags.InitFlags.FUSE_ASYNC_DIO)
+}
+
+test "limit setters return previous values and nearest valid bounds" {
+    let offered = linux_defaults()
+        .union(bfuser.flags.InitFlags.FUSE_REQUEST_TIMEOUT)
+    let config = config_for(47, offered, false, .Owner)
+    assert config.set_max_stack_depth(0).ok() == .Some(0)
+    assert config.set_max_stack_depth(1).ok() == .Some(0)
+    assert config.set_max_stack_depth(2).ok() == .Some(1)
+    assert config.set_max_stack_depth(3) == .Err(2)
+    assert config.max_stack_depth == 2
+
+    assert config.set_max_write(0) == .Err(4096)
+    assert config.set_max_write(4095) == .Err(4096)
+    assert config.set_max_write(16_777_217) == .Err(16_777_216)
+    assert config.set_max_write(8192).ok() == .Some(16_777_216)
+    assert config.max_write == 8192
+    assert config.set_max_write(16_777_216).ok() == .Some(8192)
+
+    assert config.set_max_readahead(0) == .Err(1)
+    assert config.set_max_readahead(0x20001) == .Err(0x20000)
+    assert config.set_max_readahead(0x10000).ok() == .Some(0x20000)
+    assert config.max_readahead == 0x10000
+    let small = bfuser.filesystem.KernelConfig.from_init(
+        bfuser.values.Version { major: 7, minor: 47 },
+        linux_defaults(),
+        4096,
+        false,
+        .Owner,
+        4096,
+    )
+    assert small.set_max_write(8192).ok() == .Some(16_777_216)
+    assert small.max_pages() == 2
+
+    assert config.set_max_background(0) == .Err(1)
+    assert config.set_max_background(8).ok() == .Some(16)
+    assert config.max_background == 8
+    assert config.effective_congestion_threshold() == 6
+    assert config.set_congestion_threshold(0) == .Err(1)
+    assert config.set_congestion_threshold(5).ok() == .Some(6)
+    assert config.effective_congestion_threshold() == 5
+    assert config.set_congestion_threshold(20).ok() == .Some(5)
+    assert config.effective_congestion_threshold() == 8
+
+    assert config.set_time_granularity(0) == .Err(1)
+    assert config.set_time_granularity(1_000_000_001) == .Err(1_000_000_000)
+    assert config.set_time_granularity(3) == .Err(1)
+    assert config.set_time_granularity(15) == .Err(10)
+    assert config.set_time_granularity(1_000_000).ok() == .Some(1)
+    assert config.time_granularity_ns == 1_000_000
+    assert config.set_time_granularity(1_000_000_000).ok() == .Some(1_000_000)
+    assert config.time_granularity_ns == 1_000_000_000
+
+    assert config.set_request_timeout_seconds(0).ok() == .Some(0)
+    assert !config.requested.contains(bfuser.flags.InitFlags.FUSE_REQUEST_TIMEOUT)
+    assert config.set_request_timeout_seconds(5).ok() == .Some(0)
+    assert config.requested.contains(bfuser.flags.InitFlags.FUSE_REQUEST_TIMEOUT)
+    assert config.request_timeout_seconds == 5
+    assert config.set_request_timeout_seconds(10).ok() == .Some(5)
+    assert config.set_request_timeout_seconds(65536) == .Err(65535)
+    assert config.request_timeout_seconds == 10
+    config.remove_capabilities(bfuser.flags.InitFlags.FUSE_REQUEST_TIMEOUT)
+    assert config.request_timeout_seconds == 0
+    assert config.set_request_timeout_seconds(0).ok() == .Some(0)
+
+    let no_timeout = config_for(47, linux_defaults(), false, .Owner)
+    assert no_timeout.set_request_timeout_seconds(5) == .Err(0)
+    assert no_timeout.set_request_timeout_seconds(0).ok() == .Some(0)
+    assert !no_timeout.requested.contains(bfuser.flags.InitFlags.FUSE_REQUEST_TIMEOUT)
+}

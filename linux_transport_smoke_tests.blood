@@ -1,0 +1,406 @@
+namespace bfuser.linux
+
+priv fn smoke_fuse_frame(opcode: u32, unique: u64, nodeid: u64, payload: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(40 + payload.len())
+    out.push_u32_le((40 + payload.len()).to_u32())
+    out.push_u32_le(opcode)
+    out.push_u64_le(unique)
+    out.push_u64_le(nodeid)
+    out.push_u32_le(1000)
+    out.push_u32_le(1001)
+    out.push_u32_le(42)
+    out.push_u16_le(0)
+    out.push_u16_le(0)
+    out.push_bytes(payload)
+    out.into_vec()
+}
+
+priv fn smoke_request_frame(payload: [u8]) -> Vec<u8> {
+    smoke_fuse_frame(1, 7, 1, payload)
+}
+
+priv fn smoke_init_frame(unique: u64) -> Vec<u8> {
+    let payload = std.bytes.Bytes.with_capacity(16)
+    payload.push_u32_le(7)
+    payload.push_u32_le(47)
+    payload.push_u32_le(0x20000)
+    payload.push_u32_le(0)
+    smoke_fuse_frame(26, unique, 0, payload.into_vec())
+}
+
+priv fn smoke_lookup_frame(unique: u64) -> Vec<u8> {
+    let payload = std.bytes.Bytes.new()
+    payload.push_byte(97)
+    payload.push_byte(0)
+    smoke_fuse_frame(1, unique, 1, payload.into_vec())
+}
+
+priv fn smoke_destroy_frame(unique: u64) -> Vec<u8> {
+    smoke_fuse_frame(38, unique, 0, [])
+}
+
+priv fn smoke_write_all(fd: i32, bytes: [u8]) -> () needs { std.os.Libc } fails { std.os.Errno } {
+    let offset = 0u64
+    while offset < bytes.len() {
+        let written: i64 = std.os.Libc.write(fd, bytes[offset..bytes.len()])?
+        if written <= 0 {
+            fail std.os.Errno { code: std.os.EIO }
+        }
+        offset += written.to_u64()
+    }
+}
+
+priv fn smoke_read_exact(fd: i32, length: u64) -> Vec<u8> needs { std.os.Libc } fails { std.os.Errno } {
+    let out: Vec<u8> = []
+    while out.len() < length {
+        let remaining = length - out.len()
+        let scratch = std.Vec.zeroed_u8(remaining)
+        let count: i64 = std.os.Libc.read(fd, mut scratch.view_of_mut())?
+        if count <= 0 {
+            fail std.os.Errno { code: std.os.EIO }
+        }
+        out.push_bytes(scratch.view_range(0, count.to_u64()))
+    }
+    out
+}
+
+@derive(Copy)
+priv struct SmokeDeferredState {
+    lookup_calls: u64,
+    destroy_calls: u64,
+}
+
+priv fn smoke_deferred_snapshot(state: Shared<Mutex<SmokeDeferredState>>) -> SmokeDeferredState {
+    Shared.with_mutex(state, { s => s })
+}
+
+priv fn smoke_take_held(
+    held: Shared<Mutex<Vec<bfuser.session.Reply<bfuser.filesystem.EntryReply>>>>,
+) -> Option<bfuser.session.Reply<bfuser.filesystem.EntryReply>> {
+    Shared.with_mutex(held, { mut items => items.try_pop() })
+}
+
+priv fn smoke_release_held(
+    move held: Shared<Mutex<Vec<bfuser.session.Reply<bfuser.filesystem.EntryReply>>>>,
+) {
+    Shared.release_mutex_with(move held, |move items| {
+        items.drain_with(|move item| { let _ = item.abandon() })
+    })
+}
+
+priv layer SmokeDeferredFs(
+    move state: Shared<Mutex<SmokeDeferredState>>,
+    held: Shared<Mutex<Vec<bfuser.session.Reply<bfuser.filesystem.EntryReply>>>>,
+): bfuser.session.SyncFilesystem {
+    fn lookup(
+        req: bfuser.filesystem.RequestContext,
+        parent: bfuser.values.INodeNo,
+        name: [u8],
+        move reply: bfuser.session.Reply<bfuser.filesystem.EntryReply>,
+    ) -> () {
+        let _ = (req, parent, name)
+        Shared.with_mutex(state, { mut s => s.lookup_calls += 1u64 })
+        Shared.with_mutex(held, { mut items => items.push_linear(move reply) })
+    }
+
+    fn destroy() -> () {
+        Shared.with_mutex(state, { mut s => s.destroy_calls += 1u64 })
+    }
+}
+
+priv fn smoke_init_options() -> bfuser.protocol.InitOptions {
+    bfuser.protocol.InitOptions {
+        default_permissions: false,
+        acl: .Owner,
+        page_size: 4096,
+    }
+}
+
+@target(os: "linux")
+@timeout(ms: 5000)
+test "real Linux transport serves a deferred reply while the socket poll is idle" {
+    if !std.os.linux() {
+        return
+    }
+    provide { std.os.Libc, MountSyscalls.Native, NativeWritevSys, Kernel.Libc, std.tasks.PoolTasks } {
+        let (peer_owned, device_owned) = std.os.unix_pair()?
+        let peer_raw = std.os.into_raw(move peer_owned)
+        let device_raw = std.os.into_raw(move device_owned)
+        let peer = std.os.from_raw(peer_raw)
+        defer std.os.close_quiet(move peer)
+        smoke_write_all(peer_raw, smoke_init_frame(610))?
+        smoke_write_all(peer_raw, smoke_lookup_frame(611))?
+        let transport = LinuxTransport.new(LinuxConnection.from_external_fd_with_limit(device_raw, 4096))
+        let fs_state = Shared.new_mutex(SmokeDeferredState { lookup_calls: 0, destroy_calls: 0 })
+        defer Shared.release_mutex(move fs_state)
+        let held = Shared.new_mutex(Vec.new_linear<bfuser.session.Reply<bfuser.filesystem.EntryReply>>())
+        defer smoke_release_held(move held)
+        let pause = std.sync.WaitFlag.new()
+        defer pause.close()
+        let session = bfuser.session.Session.new_with_owner(76, 1000)
+        defer bfuser.session.Session.release(session)
+        let run_result: Result<bfuser.session.SessionOutcome, bfuser.session.SessionFailure> = provide {
+            bfuser.session.Connection.Linux(transport.state()),
+            SmokeDeferredFs(fs_state.share(), held),
+            std.sys.Stdio.Null,
+            std.tasks.PoolTasks,
+        } {
+            scope {
+                let worker = fork {
+                    while smoke_deferred_snapshot(fs_state).lookup_calls == 0u64 {
+                        let _ = pause.wait_timeout(200_000u64)
+                    }
+                    let _ = pause.wait_timeout(50_000_000u64)
+                    let deferred = loop {
+                        match smoke_take_held(held) {
+                            .Some(reply) => break reply,
+                            .None => {
+                                let _ = pause.wait_timeout(200_000u64)
+                            },
+                        }
+                    }
+                    assert deferred.error(bfuser.errno.Errno.EIO)
+                    let _ = pause.wait_timeout(100_000_000u64)
+                    let destroy = smoke_destroy_frame(612)
+                    let _ = smoke_write_all(peer_raw, destroy) ?? ()
+                }
+                let result = try bfuser.session.Session.run(session, smoke_init_options())
+                worker.join_ok()
+                result
+            }
+        }
+        transport.close()
+        let outcome: bfuser.session.SessionOutcome = match move run_result {
+            .Ok(done) => done,
+            .Err(error) => fail error.clone(),
+        }
+        let scratch = std.Vec.zeroed_u8(4096)
+        let responses: Vec<u8> = []
+        loop {
+            let count: i64 = std.os.Libc.read(peer_raw, mut scratch.view_of_mut())?
+            if count <= 0 {
+                break
+            }
+            responses.push_bytes(scratch.view_range(0, count.to_u64()))
+        }
+        let offset = 0u64
+        let saw_init = false
+        let saw_lookup = false
+        while offset + 16u64 <= responses.len() {
+            let length = std.bytes.load_u32_le(responses.view_of(), offset).to_u64()
+            assert length >= 16u64 && offset + length <= responses.len()
+            let unique = std.bytes.load_u64_le(responses.view_of(), offset + 8u64)
+            let error = std.bytes.load_u32_le(responses.view_of(), offset + 4u64)
+            if unique == 610u64 {
+                assert error == 0
+                saw_init = true
+            }
+            if unique == 611u64 {
+                assert error == 0xffff_fffb
+                saw_lookup = true
+            }
+            offset += length
+        }
+        assert offset == responses.len()
+        assert saw_init
+        assert saw_lookup
+        assert outcome.destroyed
+        assert bfuser.session.Session.phase(session) == .Ended
+        let snapshot = smoke_deferred_snapshot(fs_state)
+        assert snapshot.lookup_calls == 1
+        assert snapshot.destroy_calls == 1
+    }
+}
+
+@target(os: "linux")
+@timeout(ms: 5000)
+test "real Linux transport timed receive waits on idle poll and wakes on a concurrent write" {
+    if !std.os.linux() {
+        return
+    }
+    provide { std.os.Libc, MountSyscalls.Native, NativeWritevSys, Kernel.Libc, std.tasks.PoolTasks } {
+        let (writer_owned, reader_owned) = std.os.unix_pair()?
+        let writer_raw = std.os.into_raw(move writer_owned)
+        let reader_raw = std.os.into_raw(move reader_owned)
+        let writer = std.os.from_raw(writer_raw)
+        defer std.os.close_quiet(move writer)
+        let transport = LinuxTransport.new(LinuxConnection.from_external_fd_with_limit(reader_raw, 128))
+        defer transport.close()
+        let pause = std.sync.WaitFlag.new()
+        defer pause.close()
+        let expected = smoke_request_frame([4, 5, 6])
+        provide { bfuser.session.Connection.Linux(transport.state()) } {
+            let idle_started = std.perf.now_ns()
+            assert bfuser.session.Connection.receive_timeout(2_000_000u64)? is .Timeout
+            assert std.perf.now_ns() - idle_started >= 1_000_000u64
+            scope {
+                let wake_started = std.perf.now_ns()
+                let worker = fork {
+                    let _ = pause.wait_timeout(20_000_000u64)
+                    let frame = smoke_request_frame([4, 5, 6])
+                    let _ = std.os.Libc.write(writer_raw, frame) ?? 0
+                }
+                let wake_result: Result<bfuser.session.ReceiveResult, bfuser.errno.Errno> =
+                    try bfuser.session.Connection.receive_timeout(1_000_000_000u64)
+                let wake_elapsed = std.perf.now_ns() - wake_started
+                worker.join_ok()
+                let woke = match wake_result {
+                    .Ok(result) => result,
+                    .Err(error) => fail error,
+                }
+                match woke {
+                    .Incoming(.Request(bytes)) => assert bytes == expected,
+                    _ => assert false,
+                }
+                assert wake_elapsed >= 5_000_000u64 && wake_elapsed < 1_000_000_000u64
+            }
+        }
+    }
+}
+
+@target(os: "linux")
+@timeout(ms: 5000)
+test "real Linux transport send wakes a peer while another task is blocked receiving" {
+    if !std.os.linux() {
+        return
+    }
+    provide { std.os.Libc, MountSyscalls.Native, NativeWritevSys, Kernel.Libc, std.tasks.PoolTasks } {
+        let (peer_owned, device_owned) = std.os.unix_pair()?
+        let peer_raw = std.os.into_raw(move peer_owned)
+        let device_raw = std.os.into_raw(move device_owned)
+        let peer = std.os.from_raw(peer_raw)
+        defer std.os.close_quiet(move peer)
+        let segments: Vec<Vec<u8>> = [[0x68, 0x65], [0x6c, 0x6c, 0x6f]]
+        let frame = bfuser.protocol.encode_response(
+            bfuser.values.RequestId { value: 7 },
+            .Data(.Vectored(segments)),
+        )?
+        let expected = frame.to_bytes()
+        let expected_len = expected.len()
+        let request = smoke_request_frame([9, 8, 7])
+        let receive_started = std.sync.WaitFlag.new()
+        defer receive_started.close()
+        let pause = std.sync.WaitFlag.new()
+        defer pause.close()
+        let transport = LinuxTransport.new(LinuxConnection.from_external_fd_with_limit(device_raw, 128))
+        defer transport.close()
+        provide { bfuser.session.Connection.Linux(transport.state()) } {
+            scope {
+                let receiver = fork {
+                    receive_started.notify_all()
+                    let incoming: Result<bfuser.session.Incoming, bfuser.errno.Errno> =
+                        try bfuser.session.Connection.receive()
+                    incoming
+                }
+                let peer_reader = fork {
+                    let bytes: Result<Vec<u8>, std.os.Errno> =
+                        try smoke_read_exact(peer_raw, expected_len)
+                    bytes
+                }
+                while !receive_started.is_set() {
+                    let _ = pause.wait_timeout(200_000u64)
+                }
+                let _ = pause.wait_timeout(50_000_000u64)
+                let send_started = std.perf.now_ns()
+                let send_result: Result<(), bfuser.errno.Errno> =
+                    try bfuser.session.Connection.send(move frame)
+                let send_elapsed = std.perf.now_ns() - send_started
+                let write_result: Result<(), std.os.Errno> =
+                    try smoke_write_all(peer_raw, request)
+                let read_result = peer_reader.join_ok()
+                let receive_result = receiver.join_ok()
+                match send_result {
+                    .Ok(()) => assert send_elapsed < 1_000_000_000u64,
+                    .Err(error) => fail error,
+                }
+                let received = match read_result {
+                    .Ok(bytes) => bytes,
+                    .Err(error) => fail error,
+                }
+                assert received == expected
+                match write_result {
+                    .Ok(()) => (),
+                    .Err(error) => fail error,
+                }
+                let incoming = match receive_result {
+                    .Ok(value) => value,
+                    .Err(error) => fail error,
+                }
+                match incoming {
+                    .Request(bytes) => assert bytes == request,
+                    _ => assert false,
+                }
+            }
+        }
+    }
+}
+
+@tag("live")
+@target(os: "linux")
+test "real Linux transport performs a sync INIT exchange over /dev/fuse" {
+    provide { std.sys.Host, std.os.Libc, MountSyscalls.Native, NativeWritevSys, Kernel.Libc } {
+        let dir = std.test.TempDir.with_prefix("bfuser-transport-smoke")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let mountpoint = dir.path().clone()
+        let mount_options: Vec<MountOption> = []
+        mount_options.push(.FsName("bfuser-transport-smoke"))
+        mount_options.push(.DefaultPermissions)
+        let config = Config {
+            mount_options,
+            acl: .Owner,
+            n_threads: .None,
+            clone_fd: false,
+        }
+        let init = init_options(config)?
+        assert init.acl == .Owner
+        assert init.default_permissions
+        assert init.page_size > 0
+
+        let result = mount_direct(mountpoint, config)?
+        match result {
+            .Fallback(_) => {
+                assert false
+                return
+            },
+            .Mounted { connection, owner } => {
+                let transport = LinuxTransport.new(connection)
+                let session = bfuser.session.Session.new(70)
+                defer bfuser.session.Session.release(session)
+                let exchange: Result<bool, bfuser.errno.Errno> = provide {
+                    bfuser.session.Connection.Linux(transport.state()),
+                    bfuser.session.SyncFilesystem.Default,
+                    std.sys.Stdio.Null,
+                } {
+                    let incoming: Result<bfuser.session.Incoming, bfuser.errno.Errno> =
+                        try bfuser.session.Connection.receive()
+                    match incoming {
+                        .Ok(.Request(frame)) => {
+                            let step: Result<bfuser.session.HandshakeStep, bfuser.session.SessionFailure> =
+                                try bfuser.session.Session.handshake_frame(session, frame, init)
+                            match step {
+                                .Ok(.Ready) => {
+                                    let report = bfuser.session.Session.flush_replies(session)
+                                    .Ok(report.sent == 1 && bfuser.session.Session.is_ready(session))
+                                },
+                                .Ok(.Retry) => .Ok(false),
+                                .Err(_) => .Ok(false),
+                            }
+                        },
+                        .Ok(_) => .Ok(false),
+                        .Err(error) => .Err(error),
+                    }
+                }
+                let taken = LinuxTransport.take_connection(move transport)
+                let .Some(connection) = taken else {
+                    assert false
+                    return
+                };
+                defer LinuxConnection.close(move connection)
+                let detached = owner.try_unmount(connection)?
+                assert detached == .Detached
+                assert !owner.is_attached()
+                assert exchange?
+            },
+        }
+    }
+}

@@ -1,0 +1,245 @@
+namespace bfuser.linux
+
+/// The Linux kernel and libc interactions the adapter needs. Adapter tests provide a
+/// scripted layer; production code uses `Kernel.Libc`. These calls are stateless syscalls,
+/// so the service is shareable for `bfuser.session.Connection.Linux`.
+pub shareable service Kernel {
+    /// Opens a path with Linux `open(2)` flags and returns a raw descriptor.
+    fn open(path: str, flags: i32, mode: u32) -> i32 fails { std.os.Errno };
+
+    /// Closes a raw descriptor.
+    fn close(fd: i32) -> () fails { std.os.Errno };
+
+    /// Reads at most `buf.len()` bytes. A return of zero is end of file.
+    fn read(fd: i32, mut buf: [u8]) -> u64 fails { std.os.Errno };
+
+    /// Writes the supplied byte segments with one vectored `writev(2)` call.
+    fn writev(fd: i32, parts: [[u8]]) -> u64 fails { std.os.Errno };
+
+    /// Returns the full `st_mode` of an open descriptor, including file-type bits.
+    fn fstat_mode(fd: i32) -> u32 fails { std.os.Errno };
+
+    /// Polls a descriptor for liveness without requesting data readiness and returns its
+    /// returned events. A descriptor with no ready events returns zero.
+    fn poll_events(fd: i32, timeout_ms: i32) -> i16 fails { std.os.Errno };
+
+    /// Polls a descriptor for read readiness (`POLLIN`) up to `timeout_ms` and returns its
+    /// returned events, or zero on timeout. The default delegates to `poll_events` so
+    /// existing test kernels keep compiling; `Kernel.Libc` overrides it to request `POLLIN`
+    /// without changing liveness polling's error-only interest.
+    fn poll_read(fd: i32, timeout_ms: i32) -> i16 fails { std.os.Errno } {
+        Kernel.poll_events(fd, timeout_ms)?
+    }
+
+    /// Performs `FUSE_DEV_IOC_CLONE`: clones `source_fd` into the newly opened
+    /// `target_fd`.
+    fn ioctl_clone(target_fd: i32, source_fd: i32) -> () fails { std.os.Errno };
+
+    /// Performs `FUSE_DEV_IOC_BACKING_OPEN` with the complete `fuse_backing_map`
+    /// arguments and returns the kernel's positive backing ID.
+    fn ioctl_backing_open(
+        device_fd: i32,
+        backing_fd: i32,
+        flags: u32,
+        padding: u64,
+    ) -> u32 fails { std.os.Errno };
+
+    /// Performs `FUSE_DEV_IOC_BACKING_CLOSE` with the backing ID in a `u32` ioctl
+    /// argument.
+    fn ioctl_backing_close(device_fd: i32, backing_id: u32) -> () fails { std.os.Errno };
+
+    fn getuid() -> u32;
+    fn getgid() -> u32;
+
+    /// Returns the host page size, used for the INIT `max_pages` calculation.
+    fn page_size() -> u32 fails { std.os.Errno };
+
+    /// Calls Linux `mount(2)`. `source` and `data` are absent when the syscall takes
+    /// `NULL` for that argument.
+    fn mount(
+        source: Option<str>,
+        target: str,
+        fstype: str,
+        flags: u64,
+        data: Option<str>,
+    ) -> () fails { std.os.Errno };
+
+    /// Calls Linux `umount2(2)` with the supplied flags.
+    fn umount2(target: str, flags: i32) -> () fails { std.os.Errno };
+}
+
+/// Kernel calls missing from Blood's `std.os.Libc` service. `MountSyscalls.Native`
+/// implements them with direct named FFI; adapter tests replace the whole `Kernel`
+/// service instead. The calls are stateless, so the service is shareable with `Kernel`.
+pub shareable service MountSyscalls {
+    fn getuid() -> u32;
+    fn getgid() -> u32;
+    fn page_size() -> u32 fails { std.os.Errno };
+    fn mount(
+        source: Option<str>,
+        target: str,
+        fstype: str,
+        flags: u64,
+        data: Option<str>,
+    ) -> () fails { std.os.Errno };
+    fn umount2(target: str, flags: i32) -> () fails { std.os.Errno };
+}
+
+/// One input slice descriptor passed to the narrow `writev` bridge. The pointer is
+/// only live for the synchronous call that produced it and is consumed by the same
+/// `Kernel.writev` call before any backing buffer can be released.
+@derive(Copy)
+@repr(C)
+pub struct NativeSlice {
+    priv data: u64,
+    priv len: u64,
+}
+
+/// Narrow C bridge for Blood v0.0.23. `slice_ref` exposes the existing backing
+/// pointer of a `[u8]` slice; `writev` passes the descriptor array to one real
+/// `writev(2)` syscall without copying or flattening payload bytes.
+///
+/// This is an exported native service, so a separate consumer that root-provides
+/// `Kernel.Libc` with `allow_ffi: true` must root-provide `NativeWritevSys` as well.
+/// It is intentionally narrow: it carries only slice descriptors and the writev call.
+pub shareable extern service NativeWritevSys {
+    fn slice_ref(data: [u8]) -> NativeSlice = "bfuser_slice_ref";
+    fn writev(fd: i32, iov: [NativeSlice]) -> i64 fails { std.os.Errno } = "bfuser_writev";
+}
+
+/// Linux FUSE device ioctls used by backing registration. The request values are
+/// `_IOW(229, 1, struct fuse_backing_map)` and `_IOW(229, 2, uint32_t)` from the
+/// asm-generic ioctl ABI shared by x86-64 and arm64.
+pub const FUSE_DEV_IOC_BACKING_OPEN: u64 = 0x4010_e501
+pub const FUSE_DEV_IOC_BACKING_CLOSE: u64 = 0x4004_e502
+/// `struct fuse_backing_map` is `{ int32_t fd; uint32_t flags; uint64_t padding }`.
+pub const FUSE_BACKING_MAP_BYTES: u64 = 16
+
+/// Pack the exact `fuse_backing_map` payload for `FUSE_DEV_IOC_BACKING_OPEN`.
+pub fn backing_open_ioctl_value(
+    backing_fd: i32,
+    flags: u32,
+    padding: u64,
+) -> std.os.SockValue {
+    let value = std.os.SockValue { bytes: [0; 128] }
+    value.put_u32_le(0, backing_fd.to_u32())
+    value.put_u32_le(4, flags)
+    value.put_u64_le(8, padding)
+    value
+}
+
+/// Pack the `uint32_t` argument for `FUSE_DEV_IOC_BACKING_CLOSE`.
+pub fn backing_close_ioctl_value(backing_id: u32) -> std.os.SockValue {
+    let value = std.os.SockValue { bytes: [0; 128] }
+    value.put_u32_le(0, backing_id)
+    value
+}
+
+/// Device I/O, liveness, and ioctls use `std.os.Libc`. Vectored writes use
+/// `NativeWritevSys`; mount, unmount, and process IDs use `MountSyscalls`.
+/// A consumer root-provides this layer with
+/// `MountSyscalls.Native`, `NativeWritevSys`, `std.os.Libc`, and the native mount tokens
+/// with `allow_ffi: true` on its dependency.
+pub layer Kernel.Libc: Kernel needs { std.os.Libc, MountSyscalls, NativeWritevSys } {
+    fn open(path: str, flags: i32, mode: u32) -> i32 fails { std.os.Errno } {
+        std.os.Libc.open(path, flags, mode)?
+    }
+
+    fn close(fd: i32) -> () fails { std.os.Errno } {
+        let owned = std.os.from_raw(fd)
+        std.os.close(move owned)?
+        ()
+    }
+
+    fn read(fd: i32, mut buf: [u8]) -> u64 fails { std.os.Errno } {
+        std.os.Libc.read(fd, mut buf)?.to_u64()
+    }
+
+    fn writev(fd: i32, parts: [[u8]]) -> u64 fails { std.os.Errno } {
+        let iov: Vec<NativeSlice> = []
+        for part in parts {
+            iov.push(NativeWritevSys.slice_ref(part))
+        }
+        NativeWritevSys.writev(fd, iov.view_of())?.to_u64()
+    }
+
+    fn fstat_mode(fd: i32) -> u32 fails { std.os.Errno } {
+        let stat = std.sys.stat_of(0, 0)
+        let rc = std.os.Libc.fstat(fd, mut stat)?
+        let _ = rc
+        std.sys.stat_mode(stat).to_u32()
+    }
+
+    fn poll_events(fd: i32, timeout_ms: i32) -> i16 fails { std.os.Errno } {
+        let batch = std.os.poll_batch(fd, 0)
+        let ready = std.os.Libc.poll(mut batch, std.ffi.CNfds.from_u64(1), timeout_ms)?
+        if ready > 0 {
+            batch.items[0].revents
+        } else {
+            0
+        }
+    }
+
+    fn poll_read(fd: i32, timeout_ms: i32) -> i16 fails { std.os.Errno } {
+        let batch = std.os.poll_batch(fd, std.os.POLLIN)
+        let ready = std.os.Libc.poll(mut batch, std.ffi.CNfds.from_u64(1), timeout_ms)?
+        if ready > 0 {
+            batch.items[0].revents
+        } else {
+            0
+        }
+    }
+
+    fn ioctl_clone(target_fd: i32, source_fd: i32) -> () fails { std.os.Errno } {
+        let value = std.os.SockValue { bytes: [0; 128] }
+        value.put_u32_le(0, source_fd.to_u32())
+        let rc = std.os.Libc.ioctl(target_fd, FUSE_DEV_IOC_CLONE, mut value)?
+        let _ = rc
+        ()
+    }
+
+    fn ioctl_backing_open(
+        device_fd: i32,
+        backing_fd: i32,
+        flags: u32,
+        padding: u64,
+    ) -> u32 fails { std.os.Errno } {
+        let value = backing_open_ioctl_value(backing_fd, flags, padding)
+        let id = std.os.Libc.ioctl(device_fd, FUSE_DEV_IOC_BACKING_OPEN, mut value)?
+        id.to_u32()
+    }
+
+    fn ioctl_backing_close(device_fd: i32, backing_id: u32) -> () fails { std.os.Errno } {
+        let value = backing_close_ioctl_value(backing_id)
+        let _ = std.os.Libc.ioctl(device_fd, FUSE_DEV_IOC_BACKING_CLOSE, mut value)?
+        ()
+    }
+
+    fn getuid() -> u32 {
+        MountSyscalls.getuid()
+    }
+
+    fn getgid() -> u32 {
+        MountSyscalls.getgid()
+    }
+
+    fn page_size() -> u32 fails { std.os.Errno } {
+        MountSyscalls.page_size()?
+    }
+
+    fn mount(
+        source: Option<str>,
+        target: str,
+        fstype: str,
+        flags: u64,
+        data: Option<str>,
+    ) -> () fails { std.os.Errno } {
+        MountSyscalls.mount(source, target, fstype, flags, data)?
+        ()
+    }
+
+    fn umount2(target: str, flags: i32) -> () fails { std.os.Errno } {
+        MountSyscalls.umount2(target, flags)?
+        ()
+    }
+}

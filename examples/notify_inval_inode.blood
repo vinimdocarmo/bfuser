@@ -1,0 +1,322 @@
+namespace bfuser.examples.notify_inval_inode
+
+priv const FILE_INO: bfuser.values.INodeNo = bfuser.values.INodeNo { value: 2 }
+priv const TTL: bfuser.filesystem.CacheTime = bfuser.filesystem.CacheTime { seconds: std.u64.MAX }
+
+/// Which supported notifier effect refreshes the cached clock inode.
+@derive(Copy, Eq)
+pub enum InodeNotifyMode {
+    /// Invalidate the old byte range so the kernel fetches the new content.
+    Invalidate,
+    /// Push the new content into the kernel cache.
+    Store,
+    /// Refresh author state without a notification, matching upstream `--no-notify`.
+    Disabled,
+}
+
+/// Deterministic clock content, ownership metadata, and lookup count for the
+/// upstream `notify_inval_inode` example.
+pub struct InodeClockState {
+    priv clock_seconds: u64,
+    priv content: Vec<u8>,
+    priv lookup_count: u64,
+    priv notifier: Option<bfuser.notifier.Notifier> = .None,
+}
+
+/// Notifier metadata captured during a mounted session's INIT, if available.
+pub fn InodeClockState.notifier(
+    state: Shared<Mutex<InodeClockState>>,
+) -> Option<bfuser.notifier.Notifier> {
+    Shared.with_mutex(state, { s => s.notifier.clone() })
+}
+
+priv fn clock_content(seconds: u64) -> str {
+    "The current time is $seconds\n"
+}
+
+pub fn InodeClockState.new(seconds: u64) -> InodeClockState {
+    InodeClockState {
+        clock_seconds: seconds,
+        content: std.bytes.of_str(clock_content(seconds)),
+        lookup_count: 0,
+    }
+}
+
+priv fn bytes_eq_text(data: [u8], text: str) -> bool {
+    if data.len() != text.len() {
+        return false
+    }
+    for i in 0..data.len() {
+        if data[i] != text.byte(i) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn timestamp(state: view InodeClockState) -> bfuser.values.Timestamp {
+    bfuser.values.Timestamp {
+        seconds: state.clock_seconds.to_i64(),
+        nanoseconds: std.time.Nano(0),
+    }
+}
+
+priv fn root_attr(now: bfuser.values.Timestamp) -> bfuser.values.FileAttr {
+    bfuser.values.FileAttr {
+        ino: bfuser.values.INodeNo.ROOT,
+        size: 0,
+        blocks: 0,
+        atime: now,
+        mtime: now,
+        ctime: now,
+        crtime: now,
+        kind: .Directory,
+        perm: bfuser.flags.Mode.permissions_of(0o755),
+        nlink: 1,
+        uid: 0,
+        gid: 0,
+        rdev: 0,
+        blksize: 0,
+        flags: 0,
+    }
+}
+
+priv fn file_attr(state: view InodeClockState, now: bfuser.values.Timestamp) -> bfuser.values.FileAttr {
+    bfuser.values.FileAttr {
+        ino: FILE_INO,
+        size: state.content.len(),
+        blocks: 0,
+        atime: now,
+        mtime: now,
+        ctime: now,
+        crtime: now,
+        kind: .RegularFile,
+        perm: bfuser.flags.Mode.permissions_of(0o444),
+        nlink: 1,
+        uid: 0,
+        gid: 0,
+        rdev: 0,
+        blksize: 0,
+        flags: 0,
+    }
+}
+
+priv fn entry_reply(attr: bfuser.values.FileAttr) -> bfuser.filesystem.EntryReply {
+    bfuser.filesystem.EntryReply {
+        attr: attr.clone(),
+        generation: bfuser.values.Generation { value: 0 },
+        entry_ttl: TTL,
+        attr_ttl: TTL,
+    }
+}
+
+priv fn attr_reply(attr: bfuser.values.FileAttr) -> bfuser.filesystem.AttrReply {
+    bfuser.filesystem.AttrReply { attr: attr.clone(), ttl: TTL }
+}
+
+priv fn lookup(
+    mut state: InodeClockState,
+    parent: bfuser.values.INodeNo,
+    name: [u8],
+) -> bfuser.filesystem.EntryReply fails { bfuser.errno.Errno } {
+    if parent.value != bfuser.values.INodeNo.ROOT.value || !bytes_eq_text(name, "current_time") {
+        fail bfuser.errno.Errno.ENOENT
+    }
+    state.lookup_count += 1
+    let now = timestamp(state)
+    entry_reply(file_attr(state, now))
+}
+
+priv fn forget(mut state: InodeClockState, node: bfuser.filesystem.Forget) {
+    if node.ino.value == FILE_INO.value {
+        if state.lookup_count >= node.lookups {
+            state.lookup_count -= node.lookups
+        } else {
+            state.lookup_count = 0
+        }
+    }
+}
+
+priv fn getattr(
+    state: view InodeClockState,
+    ino: bfuser.values.INodeNo,
+) -> bfuser.filesystem.AttrReply fails { bfuser.errno.Errno } {
+    let now = timestamp(state)
+    if ino.value == bfuser.values.INodeNo.ROOT.value {
+        return attr_reply(root_attr(now))
+    }
+    if ino.value == FILE_INO.value {
+        return attr_reply(file_attr(state, now))
+    }
+    fail bfuser.errno.Errno.ENOENT
+}
+
+priv fn readdir(
+    dir: bfuser.filesystem.DirectoryPosition,
+) -> bfuser.filesystem.DirectoryReply fails { bfuser.errno.Errno } {
+    if dir.ino.value != bfuser.values.INodeNo.ROOT.value {
+        fail bfuser.errno.Errno.ENOTDIR
+    }
+    let entries: Vec<bfuser.filesystem.DirectoryEntry> = []
+    if dir.cookie.value == 0 {
+        entries.push(bfuser.filesystem.DirectoryEntry {
+            ino: FILE_INO,
+            kind: .RegularFile,
+            name: std.bytes.of_str("current_time"),
+            next_cookie: bfuser.filesystem.DirectoryCookie { value: 1 },
+        })
+    }
+    bfuser.filesystem.DirectoryReply { entries }
+}
+
+priv fn open(
+    ino: bfuser.values.INodeNo,
+    flags: bfuser.flags.OpenFlags,
+) -> bfuser.filesystem.OpenReply fails { bfuser.errno.Errno } {
+    if ino.value == bfuser.values.INodeNo.ROOT.value {
+        fail bfuser.errno.Errno.EISDIR
+    }
+    if flags.acc_mode() != .ReadOnly {
+        fail bfuser.errno.Errno.EACCES
+    }
+    if ino.value != FILE_INO.value {
+        fail bfuser.errno.Errno.ENOENT
+    }
+    bfuser.filesystem.OpenReply.ordinary(
+        bfuser.values.FileHandle { value: FILE_INO.value },
+        bfuser.flags.FopenFlags.FOPEN_KEEP_CACHE,
+    )?
+}
+
+priv fn read(
+    state: view InodeClockState,
+    file: bfuser.filesystem.FilePosition,
+    size: u32,
+) -> bfuser.filesystem.DataReply fails { bfuser.errno.Errno } {
+    if file.ino.value != FILE_INO.value {
+        fail bfuser.errno.Errno.ENOENT
+    }
+    let len = state.content.len()
+    if file.offset >= len {
+        return .Bytes([])
+    }
+    let count = std.num.min(len - file.offset, size.to_u64())
+    .Bytes(state.content.view_of()[file.offset..file.offset + count].to_vec())
+}
+
+priv fn advance_clock(
+    state: Shared<Mutex<InodeClockState>>,
+    now_seconds: u64,
+) -> (u64, u64) {
+    Shared.with_mutex(state, { mut s => {
+        let old_len = s.content.len()
+        s.clock_seconds = now_seconds
+        s.content = std.bytes.of_str(clock_content(now_seconds))
+        (old_len, s.lookup_count)
+    } })
+}
+
+/// Advance the clock and emit the selected supported notifier effect when the
+/// kernel has looked up the file. The notifier's `send` callback is the only
+/// transport seam.
+pub fn update_clock(
+    state: Shared<Mutex<InodeClockState>>,
+    now_seconds: u64,
+    mode: InodeNotifyMode,
+    notifier: bfuser.notifier.Notifier,
+    send: [u8] -> Result<(), std.sys.IoError>,
+) -> () fails { bfuser.notifier.NotifierError } {
+    let (old_len, lookups) = advance_clock(state, now_seconds)
+    if lookups == 0 || mode is .Disabled {
+        return
+    }
+    if mode is .Invalidate {
+        bfuser.notifier.Notifier.inval_inode(notifier, FILE_INO, 0, old_len.to_i64(), send)?
+    } else {
+        let data = std.bytes.of_str(clock_content(now_seconds))
+        bfuser.notifier.Notifier.store(notifier, FILE_INO, 0, data.view_of(), send)?
+    }
+}
+
+/// Advance the clock and emit through the session connection's notifier path.
+pub fn update_clock_connection(
+    state: Shared<Mutex<InodeClockState>>,
+    now_seconds: u64,
+    mode: InodeNotifyMode,
+    notifier: bfuser.notifier.Notifier,
+) -> () needs { bfuser.session.Connection } fails { bfuser.notifier.NotifierError } {
+    let (old_len, lookups) = advance_clock(state, now_seconds)
+    if lookups == 0 || mode is .Disabled {
+        return
+    }
+    if mode is .Invalidate {
+        bfuser.notifier.Notifier.inval_inode_connection(
+            notifier,
+            FILE_INO,
+            0,
+            old_len.to_i64(),
+        )?
+    } else {
+        let data = std.bytes.of_str(clock_content(now_seconds))
+        bfuser.notifier.Notifier.store_connection(notifier, FILE_INO, 0, data.view_of())?
+    }
+}
+
+/// The upstream `notify_inval_inode` clock filesystem author layer.
+pub layer Filesystem.InodeClock(move state: Shared<Mutex<InodeClockState>>): bfuser.filesystem.Filesystem {
+    fn init(
+        _req: bfuser.filesystem.RequestContext,
+        mut config: bfuser.filesystem.KernelConfig,
+    ) -> () fails { bfuser.filesystem.InitError } {
+        Shared.with_mutex(state, { mut s => {
+            s.notifier = .Some(bfuser.notifier.Notifier.from_config(config))
+        } })
+    }
+
+    fn lookup(
+        _req: bfuser.filesystem.RequestContext,
+        parent: bfuser.values.INodeNo,
+        name: [u8],
+    ) -> bfuser.filesystem.EntryReply fails { bfuser.errno.Errno } {
+        Shared.with_mutex(state, { mut s => lookup(mut s, parent, name)? })
+    }
+
+    fn forget(_req: bfuser.filesystem.RequestContext, node: bfuser.filesystem.Forget) -> () {
+        Shared.with_mutex(state, { mut s => forget(mut s, node) })
+    }
+
+    fn getattr(
+        _req: bfuser.filesystem.RequestContext,
+        ino: bfuser.values.INodeNo,
+        _handle: Option<bfuser.values.FileHandle>,
+    ) -> bfuser.filesystem.AttrReply fails { bfuser.errno.Errno } {
+        Shared.with_mutex(state, { s => getattr(s, ino)? })
+    }
+
+    fn readdir(
+        _req: bfuser.filesystem.RequestContext,
+        dir: bfuser.filesystem.DirectoryPosition,
+        _size: u32,
+    ) -> bfuser.filesystem.DirectoryReply fails { bfuser.errno.Errno } {
+        readdir(dir)?
+    }
+
+    fn open(
+        _req: bfuser.filesystem.RequestContext,
+        ino: bfuser.values.INodeNo,
+        flags: bfuser.flags.OpenFlags,
+        _kill_suid_gid: bool,
+    ) -> bfuser.filesystem.OpenReply fails { bfuser.errno.Errno } {
+        open(ino, flags)?
+    }
+
+    fn read(
+        _req: bfuser.filesystem.RequestContext,
+        file: bfuser.filesystem.FilePosition,
+        size: u32,
+        _flags: bfuser.flags.OpenFlags,
+        _lock_owner: Option<bfuser.values.LockOwner>,
+    ) -> bfuser.filesystem.DataReply fails { bfuser.errno.Errno } {
+        Shared.with_mutex(state, { s => read(s, file, size)? })
+    }
+}

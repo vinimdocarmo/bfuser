@@ -1,0 +1,2096 @@
+namespace bfuser.examples.simple_store_tests
+
+priv const OWNER_UID: u32 = 1000
+priv const OWNER_GID: u32 = 1000
+
+priv fn owner_request() -> bfuser.filesystem.RequestContext {
+    bfuser.filesystem.RequestContext {
+        id: bfuser.values.RequestId { value: 1 },
+        uid: .Some(OWNER_UID),
+        gid: .Some(OWNER_GID),
+        pid: 7,
+    }
+}
+
+priv fn owner() -> bfuser.values.Owner {
+    bfuser.values.Owner { uid: OWNER_UID, gid: OWNER_GID, supplementary_gid: .None }
+}
+
+priv fn creation(parent: bfuser.values.INodeNo, mode: u32, umask: u32) -> bfuser.filesystem.Creation {
+    let labels: Vec<bfuser.filesystem.SecurityContext> = []
+    bfuser.filesystem.Creation {
+        parent,
+        mode: bfuser.flags.Mode.permissions_of(mode),
+        umask: bfuser.flags.Mode.permissions_of(umask),
+        owner: owner(),
+        security_contexts: labels,
+    }
+}
+
+priv fn file_at(
+    ino: bfuser.values.INodeNo,
+    handle: bfuser.values.FileHandle,
+    offset: u64,
+) -> bfuser.filesystem.FilePosition {
+    bfuser.filesystem.FilePosition { ino, handle, offset }
+}
+
+priv fn dir_at(ino: bfuser.values.INodeNo, cookie: u64) -> bfuser.filesystem.DirectoryPosition {
+    bfuser.filesystem.DirectoryPosition {
+        ino,
+        handle: bfuser.values.FileHandle.STATELESS,
+        cookie: bfuser.filesystem.DirectoryCookie { value: cookie },
+    }
+}
+
+priv fn create_replay_padding(req: bfuser.filesystem.RequestContext, root: bfuser.values.INodeNo) needs { bfuser.filesystem.Filesystem } fails { bfuser.errno.Errno } {
+    let flags = bfuser.flags.OpenFlags { bits: 2 }
+    let empty = bfuser.flags.OpenFlags { bits: 0 }
+    for i in 0..32 {
+        let name = "pad-${i}"
+        let created = bfuser.filesystem.Filesystem.create(req, creation(root, 0o644, 0), std.bytes.of_str(name), flags, false)?
+        bfuser.filesystem.Filesystem.release(req, created.entry.attr.ino, created.opened.handle, empty, .None, false)?
+    }
+}
+
+priv fn persistent_write_phase() needs {
+    std.sys.Fs,
+    std.sys.Clock,
+    std.os.Libc,
+} fails {
+    bfuser.errno.Errno,
+    bfuser.examples.simple.SimpleStoreError,
+} {
+    let loaded = bfuser.examples.simple.SimpleState.load_persistent("/data", false)?
+    let (initial, lock) = loaded
+    defer std.sys.Fs.Lock.release(move lock)
+    let state = Shared.new_mutex(initial)
+    defer Shared.release_mutex(move state)
+    provide { bfuser.examples.simple.Filesystem.PersistentSimple(Shared.share(state), "/data") } {
+        let req = owner_request()
+        let root = bfuser.values.INodeNo.ROOT
+        let docs = bfuser.filesystem.Filesystem.mkdir(
+            req,
+            creation(root, 0o755, 0),
+            std.bytes.of_str("docs"),
+        )?
+        let flags = bfuser.flags.OpenFlags { bits: 2 }
+        let created = bfuser.filesystem.Filesystem.create(
+            req,
+            creation(docs.attr.ino, 0o644, 0),
+            std.bytes.of_str("note.txt"),
+            flags,
+            false,
+        )?
+        let ino = created.entry.attr.ino
+        let handle = created.opened.handle
+        let write_flags = bfuser.flags.WriteFlags.empty()
+        let empty_flags = bfuser.flags.OpenFlags { bits: 0 }
+        bfuser.filesystem.Filesystem.write(
+            req,
+            file_at(ino, handle, 0),
+            std.bytes.of_str("hello persistent"),
+            write_flags,
+            flags,
+            .None,
+        )?
+        bfuser.filesystem.Filesystem.rename(
+            req,
+            docs.attr.ino,
+            std.bytes.of_str("note.txt"),
+            docs.attr.ino,
+            std.bytes.of_str("renamed.txt"),
+            bfuser.flags.RenameFlags.empty(),
+            .None,
+        )?
+        let times = bfuser.values.SetAttr {
+            mode: .Some(bfuser.flags.Mode.permissions_of(0o640)),
+            atime: .Some(.SpecificTime(bfuser.values.Timestamp { seconds: 5, nanoseconds: std.time.Nano(0) })),
+            mtime: .Some(.SpecificTime(bfuser.values.Timestamp { seconds: 6, nanoseconds: std.time.Nano(0) })),
+            ctime: .Some(bfuser.values.Timestamp { seconds: 7, nanoseconds: std.time.Nano(0) }),
+        }
+        bfuser.filesystem.Filesystem.setattr(req, ino, .Some(handle), times, false)?
+        bfuser.filesystem.Filesystem.release(req, ino, handle, empty_flags, .None, false)?
+
+        let ephemeral = bfuser.filesystem.Filesystem.create(
+            req,
+            creation(root, 0o644, 0),
+            std.bytes.of_str("ephemeral"),
+            flags,
+            false,
+        )?
+        let ephemeral_ino = ephemeral.entry.attr.ino
+        let ephemeral_handle = ephemeral.opened.handle
+        bfuser.filesystem.Filesystem.write(
+            req,
+            file_at(ephemeral_ino, ephemeral_handle, 0),
+            std.bytes.of_str("gone"),
+            write_flags,
+            flags,
+            .None,
+        )?
+        bfuser.filesystem.Filesystem.unlink(req, root, std.bytes.of_str("ephemeral"))?
+        ()
+    }
+}
+
+priv fn persistent_read_phase() needs {
+    std.sys.Fs,
+    std.sys.Clock,
+    std.os.Libc,
+} fails {
+    bfuser.errno.Errno,
+    bfuser.examples.simple.SimpleStoreError,
+} {
+    let loaded = bfuser.examples.simple.SimpleState.load_persistent("/data", false)?
+    let (initial, lock) = loaded
+    defer std.sys.Fs.Lock.release(move lock)
+    let state = Shared.new_mutex(initial)
+    defer Shared.release_mutex(move state)
+    provide { bfuser.examples.simple.Filesystem.PersistentSimple(Shared.share(state), "/data") } {
+        let req = owner_request()
+        let root = bfuser.values.INodeNo.ROOT
+        let docs = bfuser.filesystem.Filesystem.lookup(req, root, std.bytes.of_str("docs"))?
+        assert docs.attr.ino == bfuser.values.INodeNo { value: 2 }
+        assert docs.attr.kind == .Directory
+        let renamed = bfuser.filesystem.Filesystem.lookup(
+            req,
+            docs.attr.ino,
+            std.bytes.of_str("renamed.txt"),
+        )?
+        assert renamed.attr.perm.bits == 0o640
+        assert renamed.attr.size == 16
+        assert renamed.attr.atime.seconds == 5
+        assert renamed.attr.mtime.seconds == 6
+        assert renamed.attr.ctime.seconds == 7
+        assert (try bfuser.filesystem.Filesystem.lookup(
+            req,
+            docs.attr.ino,
+            std.bytes.of_str("note.txt"),
+        )).err() == .Some(bfuser.errno.Errno.ENOENT)
+        assert (try bfuser.filesystem.Filesystem.lookup(
+            req,
+            root,
+            std.bytes.of_str("ephemeral"),
+        )).err() == .Some(bfuser.errno.Errno.ENOENT)
+        assert (try bfuser.filesystem.Filesystem.getattr(
+            req,
+            bfuser.values.INodeNo { value: 4 },
+            .None,
+        )).err() == .Some(bfuser.errno.Errno.ENOENT)
+
+        let listing = bfuser.filesystem.Filesystem.readdir(req, dir_at(docs.attr.ino, 0), 4096)?
+        assert listing.entries.len() == 3
+        assert listing.entries[2].name == std.bytes.of_str("renamed.txt")
+
+        let empty_flags = bfuser.flags.OpenFlags { bits: 0 }
+        let opened = bfuser.filesystem.Filesystem.open(req, renamed.attr.ino, empty_flags, false)?
+        let content = bfuser.examples.support.read_bytes(
+            bfuser.filesystem.Filesystem.read(
+                req,
+                file_at(renamed.attr.ino, opened.handle, 0),
+                100,
+                empty_flags,
+                .None,
+            )?,
+        )
+        assert content == std.bytes.of_str("hello persistent")
+        bfuser.filesystem.Filesystem.release(req, renamed.attr.ino, opened.handle, empty_flags, .None, false)?
+
+        let write_flags = bfuser.flags.WriteFlags.empty()
+        let after = bfuser.filesystem.Filesystem.create(
+            req,
+            creation(root, 0o644, 0),
+            std.bytes.of_str("after"),
+            bfuser.flags.OpenFlags { bits: 2 },
+            false,
+        )?
+        assert after.entry.attr.ino.value > 4
+        let after_ino = after.entry.attr.ino
+        bfuser.filesystem.Filesystem.write(
+            req,
+            file_at(after_ino, after.opened.handle, 0),
+            std.bytes.of_str("second mount"),
+            write_flags,
+            bfuser.flags.OpenFlags { bits: 2 },
+            .None,
+        )?
+        bfuser.filesystem.Filesystem.release(
+            req,
+            after_ino,
+            after.opened.handle,
+            empty_flags,
+            .None,
+            false,
+        )?
+        ()
+    }
+}
+
+priv fn persistent_after_remount_phase() needs {
+    std.sys.Fs,
+    std.sys.Clock,
+    std.os.Libc,
+} fails {
+    bfuser.errno.Errno,
+    bfuser.examples.simple.SimpleStoreError,
+} {
+    let loaded = bfuser.examples.simple.SimpleState.load_persistent("/data", true)?
+    let (initial, lock) = loaded
+    defer std.sys.Fs.Lock.release(move lock)
+    let state = Shared.new_mutex(initial)
+    defer Shared.release_mutex(move state)
+    provide { bfuser.examples.simple.Filesystem.PersistentSimple(Shared.share(state), "/data") } {
+        let req = owner_request()
+        let after = bfuser.filesystem.Filesystem.lookup(
+            req,
+            bfuser.values.INodeNo.ROOT,
+            std.bytes.of_str("after"),
+        )?
+        let empty_flags = bfuser.flags.OpenFlags { bits: 0 }
+        let opened = bfuser.filesystem.Filesystem.open(req, after.attr.ino, empty_flags, false)?
+        let .Ordinary(open_flags) = opened.mode() else {
+            assert false
+            return
+        }
+        assert open_flags == bfuser.flags.FopenFlags.FOPEN_DIRECT_IO
+        let content = bfuser.examples.support.read_bytes(
+            bfuser.filesystem.Filesystem.read(
+                req,
+                file_at(after.attr.ino, opened.handle, 0),
+                100,
+                empty_flags,
+                .None,
+            )?,
+        )
+        assert content == std.bytes.of_str("second mount")
+        bfuser.filesystem.Filesystem.release(req, after.attr.ino, opened.handle, empty_flags, .None, false)?
+        ()
+    }
+}
+
+test "persistent simple state survives remounts, writes, cleanup, and direct-io reload" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.os.Libc } {
+        persistent_write_phase()?
+        std.sys.Fs.write(
+            "/data/.simple-state.json.blood-tmp-999-0",
+            std.bytes.of_str("stale temporary snapshot"),
+        )?
+        std.sys.Fs.write("/data/unrelated.txt", std.bytes.of_str("keep"))?
+        persistent_read_phase()?
+        assert !std.sys.Fs.exists("/data/.simple-state.json.blood-tmp-999-0")?
+        assert std.sys.Fs.read_text("/data/unrelated.txt")? == "keep"
+        persistent_after_remount_phase()?
+    }
+}
+
+test "persistent simple store refuses a corrupt snapshot without overwriting it" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.os.Libc } {
+        std.sys.Fs.make_dir_all("/bad")?
+        std.sys.Fs.write("/bad/simple-state.json", std.bytes.of_str("{not json"))?
+        let loaded = try bfuser.examples.simple.SimpleState.load_persistent("/bad", false)
+        match move loaded {
+            .Err(bfuser.examples.simple.SimpleStoreError.Corrupt(reason)) => {
+                assert reason.starts_with("invalid JSON")
+            },
+            .Err(_) => assert false,
+            .Ok((_state, lock)) => {
+                std.sys.Fs.Lock.release(move lock)
+                assert false
+            },
+        }
+        assert std.sys.Fs.read_text("/bad/simple-state.json")? == "{not json"
+
+        std.sys.Fs.write(
+            "/bad/simple-state.json",
+            std.bytes.of_str("{\"version\":1,\"clock_seconds\":0,\"nodes\":[]}"),
+        )?
+        let empty = try bfuser.examples.simple.SimpleState.load_persistent("/bad", false)
+        match move empty {
+            .Err(bfuser.examples.simple.SimpleStoreError.Corrupt(reason)) => {
+                assert reason == "snapshot has no root inode"
+            },
+            .Err(_) => assert false,
+            .Ok((_state, lock)) => {
+                std.sys.Fs.Lock.release(move lock)
+                assert false
+            },
+        }
+    }
+}
+
+test "persistent simple layer maps log write failures to EIO without mutating memory" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.os.Libc } {
+        let loaded = bfuser.examples.simple.SimpleState.load_persistent("/fail", false)?
+        let (initial, lock) = loaded
+        defer std.sys.Fs.Lock.release(move lock)
+        let state = Shared.new_mutex(initial)
+        defer Shared.release_mutex(move state)
+        provide { bfuser.examples.simple.Filesystem.PersistentSimple(Shared.share(state), "/fail") } {
+            let req = owner_request()
+            let root = bfuser.values.INodeNo.ROOT
+            let flags = bfuser.flags.OpenFlags { bits: 2 }
+            let empty_flags = bfuser.flags.OpenFlags { bits: 0 }
+            let write_flags = bfuser.flags.WriteFlags.empty()
+            let keep = bfuser.filesystem.Filesystem.create(
+                req,
+                creation(root, 0o644, 0),
+                std.bytes.of_str("keep.txt"),
+                flags,
+                false,
+            )?
+            let keep_ino = keep.entry.attr.ino
+            let keep_handle = keep.opened.handle
+            bfuser.filesystem.Filesystem.write(
+                req,
+                file_at(keep_ino, keep_handle, 0),
+                std.bytes.of_str("before"),
+                write_flags,
+                flags,
+                .None,
+            )?
+
+            std.sys.Fs.rename("/fail/simple-state.log", "/fail/log.keep")?
+            std.sys.Fs.create_dir("/fail/simple-state.log")?
+            let failed_write = try bfuser.filesystem.Filesystem.write(
+                req,
+                file_at(keep_ino, keep_handle, 0),
+                std.bytes.of_str("after"),
+                write_flags,
+                flags,
+                .None,
+            )
+            assert failed_write.err() == .Some(bfuser.errno.Errno.EIO)
+            let kept = bfuser.filesystem.Filesystem.getattr(req, keep_ino, .None)?
+            assert kept.attr.size == 6
+            let content = bfuser.examples.support.read_bytes(
+                bfuser.filesystem.Filesystem.read(
+                    req,
+                    file_at(keep_ino, keep_handle, 0),
+                    100,
+                    empty_flags,
+                    .None,
+                )?,
+            )
+            assert content == std.bytes.of_str("before")
+            bfuser.filesystem.Filesystem.release(req, keep_ino, keep_handle, empty_flags, .None, false)?
+
+            let failed_create = try bfuser.filesystem.Filesystem.create(
+                req,
+                creation(root, 0o644, 0),
+                std.bytes.of_str("leaked"),
+                flags,
+                false,
+            )
+            assert failed_create.err() == .Some(bfuser.errno.Errno.EIO)
+            assert (try bfuser.filesystem.Filesystem.lookup(
+                req,
+                root,
+                std.bytes.of_str("leaked"),
+            )).err() == .Some(bfuser.errno.Errno.ENOENT)
+            let labels: Vec<bfuser.filesystem.SecurityContext> = []
+            let failed_symlink = try bfuser.filesystem.Filesystem.symlink(
+                req,
+                root,
+                std.bytes.of_str("leaked-link"),
+                std.bytes.of_str("target"),
+                owner(),
+                labels,
+            )
+            assert failed_symlink.err() == .Some(bfuser.errno.Errno.EIO)
+            assert (try bfuser.filesystem.Filesystem.lookup(
+                req,
+                root,
+                std.bytes.of_str("leaked-link"),
+            )).err() == .Some(bfuser.errno.Errno.ENOENT)
+            let failed_link = try bfuser.filesystem.Filesystem.link(
+                req,
+                keep_ino,
+                root,
+                std.bytes.of_str("leaked-hardlink"),
+            )
+            assert failed_link.err() == .Some(bfuser.errno.Errno.EIO)
+            assert (try bfuser.filesystem.Filesystem.lookup(
+                req,
+                root,
+                std.bytes.of_str("leaked-hardlink"),
+            )).err() == .Some(bfuser.errno.Errno.ENOENT)
+            assert (bfuser.filesystem.Filesystem.getattr(req, keep_ino, .None)?).attr.nlink == 1
+            let failed_unlink = try bfuser.filesystem.Filesystem.unlink(
+                req,
+                root,
+                std.bytes.of_str("keep.txt"),
+            )
+            assert failed_unlink.err() == .Some(bfuser.errno.Errno.EIO)
+            assert (bfuser.filesystem.Filesystem.lookup(
+                req,
+                root,
+                std.bytes.of_str("keep.txt"),
+            )?).attr.ino == keep_ino
+
+            std.sys.Fs.remove_tree("/fail/simple-state.log")?
+            std.sys.Fs.rename("/fail/log.keep", "/fail/simple-state.log")?
+            let fresh = bfuser.filesystem.Filesystem.create(
+                req,
+                creation(root, 0o644, 0),
+                std.bytes.of_str("fresh"),
+                flags,
+                false,
+            )?
+            assert fresh.entry.attr.ino == bfuser.values.INodeNo { value: 3 }
+            assert fresh.opened.handle == bfuser.values.FileHandle { value: 2 }
+            let fresh_ino = fresh.entry.attr.ino
+            let fresh_handle = fresh.opened.handle
+            bfuser.filesystem.Filesystem.release(req, fresh_ino, fresh_handle, empty_flags, .None, false)?
+            bfuser.filesystem.Filesystem.unlink(req, root, std.bytes.of_str("fresh"))?
+            assert (try bfuser.filesystem.Filesystem.getattr(req, fresh_ino, .None)).err() == .Some(bfuser.errno.Errno.ENOENT)
+        }
+    }
+}
+
+test "persistent simple store lock rejects a second owner and reopens after release" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.os.Libc } {
+        {
+            let loaded = bfuser.examples.simple.SimpleState.load_persistent("/locked", false)?
+            let (initial, lock) = loaded
+            defer std.sys.Fs.Lock.release(move lock)
+            let state = Shared.new_mutex(initial)
+            defer Shared.release_mutex(move state)
+            provide { bfuser.examples.simple.Filesystem.PersistentSimple(Shared.share(state), "/locked") } {
+                let req = owner_request()
+                let flags = bfuser.flags.OpenFlags { bits: 2 }
+                let created = bfuser.filesystem.Filesystem.create(
+                    req,
+                    creation(bfuser.values.INodeNo.ROOT, 0o644, 0),
+                    std.bytes.of_str("owned.txt"),
+                    flags,
+                    false,
+                )?
+                let owned_ino = created.entry.attr.ino
+                let owned_handle = created.opened.handle
+                bfuser.filesystem.Filesystem.write(
+                    req,
+                    file_at(owned_ino, owned_handle, 0),
+                    std.bytes.of_str("owned"),
+                    bfuser.flags.WriteFlags.empty(),
+                    flags,
+                    .None,
+                )?
+                bfuser.filesystem.Filesystem.release(
+                    req,
+                    owned_ino,
+                    owned_handle,
+                    bfuser.flags.OpenFlags { bits: 0 },
+                    .None,
+                    false,
+                )?
+            }
+            let first_snapshot = std.sys.Fs.read_text("/locked/simple-state.json")?
+            let second = try bfuser.examples.simple.SimpleState.load_persistent("/locked", false)
+            match move second {
+                .Ok((_state, second_lock)) => {
+                    std.sys.Fs.Lock.release(move second_lock)
+                    assert false
+                },
+                .Err(bfuser.examples.simple.SimpleStoreError.Busy(path)) => {
+                    assert path == "/locked/simple-state.json"
+                },
+                .Err(_) => assert false,
+            }
+            assert std.sys.Fs.read_text("/locked/simple-state.json")? == first_snapshot
+        }
+
+        let reopened = bfuser.examples.simple.SimpleState.load_persistent("/locked", false)?
+        let (initial, lock) = reopened
+        defer std.sys.Fs.Lock.release(move lock)
+        let state = Shared.new_mutex(initial)
+        defer Shared.release_mutex(move state)
+        provide { bfuser.examples.simple.Filesystem.PersistentSimple(Shared.share(state), "/locked") } {
+            let req = owner_request()
+            let owned = bfuser.filesystem.Filesystem.lookup(
+                req,
+                bfuser.values.INodeNo.ROOT,
+                std.bytes.of_str("owned.txt"),
+            )?
+            let empty_flags = bfuser.flags.OpenFlags { bits: 0 }
+            let opened = bfuser.filesystem.Filesystem.open(req, owned.attr.ino, empty_flags, false)?
+            let content = bfuser.examples.support.read_bytes(
+                bfuser.filesystem.Filesystem.read(
+                    req,
+                    file_at(owned.attr.ino, opened.handle, 0),
+                    100,
+                    empty_flags,
+                    .None,
+                )?,
+            )
+            assert content == std.bytes.of_str("owned")
+            bfuser.filesystem.Filesystem.release(req, owned.attr.ino, opened.handle, empty_flags, .None, false)?
+        }
+    }
+}
+
+test "persistent simple store initializes a fresh root and cleans stale temps" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.os.Libc } {
+        std.sys.Fs.make_dir_all("/init")?
+        std.sys.Fs.write(
+            "/init/.simple-state.json.blood-tmp-1-0",
+            std.bytes.of_str("stale temporary snapshot"),
+        )?
+        std.sys.Fs.write("/init/unrelated.txt", std.bytes.of_str("keep"))?
+        let loaded = bfuser.examples.simple.SimpleState.load_persistent("/init", false)?
+        let (initial, lock) = loaded
+        defer std.sys.Fs.Lock.release(move lock)
+        let state = Shared.new_mutex(initial)
+        defer Shared.release_mutex(move state)
+        assert std.sys.Fs.exists("/init/simple-state.json")?
+        assert std.sys.Fs.exists("/init/.simple-state.json.lock")?
+        assert !std.sys.Fs.exists("/init/.simple-state.json.blood-tmp-1-0")?
+        assert std.sys.Fs.read_text("/init/unrelated.txt")? == "keep"
+        provide { bfuser.examples.simple.Filesystem.PersistentSimple(Shared.share(state), "/init") } {
+            let root = bfuser.filesystem.Filesystem.getattr(
+                owner_request(),
+                bfuser.values.INodeNo.ROOT,
+                .None,
+            )?
+            assert root.attr.perm.bits == 0o777
+            assert root.attr.nlink == 2
+        }
+    }
+}
+
+
+priv fn persistent_symlink_write_phase() needs {
+    std.sys.Fs,
+    std.sys.Clock,
+    std.os.Libc,
+} fails {
+    bfuser.errno.Errno,
+    bfuser.examples.simple.SimpleStoreError,
+} {
+    let loaded = bfuser.examples.simple.SimpleState.load_persistent("/symlink-data", false)?
+    let (initial, lock) = move loaded
+    defer std.sys.Fs.Lock.release(move lock)
+    let state = Shared.new_mutex(initial)
+    defer Shared.release_mutex(move state)
+    provide { bfuser.examples.simple.Filesystem.PersistentSimple(Shared.share(state), "/symlink-data") } {
+        let req = owner_request()
+        let root = bfuser.values.INodeNo.ROOT
+        let labels: Vec<bfuser.filesystem.SecurityContext> = []
+        let raw_name = std.bytes.Bytes.new()
+        raw_name.push_bytes([0x6c, 0xff])
+        let name = raw_name.into_vec()
+        let raw_target = std.bytes.Bytes.new()
+        raw_target.push_bytes([0x2f, 0xfe, 0x2e, 0xff])
+        let target = raw_target.into_vec()
+        let link = bfuser.filesystem.Filesystem.symlink(
+            req,
+            root,
+            name.view_of(),
+            target.view_of(),
+            owner(),
+            labels,
+        )?
+        assert link.attr.ino == bfuser.values.INodeNo { value: 2 }
+        assert link.attr.kind == .Symlink
+        assert link.attr.perm.bits == 0o777
+        assert link.attr.uid == OWNER_UID
+        assert link.attr.gid == OWNER_GID
+        assert link.attr.nlink == 1
+        assert link.attr.size == target.len()
+        let raw_moved = std.bytes.Bytes.new()
+        raw_moved.push_bytes([0x6d, 0xfe])
+        let moved = raw_moved.into_vec()
+        bfuser.filesystem.Filesystem.rename(
+            req,
+            root,
+            name.view_of(),
+            root,
+            moved.view_of(),
+            bfuser.flags.RenameFlags.empty(),
+            .None,
+        )?
+        let gone_target = std.bytes.of_str("gone-target")
+        let gone = bfuser.filesystem.Filesystem.symlink(
+            req,
+            root,
+            std.bytes.of_str("gone"),
+            gone_target.view_of(),
+            owner(),
+            labels,
+        )?
+        assert gone.attr.ino == bfuser.values.INodeNo { value: 3 }
+        bfuser.filesystem.Filesystem.unlink(req, root, std.bytes.of_str("gone"))?
+        assert (try bfuser.filesystem.Filesystem.lookup(
+            req,
+            root,
+            std.bytes.of_str("gone"),
+        )).err() == .Some(bfuser.errno.Errno.ENOENT)
+        ()
+    }
+}
+
+priv fn persistent_symlink_read_phase() needs {
+    std.sys.Fs,
+    std.sys.Clock,
+    std.os.Libc,
+} fails {
+    bfuser.errno.Errno,
+    bfuser.examples.simple.SimpleStoreError,
+    std.Malformed,
+    std.sys.IoError,
+} {
+    let snapshot_text = std.sys.Fs.read_text("/symlink-data/simple-state.json")?
+    assert snapshot_text.contains("\"version\":3")
+    assert snapshot_text.contains("\"kind\":\"Symlink\"")
+    assert !snapshot_text.contains("L/4u/w==")
+    let stored_target = std.sys.Fs.read("/symlink-data/contents/2")?
+    let expected_stored_target: [u8] = [0x2f, 0xfe, 0x2e, 0xff]
+    assert stored_target == expected_stored_target.to_vec()
+    assert !std.sys.Fs.exists("/symlink-data/contents/3")?
+    let loaded = bfuser.examples.simple.SimpleState.load_persistent("/symlink-data", true)?
+    let (initial, lock) = move loaded
+    defer std.sys.Fs.Lock.release(move lock)
+    let state = Shared.new_mutex(initial)
+    defer Shared.release_mutex(move state)
+    provide { bfuser.examples.simple.Filesystem.PersistentSimple(Shared.share(state), "/symlink-data") } {
+        let req = owner_request()
+        let root = bfuser.values.INodeNo.ROOT
+        let labels: Vec<bfuser.filesystem.SecurityContext> = []
+        let raw_moved = std.bytes.Bytes.new()
+        raw_moved.push_bytes([0x6d, 0xfe])
+        let moved_name = raw_moved.into_vec()
+        let moved = bfuser.filesystem.Filesystem.lookup(req, root, moved_name.view_of())?
+        assert moved.attr.ino == bfuser.values.INodeNo { value: 2 }
+        assert moved.attr.kind == .Symlink
+        assert moved.attr.perm.bits == 0o777
+        assert moved.attr.uid == OWNER_UID
+        assert moved.attr.gid == OWNER_GID
+        assert moved.attr.nlink == 1
+        assert moved.attr.size == 4
+        let raw_target = std.bytes.Bytes.new()
+        raw_target.push_bytes([0x2f, 0xfe, 0x2e, 0xff])
+        let target = raw_target.into_vec()
+        let read = bfuser.examples.support.read_bytes(
+            bfuser.filesystem.Filesystem.readlink(req, moved.attr.ino)?,
+        )
+        assert read == target
+        let listing = bfuser.filesystem.Filesystem.readdir(req, dir_at(root, 0), 4096)?
+        assert listing.entries.len() == 2
+        assert listing.entries[1].ino == moved.attr.ino
+        assert listing.entries[1].name == moved_name
+        assert listing.entries[1].kind == .Symlink
+        assert (try bfuser.filesystem.Filesystem.lookup(
+            req,
+            root,
+            std.bytes.of_str("gone"),
+        )).err() == .Some(bfuser.errno.Errno.ENOENT)
+        assert (try bfuser.filesystem.Filesystem.getattr(
+            req,
+            bfuser.values.INodeNo { value: 3 },
+            .None,
+        )).err() == .Some(bfuser.errno.Errno.ENOENT)
+        assert (try bfuser.filesystem.Filesystem.readlink(req, root)).err() == .Some(bfuser.errno.Errno.EINVAL)
+
+        let raw_after_target = std.bytes.Bytes.new()
+        raw_after_target.push_bytes([0x2e, 0x2f, 0xff])
+        let after_target = raw_after_target.into_vec()
+        let after = bfuser.filesystem.Filesystem.symlink(
+            req,
+            root,
+            std.bytes.of_str("after"),
+            after_target.view_of(),
+            owner(),
+            labels,
+        )?
+        assert after.attr.ino.value > 3
+        assert after.attr.kind == .Symlink
+        bfuser.filesystem.Filesystem.unlink(req, root, moved_name.view_of())?
+        assert (try bfuser.filesystem.Filesystem.lookup(
+            req,
+            root,
+            moved_name.view_of(),
+        )).err() == .Some(bfuser.errno.Errno.ENOENT)
+        assert (try bfuser.filesystem.Filesystem.readlink(req, moved.attr.ino)).err() == .Some(bfuser.errno.Errno.ENOENT)
+        assert (try bfuser.filesystem.Filesystem.getattr(req, moved.attr.ino, .None)).err() == .Some(bfuser.errno.Errno.ENOENT)
+        ()
+    }
+}
+
+priv fn persistent_symlink_remount_phase() needs {
+    std.sys.Fs,
+    std.sys.Clock,
+    std.os.Libc,
+} fails {
+    bfuser.errno.Errno,
+    bfuser.examples.simple.SimpleStoreError,
+} {
+    let loaded = bfuser.examples.simple.SimpleState.load_persistent("/symlink-data", false)?
+    let (initial, lock) = move loaded
+    defer std.sys.Fs.Lock.release(move lock)
+    let state = Shared.new_mutex(initial)
+    defer Shared.release_mutex(move state)
+    provide { bfuser.examples.simple.Filesystem.PersistentSimple(Shared.share(state), "/symlink-data") } {
+        let req = owner_request()
+        let root = bfuser.values.INodeNo.ROOT
+        let raw_moved = std.bytes.Bytes.new()
+        raw_moved.push_bytes([0x6d, 0xfe])
+        let moved_name = raw_moved.into_vec()
+        assert (try bfuser.filesystem.Filesystem.lookup(
+            req,
+            root,
+            moved_name.view_of(),
+        )).err() == .Some(bfuser.errno.Errno.ENOENT)
+        assert (try bfuser.filesystem.Filesystem.getattr(
+            req,
+            bfuser.values.INodeNo { value: 2 },
+            .None,
+        )).err() == .Some(bfuser.errno.Errno.ENOENT)
+        let after = bfuser.filesystem.Filesystem.lookup(req, root, std.bytes.of_str("after"))?
+        assert after.attr.kind == .Symlink
+        assert after.attr.ino.value > 3
+        let raw_after_target = std.bytes.Bytes.new()
+        raw_after_target.push_bytes([0x2e, 0x2f, 0xff])
+        let after_target = raw_after_target.into_vec()
+        let read = bfuser.examples.support.read_bytes(
+            bfuser.filesystem.Filesystem.readlink(req, after.attr.ino)?,
+        )
+        assert read == after_target
+        let listing = bfuser.filesystem.Filesystem.readdir(req, dir_at(root, 0), 4096)?
+        assert listing.entries.len() == 2
+        assert listing.entries[1].name == std.bytes.of_str("after")
+        assert listing.entries[1].kind == .Symlink
+        ()
+    }
+}
+
+test "persistent simple symlinks preserve raw targets across remounts and unlink cleanly" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.os.Libc } {
+        persistent_symlink_write_phase()?
+        persistent_symlink_read_phase()?
+        persistent_symlink_remount_phase()?
+    }
+}
+
+
+priv fn write_symlink_corruption_fixture() needs { std.sys.Fs, std.sys.Clock, std.os.Libc } fails {
+    bfuser.errno.Errno,
+    bfuser.examples.simple.SimpleStoreError,
+} {
+    let loaded = bfuser.examples.simple.SimpleState.load_persistent("/symlink-corrupt", false)?
+    let (initial, lock) = move loaded
+    defer std.sys.Fs.Lock.release(move lock)
+    let state = Shared.new_mutex(initial)
+    defer Shared.release_mutex(move state)
+    provide { bfuser.examples.simple.Filesystem.PersistentSimple(Shared.share(state), "/symlink-corrupt") } {
+        let req = owner_request()
+        let labels: Vec<bfuser.filesystem.SecurityContext> = []
+        let _ = bfuser.filesystem.Filesystem.symlink(
+            req,
+            bfuser.values.INodeNo.ROOT,
+            std.bytes.of_str("link"),
+            std.bytes.of_str("target"),
+            owner(),
+            labels,
+        )?
+    }
+}
+
+test "persistent simple store rejects corrupt persisted symlink metadata and targets" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.os.Libc } {
+        write_symlink_corruption_fixture()?
+        let original = std.sys.Fs.read_text("/symlink-corrupt/simple-state.json")?
+        assert original.contains("\"version\":3")
+        assert original.contains("\"kind\":\"Symlink\"")
+        assert !original.contains("dGFyZ2V0")
+        assert std.sys.Fs.read("/symlink-corrupt/contents/2")? == std.bytes.of_str("target")
+
+        std.sys.Fs.write(
+            "/symlink-corrupt/simple-state.json",
+            std.bytes.of_str(original.replace("\"size\":6", "\"size\":5")),
+        )?
+        let bad_size = try bfuser.examples.simple.SimpleState.load_persistent("/symlink-corrupt", false)
+        match move bad_size {
+            .Err(bfuser.examples.simple.SimpleStoreError.Corrupt(reason)) => {
+                assert reason == "inode 2 content length 6 does not match its size 5"
+            },
+            .Err(_) => assert false,
+            .Ok((_state, lock)) => {
+                std.sys.Fs.Lock.release(move lock)
+                assert false
+            },
+        }
+
+        std.sys.Fs.write(
+            "/symlink-corrupt/simple-state.json",
+            std.bytes.of_str(original),
+        )?
+        std.sys.Fs.write(
+            "/symlink-corrupt/contents/2",
+            std.bytes.of_str("t\u{0}rget"),
+        )?
+        let bad_nul = try bfuser.examples.simple.SimpleState.load_persistent("/symlink-corrupt", false)
+        match move bad_nul {
+            .Err(bfuser.examples.simple.SimpleStoreError.Corrupt(reason)) => {
+                assert reason == "inode 2 symlink target contains NUL"
+            },
+            .Err(_) => assert false,
+            .Ok((_state, lock)) => {
+                std.sys.Fs.Lock.release(move lock)
+                assert false
+            },
+        }
+
+        std.sys.Fs.write(
+            "/symlink-corrupt/contents/2",
+            std.bytes.of_str("target"),
+        )?
+        std.sys.Fs.write(
+            "/symlink-corrupt/simple-state.json",
+            std.bytes.of_str(original.replace("\"size\":6", "\"size\":0")),
+        )?
+        let bad_empty = try bfuser.examples.simple.SimpleState.load_persistent("/symlink-corrupt", false)
+        match move bad_empty {
+            .Err(bfuser.examples.simple.SimpleStoreError.Corrupt(reason)) => {
+                assert reason == "inode 2 symlink target is empty"
+            },
+            .Err(_) => assert false,
+            .Ok((_state, lock)) => {
+                std.sys.Fs.Lock.release(move lock)
+                assert false
+            },
+        }
+    }
+}
+
+priv fn persistent_hardlink_write_phase() needs {
+    std.sys.Fs,
+    std.sys.Clock,
+    std.os.Libc,
+} fails {
+    bfuser.errno.Errno,
+    bfuser.examples.simple.SimpleStoreError,
+} {
+    let loaded = bfuser.examples.simple.SimpleState.load_persistent("/link-data", false)?
+    let (initial, lock) = move loaded
+    defer std.sys.Fs.Lock.release(move lock)
+    let state = Shared.new_mutex(initial)
+    defer Shared.release_mutex(move state)
+    provide { bfuser.examples.simple.Filesystem.PersistentSimple(Shared.share(state), "/link-data") } {
+        let req = owner_request()
+        let root = bfuser.values.INodeNo.ROOT
+        let flags = bfuser.flags.OpenFlags { bits: 2 }
+        let empty_flags = bfuser.flags.OpenFlags { bits: 0 }
+        let write_flags = bfuser.flags.WriteFlags.empty()
+        let docs = bfuser.filesystem.Filesystem.mkdir(
+            req,
+            creation(root, 0o755, 0),
+            std.bytes.of_str("docs"),
+        )?
+        let alpha = bfuser.filesystem.Filesystem.create(
+            req,
+            creation(root, 0o644, 0),
+            std.bytes.of_str("alpha"),
+            flags,
+            false,
+        )?
+        let ino = alpha.entry.attr.ino
+        let handle = alpha.opened.handle
+        bfuser.filesystem.Filesystem.write(
+            req,
+            file_at(ino, handle, 0),
+            std.bytes.of_str("linked data"),
+            write_flags,
+            flags,
+            .None,
+        )?
+        let raw_link = std.bytes.Bytes.new()
+        raw_link.push_bytes([0x62, 0xff])
+        let raw_name = raw_link.into_vec()
+        let raw = bfuser.filesystem.Filesystem.link(req, ino, root, raw_name.view_of())?
+        assert raw.attr.ino == ino
+        assert raw.attr.nlink == 2
+        assert raw.attr.size == 11
+        let beta = bfuser.filesystem.Filesystem.link(
+            req,
+            ino,
+            docs.attr.ino,
+            std.bytes.of_str("beta"),
+        )?
+        assert beta.attr.ino == ino
+        assert beta.attr.nlink == 3
+        let chmod = bfuser.values.SetAttr { mode: .Some(bfuser.flags.Mode.permissions_of(0o640)) }
+        assert (bfuser.filesystem.Filesystem.setattr(req, ino, .None, chmod, false)?).attr.perm.bits == 0o640
+
+        let labels: Vec<bfuser.filesystem.SecurityContext> = []
+        let sym = bfuser.filesystem.Filesystem.symlink(
+            req,
+            root,
+            std.bytes.of_str("sym"),
+            std.bytes.of_str("sym-target"),
+            owner(),
+            labels,
+        )?
+        let sym_ino = sym.attr.ino
+        let sym_copy = bfuser.filesystem.Filesystem.link(
+            req,
+            sym_ino,
+            docs.attr.ino,
+            std.bytes.of_str("sym-copy"),
+        )?
+        assert sym_copy.attr.ino == sym_ino
+        assert sym_copy.attr.kind == .Symlink
+        assert sym_copy.attr.nlink == 2
+
+        let solo = bfuser.filesystem.Filesystem.create(
+            req,
+            creation(root, 0o644, 0),
+            std.bytes.of_str("solo"),
+            flags,
+            false,
+        )?
+        let solo_ino = solo.entry.attr.ino
+        let solo_handle = solo.opened.handle
+        bfuser.filesystem.Filesystem.write(
+            req,
+            file_at(solo_ino, solo_handle, 0),
+            std.bytes.of_str("solo"),
+            write_flags,
+            flags,
+            .None,
+        )?
+        bfuser.filesystem.Filesystem.release(req, solo_ino, solo_handle, empty_flags, .None, false)?
+        bfuser.filesystem.Filesystem.link(req, solo_ino, root, std.bytes.of_str("solo-gone"))?
+        bfuser.filesystem.Filesystem.unlink(req, root, std.bytes.of_str("solo-gone"))?
+        bfuser.filesystem.Filesystem.release(req, ino, handle, empty_flags, .None, false)?
+        ()
+    }
+}
+
+priv fn persistent_hardlink_read_phase() needs {
+    std.sys.Fs,
+    std.sys.Clock,
+    std.os.Libc,
+} fails {
+    bfuser.errno.Errno,
+    bfuser.examples.simple.SimpleStoreError,
+    std.Malformed,
+    std.sys.IoError,
+} {
+    let snapshot_text = std.sys.Fs.read_text("/link-data/simple-state.json")?
+    assert snapshot_text.contains("\"version\":3")
+    assert snapshot_text.contains("\"entries\"")
+    assert snapshot_text.contains("Yv8=")
+    assert !snapshot_text.contains("bGlua2VkIGRhdGE=")
+    assert std.sys.Fs.read("/link-data/contents/3")? == std.bytes.of_str("linked data")
+    assert std.sys.Fs.read("/link-data/contents/4")? == std.bytes.of_str("sym-target")
+    assert std.sys.Fs.read("/link-data/contents/5")? == std.bytes.of_str("solo")
+    let loaded = bfuser.examples.simple.SimpleState.load_persistent("/link-data", true)?
+    let (initial, lock) = move loaded
+    defer std.sys.Fs.Lock.release(move lock)
+    let state = Shared.new_mutex(initial)
+    defer Shared.release_mutex(move state)
+    provide { bfuser.examples.simple.Filesystem.PersistentSimple(Shared.share(state), "/link-data") } {
+        let req = owner_request()
+        let root = bfuser.values.INodeNo.ROOT
+        let flags = bfuser.flags.OpenFlags { bits: 2 }
+        let empty_flags = bfuser.flags.OpenFlags { bits: 0 }
+        let write_flags = bfuser.flags.WriteFlags.empty()
+        let alpha = bfuser.filesystem.Filesystem.lookup(req, root, std.bytes.of_str("alpha"))?
+        let ino = alpha.attr.ino
+        assert alpha.attr.kind == .RegularFile
+        assert alpha.attr.nlink == 3
+        assert alpha.attr.size == 11
+        assert alpha.attr.perm.bits == 0o640
+        let raw_link = std.bytes.Bytes.new()
+        raw_link.push_bytes([0x62, 0xff])
+        let raw_name = raw_link.into_vec()
+        let raw = bfuser.filesystem.Filesystem.lookup(req, root, raw_name.view_of())?
+        assert raw.attr.ino == ino
+        assert raw.attr.nlink == 3
+        let docs = bfuser.filesystem.Filesystem.lookup(req, root, std.bytes.of_str("docs"))?
+        let beta = bfuser.filesystem.Filesystem.lookup(req, docs.attr.ino, std.bytes.of_str("beta"))?
+        assert beta.attr.ino == ino
+        assert beta.attr.nlink == 3
+        assert beta.attr.size == 11
+        let opened = bfuser.filesystem.Filesystem.open(req, ino, empty_flags, false)?
+        let content = bfuser.examples.support.read_bytes(
+            bfuser.filesystem.Filesystem.read(
+                req,
+                file_at(ino, opened.handle, 0),
+                100,
+                empty_flags,
+                .None,
+            )?,
+        )
+        assert content == std.bytes.of_str("linked data")
+        bfuser.filesystem.Filesystem.release(req, ino, opened.handle, empty_flags, .None, false)?
+
+        let docs_listing = bfuser.filesystem.Filesystem.readdir(req, dir_at(docs.attr.ino, 0), 4096)?
+        assert docs_listing.entries.len() == 4
+        assert docs_listing.entries[2].name == std.bytes.of_str("beta")
+        assert docs_listing.entries[2].ino == ino
+        assert docs_listing.entries[3].name == std.bytes.of_str("sym-copy")
+        assert docs_listing.entries[3].kind == .Symlink
+        let sym = bfuser.filesystem.Filesystem.lookup(req, root, std.bytes.of_str("sym"))?
+        let sym_ino = sym.attr.ino
+        assert sym.attr.kind == .Symlink
+        assert sym.attr.nlink == 2
+        assert (bfuser.filesystem.Filesystem.lookup(
+            req,
+            docs.attr.ino,
+            std.bytes.of_str("sym-copy"),
+        )?).attr.ino == sym_ino
+        assert bfuser.examples.support.read_bytes(
+            bfuser.filesystem.Filesystem.readlink(req, sym_ino)?,
+        ) == std.bytes.of_str("sym-target")
+
+        let solo = bfuser.filesystem.Filesystem.lookup(req, root, std.bytes.of_str("solo"))?
+        let solo_ino = solo.attr.ino
+        assert solo.attr.nlink == 1
+        assert (try bfuser.filesystem.Filesystem.lookup(
+            req,
+            root,
+            std.bytes.of_str("solo-gone"),
+        )).err() == .Some(bfuser.errno.Errno.ENOENT)
+
+        let write = bfuser.filesystem.Filesystem.open(req, ino, flags, false)?
+        bfuser.filesystem.Filesystem.write(
+            req,
+            file_at(ino, write.handle, 11),
+            std.bytes.of_str("!"),
+            write_flags,
+            flags,
+            .None,
+        )?
+        bfuser.filesystem.Filesystem.release(req, ino, write.handle, empty_flags, .None, false)?
+        let gamma = std.bytes.of_str("gamma")
+        bfuser.filesystem.Filesystem.rename(
+            req,
+            root,
+            raw_name.view_of(),
+            docs.attr.ino,
+            gamma,
+            bfuser.flags.RenameFlags.empty(),
+            .None,
+        )?
+        assert (try bfuser.filesystem.Filesystem.lookup(
+            req,
+            root,
+            raw_name.view_of(),
+        )).err() == .Some(bfuser.errno.Errno.ENOENT)
+        let moved = bfuser.filesystem.Filesystem.lookup(req, docs.attr.ino, gamma)?
+        assert moved.attr.ino == ino
+        assert moved.attr.nlink == 3
+        bfuser.filesystem.Filesystem.unlink(req, docs.attr.ino, std.bytes.of_str("beta"))?
+        assert (bfuser.filesystem.Filesystem.getattr(req, ino, .None)?).attr.nlink == 2
+        bfuser.filesystem.Filesystem.unlink(req, root, std.bytes.of_str("sym"))?
+        assert (bfuser.filesystem.Filesystem.getattr(req, sym_ino, .None)?).attr.nlink == 1
+        assert bfuser.examples.support.read_bytes(
+            bfuser.filesystem.Filesystem.readlink(req, sym_ino)?,
+        ) == std.bytes.of_str("sym-target")
+        bfuser.filesystem.Filesystem.unlink(req, root, std.bytes.of_str("solo"))?
+        assert (try bfuser.filesystem.Filesystem.getattr(req, solo_ino, .None)).err() == .Some(bfuser.errno.Errno.ENOENT)
+        ()
+    }
+}
+
+priv fn persistent_hardlink_remount_phase() needs {
+    std.sys.Fs,
+    std.sys.Clock,
+    std.os.Libc,
+} fails {
+    bfuser.errno.Errno,
+    bfuser.examples.simple.SimpleStoreError,
+} {
+    let loaded = bfuser.examples.simple.SimpleState.load_persistent("/link-data", false)?
+    let (initial, lock) = move loaded
+    defer std.sys.Fs.Lock.release(move lock)
+    let state = Shared.new_mutex(initial)
+    defer Shared.release_mutex(move state)
+    provide { bfuser.examples.simple.Filesystem.PersistentSimple(Shared.share(state), "/link-data") } {
+        let req = owner_request()
+        let root = bfuser.values.INodeNo.ROOT
+        let empty_flags = bfuser.flags.OpenFlags { bits: 0 }
+        let alpha = bfuser.filesystem.Filesystem.lookup(req, root, std.bytes.of_str("alpha"))?
+        let ino = alpha.attr.ino
+        assert alpha.attr.kind == .RegularFile
+        assert alpha.attr.nlink == 2
+        assert alpha.attr.size == 12
+        assert alpha.attr.perm.bits == 0o640
+        let docs = bfuser.filesystem.Filesystem.lookup(req, root, std.bytes.of_str("docs"))?
+        let gamma = bfuser.filesystem.Filesystem.lookup(req, docs.attr.ino, std.bytes.of_str("gamma"))?
+        assert gamma.attr.ino == ino
+        assert gamma.attr.nlink == 2
+        assert (try bfuser.filesystem.Filesystem.lookup(
+            req,
+            docs.attr.ino,
+            std.bytes.of_str("beta"),
+        )).err() == .Some(bfuser.errno.Errno.ENOENT)
+        let raw_link = std.bytes.Bytes.new()
+        raw_link.push_bytes([0x62, 0xff])
+        let raw_name = raw_link.into_vec()
+        assert (try bfuser.filesystem.Filesystem.lookup(
+            req,
+            root,
+            raw_name.view_of(),
+        )).err() == .Some(bfuser.errno.Errno.ENOENT)
+        let opened = bfuser.filesystem.Filesystem.open(req, ino, empty_flags, false)?
+        let content = bfuser.examples.support.read_bytes(
+            bfuser.filesystem.Filesystem.read(
+                req,
+                file_at(ino, opened.handle, 0),
+                100,
+                empty_flags,
+                .None,
+            )?,
+        )
+        assert content == std.bytes.of_str("linked data!")
+        bfuser.filesystem.Filesystem.release(req, ino, opened.handle, empty_flags, .None, false)?
+
+        let docs_listing = bfuser.filesystem.Filesystem.readdir(req, dir_at(docs.attr.ino, 0), 4096)?
+        assert docs_listing.entries.len() == 4
+        assert docs_listing.entries[2].name == std.bytes.of_str("gamma")
+        assert docs_listing.entries[2].ino == ino
+        assert docs_listing.entries[3].name == std.bytes.of_str("sym-copy")
+        assert docs_listing.entries[3].kind == .Symlink
+        let sym_copy = bfuser.filesystem.Filesystem.lookup(
+            req,
+            docs.attr.ino,
+            std.bytes.of_str("sym-copy"),
+        )?
+        assert sym_copy.attr.kind == .Symlink
+        assert sym_copy.attr.nlink == 1
+        assert bfuser.examples.support.read_bytes(
+            bfuser.filesystem.Filesystem.readlink(req, sym_copy.attr.ino)?,
+        ) == std.bytes.of_str("sym-target")
+        assert (try bfuser.filesystem.Filesystem.lookup(
+            req,
+            root,
+            std.bytes.of_str("sym"),
+        )).err() == .Some(bfuser.errno.Errno.ENOENT)
+        assert (try bfuser.filesystem.Filesystem.lookup(
+            req,
+            root,
+            std.bytes.of_str("solo"),
+        )).err() == .Some(bfuser.errno.Errno.ENOENT)
+        assert (try bfuser.filesystem.Filesystem.getattr(
+            req,
+            bfuser.values.INodeNo { value: 5 },
+            .None,
+        )).err() == .Some(bfuser.errno.Errno.ENOENT)
+        ()
+    }
+}
+
+test "persistent simple hard links share data across remounts and survive rename/unlink" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.os.Libc } {
+        persistent_hardlink_write_phase()?
+        persistent_hardlink_read_phase()?
+        persistent_hardlink_remount_phase()?
+    }
+}
+
+test "persistent simple store reads v1 snapshots and migrates them to disk-backed v3" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.os.Libc } {
+        std.sys.Fs.make_dir_all("/legacy")?
+        std.sys.Fs.write(
+            "/legacy/simple-state.json",
+            std.bytes.of_str("{\"version\":1,\"clock_seconds\":42,\"nodes\":[{\"ino\":1,\"parent\":1,\"name\":\"\",\"kind\":\"Directory\",\"perm\":{\"bits\":511},\"uid\":0,\"gid\":0,\"nlink\":3,\"size\":0,\"atime\":{\"seconds\":0,\"nanoseconds\":0},\"mtime\":{\"seconds\":0,\"nanoseconds\":0},\"ctime\":{\"seconds\":0,\"nanoseconds\":0},\"data\":\"\",\"live\":true},{\"ino\":2,\"parent\":1,\"name\":\"ZG9jcw==\",\"kind\":\"Directory\",\"perm\":{\"bits\":493},\"uid\":1000,\"gid\":1000,\"nlink\":2,\"size\":512,\"atime\":{\"seconds\":1,\"nanoseconds\":0},\"mtime\":{\"seconds\":1,\"nanoseconds\":0},\"ctime\":{\"seconds\":1,\"nanoseconds\":0},\"data\":\"\",\"live\":true},{\"ino\":3,\"parent\":2,\"name\":\"bm90ZS50eHQ=\",\"kind\":\"RegularFile\",\"perm\":{\"bits\":420},\"uid\":1000,\"gid\":1000,\"nlink\":1,\"size\":6,\"atime\":{\"seconds\":2,\"nanoseconds\":0},\"mtime\":{\"seconds\":2,\"nanoseconds\":0},\"ctime\":{\"seconds\":2,\"nanoseconds\":0},\"data\":\"bGVnYWN5\",\"live\":true},{\"ino\":4,\"parent\":2,\"name\":\"c3lt\",\"kind\":\"Symlink\",\"perm\":{\"bits\":511},\"uid\":1000,\"gid\":1000,\"nlink\":1,\"size\":10,\"atime\":{\"seconds\":3,\"nanoseconds\":0},\"mtime\":{\"seconds\":3,\"nanoseconds\":0},\"ctime\":{\"seconds\":3,\"nanoseconds\":0},\"data\":\"c3ltLXRhcmdldA==\",\"live\":true}]}"),
+        )?
+        {
+            let loaded = bfuser.examples.simple.SimpleState.load_persistent("/legacy", false)?
+            let (initial, lock) = move loaded
+            defer std.sys.Fs.Lock.release(move lock)
+            let state = Shared.new_mutex(initial)
+            defer Shared.release_mutex(move state)
+            provide { bfuser.examples.simple.Filesystem.PersistentSimple(Shared.share(state), "/legacy") } {
+                let req = owner_request()
+                let root = bfuser.values.INodeNo.ROOT
+                let docs = bfuser.filesystem.Filesystem.lookup(req, root, std.bytes.of_str("docs"))?
+                assert docs.attr.ino == bfuser.values.INodeNo { value: 2 }
+                assert docs.attr.kind == .Directory
+                assert docs.attr.perm.bits == 0o755
+                let note = bfuser.filesystem.Filesystem.lookup(
+                    req,
+                    docs.attr.ino,
+                    std.bytes.of_str("note.txt"),
+                )?
+                assert note.attr.ino == bfuser.values.INodeNo { value: 3 }
+                assert note.attr.kind == .RegularFile
+                assert note.attr.perm.bits == 0o644
+                assert note.attr.size == 6
+                assert note.attr.nlink == 1
+                let empty_flags = bfuser.flags.OpenFlags { bits: 0 }
+                let opened = bfuser.filesystem.Filesystem.open(req, note.attr.ino, empty_flags, false)?
+                let content = bfuser.examples.support.read_bytes(
+                    bfuser.filesystem.Filesystem.read(
+                        req,
+                        file_at(note.attr.ino, opened.handle, 0),
+                        100,
+                        empty_flags,
+                        .None,
+                    )?,
+                )
+                assert content == std.bytes.of_str("legacy")
+                bfuser.filesystem.Filesystem.release(
+                    req,
+                    note.attr.ino,
+                    opened.handle,
+                    empty_flags,
+                    .None,
+                    false,
+                )?
+                let sym = bfuser.filesystem.Filesystem.lookup(
+                    req,
+                    docs.attr.ino,
+                    std.bytes.of_str("sym"),
+                )?
+                assert sym.attr.ino == bfuser.values.INodeNo { value: 4 }
+                assert sym.attr.kind == .Symlink
+                assert bfuser.examples.support.read_bytes(
+                    bfuser.filesystem.Filesystem.readlink(req, sym.attr.ino)?,
+                ) == std.bytes.of_str("sym-target")
+                let linked = bfuser.filesystem.Filesystem.link(
+                    req,
+                    note.attr.ino,
+                    root,
+                    std.bytes.of_str("legacy-link"),
+                )?
+                assert linked.attr.ino == note.attr.ino
+                assert linked.attr.nlink == 2
+            }
+        }
+        let snapshot_text = std.sys.Fs.read_text("/legacy/simple-state.json")?
+        assert snapshot_text.contains("\"version\":3")
+        assert snapshot_text.contains("\"entries\"")
+        assert !snapshot_text.contains("\"version\":1")
+        assert !snapshot_text.contains("\"data\":\"bGVnYWN5\"")
+        assert !snapshot_text.contains("\"data\":\"c3ltLXRhcmdldA==\"")
+        assert std.sys.Fs.read("/legacy/contents/3")? == std.bytes.of_str("legacy")
+        assert std.sys.Fs.read("/legacy/contents/4")? == std.bytes.of_str("sym-target")
+        {
+            let reloaded = bfuser.examples.simple.SimpleState.load_persistent("/legacy", false)?
+            let (initial, lock) = move reloaded
+            defer std.sys.Fs.Lock.release(move lock)
+            let state = Shared.new_mutex(initial)
+            defer Shared.release_mutex(move state)
+            provide { bfuser.examples.simple.Filesystem.PersistentSimple(Shared.share(state), "/legacy") } {
+                let req = owner_request()
+                let root = bfuser.values.INodeNo.ROOT
+                let docs = bfuser.filesystem.Filesystem.lookup(req, root, std.bytes.of_str("docs"))?
+                let linked = bfuser.filesystem.Filesystem.lookup(
+                    req,
+                    root,
+                    std.bytes.of_str("legacy-link"),
+                )?
+                assert linked.attr.ino == bfuser.values.INodeNo { value: 3 }
+                assert linked.attr.nlink == 2
+                let note = bfuser.filesystem.Filesystem.lookup(
+                    req,
+                    docs.attr.ino,
+                    std.bytes.of_str("note.txt"),
+                )?
+                assert note.attr.ino == linked.attr.ino
+                assert note.attr.nlink == 2
+                let observed = std.sys.Fs.read_text("/legacy/simple-state.json")?
+                assert observed == snapshot_text
+            }
+        }
+    }
+}
+
+test "persistent simple store replays bounded log records across remounts" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.os.Libc } {
+        {
+            let loaded = bfuser.examples.simple.SimpleState.load_persistent("/log-data", false)?
+            let (initial, lock) = move loaded
+            defer std.sys.Fs.Lock.release(move lock)
+            let state = Shared.new_mutex(initial)
+            defer Shared.release_mutex(move state)
+            provide { bfuser.examples.simple.Filesystem.PersistentSimple(Shared.share(state), "/log-data") } {
+                let req = owner_request()
+                let root = bfuser.values.INodeNo.ROOT
+                create_replay_padding(req, root)?
+                let flags = bfuser.flags.OpenFlags { bits: 2 }
+                let empty_flags = bfuser.flags.OpenFlags { bits: 0 }
+                let write_flags = bfuser.flags.WriteFlags.empty()
+                let big = bfuser.filesystem.Filesystem.create(req, creation(root, 0o644, 0), std.bytes.of_str("big"), flags, false)?
+                let big_ino = big.entry.attr.ino
+                let handle = big.opened.handle
+                let large: Vec<u8> = Vec.filled(5000, 0x62)
+                bfuser.filesystem.Filesystem.write(req, file_at(big_ino, handle, 0), large.view_of(), write_flags, flags, .None)?
+                bfuser.filesystem.Filesystem.link(req, big_ino, root, std.bytes.of_str("hard"))?
+                let labels: Vec<bfuser.filesystem.SecurityContext> = []
+                let sym = bfuser.filesystem.Filesystem.symlink(req, root, std.bytes.of_str("sym"), std.bytes.of_str("big-target"), owner(), labels)?
+                assert sym.attr.kind == .Symlink
+                bfuser.filesystem.Filesystem.rename(req, root, std.bytes.of_str("hard"), root, std.bytes.of_str("moved"), bfuser.flags.RenameFlags.empty(), .None)?
+                bfuser.filesystem.Filesystem.setattr(req, big_ino, .Some(handle), bfuser.values.SetAttr { mode: .Some(bfuser.flags.Mode.permissions_of(0o600)) }, false)?
+                bfuser.filesystem.Filesystem.release(req, big_ino, handle, empty_flags, .None, false)?
+
+                let log_text = std.sys.Fs.read_text("/log-data/simple-state.log")?
+                assert log_text.len() > 0
+                assert log_text.contains("\"Write\"")
+                assert log_text.contains("\"Link\"")
+                assert log_text.contains("\"NewNode\"")
+                assert log_text.contains("\"Rename\"")
+                assert log_text.contains("\"Setattr\"")
+            }
+        }
+
+        let reopened = bfuser.examples.simple.SimpleState.load_persistent("/log-data", false)?
+        let (initial, lock) = move reopened
+        defer std.sys.Fs.Lock.release(move lock)
+        let state = Shared.new_mutex(initial)
+        defer Shared.release_mutex(move state)
+        provide { bfuser.examples.simple.Filesystem.PersistentSimple(Shared.share(state), "/log-data") } {
+            let req = owner_request()
+            let root = bfuser.values.INodeNo.ROOT
+            let big = bfuser.filesystem.Filesystem.lookup(req, root, std.bytes.of_str("big"))?
+            assert big.attr.size == 5000
+            assert big.attr.perm.bits == 0o600
+            let moved = bfuser.filesystem.Filesystem.lookup(req, root, std.bytes.of_str("moved"))?
+            assert moved.attr.ino == big.attr.ino
+            assert moved.attr.nlink == 2
+            let sym = bfuser.filesystem.Filesystem.lookup(req, root, std.bytes.of_str("sym"))?
+            assert sym.attr.kind == .Symlink
+            assert bfuser.examples.support.read_bytes(
+                bfuser.filesystem.Filesystem.readlink(req, sym.attr.ino)?,
+            ) == std.bytes.of_str("big-target")
+            let handle = bfuser.filesystem.Filesystem.open(req, big.attr.ino, bfuser.flags.OpenFlags { bits: 0 }, false)?
+            let bytes = bfuser.examples.support.read_bytes(
+                bfuser.filesystem.Filesystem.read(
+                    req,
+                    file_at(big.attr.ino, handle.handle, 0),
+                    6000,
+                    bfuser.flags.OpenFlags { bits: 0 },
+                    .None,
+                )?,
+            )
+            assert bytes.len() == 5000
+            assert bytes[0] == 0x62
+            assert bytes[4999] == 0x62
+            bfuser.filesystem.Filesystem.release(req, big.attr.ino, handle.handle, bfuser.flags.OpenFlags { bits: 0 }, .None, false)?
+        }
+    }
+}
+
+test "persistent simple store ignores partial log tails and recovers failed appends" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.os.Libc } {
+        {
+            let loaded = bfuser.examples.simple.SimpleState.load_persistent("/log-recover", false)?
+            let (initial, lock) = move loaded
+            defer std.sys.Fs.Lock.release(move lock)
+            let state = Shared.new_mutex(initial)
+            defer Shared.release_mutex(move state)
+            provide { bfuser.examples.simple.Filesystem.PersistentSimple(Shared.share(state), "/log-recover") } {
+                let req = owner_request()
+                let flags = bfuser.flags.OpenFlags { bits: 2 }
+                let empty_flags = bfuser.flags.OpenFlags { bits: 0 }
+                let big = bfuser.filesystem.Filesystem.create(
+                    req,
+                    creation(bfuser.values.INodeNo.ROOT, 0o644, 0),
+                    std.bytes.of_str("big"),
+                    flags,
+                    false,
+                )?
+                let big_ino = big.entry.attr.ino
+                let handle = big.opened.handle
+                let large: Vec<u8> = Vec.filled(5000, 0x63)
+                bfuser.filesystem.Filesystem.write(
+                    req,
+                    file_at(big_ino, handle, 0),
+                    large.view_of(),
+                    bfuser.flags.WriteFlags.empty(),
+                    flags,
+                    .None,
+                )?
+                bfuser.filesystem.Filesystem.release(req, big_ino, handle, empty_flags, .None, false)?
+            }
+        }
+        let fd = std.sys.Fs.open("/log-recover/simple-state.log", .Append)?
+        let appended: Result<(), std.sys.IoError> = try {
+            std.sys.Fs.write_all(fd, std.bytes.of_str("{\"seq\":99,\"record\":").view_of())?
+        };
+        std.sys.Fs.close_quiet(fd)
+        appended?
+
+        {
+            let loaded = bfuser.examples.simple.SimpleState.load_persistent("/log-recover", false)?
+            let (initial, lock) = move loaded
+            defer std.sys.Fs.Lock.release(move lock)
+            let state = Shared.new_mutex(initial)
+            defer Shared.release_mutex(move state)
+            provide { bfuser.examples.simple.Filesystem.PersistentSimple(Shared.share(state), "/log-recover") } {
+                let req = owner_request()
+                let root = bfuser.values.INodeNo.ROOT
+                let big = bfuser.filesystem.Filesystem.lookup(req, root, std.bytes.of_str("big"))?
+                assert big.attr.size == 5000
+                let flags = bfuser.flags.OpenFlags { bits: 2 }
+                bfuser.filesystem.Filesystem.create(req, creation(root, 0o644, 0), std.bytes.of_str("after"), flags, false)?
+            }
+        }
+        let reopened = bfuser.examples.simple.SimpleState.load_persistent("/log-recover", false)?
+        let (initial, lock) = move reopened
+        defer std.sys.Fs.Lock.release(move lock)
+        let state = Shared.new_mutex(initial)
+        defer Shared.release_mutex(move state)
+        provide { bfuser.examples.simple.Filesystem.PersistentSimple(Shared.share(state), "/log-recover") } {
+            let req = owner_request()
+            let root = bfuser.values.INodeNo.ROOT
+            assert (bfuser.filesystem.Filesystem.lookup(req, root, std.bytes.of_str("big"))?).attr.size == 5000
+            assert (bfuser.filesystem.Filesystem.lookup(req, root, std.bytes.of_str("after"))?).attr.kind == .RegularFile
+        }
+    }
+}
+
+test "persistent simple layer maps log append failures to EIO without corrupting durable state" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.os.Libc } {
+        {
+            let loaded = bfuser.examples.simple.SimpleState.load_persistent("/log-fail", false)?
+            let (initial, lock) = move loaded
+            defer std.sys.Fs.Lock.release(move lock)
+            let state = Shared.new_mutex(initial)
+            defer Shared.release_mutex(move state)
+            provide { bfuser.examples.simple.Filesystem.PersistentSimple(Shared.share(state), "/log-fail") } {
+                let req = owner_request()
+                let root = bfuser.values.INodeNo.ROOT
+                let flags = bfuser.flags.OpenFlags { bits: 2 }
+                let write_flags = bfuser.flags.WriteFlags.empty()
+                let big = bfuser.filesystem.Filesystem.create(
+                    req,
+                    creation(root, 0o644, 0),
+                    std.bytes.of_str("big"),
+                    flags,
+                    false,
+                )?
+                let ino = big.entry.attr.ino
+                let handle = big.opened.handle
+                let large: Vec<u8> = Vec.filled(5000, 0x64)
+                bfuser.filesystem.Filesystem.write(req, file_at(ino, handle, 0), large.view_of(), write_flags, flags, .None)?
+
+                std.sys.Fs.rename("/log-fail/simple-state.log", "/log-fail/log.keep")?
+                std.sys.Fs.create_dir("/log-fail/simple-state.log")?
+                let failed = try bfuser.filesystem.Filesystem.write(
+                    req,
+                    file_at(ino, handle, 0),
+                    std.bytes.of_str("failed"),
+                    write_flags,
+                    flags,
+                    .None,
+                )
+                assert failed.err() == .Some(bfuser.errno.Errno.EIO)
+                assert (bfuser.filesystem.Filesystem.getattr(req, ino, .None)?).attr.size == 5000
+                let head = bfuser.examples.support.read_bytes(
+                    bfuser.filesystem.Filesystem.read(
+                        req,
+                        file_at(ino, handle, 0),
+                        6,
+                        bfuser.flags.OpenFlags { bits: 0 },
+                        .None,
+                    )?,
+                )
+                let expected: Vec<u8> = Vec.filled(6, 0x64)
+                assert head == expected
+                std.sys.Fs.remove_tree("/log-fail/simple-state.log")?
+                std.sys.Fs.rename("/log-fail/log.keep", "/log-fail/simple-state.log")?
+                bfuser.filesystem.Filesystem.write(
+                    req,
+                    file_at(ino, handle, 5000),
+                    std.bytes.of_str("tail"),
+                    write_flags,
+                    flags,
+                    .None,
+                )?
+                bfuser.filesystem.Filesystem.release(req, ino, handle, bfuser.flags.OpenFlags { bits: 0 }, .None, false)?
+            }
+        }
+        let reopened = bfuser.examples.simple.SimpleState.load_persistent("/log-fail", false)?
+        let (initial, lock) = move reopened
+        defer std.sys.Fs.Lock.release(move lock)
+        let state = Shared.new_mutex(initial)
+        defer Shared.release_mutex(move state)
+        provide { bfuser.examples.simple.Filesystem.PersistentSimple(Shared.share(state), "/log-fail") } {
+            let req = owner_request()
+            let root = bfuser.values.INodeNo.ROOT
+            let big = bfuser.filesystem.Filesystem.lookup(req, root, std.bytes.of_str("big"))?
+            assert big.attr.size == 5004
+            let handle = bfuser.filesystem.Filesystem.open(req, big.attr.ino, bfuser.flags.OpenFlags { bits: 0 }, false)?
+            let tail = bfuser.examples.support.read_bytes(
+                bfuser.filesystem.Filesystem.read(
+                    req,
+                    file_at(big.attr.ino, handle.handle, 5000),
+                    10,
+                    bfuser.flags.OpenFlags { bits: 0 },
+                    .None,
+                )?,
+            )
+            assert tail == std.bytes.of_str("tail")
+            bfuser.filesystem.Filesystem.release(req, big.attr.ino, handle.handle, bfuser.flags.OpenFlags { bits: 0 }, .None, false)?
+        }
+    }
+}
+
+test "persistent simple destroy compacts the bounded log into the base snapshot" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.os.Libc } {
+        let loaded = bfuser.examples.simple.SimpleState.load_persistent("/log-destroy", false)?
+        let (initial, lock) = move loaded
+        defer std.sys.Fs.Lock.release(move lock)
+        let state = Shared.new_mutex(initial)
+        defer Shared.release_mutex(move state)
+        provide { bfuser.examples.simple.Filesystem.PersistentSimple(Shared.share(state), "/log-destroy") } {
+            let req = owner_request()
+            create_replay_padding(req, bfuser.values.INodeNo.ROOT)?
+            let flags = bfuser.flags.OpenFlags { bits: 2 }
+            let big = bfuser.filesystem.Filesystem.create(
+                req,
+                creation(bfuser.values.INodeNo.ROOT, 0o644, 0),
+                std.bytes.of_str("big"),
+                flags,
+                false,
+            )?
+            let ino = big.entry.attr.ino
+            let handle = big.opened.handle
+            let large: Vec<u8> = Vec.filled(5000, 0x65)
+            bfuser.filesystem.Filesystem.write(req, file_at(ino, handle, 0), large.view_of(), bfuser.flags.WriteFlags.empty(), flags, .None)?
+            bfuser.filesystem.Filesystem.release(req, ino, handle, bfuser.flags.OpenFlags { bits: 0 }, .None, false)?
+            assert std.sys.Fs.read_text("/log-destroy/simple-state.log")?.len() > 0
+            bfuser.filesystem.Filesystem.destroy()
+            assert std.sys.Fs.read_text("/log-destroy/simple-state.log")?.len() == 0
+            assert std.sys.Fs.read_text("/log-destroy/simple-state.json")?.contains("\"log_seq\":")
+        }
+    }
+}
+
+test "persistent simple layer reloads mknod, xattrs, ACLs, fallocate, copy_file_range, and linked tmpfiles" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.os.Libc } {
+        let default_acl: [u8] = [2,0,0,0, 1,0,7,0,0,0,0,0, 4,0,5,0,0,0,0,0, 16,0,7,0,0,0,0,0, 32,0,4,0,0,0,0,0]
+        {
+            let loaded = bfuser.examples.simple.SimpleState.load_persistent("/ext-data", false)?
+            let (initial, lock) = move loaded
+            defer std.sys.Fs.Lock.release(move lock)
+            let initial = bfuser.examples.simple.SimpleState.configure_mount_features(initial, false, true)
+            let state = Shared.new_mutex(initial)
+            defer Shared.release_mutex(move state)
+            provide { bfuser.examples.simple.Filesystem.PersistentSimple(Shared.share(state), "/ext-data") } {
+                let req = owner_request()
+                let root_req = bfuser.filesystem.RequestContext {
+                    id: bfuser.values.RequestId { value: 2 },
+                    uid: .Some(0),
+                    gid: .Some(0),
+                    pid: 7,
+                }
+                let root = bfuser.values.INodeNo.ROOT
+                let rw = bfuser.flags.OpenFlags { bits: 2 }
+                let fifo = bfuser.filesystem.Filesystem.mknod(req, creation(root, 0o640, 0), std.bytes.of_str("fifo"), .NamedPipe, 0)?
+                assert fifo.attr.kind == .NamedPipe
+                let device = bfuser.filesystem.Filesystem.mknod(req, creation(root, 0o600, 0), std.bytes.of_str("char"), .CharDevice, 0x0103)?
+                assert device.attr.rdev == 0x0103
+
+                let dir = bfuser.filesystem.Filesystem.mkdir(req, creation(root, 0o777, 0), std.bytes.of_str("acl-dir"))?
+                bfuser.filesystem.Filesystem.setxattr(root_req, dir.attr.ino, std.bytes.of_str("system.posix_acl_default"), default_acl, bfuser.flags.XattrFlags.empty(), false)?
+                let child = bfuser.filesystem.Filesystem.create(req, creation(dir.attr.ino, 0o666, 0o022), std.bytes.of_str("child"), rw, false)?
+                assert child.entry.attr.perm.bits == 0o664
+
+                let src = bfuser.filesystem.Filesystem.create(req, creation(root, 0o644, 0), std.bytes.of_str("src"), rw, false)?
+                let src_ino = src.entry.attr.ino
+                let src_handle = src.opened.handle
+                bfuser.filesystem.Filesystem.write(req, file_at(src_ino, src_handle, 0), std.bytes.of_str("abcdef"), bfuser.flags.WriteFlags.empty(), rw, .None)?
+                bfuser.filesystem.Filesystem.setxattr(req, src_ino, std.bytes.of_str("user.note"), std.bytes.of_str("keep-me"), bfuser.flags.XattrFlags.empty(), false)?
+                bfuser.filesystem.Filesystem.setxattr(req, src_ino, std.bytes.of_str("user.drop"), std.bytes.of_str("gone"), bfuser.flags.XattrFlags.empty(), false)?
+                bfuser.filesystem.Filesystem.removexattr(req, src_ino, std.bytes.of_str("user.drop"))?
+                bfuser.filesystem.Filesystem.release(req, src_ino, src_handle, bfuser.flags.OpenFlags { bits: 0 }, .None, false)?
+
+                let dst = bfuser.filesystem.Filesystem.create(req, creation(root, 0o644, 0), std.bytes.of_str("dst"), rw, false)?
+                let dst_ino = dst.entry.attr.ino
+                let dst_handle = dst.opened.handle
+                let src_ro = bfuser.filesystem.Filesystem.open(req, src_ino, bfuser.flags.OpenFlags { bits: 0 }, false)?
+                let copied = bfuser.filesystem.Filesystem.copy_file_range(req, file_at(src_ino, src_ro.handle, 1), file_at(dst_ino, dst_handle, 2), 3, bfuser.flags.CopyFileRangeFlags.empty())?
+                assert copied.count == 3
+                bfuser.filesystem.Filesystem.release(req, src_ino, src_ro.handle, bfuser.flags.OpenFlags { bits: 0 }, .None, false)?
+                bfuser.filesystem.Filesystem.fallocate(req, file_at(dst_ino, dst_handle, 0), 2, bfuser.flags.FallocateFlags.FALLOC_FL_ZERO_RANGE)?
+                bfuser.filesystem.Filesystem.fallocate(req, file_at(dst_ino, dst_handle, 1), 1, bfuser.flags.FallocateFlags.FALLOC_FL_PUNCH_HOLE.union(bfuser.flags.FallocateFlags.FALLOC_FL_KEEP_SIZE))?
+                bfuser.filesystem.Filesystem.release(req, dst_ino, dst_handle, bfuser.flags.OpenFlags { bits: 0 }, .None, false)?
+
+                let tmp = bfuser.filesystem.Filesystem.tmpfile(req, creation(root, 0o600, 0), rw, false)?
+                let tmp_ino = tmp.entry.attr.ino
+                bfuser.filesystem.Filesystem.write(req, file_at(tmp_ino, tmp.opened.handle, 0), std.bytes.of_str("linked-tmp"), bfuser.flags.WriteFlags.empty(), rw, .None)?
+                bfuser.filesystem.Filesystem.link(req, tmp_ino, root, std.bytes.of_str("saved-tmp"))?
+                bfuser.filesystem.Filesystem.release(req, tmp_ino, tmp.opened.handle, bfuser.flags.OpenFlags { bits: 0 }, .None, false)?
+            }
+        }
+        let reopened = bfuser.examples.simple.SimpleState.load_persistent("/ext-data", false)?
+        let (initial, lock) = move reopened
+        defer std.sys.Fs.Lock.release(move lock)
+        let initial = bfuser.examples.simple.SimpleState.configure_mount_features(initial, false, true)
+        let state = Shared.new_mutex(initial)
+        defer Shared.release_mutex(move state)
+        provide { bfuser.examples.simple.Filesystem.PersistentSimple(Shared.share(state), "/ext-data") } {
+            let req = owner_request()
+            let root = bfuser.values.INodeNo.ROOT
+            let ro = bfuser.flags.OpenFlags { bits: 0 }
+            let fifo = bfuser.filesystem.Filesystem.lookup(req, root, std.bytes.of_str("fifo"))?
+            assert fifo.attr.kind == .NamedPipe
+            let device = bfuser.filesystem.Filesystem.lookup(req, root, std.bytes.of_str("char"))?
+            assert device.attr.kind == .CharDevice
+            assert device.attr.rdev == 0x0103
+            let dir = bfuser.filesystem.Filesystem.lookup(req, root, std.bytes.of_str("acl-dir"))?
+            let child = bfuser.filesystem.Filesystem.lookup(req, dir.attr.ino, std.bytes.of_str("child"))?
+            assert child.attr.perm.bits == 0o664
+            let .Data(access_bytes) = bfuser.filesystem.Filesystem.getxattr(req, child.attr.ino, std.bytes.of_str("system.posix_acl_access"), 36)? else {
+                assert false
+                return
+            };
+            let expected_access: [u8] = [2,0,0,0, 1,0,6,0,0,0,0,0, 4,0,5,0,0,0,0,0, 16,0,6,0,0,0,0,0, 32,0,4,0,0,0,0,0]
+            assert access_bytes == expected_access.to_vec()
+            let .Data(default_bytes) = bfuser.filesystem.Filesystem.getxattr(req, dir.attr.ino, std.bytes.of_str("system.posix_acl_default"), 36)? else {
+                assert false
+                return
+            };
+            assert default_bytes == default_acl.to_vec()
+
+            let src = bfuser.filesystem.Filesystem.lookup(req, root, std.bytes.of_str("src"))?
+            let .Data(note) = bfuser.filesystem.Filesystem.getxattr(req, src.attr.ino, std.bytes.of_str("user.note"), 32)? else {
+                assert false
+                return
+            };
+            assert note == std.bytes.of_str("keep-me")
+            assert (try bfuser.filesystem.Filesystem.getxattr(req, src.attr.ino, std.bytes.of_str("user.drop"), 0)).err() == .Some(bfuser.errno.Errno.ENODATA)
+            let dst = bfuser.filesystem.Filesystem.lookup(req, root, std.bytes.of_str("dst"))?
+            assert dst.attr.size == 5
+            let dst_handle = bfuser.filesystem.Filesystem.open(req, dst.attr.ino, ro, false)?
+            let dst_data = bfuser.examples.support.read_bytes(bfuser.filesystem.Filesystem.read(req, file_at(dst.attr.ino, dst_handle.handle, 0), 10, ro, .None)?)
+            assert dst_data == std.bytes.of_str("\x00\x00bcd")
+            bfuser.filesystem.Filesystem.release(req, dst.attr.ino, dst_handle.handle, ro, .None, false)?
+            let saved = bfuser.filesystem.Filesystem.lookup(req, root, std.bytes.of_str("saved-tmp"))?
+            assert saved.attr.size == 10
+            let saved_handle = bfuser.filesystem.Filesystem.open(req, saved.attr.ino, ro, false)?
+            let saved_data = bfuser.examples.support.read_bytes(bfuser.filesystem.Filesystem.read(req, file_at(saved.attr.ino, saved_handle.handle, 0), 20, ro, .None)?)
+            assert saved_data == std.bytes.of_str("linked-tmp")
+            bfuser.filesystem.Filesystem.release(req, saved.attr.ino, saved_handle.handle, ro, .None, false)?
+        }
+    }
+}
+
+test "persistent simple layer fails new mutations atomically when the log cannot be written" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.os.Libc } {
+        let loaded = bfuser.examples.simple.SimpleState.load_persistent("/ext-fail", false)?
+        let (initial, lock) = move loaded
+        defer std.sys.Fs.Lock.release(move lock)
+        let state = Shared.new_mutex(initial)
+        defer Shared.release_mutex(move state)
+        provide { bfuser.examples.simple.Filesystem.PersistentSimple(Shared.share(state), "/ext-fail") } {
+            let req = owner_request()
+            let root = bfuser.values.INodeNo.ROOT
+            let rw = bfuser.flags.OpenFlags { bits: 2 }
+            let ro = bfuser.flags.OpenFlags { bits: 0 }
+            let src = bfuser.filesystem.Filesystem.create(req, creation(root, 0o644, 0), std.bytes.of_str("src"), rw, false)?
+            let src_ino = src.entry.attr.ino
+            let src_handle = src.opened.handle
+            bfuser.filesystem.Filesystem.write(req, file_at(src_ino, src_handle, 0), std.bytes.of_str("abcdef"), bfuser.flags.WriteFlags.empty(), rw, .None)?
+            bfuser.filesystem.Filesystem.setxattr(req, src_ino, std.bytes.of_str("user.old"), std.bytes.of_str("old"), bfuser.flags.XattrFlags.empty(), false)?
+            let dst = bfuser.filesystem.Filesystem.create(req, creation(root, 0o644, 0), std.bytes.of_str("dst"), rw, false)?
+            let dst_ino = dst.entry.attr.ino
+            let dst_handle = dst.opened.handle
+
+            std.sys.Fs.remove_tree("/ext-fail")?
+            assert (try bfuser.filesystem.Filesystem.setxattr(req, src_ino, std.bytes.of_str("user.old"), std.bytes.of_str("new"), bfuser.flags.XattrFlags.empty(), false)).err() == .Some(bfuser.errno.Errno.EIO)
+            let .Data(old_value) = bfuser.filesystem.Filesystem.getxattr(req, src_ino, std.bytes.of_str("user.old"), 3)? else {
+                assert false
+                return
+            };
+            assert old_value == std.bytes.of_str("old")
+            assert (try bfuser.filesystem.Filesystem.removexattr(req, src_ino, std.bytes.of_str("user.old"))).err() == .Some(bfuser.errno.Errno.EIO)
+            assert (try bfuser.filesystem.Filesystem.fallocate(req, file_at(dst_ino, dst_handle, 0), 4, bfuser.flags.FallocateFlags.empty())).err() == .Some(bfuser.errno.Errno.EIO)
+            assert (bfuser.filesystem.Filesystem.getattr(req, dst_ino, .None)?).attr.size == 0
+            let src_ro = bfuser.filesystem.Filesystem.open(req, src_ino, ro, false)?
+            assert (try bfuser.filesystem.Filesystem.copy_file_range(req, file_at(src_ino, src_ro.handle, 0), file_at(dst_ino, dst_handle, 0), 3, bfuser.flags.CopyFileRangeFlags.empty())).err() == .Some(bfuser.errno.Errno.EIO)
+            assert (bfuser.filesystem.Filesystem.getattr(req, dst_ino, .None)?).attr.size == 0
+            bfuser.filesystem.Filesystem.release(req, src_ino, src_ro.handle, ro, .None, false)?
+            bfuser.filesystem.Filesystem.release(req, src_ino, src_handle, ro, .None, false)?
+            bfuser.filesystem.Filesystem.release(req, dst_ino, dst_handle, ro, .None, false)?
+        }
+    }
+}
+
+test "persistent simple layer replays extended log records after remount" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.os.Libc } {
+        let default_acl: [u8] = [2,0,0,0, 1,0,7,0,0,0,0,0, 4,0,5,0,0,0,0,0, 16,0,7,0,0,0,0,0, 32,0,4,0,0,0,0,0]
+        {
+            let loaded = bfuser.examples.simple.SimpleState.load_persistent("/ext-log", false)?
+            let (initial, lock) = move loaded
+            defer std.sys.Fs.Lock.release(move lock)
+            let initial = bfuser.examples.simple.SimpleState.configure_mount_features(initial, false, true)
+            let state = Shared.new_mutex(initial)
+            defer Shared.release_mutex(move state)
+            provide { bfuser.examples.simple.Filesystem.PersistentSimple(Shared.share(state), "/ext-log") } {
+                let req = owner_request()
+                let root_req = bfuser.filesystem.RequestContext {
+                    id: bfuser.values.RequestId { value: 2 },
+                    uid: .Some(0),
+                    gid: .Some(0),
+                    pid: 7,
+                }
+                let root = bfuser.values.INodeNo.ROOT
+                create_replay_padding(req, root)?
+                let rw = bfuser.flags.OpenFlags { bits: 2 }
+                let big = bfuser.filesystem.Filesystem.create(req, creation(root, 0o644, 0), std.bytes.of_str("big"), rw, false)?
+                let big_ino = big.entry.attr.ino
+                let large: Vec<u8> = Vec.filled(5000, 0x61)
+                bfuser.filesystem.Filesystem.write(req, file_at(big_ino, big.opened.handle, 0), large.view_of(), bfuser.flags.WriteFlags.empty(), rw, .None)?
+
+                let fifo = bfuser.filesystem.Filesystem.mknod(req, creation(root, 0o640, 0), std.bytes.of_str("fifo"), .NamedPipe, 0)?
+                assert fifo.attr.kind == .NamedPipe
+                let device = bfuser.filesystem.Filesystem.mknod(req, creation(root, 0o600, 0), std.bytes.of_str("char"), .CharDevice, 0x0103)?
+                assert device.attr.rdev == 0x0103
+
+                let dir = bfuser.filesystem.Filesystem.mkdir(req, creation(root, 0o777, 0), std.bytes.of_str("acl-dir"))?
+                bfuser.filesystem.Filesystem.setxattr(root_req, dir.attr.ino, std.bytes.of_str("system.posix_acl_default"), default_acl, bfuser.flags.XattrFlags.empty(), false)?
+                let child = bfuser.filesystem.Filesystem.create(req, creation(dir.attr.ino, 0o666, 0o022), std.bytes.of_str("child"), rw, false)?
+                assert child.entry.attr.perm.bits == 0o664
+
+                let src = bfuser.filesystem.Filesystem.create(req, creation(root, 0o644, 0), std.bytes.of_str("src"), rw, false)?
+                let src_ino = src.entry.attr.ino
+                let src_handle = src.opened.handle
+                bfuser.filesystem.Filesystem.write(req, file_at(src_ino, src_handle, 0), std.bytes.of_str("abcdef"), bfuser.flags.WriteFlags.empty(), rw, .None)?
+                bfuser.filesystem.Filesystem.setxattr(req, src_ino, std.bytes.of_str("user.note"), std.bytes.of_str("logged"), bfuser.flags.XattrFlags.empty(), false)?
+                let dst = bfuser.filesystem.Filesystem.create(req, creation(root, 0o644, 0), std.bytes.of_str("dst"), rw, false)?
+                let dst_ino = dst.entry.attr.ino
+                let dst_handle = dst.opened.handle
+                let copied = bfuser.filesystem.Filesystem.copy_file_range(req, file_at(src_ino, src_handle, 1), file_at(dst_ino, dst_handle, 1), 3, bfuser.flags.CopyFileRangeFlags.empty())?
+                assert copied.count == 3
+                bfuser.filesystem.Filesystem.fallocate(req, file_at(dst_ino, dst_handle, 0), 2, bfuser.flags.FallocateFlags.FALLOC_FL_ZERO_RANGE)?
+                bfuser.filesystem.Filesystem.release(req, src_ino, src_handle, bfuser.flags.OpenFlags { bits: 0 }, .None, false)?
+                bfuser.filesystem.Filesystem.release(req, dst_ino, dst_handle, bfuser.flags.OpenFlags { bits: 0 }, .None, false)?
+
+                let tmp = bfuser.filesystem.Filesystem.tmpfile(req, creation(root, 0o600, 0), rw, false)?
+                let tmp_ino = tmp.entry.attr.ino
+                bfuser.filesystem.Filesystem.write(req, file_at(tmp_ino, tmp.opened.handle, 0), std.bytes.of_str("tmp"), bfuser.flags.WriteFlags.empty(), rw, .None)?
+                bfuser.filesystem.Filesystem.link(req, tmp_ino, root, std.bytes.of_str("saved"))?
+                bfuser.filesystem.Filesystem.release(req, tmp_ino, tmp.opened.handle, bfuser.flags.OpenFlags { bits: 0 }, .None, false)?
+                bfuser.filesystem.Filesystem.release(req, big_ino, big.opened.handle, bfuser.flags.OpenFlags { bits: 0 }, .None, false)?
+            }
+        }
+        assert std.sys.Fs.read_text("/ext-log/simple-state.log")?.len() > 0
+        let reopened = bfuser.examples.simple.SimpleState.load_persistent("/ext-log", false)?
+        let (initial, lock) = move reopened
+        defer std.sys.Fs.Lock.release(move lock)
+        let initial = bfuser.examples.simple.SimpleState.configure_mount_features(initial, false, true)
+        let state = Shared.new_mutex(initial)
+        defer Shared.release_mutex(move state)
+        provide { bfuser.examples.simple.Filesystem.PersistentSimple(Shared.share(state), "/ext-log") } {
+            let req = owner_request()
+            let root = bfuser.values.INodeNo.ROOT
+            let ro = bfuser.flags.OpenFlags { bits: 0 }
+            assert (bfuser.filesystem.Filesystem.lookup(req, root, std.bytes.of_str("fifo"))?).attr.kind == .NamedPipe
+            let device = bfuser.filesystem.Filesystem.lookup(req, root, std.bytes.of_str("char"))?
+            assert device.attr.kind == .CharDevice
+            assert device.attr.rdev == 0x0103
+            let dir = bfuser.filesystem.Filesystem.lookup(req, root, std.bytes.of_str("acl-dir"))?
+            let child = bfuser.filesystem.Filesystem.lookup(req, dir.attr.ino, std.bytes.of_str("child"))?
+            assert child.attr.perm.bits == 0o664
+            let .Data(acl_bytes) = bfuser.filesystem.Filesystem.getxattr(req, child.attr.ino, std.bytes.of_str("system.posix_acl_access"), 36)? else {
+                assert false
+                return
+            };
+            let expected_access: [u8] = [2,0,0,0, 1,0,6,0,0,0,0,0, 4,0,5,0,0,0,0,0, 16,0,6,0,0,0,0,0, 32,0,4,0,0,0,0,0]
+            assert acl_bytes == expected_access.to_vec()
+            let src = bfuser.filesystem.Filesystem.lookup(req, root, std.bytes.of_str("src"))?
+            let .Data(note) = bfuser.filesystem.Filesystem.getxattr(req, src.attr.ino, std.bytes.of_str("user.note"), 16)? else {
+                assert false
+                return
+            };
+            assert note == std.bytes.of_str("logged")
+            let dst = bfuser.filesystem.Filesystem.lookup(req, root, std.bytes.of_str("dst"))?
+            assert dst.attr.size == 4
+            let dst_handle = bfuser.filesystem.Filesystem.open(req, dst.attr.ino, ro, false)?
+            let dst_data = bfuser.examples.support.read_bytes(bfuser.filesystem.Filesystem.read(req, file_at(dst.attr.ino, dst_handle.handle, 0), 10, ro, .None)?)
+            assert dst_data == std.bytes.of_str("\x00\x00cd")
+            bfuser.filesystem.Filesystem.release(req, dst.attr.ino, dst_handle.handle, ro, .None, false)?
+            let saved = bfuser.filesystem.Filesystem.lookup(req, root, std.bytes.of_str("saved"))?
+            let saved_handle = bfuser.filesystem.Filesystem.open(req, saved.attr.ino, ro, false)?
+            let saved_data = bfuser.examples.support.read_bytes(bfuser.filesystem.Filesystem.read(req, file_at(saved.attr.ino, saved_handle.handle, 0), 10, ro, .None)?)
+            assert saved_data == std.bytes.of_str("tmp")
+            bfuser.filesystem.Filesystem.release(req, saved.attr.ino, saved_handle.handle, ro, .None, false)?
+        }
+    }
+}
+
+test "persistent simple disk backing keeps sparse file and symlink bytes in content files" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.os.Libc } {
+        {
+            let loaded = bfuser.examples.simple.SimpleState.load_persistent("/disk-data", false)?
+            let (initial, lock) = move loaded
+            defer std.sys.Fs.Lock.release(move lock)
+            let state = Shared.new_mutex(initial)
+            defer Shared.release_mutex(move state)
+            provide { bfuser.examples.simple.Filesystem.PersistentSimple(Shared.share(state), "/disk-data") } {
+                let req = owner_request()
+                let root = bfuser.values.INodeNo.ROOT
+                let rw = bfuser.flags.OpenFlags { bits: 2 }
+                let ro = bfuser.flags.OpenFlags { bits: 0 }
+                let big = bfuser.filesystem.Filesystem.create(req, creation(root, 0o644, 0), std.bytes.of_str("big"), rw, false)?
+                let big_ino = big.entry.attr.ino
+                assert big_ino == bfuser.values.INodeNo { value: 2 }
+                let sparse_size = 8 * 1024 * 1024 + 7
+                bfuser.filesystem.Filesystem.setattr(req, big_ino, .Some(big.opened.handle), bfuser.values.SetAttr { size: .Some(sparse_size) }, false)?
+                assert (bfuser.filesystem.Filesystem.getattr(req, big_ino, .None)?).attr.size == sparse_size
+                bfuser.filesystem.Filesystem.write(req, file_at(big_ino, big.opened.handle, sparse_size - 2), std.bytes.of_str("XY"), bfuser.flags.WriteFlags.empty(), rw, .None)?
+                let head = bfuser.examples.support.read_bytes(bfuser.filesystem.Filesystem.read(req, file_at(big_ino, big.opened.handle, 0), 4, ro, .None)?)
+                assert head == std.bytes.of_str("\x00\x00\x00\x00")
+                let tail = bfuser.examples.support.read_bytes(bfuser.filesystem.Filesystem.read(req, file_at(big_ino, big.opened.handle, sparse_size - 2), 2, ro, .None)?)
+                assert tail == std.bytes.of_str("XY")
+                let labels: Vec<bfuser.filesystem.SecurityContext> = []
+                let link = bfuser.filesystem.Filesystem.symlink(req, root, std.bytes.of_str("link"), std.bytes.of_str("target"), owner(), labels)?
+                assert link.attr.kind == .Symlink
+                let big_stat = std.sys.Fs.stat("/disk-data/contents/2")?
+                assert big_stat.len == sparse_size
+                assert std.sys.Fs.read("/disk-data/contents/3")? == std.bytes.of_str("target")
+                bfuser.filesystem.Filesystem.release(req, big_ino, big.opened.handle, ro, .None, false)?
+                bfuser.filesystem.Filesystem.destroy()
+            }
+        }
+        let snapshot_text = std.sys.Fs.read_text("/disk-data/simple-state.json")?
+        assert snapshot_text.contains("\"version\":3")
+        assert snapshot_text.len() < 4096
+        assert !snapshot_text.contains("\"data\":\"dGFyZ2V0\"")
+        let reopened = bfuser.examples.simple.SimpleState.load_persistent("/disk-data", true)?
+        let (initial, lock) = move reopened
+        defer std.sys.Fs.Lock.release(move lock)
+        let state = Shared.new_mutex(initial)
+        defer Shared.release_mutex(move state)
+        provide { bfuser.examples.simple.Filesystem.PersistentSimple(Shared.share(state), "/disk-data") } {
+            let req = owner_request()
+            let big = bfuser.filesystem.Filesystem.lookup(req, bfuser.values.INodeNo.ROOT, std.bytes.of_str("big"))?
+            let sparse_size = 8 * 1024 * 1024 + 7
+            assert big.attr.size == sparse_size
+            let opened = bfuser.filesystem.Filesystem.open(req, big.attr.ino, bfuser.flags.OpenFlags { bits: 0 }, false)?
+            let tail = bfuser.examples.support.read_bytes(bfuser.filesystem.Filesystem.read(req, file_at(big.attr.ino, opened.handle, sparse_size - 2), 2, bfuser.flags.OpenFlags { bits: 0 }, .None)?)
+            assert tail == std.bytes.of_str("XY")
+            bfuser.filesystem.Filesystem.release(req, big.attr.ino, opened.handle, bfuser.flags.OpenFlags { bits: 0 }, .None, false)?
+            let link = bfuser.filesystem.Filesystem.lookup(req, bfuser.values.INodeNo.ROOT, std.bytes.of_str("link"))?
+            assert bfuser.examples.support.read_bytes(bfuser.filesystem.Filesystem.readlink(req, link.attr.ino)?) == std.bytes.of_str("target")
+        }
+    }
+}
+
+test "persistent simple store streams large copy_file_range without losing destination ranges" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.os.Libc } {
+        let payload_size = 1024 * 1024 + 5
+        {
+            let loaded = bfuser.examples.simple.SimpleState.load_persistent("/copy-large", false)?
+            let (initial, lock) = move loaded
+            defer std.sys.Fs.Lock.release(move lock)
+            let state = Shared.new_mutex(initial)
+            defer Shared.release_mutex(move state)
+            provide { bfuser.examples.simple.Filesystem.PersistentSimple(Shared.share(state), "/copy-large") } {
+                let req = owner_request()
+                let root = bfuser.values.INodeNo.ROOT
+                let rw = bfuser.flags.OpenFlags { bits: 2 }
+                let ro = bfuser.flags.OpenFlags { bits: 0 }
+                let src = bfuser.filesystem.Filesystem.create(req, creation(root, 0o644, 0), std.bytes.of_str("src"), rw, false)?
+                let src_ino = src.entry.attr.ino
+                let src_handle = src.opened.handle
+                let payload: Vec<u8> = Vec.filled(payload_size, 0x5a)
+                bfuser.filesystem.Filesystem.write(req, file_at(src_ino, src_handle, 0), payload.view_of(), bfuser.flags.WriteFlags.empty(), rw, .None)?
+                let dst = bfuser.filesystem.Filesystem.create(req, creation(root, 0o644, 0), std.bytes.of_str("dst"), rw, false)?
+                let dst_ino = dst.entry.attr.ino
+                let dst_handle = dst.opened.handle
+                bfuser.filesystem.Filesystem.write(req, file_at(dst_ino, dst_handle, 0), std.bytes.of_str("Z"), bfuser.flags.WriteFlags.empty(), rw, .None)?
+                create_replay_padding(req, root)?
+                let copied = bfuser.filesystem.Filesystem.copy_file_range(req, file_at(src_ino, src_handle, 0), file_at(dst_ino, dst_handle, 1), payload_size, bfuser.flags.CopyFileRangeFlags.empty())?
+                assert copied.count == payload_size
+                let dst_attr = bfuser.filesystem.Filesystem.getattr(req, dst_ino, .None)?
+                assert dst_attr.attr.size == payload_size + 1
+                assert std.sys.Fs.stat("/copy-large/contents/3")?.len == payload_size + 1
+                let edge = bfuser.examples.support.read_bytes(bfuser.filesystem.Filesystem.read(req, file_at(dst_ino, dst_handle, 0), 4, ro, .None)?)
+                assert edge == std.bytes.of_str("Z\x5a\x5a\x5a")
+                let entries = std.sys.Fs.list("/copy-large/contents")?
+                for entry in entries {
+                    assert !entry.name.starts_with(".tmp-")
+                }
+                let log_text = std.sys.Fs.read_text("/copy-large/simple-state.log")?
+                assert log_text.contains("\"CopyRangeDisk\"")
+                assert log_text.len() < payload_size
+                assert log_text.len() < 65536
+                bfuser.filesystem.Filesystem.release(req, src_ino, src_handle, ro, .None, false)?
+                bfuser.filesystem.Filesystem.release(req, dst_ino, dst_handle, ro, .None, false)?
+            }
+        }
+        let reopened = bfuser.examples.simple.SimpleState.load_persistent("/copy-large", false)?
+        let (initial, lock) = move reopened
+        defer std.sys.Fs.Lock.release(move lock)
+        let state = Shared.new_mutex(initial)
+        defer Shared.release_mutex(move state)
+        provide { bfuser.examples.simple.Filesystem.PersistentSimple(Shared.share(state), "/copy-large") } {
+            let req = owner_request()
+            let dst = bfuser.filesystem.Filesystem.lookup(req, bfuser.values.INodeNo.ROOT, std.bytes.of_str("dst"))?
+            assert dst.attr.size == payload_size + 1
+            let opened = bfuser.filesystem.Filesystem.open(req, dst.attr.ino, bfuser.flags.OpenFlags { bits: 0 }, false)?
+            let edge = bfuser.examples.support.read_bytes(bfuser.filesystem.Filesystem.read(req, file_at(dst.attr.ino, opened.handle, 0), 4, bfuser.flags.OpenFlags { bits: 0 }, .None)?)
+            assert edge == std.bytes.of_str("Z\x5a\x5a\x5a")
+            let last = bfuser.examples.support.read_bytes(bfuser.filesystem.Filesystem.read(req, file_at(dst.attr.ino, opened.handle, payload_size), 2, bfuser.flags.OpenFlags { bits: 0 }, .None)?)
+            assert last == std.bytes.of_str("\x5a")
+            bfuser.filesystem.Filesystem.release(req, dst.attr.ino, opened.handle, bfuser.flags.OpenFlags { bits: 0 }, .None, false)?
+        }
+    }
+}
+
+test "persistent simple store validates and cleans disk content files" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.os.Libc } {
+        {
+            let loaded = bfuser.examples.simple.SimpleState.load_persistent("/content-check", false)?
+            let (initial, lock) = move loaded
+            defer std.sys.Fs.Lock.release(move lock)
+            let state = Shared.new_mutex(initial)
+            defer Shared.release_mutex(move state)
+            provide { bfuser.examples.simple.Filesystem.PersistentSimple(Shared.share(state), "/content-check") } {
+                let req = owner_request()
+                let root = bfuser.values.INodeNo.ROOT
+                let rw = bfuser.flags.OpenFlags { bits: 2 }
+                let created = bfuser.filesystem.Filesystem.create(req, creation(root, 0o644, 0), std.bytes.of_str("f"), rw, false)?
+                let ino = created.entry.attr.ino
+                let handle = created.opened.handle
+                bfuser.filesystem.Filesystem.write(req, file_at(ino, handle, 0), std.bytes.of_str("abc"), bfuser.flags.WriteFlags.empty(), rw, .None)?
+                bfuser.filesystem.Filesystem.release(req, ino, handle, bfuser.flags.OpenFlags { bits: 0 }, .None, false)?
+                bfuser.filesystem.Filesystem.destroy()
+            }
+        }
+        std.sys.Fs.write("/content-check/contents/99", std.bytes.of_str("orphan"))?
+        std.sys.Fs.write("/content-check/contents/.tmp-stale", std.bytes.of_str("stale"))?
+        {
+            let loaded = bfuser.examples.simple.SimpleState.load_persistent("/content-check", false)?
+            let (initial, lock) = move loaded
+            defer std.sys.Fs.Lock.release(move lock)
+            let state = Shared.new_mutex(initial)
+            defer Shared.release_mutex(move state)
+            provide { bfuser.examples.simple.Filesystem.PersistentSimple(Shared.share(state), "/content-check") } {
+                let req = owner_request()
+                let file = bfuser.filesystem.Filesystem.lookup(req, bfuser.values.INodeNo.ROOT, std.bytes.of_str("f"))?
+                let opened = bfuser.filesystem.Filesystem.open(req, file.attr.ino, bfuser.flags.OpenFlags { bits: 0 }, false)?
+                let content = bfuser.examples.support.read_bytes(bfuser.filesystem.Filesystem.read(req, file_at(file.attr.ino, opened.handle, 0), 10, bfuser.flags.OpenFlags { bits: 0 }, .None)?)
+                assert content == std.bytes.of_str("abc")
+                bfuser.filesystem.Filesystem.release(req, file.attr.ino, opened.handle, bfuser.flags.OpenFlags { bits: 0 }, .None, false)?
+            }
+        }
+        assert !std.sys.Fs.exists("/content-check/contents/99")?
+        assert !std.sys.Fs.exists("/content-check/contents/.tmp-stale")?
+        assert std.sys.Fs.read("/content-check/contents/2")? == std.bytes.of_str("abc")
+
+        std.sys.Fs.remove("/content-check/contents/2")?
+        let missing = try bfuser.examples.simple.SimpleState.load_persistent("/content-check", false)
+        match move missing {
+            .Err(bfuser.examples.simple.SimpleStoreError.Corrupt(reason)) => assert reason == "inode 2 content file is missing",
+            .Err(_) => assert false,
+            .Ok((_state, lock)) => {
+                std.sys.Fs.Lock.release(move lock)
+                assert false
+            },
+        }
+        std.sys.Fs.write("/content-check/contents/2", std.bytes.of_str("abcd"))?
+        let wrong_size = try bfuser.examples.simple.SimpleState.load_persistent("/content-check", false)
+        match move wrong_size {
+            .Err(bfuser.examples.simple.SimpleStoreError.Corrupt(reason)) => {
+                assert reason == "inode 2 content length 4 does not match its size 3"
+            },
+            .Err(_) => assert false,
+            .Ok((_state, lock)) => {
+                std.sys.Fs.Lock.release(move lock)
+                assert false
+            },
+        }
+        std.sys.Fs.write("/content-check/contents/2", std.bytes.of_str("abc"))?
+        let restored = bfuser.examples.simple.SimpleState.load_persistent("/content-check", false)?
+        let (initial, lock) = move restored
+        defer std.sys.Fs.Lock.release(move lock)
+        let state = Shared.new_mutex(initial)
+        defer Shared.release_mutex(move state)
+        provide { bfuser.examples.simple.Filesystem.PersistentSimple(Shared.share(state), "/content-check") } {
+            let req = owner_request()
+            let file = bfuser.filesystem.Filesystem.lookup(req, bfuser.values.INodeNo.ROOT, std.bytes.of_str("f"))?
+            assert file.attr.size == 3
+        }
+    }
+}
+
+test "persistent simple store migrates version 2 inline snapshots to disk-backed version 3" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.os.Libc } {
+        std.sys.Fs.make_dir_all("/legacy-v2")?
+        std.sys.Fs.write(
+            "/legacy-v2/simple-state.json",
+            std.bytes.of_str("{\"version\":2,\"clock_seconds\":9,\"nodes\":[{\"ino\":1,\"parent\":1,\"name\":\"\",\"kind\":\"Directory\",\"perm\":{\"bits\":511},\"uid\":0,\"gid\":0,\"nlink\":2,\"size\":0,\"atime\":{\"seconds\":0,\"nanoseconds\":0},\"mtime\":{\"seconds\":0,\"nanoseconds\":0},\"ctime\":{\"seconds\":0,\"nanoseconds\":0},\"data\":\"\",\"live\":true},{\"ino\":2,\"parent\":0,\"name\":\"\",\"kind\":\"RegularFile\",\"perm\":{\"bits\":420},\"uid\":1000,\"gid\":1000,\"nlink\":1,\"size\":3,\"atime\":{\"seconds\":1,\"nanoseconds\":0},\"mtime\":{\"seconds\":1,\"nanoseconds\":0},\"ctime\":{\"seconds\":1,\"nanoseconds\":0},\"data\":\"YWJj\",\"live\":true}],\"entries\":[{\"parent\":1,\"name\":\"Zg==\",\"ino\":2}],\"log_seq\":0}"),
+        )?
+        {
+            let loaded = bfuser.examples.simple.SimpleState.load_persistent("/legacy-v2", false)?
+            let (initial, lock) = move loaded
+            defer std.sys.Fs.Lock.release(move lock)
+            let state = Shared.new_mutex(initial)
+            defer Shared.release_mutex(move state)
+            provide { bfuser.examples.simple.Filesystem.PersistentSimple(Shared.share(state), "/legacy-v2") } {
+                let req = owner_request()
+                let file = bfuser.filesystem.Filesystem.lookup(req, bfuser.values.INodeNo.ROOT, std.bytes.of_str("f"))?
+                assert file.attr.size == 3
+                let opened = bfuser.filesystem.Filesystem.open(req, file.attr.ino, bfuser.flags.OpenFlags { bits: 0 }, false)?
+                let content = bfuser.examples.support.read_bytes(bfuser.filesystem.Filesystem.read(req, file_at(file.attr.ino, opened.handle, 0), 10, bfuser.flags.OpenFlags { bits: 0 }, .None)?)
+                assert content == std.bytes.of_str("abc")
+                bfuser.filesystem.Filesystem.release(req, file.attr.ino, opened.handle, bfuser.flags.OpenFlags { bits: 0 }, .None, false)?
+            }
+        }
+        let snapshot_text = std.sys.Fs.read_text("/legacy-v2/simple-state.json")?
+        assert snapshot_text.contains("\"version\":3")
+        assert !snapshot_text.contains("\"data\":\"YWJj\"")
+        assert std.sys.Fs.read("/legacy-v2/contents/2")? == std.bytes.of_str("abc")
+    }
+}
+
+test "persistent simple store discards unlinked tmpfiles replayed from the log" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.os.Libc } {
+        let unlinked_ino = bfuser.values.INodeNo { value: 0 }
+        {
+            let loaded = bfuser.examples.simple.SimpleState.load_persistent("/unlinked-log", false)?
+            let (initial, lock) = move loaded
+            defer std.sys.Fs.Lock.release(move lock)
+            let state = Shared.new_mutex(initial)
+            defer Shared.release_mutex(move state)
+            provide { bfuser.examples.simple.Filesystem.PersistentSimple(Shared.share(state), "/unlinked-log") } {
+                let req = owner_request()
+                let root = bfuser.values.INodeNo.ROOT
+                create_replay_padding(req, root)?
+                let rw = bfuser.flags.OpenFlags { bits: 2 }
+                let ro = bfuser.flags.OpenFlags { bits: 0 }
+                let tmp = bfuser.filesystem.Filesystem.tmpfile(req, creation(root, 0o600, 0), rw, false)?
+                unlinked_ino = tmp.entry.attr.ino
+                bfuser.filesystem.Filesystem.write(req, file_at(unlinked_ino, tmp.opened.handle, 0), std.bytes.of_str("tmp"), bfuser.flags.WriteFlags.empty(), rw, .None)?
+                bfuser.filesystem.Filesystem.release(req, unlinked_ino, tmp.opened.handle, ro, .None, false)?
+                assert !std.sys.Fs.exists("/unlinked-log/contents/${unlinked_ino.value}")?
+            }
+        }
+        assert std.sys.Fs.read_text("/unlinked-log/simple-state.log")?.contains("\"Write\"")
+        let reopened = bfuser.examples.simple.SimpleState.load_persistent("/unlinked-log", false)?
+        let (initial, lock) = move reopened
+        defer std.sys.Fs.Lock.release(move lock)
+        let state = Shared.new_mutex(initial)
+        defer Shared.release_mutex(move state)
+        provide { bfuser.examples.simple.Filesystem.PersistentSimple(Shared.share(state), "/unlinked-log") } {
+            assert !std.sys.Fs.exists("/unlinked-log/contents/${unlinked_ino.value}")?
+        }
+    }
+}
+
+test "persistent simple store cleans owned content entries on fresh initialization" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.os.Libc } {
+        std.sys.Fs.make_dir_all("/fresh-clean/contents")?
+        std.sys.Fs.write("/fresh-clean/contents/99", std.bytes.of_str("orphan"))?
+        std.sys.Fs.write("/fresh-clean/contents/.tmp-stale", std.bytes.of_str("stale"))?
+        std.sys.Fs.write("/fresh-clean/contents/notes.txt", std.bytes.of_str("keep"))?
+        let loaded = bfuser.examples.simple.SimpleState.load_persistent("/fresh-clean", false)?
+        let (initial, lock) = move loaded
+        defer std.sys.Fs.Lock.release(move lock)
+        let state = Shared.new_mutex(initial)
+        defer Shared.release_mutex(move state)
+        provide { bfuser.examples.simple.Filesystem.PersistentSimple(Shared.share(state), "/fresh-clean") } {
+            assert !std.sys.Fs.exists("/fresh-clean/contents/99")?
+            assert !std.sys.Fs.exists("/fresh-clean/contents/.tmp-stale")?
+            assert std.sys.Fs.read_text("/fresh-clean/contents/notes.txt")? == "keep"
+        }
+    }
+}

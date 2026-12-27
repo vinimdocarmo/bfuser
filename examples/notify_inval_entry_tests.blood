@@ -1,0 +1,162 @@
+namespace bfuser.examples.notify_inval_entry
+
+priv const REQUEST: bfuser.filesystem.RequestContext = bfuser.filesystem.RequestContext {
+    id: bfuser.values.RequestId { value: 1 },
+    pid: 7,
+}
+
+priv const ROOT: bfuser.values.INodeNo = bfuser.values.INodeNo.ROOT
+priv const FILE: bfuser.values.INodeNo = bfuser.values.INodeNo { value: 2 }
+priv const TIMEOUT: bfuser.filesystem.CacheTime = bfuser.filesystem.CacheTime { seconds: 5 }
+
+priv fn dir_at(ino: bfuser.values.INodeNo, cookie: u64) -> bfuser.filesystem.DirectoryPosition {
+    bfuser.filesystem.DirectoryPosition {
+        ino,
+        handle: bfuser.values.FileHandle.STATELESS,
+        cookie: bfuser.filesystem.DirectoryCookie { value: cookie },
+    }
+}
+
+test "notify_inval_entry layer serves the timestamp name and tracks lookups" {
+    let state = Shared.new_mutex(EntryClockState.new(100, TIMEOUT))
+    defer Shared.release_mutex(move state)
+    provide { Filesystem.EntryClock(Shared.share(state)) } {
+        let root = bfuser.filesystem.Filesystem.getattr(REQUEST, ROOT, .None)?
+        assert root.attr.kind == .Directory
+        assert root.attr.perm.bits == 0o755
+        assert root.attr.nlink == 1
+        assert root.attr.size == 0
+        assert root.attr.mtime.seconds == 100
+        assert root.ttl == TIMEOUT
+
+        let entry = bfuser.filesystem.Filesystem.lookup(REQUEST, ROOT, std.bytes.of_str("Time_is_100"))?
+        assert entry.attr.ino == FILE
+        assert entry.attr.kind == .RegularFile
+        assert entry.attr.perm.bits == 0o000
+        assert entry.attr.size == 0
+        assert entry.attr.nlink == 1
+        assert entry.attr.blksize == 0
+        assert entry.entry_ttl == TIMEOUT
+        assert entry.attr_ttl == TIMEOUT
+        assert (try bfuser.filesystem.Filesystem.lookup(REQUEST, ROOT, std.bytes.of_str("Time_is_101"))).err() == .Some(bfuser.errno.Errno.ENOENT)
+        assert (try bfuser.filesystem.Filesystem.lookup(REQUEST, FILE, std.bytes.of_str("Time_is_100"))).err() == .Some(bfuser.errno.Errno.ENOENT)
+        assert (try bfuser.filesystem.Filesystem.getattr(REQUEST, bfuser.values.INodeNo { value: 9 }, .None)).err() == .Some(bfuser.errno.Errno.ENOENT)
+
+        let listing = bfuser.filesystem.Filesystem.readdir(REQUEST, dir_at(ROOT, 0), 4096)?
+        assert listing.entries.len() == 1
+        assert listing.entries[0].ino == FILE
+        assert listing.entries[0].kind == .RegularFile
+        assert listing.entries[0].name == std.bytes.of_str("Time_is_100")
+        assert listing.entries[0].next_cookie.value == 1
+        assert (bfuser.filesystem.Filesystem.readdir(REQUEST, dir_at(ROOT, 1), 4096)?).entries.len() == 0
+        assert (try bfuser.filesystem.Filesystem.readdir(REQUEST, dir_at(FILE, 0), 4096)).err() == .Some(bfuser.errno.Errno.ENOTDIR)
+
+        bfuser.filesystem.Filesystem.forget(REQUEST, bfuser.filesystem.Forget { ino: FILE, lookups: 1 })
+    }
+}
+
+test "notify_inval_entry update emits invalidation and expire frames through the notifier seam" {
+    let state = Shared.new_mutex(EntryClockState.new(100, TIMEOUT))
+    defer Shared.release_mutex(move state)
+    provide { Filesystem.EntryClock(Shared.share(state)) } {
+        let notifier = bfuser.notifier.Notifier.new(bfuser.flags.InitFlags.empty(), .None)
+        let sent: Vec<Vec<u8>> = []
+        update_name(state, 200, .Invalidate, notifier, {
+            bytes => {
+                sent.push(bytes.to_vec())
+                .Ok(())
+            }
+        })?
+        assert sent.len() == 0
+        assert (try bfuser.filesystem.Filesystem.lookup(REQUEST, ROOT, std.bytes.of_str("Time_is_200"))).is_ok()
+        assert (try bfuser.filesystem.Filesystem.lookup(REQUEST, ROOT, std.bytes.of_str("Time_is_100"))).err() == .Some(bfuser.errno.Errno.ENOENT)
+
+        update_name(state, 300, .Invalidate, notifier, {
+            bytes => {
+                sent.push(bytes.to_vec())
+                .Ok(())
+            }
+        })?
+        assert sent.len() == 1
+        assert sent[0] == bfuser.protocol.encode_notification(.InvalidateEntry {
+            parent: ROOT,
+            name: std.bytes.of_str("Time_is_200"),
+        })?.to_bytes()
+
+        let refused = try update_name(state, 400, .Expire, notifier, {
+            bytes => {
+                sent.push(bytes.to_vec())
+                .Ok(())
+            }
+        })
+        let .Err(error) = refused else {
+            assert false
+            return
+        }
+        assert error == bfuser.notifier.NotifierError.Unsupported
+        assert error.errno() == bfuser.errno.Errno.ENOTSUP
+        assert sent.len() == 1
+        assert (try bfuser.filesystem.Filesystem.lookup(REQUEST, ROOT, std.bytes.of_str("Time_is_400"))).is_ok()
+
+        let capable = bfuser.notifier.Notifier.new(bfuser.flags.InitFlags.FUSE_HAS_EXPIRE_ONLY, .None)
+        update_name(state, 500, .Expire, capable, {
+            bytes => {
+                sent.push(bytes.to_vec())
+                .Ok(())
+            }
+        })?
+        assert sent.len() == 2
+        assert sent[1] == bfuser.protocol.encode_notification(.ExpireEntry {
+            parent: ROOT,
+            name: std.bytes.of_str("Time_is_400"),
+        })?.to_bytes()
+
+        update_name(state, 600, .Disabled, capable, {
+            bytes => {
+                sent.push(bytes.to_vec())
+                .Ok(())
+            }
+        })?
+        assert sent.len() == 2
+        let listing = bfuser.filesystem.Filesystem.readdir(REQUEST, dir_at(ROOT, 0), 4096)?
+        assert listing.entries[0].name == std.bytes.of_str("Time_is_600")
+
+        bfuser.filesystem.Filesystem.forget(REQUEST, bfuser.filesystem.Forget { ino: FILE, lookups: 2 })
+        update_name(state, 700, .Invalidate, capable, {
+            bytes => {
+                sent.push(bytes.to_vec())
+                .Ok(())
+            }
+        })?
+        assert sent.len() == 2
+        assert (bfuser.filesystem.Filesystem.readdir(REQUEST, dir_at(ROOT, 0), 4096)?).entries[0].name == std.bytes.of_str("Time_is_700")
+    }
+}
+
+test "notify_inval_entry connection update sends invalidation and expiry frames" {
+    let state = Shared.new_mutex(EntryClockState.new(100, TIMEOUT))
+    defer Shared.release_mutex(move state)
+    let link = bfuser.session.MemoryConnection.new()
+    defer link.release()
+    provide {
+        Filesystem.EntryClock(Shared.share(state)),
+        bfuser.session.Connection.Memory(link.state()),
+    } {
+        let _ = bfuser.filesystem.Filesystem.lookup(REQUEST, ROOT, std.bytes.of_str("Time_is_100"))?
+        let invalidate = bfuser.notifier.Notifier.new(bfuser.flags.InitFlags.empty(), .None)
+        update_name_connection(state, 200, .Invalidate, invalidate)?
+        let expire = bfuser.notifier.Notifier.new(bfuser.flags.InitFlags.FUSE_HAS_EXPIRE_ONLY, .None)
+        update_name_connection(state, 300, .Expire, expire)?
+        update_name_connection(state, 400, .Disabled, expire)?
+    }
+    let sent = link.sent_frames()
+    assert sent.len() == 2
+    assert sent[0].to_bytes() == bfuser.protocol.encode_notification(.InvalidateEntry {
+        parent: ROOT,
+        name: std.bytes.of_str("Time_is_100"),
+    })?.to_bytes()
+    assert sent[1].to_bytes() == bfuser.protocol.encode_notification(.ExpireEntry {
+        parent: ROOT,
+        name: std.bytes.of_str("Time_is_200"),
+    })?.to_bytes()
+}

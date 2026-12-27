@@ -1,0 +1,108 @@
+namespace bfuser_example_null
+
+priv const SESSION_ID: u64 = 1
+
+priv fn config_from(args: view bfuser.examples.null_cli.NullArgs) -> bfuser.linux.Config {
+    let mount_options: Vec<bfuser.linux.MountOption> = []
+    if args.auto_unmount {
+        mount_options.push(.AutoUnmount)
+    }
+    for option in args.options {
+        mount_options.push(.Custom(option.clone()))
+    }
+    let acl: bfuser.linux.SessionAcl = if args.allow_root { .RootAndOwner } else { .Owner }
+    if args.auto_unmount && !args.allow_root {
+        acl = .All
+    }
+    bfuser.linux.Config {
+        mount_options,
+        acl,
+        n_threads: .Some(args.n_threads),
+        clone_fd: args.clone_fd,
+    }
+}
+
+priv fn serve_run(
+    move args: bfuser.examples.null_cli.NullArgs,
+    move stop: std.sync.Shared<std.sync.WaitFlag>,
+) -> u8 needs {
+    bfuser.linux.Kernel,
+    bfuser.linux.MountHelperHost,
+    bfuser.linux.ProcessIdentity,
+    bfuser.session.SyncFilesystem,
+    std.sys.Stdio,
+    std.tasks.Tasks,
+} {
+    defer std.sync.Shared.release(move stop)
+    let mountpoint = args.mountpoint.clone()
+    let background = args.n_threads > 1u64 || args.clone_fd
+    let config = config_from(args)
+    if background {
+        let result: Result<bfuser.linux.BackgroundMountResult<bool>, bfuser.linux.ServeError> =
+            try {
+                bfuser.linux.mount_and_serve_background(
+                    mountpoint,
+                    config,
+                    SESSION_ID,
+                    |_session_control, _mount_control| {
+                        std.sync.Shared.with(stop, { flag => std.sync.WaitFlag.wait_cancel(flag, .None) })
+                    },
+                )?
+            };
+        return match move result {
+            .Ok(background) => bfuser.examples.launcher.background_status(
+                "bfuser-example-null",
+                background,
+            ),
+            .Err(error) => bfuser.examples.launcher.serve_error(
+                "bfuser-example-null",
+                error,
+            ),
+        }
+    }
+    let outcome: Result<bfuser.linux.ServeOutcome, bfuser.linux.ServeError> =
+        try { bfuser.linux.mount_and_serve(mountpoint, config, SESSION_ID)? }
+    match move outcome {
+        .Ok(_) => 0,
+        .Err(error) => bfuser.examples.launcher.serve_error(
+            "bfuser-example-null",
+            error,
+        ),
+    }
+}
+
+pub fn main() -> u8 {
+    let stop = std.sync.Shared.new(std.sync.WaitFlag.new())
+    defer std.sync.Shared.release(move stop)
+    provide {
+        std.sys.Host,
+        std.os.Libc,
+        bfuser.linux.NativeMountSyscalls,
+        bfuser.linux.NativeWritevSys,
+        bfuser.linux.NativeProcessIdentity,
+        bfuser.mount_helper.Native,
+        bfuser.linux.MountSyscalls.Native,
+        bfuser.linux.Kernel.Libc,
+        bfuser.linux.MountHelperHost.Live,
+        bfuser.linux.ProcessIdentity.Native,
+        std.tasks.PoolTasks,
+        bfuser.examples.null.Filesystem.Null,
+        bfuser.examples.launcher.Filesystem.StopSignal(std.sync.Shared.share(stop)),
+        bfuser.session.SyncFilesystem.Adapter,
+    } {
+        let raw_args = std.os.args()
+        let cli = bfuser.examples.null_cli.parse(raw_args.view_of())
+        match move cli {
+            .Help => {
+                bfuser.examples.launcher.print_stdout(bfuser.examples.null_cli.USAGE)
+                0
+            },
+            .Error(message) => bfuser.examples.launcher.usage_error(
+                "bfuser-example-null",
+                message,
+                bfuser.examples.null_cli.USAGE,
+            ),
+            .Serve(args) => serve_run(move args, std.sync.Shared.share(stop)),
+        }
+    }
+}

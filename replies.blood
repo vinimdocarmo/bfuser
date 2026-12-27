@@ -72,6 +72,32 @@ pub struct CreateReply {
     pub opened: OpenReply,
 }
 
+/// Build an ordinary create reply with a validated non-passthrough open mode.
+/// `FOPEN_PASSTHROUGH` is rejected with `EINVAL`; use `CreateReply.passthrough` or
+/// `bfuser.linux.BackingId.create_reply` for a backing registration.
+pub fn CreateReply.ordinary(
+    move entry: EntryReply,
+    handle: bfuser.values.FileHandle,
+    flags: bfuser.flags.FopenFlags,
+) -> CreateReply fails { bfuser.errno.Errno } {
+    let opened = OpenReply.ordinary(handle, flags)?
+    CreateReply { entry, opened }
+}
+
+/// Build a create reply whose open half carries a backing registration. The
+/// `FOPEN_PASSTHROUGH` bit is added to the supplied reply flags.
+pub fn CreateReply.passthrough(
+    move entry: EntryReply,
+    handle: bfuser.values.FileHandle,
+    flags: bfuser.flags.FopenFlags,
+    backing_id: BackingId,
+) -> CreateReply {
+    CreateReply {
+        entry,
+        opened: OpenReply.passthrough(handle, flags, backing_id),
+    }
+}
+
 /// The protocol can send segments without concatenating them.
 pub enum DataReply {
     Bytes(Vec<u8>),
@@ -135,6 +161,16 @@ pub fn XattrReply.from_bytes(move data: Vec<u8>, size: u32) -> XattrReply fails 
         fail bfuser.errno.Errno.ERANGE
     }
     if size == 0 { .Size(len.to_u32()) } else { .Data(move data) }
+}
+
+/// Join attribute names as Linux `listxattr` expects and apply the size contract.
+pub fn XattrReply.from_names(move names: Vec<Vec<u8>>, size: u32) -> XattrReply fails { bfuser.errno.Errno } {
+    let data = std.bytes.Bytes.new()
+    for name in move names {
+        data.push_bytes(name)
+        data.push_byte(0)
+    }
+    XattrReply.from_bytes(data.into_vec(), size)?
 }
 
 pub struct DirectoryEntry {

@@ -1,0 +1,216 @@
+namespace bfuser.session
+
+/// Map one decoded `bfuser.protocol.Operation` record to the synchronous reply-taking
+/// filesystem callbacks. Session policy that must run before the callback lives here.
+pub fn dispatch_operation(
+    header: bfuser.protocol.RequestHeader,
+    context: bfuser.filesystem.RequestContext,
+    move operation: bfuser.protocol.Operation,
+    outbox: ReplyOutbox,
+    page_size: u32,
+) -> () needs { SyncFilesystem } {
+    let ino = header.nodeid
+    match move operation {
+        .Init(_) => {
+            let reply: Reply<()> = outbox.reply(context.id)
+            let _ = reply.error(bfuser.errno.Errno.EIO)
+        },
+        .Destroy => {
+            let reply: Reply<()> = outbox.reply(context.id)
+            let _ = reply.error(bfuser.errno.Errno.EIO)
+        },
+        .Interrupt { target } => {
+            let _ = target
+        },
+        .Forget { lookups } => {
+            SyncFilesystem.forget(context, bfuser.filesystem.Forget { ino, lookups })
+        },
+        .BatchForget { nodes } => {
+            SyncFilesystem.batch_forget(context, nodes)
+        },
+        .Lookup { name } => {
+            let reply: Reply<bfuser.filesystem.EntryReply> = outbox.reply(context.id)
+            SyncFilesystem.lookup(context, ino, name, move reply)
+        },
+        .GetAttr { handle } => {
+            let reply: Reply<bfuser.filesystem.AttrReply> = outbox.reply(context.id)
+            SyncFilesystem.getattr(context, ino, handle, move reply)
+        },
+        .SetAttr { handle, changes, kill_suid_gid } => {
+            let reply: Reply<bfuser.filesystem.AttrReply> = outbox.reply(context.id)
+            SyncFilesystem.setattr(context, ino, handle, changes, kill_suid_gid, move reply)
+        },
+        .Statx { handle, mask } => {
+            let reply: Reply<bfuser.filesystem.StatxReply> = outbox.reply(context.id)
+            SyncFilesystem.statx(context, ino, handle, mask, move reply)
+        },
+        .ReadLink => {
+            let reply: Reply<bfuser.filesystem.DataReply> = outbox.reply(context.id)
+            SyncFilesystem.readlink(context, ino, move reply)
+        },
+        .SymLink { name, target, owner, security_contexts } => {
+            let reply: Reply<bfuser.filesystem.EntryReply> = outbox.reply(context.id)
+            SyncFilesystem.symlink(context, ino, name, target, owner, security_contexts, move reply)
+        },
+        .MkNod { creation, name, kind, rdev } => {
+            let reply: Reply<bfuser.filesystem.EntryReply> = outbox.reply(context.id)
+            SyncFilesystem.mknod(context, creation, name, kind, rdev, move reply)
+        },
+        .MkDir { creation, name } => {
+            let reply: Reply<bfuser.filesystem.EntryReply> = outbox.reply(context.id)
+            SyncFilesystem.mkdir(context, creation, name, move reply)
+        },
+        .Unlink { name } => {
+            let reply: Reply<()> = outbox.reply(context.id)
+            SyncFilesystem.unlink(context, ino, name, move reply)
+        },
+        .RmDir { name } => {
+            let reply: Reply<()> = outbox.reply(context.id)
+            SyncFilesystem.rmdir(context, ino, name, move reply)
+        },
+        .Rename { new_parent, name, new_name, flags, owner } => {
+            let reply: Reply<()> = outbox.reply(context.id)
+            SyncFilesystem.rename(context, ino, name, new_parent, new_name, flags, owner, move reply)
+        },
+        .Link { ino: target, new_name } => {
+            let reply: Reply<bfuser.filesystem.EntryReply> = outbox.reply(context.id)
+            SyncFilesystem.link(context, target, ino, new_name, move reply)
+        },
+        .Open { flags, kill_suid_gid } => {
+            let reply: Reply<bfuser.filesystem.OpenReply> = outbox.reply(context.id)
+            SyncFilesystem.open(context, ino, flags, kill_suid_gid, move reply)
+        },
+        .Read { file, size, flags, lock_owner } => {
+            let reply: Reply<bfuser.filesystem.DataReply> = outbox.reply(context.id)
+            SyncFilesystem.read(context, file, size, flags, lock_owner, move reply)
+        },
+        .Write { file, data, write_flags, flags, lock_owner } => {
+            let reply: Reply<bfuser.filesystem.WriteReply> = outbox.reply(context.id)
+            SyncFilesystem.write(context, file, data, write_flags, flags, lock_owner, move reply)
+        },
+        .Flush { handle, lock_owner } => {
+            let reply: Reply<()> = outbox.reply(context.id)
+            SyncFilesystem.flush(context, ino, handle, lock_owner, move reply)
+        },
+        .Release { handle, flags, lock_owner, flush } => {
+            let reply: Reply<()> = outbox.reply(context.id)
+            SyncFilesystem.release(context, ino, handle, flags, lock_owner, flush, move reply)
+        },
+        .FSync { handle, datasync } => {
+            let reply: Reply<()> = outbox.reply(context.id)
+            SyncFilesystem.fsync(context, ino, handle, datasync, move reply)
+        },
+        .StatFs => {
+            let reply: Reply<bfuser.filesystem.StatfsReply> = outbox.reply(context.id)
+            SyncFilesystem.statfs(context, ino, move reply)
+        },
+        .SetXAttr { name, value, flags, ext_flags, kill_sgid } => {
+            let unknown = ext_flags.bits & ~bfuser.flags.SetXattrExtFlags.FUSE_SETXATTR_ACL_KILL_SGID.bits
+            if unknown != 0u32 {
+                let reply: Reply<()> = outbox.reply(context.id)
+                let _ = reply.error(bfuser.errno.Errno.ENOTSUP)
+            } else {
+                let reply: Reply<()> = outbox.reply(context.id)
+                SyncFilesystem.setxattr(context, ino, name, value, flags, kill_sgid, move reply)
+            }
+        },
+        .GetXAttr { name, size } => {
+            let reply: Reply<bfuser.filesystem.XattrReply> = outbox.reply(context.id)
+            SyncFilesystem.getxattr(context, ino, name, size, move reply)
+        },
+        .ListXAttr { size } => {
+            let reply: Reply<bfuser.filesystem.XattrReply> = outbox.reply(context.id)
+            SyncFilesystem.listxattr(context, ino, size, move reply)
+        },
+        .RemoveXAttr { name } => {
+            let reply: Reply<()> = outbox.reply(context.id)
+            SyncFilesystem.removexattr(context, ino, name, move reply)
+        },
+        .OpenDir { flags } => {
+            let reply: Reply<bfuser.filesystem.OpenReply> = outbox.reply(context.id)
+            SyncFilesystem.opendir(context, ino, flags, move reply)
+        },
+        .ReadDir { dir, size } => {
+            let reply: Reply<bfuser.filesystem.DirectoryReply> =
+                outbox.reply_with_meta(context.id, ReplyMeta { directory_size: size })
+            SyncFilesystem.readdir(context, dir, size, move reply)
+        },
+        .ReadDirPlus { dir, size } => {
+            let reply: Reply<bfuser.filesystem.DirectoryPlusReply> =
+                outbox.reply_with_meta(context.id, ReplyMeta { directory_size: size })
+            SyncFilesystem.readdirplus(context, dir, size, move reply)
+        },
+        .ReleaseDir { handle, flags } => {
+            let reply: Reply<()> = outbox.reply(context.id)
+            SyncFilesystem.releasedir(context, ino, handle, flags, move reply)
+        },
+        .FSyncDir { handle, datasync } => {
+            let reply: Reply<()> = outbox.reply(context.id)
+            SyncFilesystem.fsyncdir(context, ino, handle, datasync, move reply)
+        },
+        .GetLk { handle, owner, range, lock_type } => {
+            let reply: Reply<bfuser.filesystem.LockReply> = outbox.reply(context.id)
+            SyncFilesystem.getlk(context, ino, handle, owner, range, lock_type, move reply)
+        },
+        .SetLk { handle, lock, flock } => {
+            let reply: Reply<()> = outbox.reply(context.id)
+            if flock {
+                SyncFilesystem.flock(context, ino, handle, lock.owner, lock.lock_type, lock.pid, lock.wait, move reply)
+            } else {
+                SyncFilesystem.setlk(context, ino, handle, lock, move reply)
+            }
+        },
+        .Access { mask } => {
+            let reply: Reply<()> = outbox.reply(context.id)
+            SyncFilesystem.access(context, ino, mask, move reply)
+        },
+        .Create { creation, name, flags, kill_suid_gid } => {
+            let reply: Reply<bfuser.filesystem.CreateReply> = outbox.reply(context.id)
+            SyncFilesystem.create(context, creation, name, flags, kill_suid_gid, move reply)
+        },
+        .BMap { block_size, block } => {
+            let reply: Reply<bfuser.filesystem.BlockReply> = outbox.reply(context.id)
+            SyncFilesystem.bmap(context, ino, block_size, block, move reply)
+        },
+        .IoCtl { handle, flags, cmd, input, out_size } => {
+            if flags.contains(bfuser.flags.IoctlFlags.FUSE_IOCTL_UNRESTRICTED) {
+                let reply: Reply<()> = outbox.reply(context.id)
+                let _ = reply.error(bfuser.errno.Errno.ENOSYS)
+            } else {
+                let reply: Reply<bfuser.filesystem.IoctlReply> = outbox.reply(context.id)
+                SyncFilesystem.ioctl(context, ino, handle, flags, cmd, input, out_size, move reply)
+            }
+        },
+        .Poll { handle, events, wake_handle } => {
+            let reply: Reply<bfuser.flags.PollEvents> = outbox.reply(context.id)
+            SyncFilesystem.poll(context, ino, handle, events, wake_handle, move reply)
+        },
+        .NotifyReply { data } => {
+            let _ = data
+            let reply: Reply<()> = outbox.reply(context.id)
+            let _ = reply.error(bfuser.errno.Errno.ENOSYS)
+        },
+        .FAllocate { file, length, mode } => {
+            let reply: Reply<()> = outbox.reply(context.id)
+            SyncFilesystem.fallocate(context, file, length, mode, move reply)
+        },
+        .Lseek { file, whence } => {
+            let reply: Reply<bfuser.filesystem.SeekReply> = outbox.reply(context.id)
+            SyncFilesystem.lseek(context, file, whence, move reply)
+        },
+        .CopyFileRange { source, destination, length, flags, wide } => {
+            let effective_len = bfuser.filesystem.effective_copy_len(length, wide, page_size)
+            let reply: Reply<bfuser.filesystem.CopyReply> =
+                outbox.reply_with_meta(context.id, ReplyMeta { copy_wide: wide })
+            SyncFilesystem.copy_file_range(context, source, destination, effective_len, flags, move reply)
+        },
+        .SyncFs => {
+            let reply: Reply<()> = outbox.reply(context.id)
+            SyncFilesystem.syncfs(context, ino, move reply)
+        },
+        .TmpFile { creation, flags, kill_suid_gid } => {
+            let reply: Reply<bfuser.filesystem.CreateReply> = outbox.reply(context.id)
+            SyncFilesystem.tmpfile(context, creation, flags, kill_suid_gid, move reply)
+        },
+    }
+}

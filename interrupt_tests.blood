@@ -1,0 +1,157 @@
+namespace bfuser.session
+
+priv fn ctx(id: u64) -> bfuser.filesystem.RequestContext {
+    bfuser.filesystem.RequestContext {
+        id: bfuser.values.RequestId { value: id },
+        pid: 9,
+    }
+}
+
+priv fn req(id: u64) -> bfuser.values.RequestId {
+    bfuser.values.RequestId { value: id }
+}
+
+priv fn notice(interrupt_id: u64, target: u64) -> InterruptNotice {
+    InterruptNotice { context: ctx(interrupt_id), target: req(target) }
+}
+
+test "an early interrupt is held until dispatch and retried once after the first delay" {
+    let tracker = InterruptTracker.new()
+    defer tracker.release()
+    let early = tracker.on_interrupt(notice(100, 7), 0)
+    assert early == InterruptDecision.Held
+    assert tracker.parked_count() == 1
+    assert !tracker.is_tracked(req(7))
+
+    let begun = tracker.begin_dispatch(req(7), 0)
+    assert begun.tracked
+    assert begun.early_retry_at == .Some(INTERRUPT_AGAIN_FIRST_NS)
+    assert tracker.parked_count() == 0
+    assert tracker.is_tracked(req(7))
+    assert tracker.next_due(INTERRUPT_AGAIN_FIRST_NS - 1) is .None
+
+    let due = tracker.next_due(INTERRUPT_AGAIN_FIRST_NS)
+    let .Some(due) = due else { assert false; return }
+    assert due.target == req(7)
+    assert due.context.id == req(100)
+    assert tracker.complete_interrupt(due, .Taken, INTERRUPT_AGAIN_FIRST_NS) == InterruptFollowup.Done
+
+    tracker.answered(req(7))
+    assert !tracker.is_tracked(req(7))
+    assert tracker.returned(req(7)) is .None
+    assert tracker.next_due(10 * INTERRUPT_AGAIN_MAX_NS) is .None
+}
+
+test "an interrupt of a tracked request passes on immediately" {
+    let tracker = InterruptTracker.new()
+    defer tracker.release()
+    let _ = tracker.begin_dispatch(req(8), 0)
+    let decision = tracker.on_interrupt(notice(101, 8), 5)
+    let .PassOn(received) = decision else { assert false; return }
+    assert received.target == req(8)
+    assert tracker.complete_interrupt(received, .Taken, 5) == InterruptFollowup.Done
+}
+
+test "EAGAIN retries with doubling backoff capped at one second" {
+    let tracker = InterruptTracker.new()
+    defer tracker.release()
+    let _ = tracker.begin_dispatch(req(9), 0)
+    let .PassOn(first) = tracker.on_interrupt(notice(102, 9), 0) else {
+        assert false
+        return
+    }
+    assert tracker.complete_interrupt(first, .Again, 0) == InterruptFollowup.RetryScheduled(10_000_000)
+    assert tracker.next_due(9_999_999) is .None
+
+    let .Some(second) = tracker.next_due(10_000_000) else { assert false; return }
+    assert tracker.complete_interrupt(second, .Again, 10_000_000) == InterruptFollowup.RetryScheduled(30_000_000)
+    let .Some(third) = tracker.next_due(30_000_000) else { assert false; return }
+    assert tracker.complete_interrupt(third, .Again, 30_000_000) == InterruptFollowup.RetryScheduled(70_000_000)
+    let .Some(fourth) = tracker.next_due(70_000_000) else { assert false; return }
+    assert tracker.complete_interrupt(fourth, .Again, 70_000_000) == InterruptFollowup.RetryScheduled(150_000_000)
+    let .Some(fifth) = tracker.next_due(150_000_000) else { assert false; return }
+    assert tracker.complete_interrupt(fifth, .Again, 150_000_000) == InterruptFollowup.RetryScheduled(310_000_000)
+    let .Some(sixth) = tracker.next_due(310_000_000) else { assert false; return }
+    assert tracker.complete_interrupt(sixth, .Again, 310_000_000) == InterruptFollowup.RetryScheduled(630_000_000)
+    let .Some(seventh) = tracker.next_due(630_000_000) else { assert false; return }
+    assert tracker.complete_interrupt(seventh, .Again, 630_000_000) == InterruptFollowup.RetryScheduled(1_270_000_000)
+    let .Some(eighth) = tracker.next_due(1_270_000_000) else { assert false; return }
+    assert tracker.complete_interrupt(eighth, .Again, 1_270_000_000) == InterruptFollowup.RetryScheduled(2_270_000_000)
+    let .Some(ninth) = tracker.next_due(2_270_000_000) else { assert false; return }
+    assert tracker.complete_interrupt(ninth, .Again, 2_270_000_000) == InterruptFollowup.RetryScheduled(3_270_000_000)
+}
+
+test "a stale interrupt after an answer expires without reaching the filesystem" {
+    let tracker = InterruptTracker.new()
+    defer tracker.release()
+    let _ = tracker.begin_dispatch(req(10), 0)
+    tracker.answered(req(10))
+    assert tracker.on_interrupt(notice(103, 10), 5) == InterruptDecision.Held
+    assert tracker.parked_count() == 1
+    let _ = tracker.begin_dispatch(req(11), 5 + INTERRUPT_PARKED_FOR_NS + 1)
+    assert tracker.parked_count() == 0
+    let begun = tracker.begin_dispatch(req(10), 2 * INTERRUPT_PARKED_FOR_NS)
+    assert begun.early_retry_at is .None
+}
+
+test "an interrupt on return is passed on only while the request is unanswered" {
+    let tracker = InterruptTracker.new()
+    defer tracker.release()
+    let _ = tracker.begin_dispatch(req(12), 0)
+    let .PassOn(first) = tracker.on_interrupt(notice(104, 12), 1) else {
+        assert false
+        return
+    }
+    let returned = tracker.returned(req(12))
+    let .Some(again) = returned else { assert false; return }
+    assert again.target == first.target
+    tracker.answered(req(12))
+    assert tracker.returned(req(12)) is .None
+}
+
+test "ENOSYS disables interrupt callbacks and the kernel taking ENOSYS stops tracking" {
+    let tracker = InterruptTracker.new()
+    defer tracker.release()
+    let _ = tracker.begin_dispatch(req(13), 0)
+    let .PassOn(first) = tracker.on_interrupt(notice(105, 13), 0) else {
+        assert false
+        return
+    }
+    let followup = tracker.complete_interrupt(first, .Unsupported, 0)
+    match followup {
+        .AnswerEnosys(id, _route) => assert id == req(105),
+        _ => assert false,
+    }
+    assert tracker.is_unsupported()
+    let unsupported_decision = tracker.on_interrupt(notice(106, 14), 1)
+    match unsupported_decision {
+        .AnswerEnosys(id, _route) => assert id == req(106),
+        _ => assert false,
+    }
+
+    tracker.kernel_took_enosys()
+    assert tracker.is_off()
+    assert !tracker.is_tracked(req(13))
+    let later = tracker.begin_dispatch(req(15), 2)
+    assert !later.tracked
+    let off_decision = tracker.on_interrupt(notice(107, 15), 3)
+    match off_decision {
+        .AnswerEnosys(id, _route) => assert id == req(107),
+        _ => assert false,
+    }
+    assert tracker.next_due(INTERRUPT_AGAIN_MAX_NS) is .None
+}
+
+test "interrupt state can complete the original request with EINTR without a second reply" {
+    let tracker = InterruptTracker.new()
+    defer tracker.release()
+    let _ = tracker.begin_dispatch(req(16), 0)
+    let .PassOn(interrupt) = tracker.on_interrupt(notice(108, 16), 0) else {
+        assert false
+        return
+    }
+    assert tracker.complete_interrupt(interrupt, .Taken, 0) == InterruptFollowup.Done
+    tracker.answered(req(16))
+    assert tracker.on_interrupt(notice(109, 16), 1) == InterruptDecision.Held
+    assert tracker.next_due(INTERRUPT_AGAIN_MAX_NS) is .None
+}

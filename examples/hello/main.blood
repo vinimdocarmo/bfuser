@@ -1,0 +1,39 @@
+namespace bfuser_example_hello
+
+pub fn main() -> u8 {
+    provide {
+        std.sys.Host,
+        std.os.Libc,
+        bfuser.linux.NativeMountSyscalls,
+        bfuser.linux.NativeWritevSys,
+        bfuser.linux.NativeProcessIdentity,
+        bfuser.mount_helper.Native,
+        bfuser.linux.MountSyscalls.Native,
+        bfuser.linux.Kernel.Libc,
+        bfuser.linux.MountHelperHost.Live,
+        bfuser.linux.ProcessIdentity.Native,
+        std.tasks.PoolTasks,
+    } {
+        let raw_args = std.os.args()
+        let cli = bfuser.examples.hello_cli.parse(raw_args.view_of())
+        match move cli {
+            .Help => {
+                bfuser.examples.launcher.print_stdout(bfuser.examples.hello_cli.USAGE)
+                0
+            },
+            .Error(message) => bfuser.examples.launcher.usage_error(
+                bfuser.examples.hello_launcher.PROGRAM_HELLO,
+                message,
+                bfuser.examples.hello_cli.USAGE,
+            ),
+            .Serve(args) => if args.async_mode {
+                bfuser.examples.hello_launcher.serve_session_thread(
+                    bfuser.examples.hello_launcher.PROGRAM_HELLO,
+                    move args,
+                )
+            } else {
+                bfuser.examples.hello_launcher.serve_sync(move args)
+            },
+        }
+    }
+}
