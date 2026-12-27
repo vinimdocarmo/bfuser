@@ -8,7 +8,8 @@ release, publish, or fetch it as a dependency. These rules follow the
 
 ## Opening status
 
-Recorded on 2026-12-27. Repeat these checks before a release.
+This baseline records the repository state when this document was written.
+Repeat these checks before a release.
 
 | Check | Result |
 | --- | --- |
@@ -50,9 +51,11 @@ For a commit pin, replace `tag` with the full 40-character lowercase SHA-1:
 ```
 
 Omit `path` when the package is at the repository root. Keep `tag` and `rev`
-separate. Blood does not accept semver ranges, a short commit SHA, or the tag
-spelling without the leading `v`. A tag named `v0.1.0` needs `tag: "v0.1.0"`.
-The CLI form is `blood pkg add github:vinimdocarmo/bfuser@v0.1.0` or
+separate. Blood accepts the exact tag name written in `tag`. This project uses
+semver tags named `vX.Y.Z`, so `tag` must be `vX.Y.Z`. A lookup for another
+spelling such as `0.1.0` fails when only `v0.1.0` exists. Blood does not accept
+semver ranges or a short commit SHA. The CLI form is
+`blood pkg add github:vinimdocarmo/bfuser@v0.1.0` or
 `blood pkg add github:vinimdocarmo/bfuser@<40-hex>`, with `--path`, `--caps`,
 and `--allow-ffi` matching the gates above.
 
@@ -150,14 +153,15 @@ foundation and Linux backend branches land on the canonical repository.
    kernel, FUSE ABI, mount mode, privilege, helper, `/dev/fuse`, worker, and
    descriptor metadata required by the parity matrix. Record emulated x86-64 as
    emulated, not as native hardware.
-5. Run both selectors: one consumer pins `tag: "vX.Y.Z"` and one pins the full
-   `rev`. Run both on x86-64 and arm64. The tag run waits for a canonical
-   release tag. Record the selector, manifest URL and path, lock `ref`,
-   `commit`, and `hash`, exact command, environment, and outcome.
+5. Before tagging, run the commit-pin consumer on x86-64 and arm64. After the
+   canonical tag exists, run an independent tag-pin consumer and an independent
+   commit-pin consumer on both architectures. Record the selector, manifest
+   URL and path, lock `ref`, `commit`, and `hash`, exact command, environment,
+   and outcome.
 6. Store each run under the parity evidence directory using the evidence
-   template from issue #13, then update the parity matrix with the shipped
-   bfuser revision and version, Blood `0.0.23`, target, environment, and
-   evidence links. Skipped and unavailable cases never count as passes.
+   template from issue #13. Update the parity matrix with the shipped bfuser
+   revision and version, Blood `0.0.23`, target, environment, and evidence
+   links. Skipped and unavailable cases never count as passes.
 
 ## Canonical release checklist
 
@@ -167,24 +171,32 @@ foundation and Linux backend branches land on the canonical repository.
 - [ ] Keep `vinimdocarmo/bfuser-sha256-archive` out of the release path, tags,
       release notes, manifests, consumer fixtures, and documentation links that
       define a release target or dependency.
-- [ ] Confirm the required build, deterministic protocol, live-mount, and
-      fetched-consumer evidence is recorded for Linux x86-64 and arm64.
+- [ ] Confirm the required build, deterministic protocol, and live-mount
+      evidence is recorded for Linux x86-64 and arm64.
 - [ ] Set the package manifest `version` to the release semver and freeze the
       package path, capabilities, FFI declarations, exported services, and
       consumer checks.
-- [ ] Confirm the canonical repository fetches anonymously from a fresh
-      consumer on both architectures without private credentials. Record the
-      check as blocked while the repository is private or has no tag. Do not
-      change visibility or publish tags as part of a documentation change.
-- [ ] Create the annotated release tag on the verified 40-character commit in
-      the canonical repository only: `git tag -a vX.Y.Z -m "vX.Y.Z" <commit>`.
-      Push only that canonical tag when publishing the release.
-- [ ] Publish the GitHub release only from the canonical SHA-1 repository. Do
-      not publish tags or maintenance updates from the archive.
-- [ ] After tagging, repeat the fresh tag-pin and commit-pin consumers on both
-      architectures with lock verification, wrapper build, protocol checks, and
-      real-mount checks. Update the parity matrix with the shipped version,
-      environment, and evidence links.
+- [ ] Before creating a tag, confirm the canonical repository fetches
+      anonymously from a fresh commit-pin consumer on both architectures
+      without private credentials. Run lock verification, the wrapper build,
+      protocol checks, and real-mount checks. Record the check as blocked while
+      the repository is private. Do not change visibility or publish tags as
+      part of a documentation change.
+- [ ] Only after the pre-tag commit-pin evidence passes, create the annotated
+      release tag on the verified 40-character commit in the canonical
+      repository only: `git tag -a vX.Y.Z -m "vX.Y.Z" <commit>`. Push only that
+      canonical tag. Do not publish tags or maintenance updates from the
+      archive.
+- [ ] After pushing the tag, independently verify the pushed tag with a fresh
+      tag-pin consumer and a fresh commit-pin consumer on both architectures.
+      Run lock verification, the wrapper build, protocol checks, and real-mount
+      checks. Confirm the tag pin records `refs/tags/vX.Y.Z` and the same
+      resolved commit and hash as the commit pin.
+- [ ] Only after the post-tag tag-pin and commit-pin evidence passes, publish
+      the GitHub release from the canonical SHA-1 repository. Do not publish a
+      release from the archive.
+- [ ] Update the parity matrix with the shipped version, environments, and
+      evidence links. Keep skipped and unavailable cases out of the pass claim.
 
 ## Open gates for the future consumer fixture
 
