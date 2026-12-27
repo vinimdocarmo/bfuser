@@ -25,6 +25,68 @@ or expected mount-table effect cannot be achieved; they do not silently return a
 pass. Privileged direct mounts need root or `CAP_SYS_ADMIN`, and non-root
 `AutoUnmount` with the `Owner` ACL needs `fusermount3` 3.15 or later.
 
+## Live Linux workflow
+
+[`.github/workflows/live-linux.yml`](../.github/workflows/live-linux.yml) is the
+native privileged `/dev/fuse` lane for the already runnable live coverage. It is
+not a PR workflow: no `pull_request` trigger is present, it references no
+secrets, and it has only `contents: read` permission. It runs on:
+
+- `workflow_dispatch` (explicit operator dispatch);
+- an intentional push to `task/parity-integration` or `main` touching the live
+  lane inputs (the workflow, `scripts/live/**`, `examples/**`, root `*.blood`,
+  `native/**`, or the package/workspace manifests).
+
+The workflow uses the same native `ubuntu-24.04` / `ubuntu-24.04-arm` matrix and
+the same checksum-pinned Blood v0.0.23 install step as the mount-free workflow.
+It does not use a container, CPU emulation, or a self-hosted runner.
+
+The lane runs as root via passwordless `sudo` on the hosted runner host. Before
+running any test it probes and records the actual environment:
+
+- `/dev/fuse` exists as a character device and can be opened;
+- `fuse` is listed in `/proc/filesystems`;
+- uid 0, euid 0, and effective `CAP_SYS_ADMIN` from `/proc/self/status`;
+- uid/gid maps for the user namespace;
+- a real tmpfs mount/unmount probe for root mount permission;
+- `FUSERMOUNT_PATH` or detected `fusermount3`/`fusermount` helper path and
+  `-V` version;
+- `/etc/fuse.conf` `user_allow_other` state;
+- kernel, libc, OS release, runner label/name/image/arch/environment, Blood
+  version, and revision.
+
+It then runs the root live-tagged tests with
+`blood test --no-color --tag live --skip-tag live-unprivileged` and the nine
+verified example smoke commands:
+
+```sh
+bash examples/hello/smoke.sh
+bash examples/hello/smoke.sh --async
+bash examples/hello/smoke.sh --auto-unmount --allow-root
+bash examples/null/smoke.sh
+bash examples/null/smoke.sh --auto-unmount --allow-root
+bash examples/simple/smoke.sh
+bash examples/simple/smoke.sh --async
+bash examples/simple/smoke.sh --direct-io
+bash examples/simple/smoke.sh --auto-unmount
+```
+
+`scripts/live/run-live-ci.sh` writes `metadata.txt`, `results.tsv`, per-command
+logs, and a separate `posix-suites.txt` under the runner temp directory. The
+workflow publishes them to the step summary and uploads them as a run artifact.
+Prerequisite detection is fail-closed: a missing `/dev/fuse`, mount permission,
+capability, helper, or native machine records the live cases as
+`not-verified` and exits non-zero; it never counts a missing prerequisite as a
+pass. The root test summary is parsed so `failed`, `refused`, or `skipped` cases
+and an empty selection fail or report `not-verified` instead of passing.
+
+The pinned `pjdfstest` and `fuse-xfstests` suites are intentionally not bound to
+this lane. The runnable `examples/simple` is an in-memory layer that rejects the
+fixture flags `--data-dir`, `--suid`, `--dev`, `--idmap`, and `--posix-acl` and
+lacks the extended callbacks those suites exercise; see
+[`examples/simple/README.md`](../examples/simple/README.md). Their status stays
+separate in `posix-suites.txt` as `not-run-fixture-incompatible`, not `pass`.
+
 ## Runners and prerequisites
 
 Runner labels and private-repository behavior follow the official
@@ -74,16 +136,26 @@ and adds `blood` to `GITHUB_PATH`.
 | `linux-x86_64` | `blood-0.0.23-linux-x86_64.tar.gz` | `22bc7b4896607dfc0d69dab91db54416b94367b81646e77d12054f682866ec9a` |
 | `linux-arm64` | `blood-0.0.23-linux-arm64.tar.gz` | `d91624e00ac7560d213b17b6e0e44bd147710971a15a4fbd6985bf6efb506d7e` |
 
-`actions/checkout` is pinned to the `v7.0.1` commit SHA.
+The live workflow reuses these exact assets and checksums. `actions/checkout`
+is pinned to the `v7.0.1` commit SHA in both workflows, and the live workflow
+pins `actions/upload-artifact` to the `v4.6.2` commit SHA.
 
 ## Scope and pending evidence
 
 `blood test` discovers `*_tests.blood` files, so executable protocol and session
-tests run here. One local Linux arm64 mount-free run is recorded in
-[D-arm64-20261227-a](parity/evidence/D-arm64-20261227-a.md) for deterministic
-protocol cells only. No hosted CI run, x86-64 evidence, live mount, async
-evidence, or parity row outcome is recorded; this workflow does not mark any
-parity row as passing.
+tests run in the mount-free workflow. One local Linux arm64 mount-free run is
+recorded in [D-arm64-20261227-a](parity/evidence/D-arm64-20261227-a.md) for
+deterministic protocol cells only. The live workflow is prepared for the
+supported root live tests and hello/null/simple smoke slice, but no hosted live
+run has been recorded yet; x86-64 live evidence, full live async coverage, the
+pinned POSIX suites, and parity row outcomes remain pending. Neither workflow
+marks a parity row as passing.
+
+The live workflow's run metadata and per-case results are attached to each run
+as artifacts. A hosted live run becomes evidence only after its run record is
+added under `docs/parity/evidence/` and linked from
+[Environments and evidence](parity/environments.md); a completed workflow alone
+is not a parity claim.
 
 [hosted-runners]: https://docs.github.com/en/actions/reference/runners/github-hosted-runners
 [actions-billing]: https://docs.github.com/en/billing/concepts/product-billing/github-actions

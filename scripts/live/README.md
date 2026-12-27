@@ -1,11 +1,14 @@
 # Live POSIX suite preparation
 
-Prepared runner and checks for the live POSIX evidence in issue #14. No real
-suite run has been executed and no matrix cell or pass is recorded here.
+Prepared runners, checks, and the native `/dev/fuse` live CI lane for issue
+#14. No pinned pjdfstest or fuse-xfstests suite run has been executed and no
+matrix cell or pass is recorded here. The separate live CI lane runs the root
+live tests and supported hello/null/simple smoke commands only; its hosted
+execution evidence still needs to be recorded under `docs/parity/evidence/`.
 
-Blocked work remains until the bfuser examples and a mount fixture exist: bind
-one of the compatible fixture commands to the bfuser example filesystem, add
-Linux x86-64 and arm64 CI jobs with `/dev/fuse` and the required
+Blocked POSIX work remains until the bfuser examples and a mount fixture exist:
+bind one of the compatible fixture commands to the bfuser example filesystem,
+add Linux x86-64 and arm64 suite jobs for `/dev/fuse` with the required
 privileges/helpers, run both variants plus the idmapped and ACL groups, and
 feed the per-case results into the parity matrix owned by #13.
 
@@ -157,8 +160,15 @@ touch a real mount.
 - Complete the remaining pinned host/session, helper, `simple`, and passthrough
   cases. The supported hello/null/simple smoke slice is recorded in
   [`E-arm64-20261227-a`](../../docs/parity/evidence/E-arm64-20261227-a.md).
+- The native privileged `/dev/fuse` CI lane in
+  `.github/workflows/live-linux.yml` runs `run-live-ci.sh` for the root live
+  tests and the verified hello/null/simple smoke commands on hosted x86-64 and
+  arm64. It probes and records kernel, runner, FUSE helper, privilege, mount
+  permission, and per-case outcomes, fails missing prerequisites as
+  `not-verified`, and keeps pinned POSIX suites separate. Its first hosted run
+  and evidence record remain pending.
 - Run real pjdfstest and xfstests suites on disposable Linux x86-64 and arm64
   environments with `/dev/fuse` and record kernel, ABI, privilege, mount mode,
-  suite revisions, exclusions, and per-case outcomes in #13's matrix.
-- Add and verify the Linux CI binding after the mount fixture exists. CI is
-  intentionally not added in this preparation step.
+  suite revisions, exclusions, and per-case outcomes in #13's matrix. Bind
+  those suites into CI only after `examples/simple` satisfies their fixture
+  contract; they are not part of `run-live-ci.sh` today.
