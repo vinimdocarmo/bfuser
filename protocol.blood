@@ -1,0 +1,1627 @@
+/// Linux FUSE ABI 7.47 wire codec: headers, requests, replies, notifications, and INIT.
+/// The module is pure byte manipulation and has no OS or session dependencies.
+namespace bfuser.protocol
+
+pub const REQUEST_HEADER_SIZE: u64 = 40
+pub const REPLY_HEADER_SIZE: u64 = 16
+pub const INIT_IN_MIN_SIZE: u64 = 16
+pub const INIT_IN_SIZE: u64 = 64
+pub const INIT_OUT_SIZE: u64 = 64
+pub const INIT_OUT_COMPAT_SIZE: u64 = 8
+pub const INIT_OUT_COMPAT_22_SIZE: u64 = 24
+pub const MIN_WRITE_SIZE: u32 = 4096
+pub const MAX_WRITE_SIZE: u32 = 16_777_216
+pub const READ_BUFFER_SIZE: u64 = 16_781_312
+pub const MIN_READ_BUFFER: u64 = 8192
+/// Linux `UIO_MAXIOV`, the most iovecs one `writev` accepts.
+pub const MAX_IOVECS: u64 = 1024
+pub const FUSE_MAX_NR_SECCTX: u32 = 31
+pub const FUSE_EXT_GROUPS: u32 = 32
+pub const FUSE_LK_FLOCK: u32 = 1 << 0
+pub const FUSE_EXPIRE_ONLY: u32 = 1 << 0
+pub const FUSE_NOTIFY_INC_EPOCH_VERSION: bfuser.values.Version = bfuser.values.Version { major: 7, minor: 44 }
+pub const FUSE_NOTIFY_PRUNE_VERSION: bfuser.values.Version = bfuser.values.Version { major: 7, minor: 45 }
+pub const ABI_VERSION: bfuser.values.Version = bfuser.values.Version { major: 7, minor: 47 }
+pub const MINIMUM_ABI_VERSION: bfuser.values.Version = bfuser.values.Version { major: 7, minor: 6 }
+
+/// FUSE request opcode from the input header.
+@derive(Copy, Eq, Show)
+pub struct Opcode { pub bits: u32 }
+
+pub const Opcode.LOOKUP: Opcode = Opcode { bits: 1 }
+pub const Opcode.FORGET: Opcode = Opcode { bits: 2 }
+pub const Opcode.GETATTR: Opcode = Opcode { bits: 3 }
+pub const Opcode.SETATTR: Opcode = Opcode { bits: 4 }
+pub const Opcode.READLINK: Opcode = Opcode { bits: 5 }
+pub const Opcode.SYMLINK: Opcode = Opcode { bits: 6 }
+pub const Opcode.MKNOD: Opcode = Opcode { bits: 8 }
+pub const Opcode.MKDIR: Opcode = Opcode { bits: 9 }
+pub const Opcode.UNLINK: Opcode = Opcode { bits: 10 }
+pub const Opcode.RMDIR: Opcode = Opcode { bits: 11 }
+pub const Opcode.RENAME: Opcode = Opcode { bits: 12 }
+pub const Opcode.LINK: Opcode = Opcode { bits: 13 }
+pub const Opcode.OPEN: Opcode = Opcode { bits: 14 }
+pub const Opcode.READ: Opcode = Opcode { bits: 15 }
+pub const Opcode.WRITE: Opcode = Opcode { bits: 16 }
+pub const Opcode.STATFS: Opcode = Opcode { bits: 17 }
+pub const Opcode.RELEASE: Opcode = Opcode { bits: 18 }
+pub const Opcode.FSYNC: Opcode = Opcode { bits: 20 }
+pub const Opcode.SETXATTR: Opcode = Opcode { bits: 21 }
+pub const Opcode.GETXATTR: Opcode = Opcode { bits: 22 }
+pub const Opcode.LISTXATTR: Opcode = Opcode { bits: 23 }
+pub const Opcode.REMOVEXATTR: Opcode = Opcode { bits: 24 }
+pub const Opcode.FLUSH: Opcode = Opcode { bits: 25 }
+pub const Opcode.INIT: Opcode = Opcode { bits: 26 }
+pub const Opcode.OPENDIR: Opcode = Opcode { bits: 27 }
+pub const Opcode.READDIR: Opcode = Opcode { bits: 28 }
+pub const Opcode.RELEASEDIR: Opcode = Opcode { bits: 29 }
+pub const Opcode.FSYNCDIR: Opcode = Opcode { bits: 30 }
+pub const Opcode.GETLK: Opcode = Opcode { bits: 31 }
+pub const Opcode.SETLK: Opcode = Opcode { bits: 32 }
+pub const Opcode.SETLKW: Opcode = Opcode { bits: 33 }
+pub const Opcode.ACCESS: Opcode = Opcode { bits: 34 }
+pub const Opcode.CREATE: Opcode = Opcode { bits: 35 }
+pub const Opcode.INTERRUPT: Opcode = Opcode { bits: 36 }
+pub const Opcode.BMAP: Opcode = Opcode { bits: 37 }
+pub const Opcode.DESTROY: Opcode = Opcode { bits: 38 }
+pub const Opcode.IOCTL: Opcode = Opcode { bits: 39 }
+pub const Opcode.POLL: Opcode = Opcode { bits: 40 }
+pub const Opcode.NOTIFY_REPLY: Opcode = Opcode { bits: 41 }
+pub const Opcode.BATCH_FORGET: Opcode = Opcode { bits: 42 }
+pub const Opcode.FALLOCATE: Opcode = Opcode { bits: 43 }
+pub const Opcode.READDIRPLUS: Opcode = Opcode { bits: 44 }
+pub const Opcode.RENAME2: Opcode = Opcode { bits: 45 }
+pub const Opcode.LSEEK: Opcode = Opcode { bits: 46 }
+pub const Opcode.COPY_FILE_RANGE: Opcode = Opcode { bits: 47 }
+pub const Opcode.SYNCFS: Opcode = Opcode { bits: 50 }
+pub const Opcode.TMPFILE: Opcode = Opcode { bits: 51 }
+pub const Opcode.STATX: Opcode = Opcode { bits: 52 }
+pub const Opcode.COPY_FILE_RANGE_64: Opcode = Opcode { bits: 53 }
+
+/// Notification code carried in the output header's error field with unique 0.
+@derive(Copy, Eq, Show)
+pub struct NotifyCode { pub bits: u32 }
+
+pub const NotifyCode.POLL: NotifyCode = NotifyCode { bits: 1 }
+pub const NotifyCode.INVAL_INODE: NotifyCode = NotifyCode { bits: 2 }
+pub const NotifyCode.INVAL_ENTRY: NotifyCode = NotifyCode { bits: 3 }
+pub const NotifyCode.STORE: NotifyCode = NotifyCode { bits: 4 }
+pub const NotifyCode.RETRIEVE: NotifyCode = NotifyCode { bits: 5 }
+pub const NotifyCode.DELETE: NotifyCode = NotifyCode { bits: 6 }
+pub const NotifyCode.RESEND: NotifyCode = NotifyCode { bits: 7 }
+pub const NotifyCode.INC_EPOCH: NotifyCode = NotifyCode { bits: 8 }
+pub const NotifyCode.PRUNE: NotifyCode = NotifyCode { bits: 9 }
+
+@derive(Copy, Eq, Show)
+pub enum RequestError {
+    ShortReadHeader,
+    ShortRead,
+    InvalidHeaderLength,
+    UnknownOpcode(u32),
+    InsufficientData,
+    MalformedExtensions,
+    InvalidFileType,
+    InvalidLockType,
+    InvalidWhence,
+    InvalidTimestamp,
+    InvalidOffset,
+    NegativeSeekOffset,
+}
+
+pub fn RequestError.errno(error: RequestError) -> bfuser.errno.Errno {
+    match error {
+        .ShortReadHeader | .ShortRead | .InvalidHeaderLength | .UnknownOpcode(_) => bfuser.errno.Errno.ENOSYS,
+        .InsufficientData | .MalformedExtensions => bfuser.errno.Errno.ENOSYS,
+        .InvalidFileType | .InvalidLockType | .InvalidWhence | .InvalidTimestamp | .InvalidOffset => bfuser.errno.Errno.EINVAL,
+        .NegativeSeekOffset => bfuser.errno.Errno.ENXIO,
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum EncodeError {
+    MessageTooLarge,
+    NameTooLong,
+    TooManyEntries,
+}
+
+@derive(Copy, Eq)
+pub struct RequestHeader {
+    pub len: u32,
+    pub opcode: Opcode,
+    pub unique: bfuser.values.RequestId,
+    pub nodeid: bfuser.values.INodeNo,
+    pub uid: u32,
+    pub gid: u32,
+    pub pid: u32,
+    pub total_extlen: u16,
+    pub padding: u16,
+}
+
+pub fn RequestHeader.decode(data: [u8]) -> RequestHeader fails { RequestError } {
+    if data.len() < REQUEST_HEADER_SIZE { fail RequestError.ShortReadHeader }
+    RequestHeader {
+        len: std.bytes.load_u32_le(data, 0),
+        opcode: Opcode { bits: std.bytes.load_u32_le(data, 4) },
+        unique: bfuser.values.RequestId { value: std.bytes.load_u64_le(data, 8) },
+        nodeid: bfuser.values.INodeNo { value: std.bytes.load_u64_le(data, 16) },
+        uid: std.bytes.load_u32_le(data, 24),
+        gid: std.bytes.load_u32_le(data, 28),
+        pid: std.bytes.load_u32_le(data, 32),
+        total_extlen: std.bytes.load_u16_le(data, 36),
+        padding: std.bytes.load_u16_le(data, 38),
+    }
+}
+
+/// Byte cursor over one request frame.
+@derive(Copy)
+priv struct Reader {
+    data: [u8],
+    at: u64,
+}
+
+priv fn Reader.new(data: [u8]) -> Reader {
+    Reader { data, at: 0 }
+}
+
+priv fn Reader.remaining(r: Reader) -> u64 {
+    r.data.len() - r.at
+}
+
+priv fn Reader.u32_le(mut r: Reader) -> u32 fails { RequestError } {
+    if r.data.len() - r.at < 4 { fail RequestError.InsufficientData }
+    let value = std.bytes.load_u32_le(r.data, r.at)
+    r.at += 4
+    value
+}
+
+priv fn Reader.u64_le(mut r: Reader) -> u64 fails { RequestError } {
+    if r.data.len() - r.at < 8 { fail RequestError.InsufficientData }
+    let value = std.bytes.load_u64_le(r.data, r.at)
+    r.at += 8
+    value
+}
+
+priv fn Reader.i64_le(mut r: Reader) -> i64 fails { RequestError } {
+    if r.data.len() - r.at < 8 { fail RequestError.InsufficientData }
+    let value = std.bytes.load_i64_le(r.data, r.at)
+    r.at += 8
+    value
+}
+
+priv fn Reader.cstr(mut r: Reader) -> Vec<u8> fails { RequestError } {
+    let out: Vec<u8> = []
+    loop (i: u64 = r.at) {
+        if i >= r.data.len() { fail RequestError.InsufficientData }
+        let byte = r.data[i]
+        if byte == 0 {
+            r.at = i + 1
+            break out
+        }
+        out.push(byte)
+        continue(i + 1)
+    }
+}
+
+priv fn Reader.rest(mut r: Reader) -> Vec<u8> {
+    let out = r.data[r.at..].to_vec()
+    r.at = r.data.len()
+    out
+}
+
+priv fn Reader.take(mut r: Reader, count: u64) -> Vec<u8> fails { RequestError } {
+    if count > r.remaining() { fail RequestError.InsufficientData }
+    let out = r.data[r.at..r.at + count].to_vec()
+    r.at += count
+    out
+}
+
+priv fn timestamp(seconds: i64, nanoseconds: u32) -> bfuser.values.Timestamp fails { RequestError } {
+    if nanoseconds >= 1_000_000_000 { fail RequestError.InvalidTimestamp }
+    bfuser.values.Timestamp { seconds, nanoseconds: std.time.Nano(nanoseconds) }
+}
+
+priv fn valid_off_t(value: u64) -> u64 fails { RequestError } {
+    if value > std.i64.MAX.to_u64() { fail RequestError.InvalidOffset }
+    value
+}
+
+priv struct ParsedExtensions {
+    groups: Vec<u32>,
+    contexts: Vec<bfuser.filesystem.SecurityContext>,
+}
+
+priv fn parse_security_contexts(body: [u8], count: u32) -> Vec<bfuser.filesystem.SecurityContext> fails { RequestError } {
+    let out: Vec<bfuser.filesystem.SecurityContext> = []
+    let r = Reader.new(body)
+    loop (i: u32 = 0) {
+        if i >= count { break }
+        let record_size = match try r.u32_le() {
+            .Ok(value) => value,
+            .Err(_) => fail RequestError.MalformedExtensions,
+        }
+        let _padding = match try r.u32_le() {
+            .Ok(value) => value,
+            .Err(_) => fail RequestError.MalformedExtensions,
+        }
+        let name = match try r.cstr() {
+            .Ok(value) => value,
+            .Err(_) => fail RequestError.MalformedExtensions,
+        }
+        let value = match try r.take(record_size.to_u64()) {
+            .Ok(value) => value,
+            .Err(_) => fail RequestError.MalformedExtensions,
+        }
+        let consumed = 8 + name.len() + 1 + value.len()
+        let skip = align8(consumed) - consumed
+        if skip > 0 {
+            if r.remaining() >= skip {
+                let _pad = match try r.take(skip) {
+                    .Ok(value) => value,
+                    .Err(_) => fail RequestError.MalformedExtensions,
+                }
+            } else {
+                if i + 1 < count { fail RequestError.MalformedExtensions }
+                r.at = r.data.len()
+            }
+        }
+        out.push(bfuser.filesystem.SecurityContext { name: move name, value: move value })
+        continue(i + 1)
+    }
+    out
+}
+
+priv fn align8(value: u64) -> u64 {
+    ((value + 7) / 8) * 8
+}
+
+priv fn parse_extensions(extensions: [u8]) -> ParsedExtensions fails { RequestError } {
+    let groups: Vec<u32> = []
+    let contexts: Vec<bfuser.filesystem.SecurityContext> = []
+    let seen_secctx = false
+    let seen_groups = false
+    let at: u64 = 0
+    loop (at: u64 = at) {
+        if at >= extensions.len() { break }
+        let remaining = extensions.len() - at
+        if remaining < 8 { fail RequestError.MalformedExtensions }
+        let size = std.bytes.load_u32_le(extensions, at).to_u64()
+        let type_ = std.bytes.load_u32_le(extensions, at + 4)
+        if size < 8 || size > remaining { fail RequestError.MalformedExtensions }
+        let next = align8(size)
+        if next > remaining { fail RequestError.MalformedExtensions }
+        let body = extensions[at + 8..at + size]
+        if type_ <= FUSE_MAX_NR_SECCTX {
+            let parsed = parse_security_contexts(body, type_)?
+            if !seen_secctx {
+                for context in move parsed { contexts.push(context) }
+                seen_secctx = true
+            }
+        } else if type_ == FUSE_EXT_GROUPS {
+            if !seen_groups {
+                seen_groups = true
+                if body.len() >= 4 {
+                    let count = std.bytes.load_u32_le(body, 0).to_u64()
+                    if count * 4 <= body.len() - 4 {
+                        for i in 0..count {
+                            groups.push(std.bytes.load_u32_le(body, 4 + i * 4))
+                        }
+                    }
+                }
+            }
+        }
+        continue(at + next)
+    }
+    ParsedExtensions { groups: move groups, contexts: move contexts }
+}
+
+@derive(Copy, Eq)
+pub struct InitRequest {
+    pub version: bfuser.values.Version,
+    pub max_readahead: u32,
+    pub offered: bfuser.flags.InitFlags,
+}
+
+pub enum Operation {
+    Init(InitRequest),
+    Destroy,
+    Interrupt { target: bfuser.values.RequestId },
+    Forget { lookups: u64 },
+    BatchForget { nodes: Vec<bfuser.filesystem.Forget> },
+    Lookup { name: Vec<u8> },
+    GetAttr { handle: Option<bfuser.values.FileHandle> },
+    SetAttr { handle: Option<bfuser.values.FileHandle>, changes: bfuser.values.SetAttr, kill_suid_gid: bool },
+    Statx { handle: Option<bfuser.values.FileHandle>, mask: bfuser.flags.StatxMask },
+    ReadLink,
+    SymLink { name: Vec<u8>, target: Vec<u8> },
+    MkNod { creation: bfuser.filesystem.Creation, name: Vec<u8>, kind: bfuser.values.FileType, rdev: u32 },
+    MkDir { creation: bfuser.filesystem.Creation, name: Vec<u8> },
+    Unlink { name: Vec<u8> },
+    RmDir { name: Vec<u8> },
+    Rename {
+        new_parent: bfuser.values.INodeNo,
+        name: Vec<u8>,
+        new_name: Vec<u8>,
+        flags: bfuser.flags.RenameFlags,
+        owner: Option<bfuser.values.Owner>,
+    },
+    Link { ino: bfuser.values.INodeNo, new_name: Vec<u8> },
+    Open { flags: bfuser.flags.OpenFlags, kill_suid_gid: bool },
+    Read {
+        file: bfuser.filesystem.FilePosition,
+        size: u32,
+        flags: bfuser.flags.OpenFlags,
+        lock_owner: Option<bfuser.values.LockOwner>,
+    },
+    Write {
+        file: bfuser.filesystem.FilePosition,
+        data: Vec<u8>,
+        write_flags: bfuser.flags.WriteFlags,
+        flags: bfuser.flags.OpenFlags,
+        lock_owner: Option<bfuser.values.LockOwner>,
+    },
+    Flush { handle: bfuser.values.FileHandle, lock_owner: bfuser.values.LockOwner },
+    Release {
+        handle: bfuser.values.FileHandle,
+        flags: bfuser.flags.OpenFlags,
+        lock_owner: Option<bfuser.values.LockOwner>,
+        flush: bool,
+    },
+    FSync { handle: bfuser.values.FileHandle, datasync: bool },
+    StatFs,
+    SetXAttr {
+        name: Vec<u8>,
+        value: Vec<u8>,
+        flags: bfuser.flags.XattrFlags,
+        ext_flags: bfuser.flags.SetXattrExtFlags,
+        kill_sgid: bool,
+    },
+    GetXAttr { name: Vec<u8>, size: u32 },
+    ListXAttr { size: u32 },
+    RemoveXAttr { name: Vec<u8> },
+    OpenDir { flags: bfuser.flags.OpenFlags },
+    ReadDir { dir: bfuser.filesystem.DirectoryPosition, size: u32 },
+    ReadDirPlus { dir: bfuser.filesystem.DirectoryPosition, size: u32 },
+    ReleaseDir { handle: bfuser.values.FileHandle, flags: bfuser.flags.OpenFlags },
+    FSyncDir { handle: bfuser.values.FileHandle, datasync: bool },
+    GetLk {
+        handle: bfuser.values.FileHandle,
+        owner: bfuser.values.LockOwner,
+        range: bfuser.filesystem.LockRange,
+        lock_type: bfuser.flags.LockType,
+    },
+    SetLk { handle: bfuser.values.FileHandle, lock: bfuser.filesystem.SetLock, flock: bool },
+    Access { mask: bfuser.flags.AccessFlags },
+    Create {
+        creation: bfuser.filesystem.Creation,
+        name: Vec<u8>,
+        flags: bfuser.flags.OpenFlags,
+        kill_suid_gid: bool,
+    },
+    BMap { block_size: u32, block: u64 },
+    IoCtl {
+        handle: bfuser.values.FileHandle,
+        flags: bfuser.flags.IoctlFlags,
+        cmd: u32,
+        input: Vec<u8>,
+        out_size: u32,
+    },
+    Poll {
+        handle: bfuser.values.FileHandle,
+        events: bfuser.flags.PollEvents,
+        wake_handle: Option<bfuser.filesystem.PollHandle>,
+    },
+    NotifyReply { data: Vec<u8> },
+    FAllocate {
+        file: bfuser.filesystem.FilePosition,
+        length: u64,
+        mode: bfuser.flags.FallocateFlags,
+    },
+    Lseek { file: bfuser.filesystem.FilePosition, whence: bfuser.flags.Whence },
+    CopyFileRange {
+        source: bfuser.filesystem.FilePosition,
+        destination: bfuser.filesystem.FilePosition,
+        length: u64,
+        flags: bfuser.flags.CopyFileRangeFlags,
+        wide: bool,
+    },
+    SyncFs,
+    TmpFile {
+        creation: bfuser.filesystem.Creation,
+        flags: bfuser.flags.OpenFlags,
+        kill_suid_gid: bool,
+    },
+}
+
+pub struct Request {
+    pub header: RequestHeader,
+    pub context: bfuser.filesystem.RequestContext,
+    pub operation: Operation,
+}
+
+pub fn Request.id(request: Request) -> bfuser.values.RequestId {
+    request.header.unique
+}
+
+pub fn Request.nodeid(request: Request) -> bfuser.values.INodeNo {
+    request.header.nodeid
+}
+
+priv fn owner_for(header: RequestHeader, groups: [u32]) -> bfuser.values.Owner {
+    let supplementary: Option<u32> = if groups.len() > 0 { .Some(groups[0]) } else { .None }
+    bfuser.values.Owner { uid: header.uid, gid: header.gid, supplementary_gid: supplementary }
+}
+
+priv fn creation_for(
+    header: RequestHeader,
+    mode: u32,
+    umask: u32,
+    owner: bfuser.values.Owner,
+    move contexts: Vec<bfuser.filesystem.SecurityContext>,
+) -> bfuser.filesystem.Creation {
+    bfuser.filesystem.Creation {
+        parent: header.nodeid,
+        mode: bfuser.flags.Mode.permissions_of(mode),
+        umask: bfuser.flags.Mode.permissions_of(umask),
+        owner,
+        security_contexts: move contexts,
+    }
+}
+
+priv fn decode_open_handle(flags: u32, fh: u64) -> Option<bfuser.values.FileHandle> {
+    let getattr = bfuser.flags.GetattrFlags { bits: flags }
+    if getattr.contains(bfuser.flags.GetattrFlags.FUSE_GETATTR_FH) {
+        Option.Some(bfuser.values.FileHandle { value: fh })
+    } else {
+        Option.None
+    }
+}
+
+priv fn parse_operation(
+    header: RequestHeader,
+    opcode: Opcode,
+    arguments: [u8],
+    negotiated: bfuser.flags.InitFlags,
+    groups: [u32],
+    move contexts: Vec<bfuser.filesystem.SecurityContext>,
+) -> Operation fails { RequestError } {
+    let r = Reader.new(arguments)
+    let owner = owner_for(header, groups)
+    match opcode.bits {
+        1 => Operation.Lookup { name: r.cstr()? },
+        2 => Operation.Forget { lookups: r.u64_le()? },
+        3 => {
+            let flags = r.u32_le()?
+            let _dummy = r.u32_le()?
+            let fh = r.u64_le()?
+            Operation.GetAttr { handle: decode_open_handle(flags, fh) }
+        }
+        4 => {
+            let valid = bfuser.flags.FattrFlags { bits: r.u32_le()? }
+            let _padding = r.u32_le()?
+            let fh = r.u64_le()?
+            let size = r.u64_le()?
+            let _lock_owner = r.u64_le()?
+            let atime_sec = r.i64_le()?
+            let mtime_sec = r.i64_le()?
+            let ctime_sec = r.i64_le()?
+            let atime_nsec = r.u32_le()?
+            let mtime_nsec = r.u32_le()?
+            let ctime_nsec = r.u32_le()?
+            let mode = r.u32_le()?
+            let _unused4 = r.u32_le()?
+            let uid = r.u32_le()?
+            let gid = r.u32_le()?
+            let _unused5 = r.u32_le()?
+            let changes = bfuser.values.SetAttr.default()
+            if valid.contains(bfuser.flags.FattrFlags.FATTR_MODE) {
+                changes.mode = .Some(bfuser.flags.Mode.permissions_of(mode))
+            }
+            if valid.contains(bfuser.flags.FattrFlags.FATTR_UID) { changes.uid = .Some(uid) }
+            if valid.contains(bfuser.flags.FattrFlags.FATTR_GID) { changes.gid = .Some(gid) }
+            if valid.contains(bfuser.flags.FattrFlags.FATTR_SIZE) { changes.size = .Some(size) }
+            if valid.contains(bfuser.flags.FattrFlags.FATTR_ATIME) {
+                if valid.contains(bfuser.flags.FattrFlags.FATTR_ATIME_NOW) {
+                    changes.atime = .Some(.Now)
+                } else {
+                    changes.atime = .Some(.SpecificTime(timestamp(atime_sec, atime_nsec)?))
+                }
+            }
+            if valid.contains(bfuser.flags.FattrFlags.FATTR_MTIME) {
+                if valid.contains(bfuser.flags.FattrFlags.FATTR_MTIME_NOW) {
+                    changes.mtime = .Some(.Now)
+                } else {
+                    changes.mtime = .Some(.SpecificTime(timestamp(mtime_sec, mtime_nsec)?))
+                }
+            }
+            if valid.contains(bfuser.flags.FattrFlags.FATTR_CTIME) {
+                changes.ctime = .Some(timestamp(ctime_sec, ctime_nsec)?)
+            }
+            let handle: Option<bfuser.values.FileHandle> =
+                if valid.contains(bfuser.flags.FattrFlags.FATTR_FH) {
+                    Option.Some(bfuser.values.FileHandle { value: fh })
+                } else {
+                    Option.None
+                }
+            Operation.SetAttr {
+                handle,
+                changes,
+                kill_suid_gid: valid.contains(bfuser.flags.FattrFlags.FATTR_KILL_SUIDGID),
+            }
+        }
+        5 => Operation.ReadLink,
+        6 => {
+            let name = r.cstr()?
+            let target = r.cstr()?
+            Operation.SymLink { name: move name, target: move target }
+        }
+        8 => {
+            let mode = r.u32_le()?
+            let rdev = r.u32_le()?
+            let umask = r.u32_le()?
+            let _padding = r.u32_le()?
+            let name = r.cstr()?
+            let kind = match bfuser.values.FileType.from_linux_mode(mode) {
+                .Some(kind) => kind,
+                .None => fail RequestError.InvalidFileType,
+            }
+            Operation.MkNod {
+                creation: creation_for(header, mode, umask, owner, move contexts),
+                name: move name,
+                kind,
+                rdev,
+            }
+        }
+        9 => {
+            let mode = r.u32_le()?
+            let umask = r.u32_le()?
+            let name = r.cstr()?
+            Operation.MkDir {
+                creation: creation_for(header, mode, umask, owner, move contexts),
+                name: move name,
+            }
+        }
+        10 => Operation.Unlink { name: r.cstr()? },
+        11 => Operation.RmDir { name: r.cstr()? },
+        12 => {
+            let new_parent = bfuser.values.INodeNo { value: r.u64_le()? }
+            let name = r.cstr()?
+            let new_name = r.cstr()?
+            Operation.Rename {
+                new_parent,
+                name: move name,
+                new_name: move new_name,
+                flags: bfuser.flags.RenameFlags.empty(),
+                owner: .None,
+            }
+        }
+        13 => {
+            let ino = bfuser.values.INodeNo { value: r.u64_le()? }
+            let new_name = r.cstr()?
+            Operation.Link { ino, new_name: move new_name }
+        }
+        14 => {
+            let flags = r.u32_le()?
+            let open_flags = bfuser.flags.OpenInFlags { bits: r.u32_le()? }
+            Operation.Open {
+                flags: bfuser.flags.OpenFlags { bits: flags.to_i32() },
+                kill_suid_gid: open_flags.contains(bfuser.flags.OpenInFlags.FUSE_OPEN_KILL_SUIDGID),
+            }
+        }
+        15 => {
+            let fh = r.u64_le()?
+            let offset = valid_off_t(r.u64_le()?)?
+            let size = r.u32_le()?
+            let read_flags = bfuser.flags.ReadFlags { bits: r.u32_le()? }
+            let lock_owner = r.u64_le()?
+            let flags = r.u32_le()?
+            let _padding = r.u32_le()?
+            let owner_value: Option<bfuser.values.LockOwner> =
+                if read_flags.contains(bfuser.flags.ReadFlags.FUSE_READ_LOCKOWNER) {
+                    .Some(bfuser.values.LockOwner { value: lock_owner })
+                } else {
+                    .None
+                }
+            Operation.Read {
+                file: bfuser.filesystem.FilePosition {
+                    ino: header.nodeid,
+                    handle: bfuser.values.FileHandle { value: fh },
+                    offset,
+                },
+                size,
+                flags: bfuser.flags.OpenFlags { bits: flags.to_i32() },
+                lock_owner: owner_value,
+            }
+        }
+        16 => {
+            let fh = r.u64_le()?
+            let raw_offset = r.i64_le()?
+            if raw_offset < 0 { fail RequestError.InvalidOffset }
+            let offset = valid_off_t(raw_offset.to_u64())?
+            let size = r.u32_le()?
+            let write_flags = bfuser.flags.WriteFlags { bits: r.u32_le()? }
+            let lock_owner = r.u64_le()?
+            let flags = r.u32_le()?
+            let _padding = r.u32_le()?
+            let data = r.rest()
+            if data.len() != size.to_u64() { fail RequestError.InsufficientData }
+            let owner_value: Option<bfuser.values.LockOwner> =
+                if write_flags.contains(bfuser.flags.WriteFlags.FUSE_WRITE_LOCKOWNER) {
+                    .Some(bfuser.values.LockOwner { value: lock_owner })
+                } else {
+                    .None
+                }
+            Operation.Write {
+                file: bfuser.filesystem.FilePosition {
+                    ino: header.nodeid,
+                    handle: bfuser.values.FileHandle { value: fh },
+                    offset,
+                },
+                data,
+                write_flags,
+                flags: bfuser.flags.OpenFlags { bits: flags.to_i32() },
+                lock_owner: owner_value,
+            }
+        }
+        17 => Operation.StatFs,
+        18 => {
+            let fh = r.u64_le()?
+            let flags = r.u32_le()?
+            let release_flags = bfuser.flags.ReleaseFlags { bits: r.u32_le()? }
+            let lock_owner = r.u64_le()?
+            let lock: Option<bfuser.values.LockOwner> =
+                if release_flags.contains(bfuser.flags.ReleaseFlags.FUSE_RELEASE_FLOCK_UNLOCK) {
+                    .Some(bfuser.values.LockOwner { value: lock_owner })
+                } else {
+                    .None
+                }
+            Operation.Release {
+                handle: bfuser.values.FileHandle { value: fh },
+                flags: bfuser.flags.OpenFlags { bits: flags.to_i32() },
+                lock_owner: lock,
+                flush: release_flags.contains(bfuser.flags.ReleaseFlags.FUSE_RELEASE_FLUSH),
+            }
+        }
+        20 => {
+            let fh = r.u64_le()?
+            let fsync_flags = bfuser.flags.FsyncFlags { bits: r.u32_le()? }
+            let _padding = r.u32_le()?
+            Operation.FSync {
+                handle: bfuser.values.FileHandle { value: fh },
+                datasync: fsync_flags.contains(bfuser.flags.FsyncFlags.FUSE_FSYNC_FDATASYNC),
+            }
+        }
+        21 => {
+            let size = r.u32_le()?
+            let flags = r.u32_le()?
+            let ext_flags = if negotiated.contains(bfuser.flags.InitFlags.FUSE_SETXATTR_EXT) {
+                let bits = r.u32_le()?
+                let _padding = r.u32_le()?
+                bfuser.flags.SetXattrExtFlags { bits }
+            } else {
+                bfuser.flags.SetXattrExtFlags.empty()
+            }
+            let name = r.cstr()?
+            let value = r.rest()
+            if value.len() != size.to_u64() { fail RequestError.InsufficientData }
+            Operation.SetXAttr {
+                name: move name,
+                value: move value,
+                flags: bfuser.flags.XattrFlags { bits: flags.to_i32() },
+                ext_flags,
+                kill_sgid: ext_flags.contains(bfuser.flags.SetXattrExtFlags.FUSE_SETXATTR_ACL_KILL_SGID),
+            }
+        }
+        22 => {
+            let size = r.u32_le()?
+            let _padding = r.u32_le()?
+            let name = r.cstr()?
+            Operation.GetXAttr { name: move name, size }
+        }
+        23 => {
+            let size = r.u32_le()?
+            let _padding = r.u32_le()?
+            Operation.ListXAttr { size }
+        }
+        24 => Operation.RemoveXAttr { name: r.cstr()? },
+        25 => {
+            let fh = r.u64_le()?
+            let _unused = r.u32_le()?
+            let _padding = r.u32_le()?
+            let owner_value = r.u64_le()?
+            Operation.Flush {
+                handle: bfuser.values.FileHandle { value: fh },
+                lock_owner: bfuser.values.LockOwner { value: owner_value },
+            }
+        }
+        26 => {
+            if arguments.len() < INIT_IN_MIN_SIZE { fail RequestError.InsufficientData }
+            let major = std.bytes.load_u32_le(arguments, 0)
+            let minor = std.bytes.load_u32_le(arguments, 4)
+            let max_readahead = std.bytes.load_u32_le(arguments, 8)
+            let flags = std.bytes.load_u32_le(arguments, 12)
+            let flags2 = if arguments.len() >= 20 {
+                std.bytes.load_u32_le(arguments, 16)
+            } else {
+                0
+            }
+            let low = bfuser.flags.InitFlags { bits: flags.to_u64() }
+            let offered = if low.contains(bfuser.flags.InitFlags.FUSE_INIT_EXT) {
+                bfuser.flags.InitFlags { bits: flags.to_u64() | (flags2.to_u64() << 32) }
+            } else {
+                low
+            }
+            Operation.Init(InitRequest {
+                version: bfuser.values.Version { major, minor },
+                max_readahead,
+                offered,
+            })
+        }
+        27 => {
+            let flags = r.u32_le()?
+            let _open_flags = r.u32_le()?
+            Operation.OpenDir { flags: bfuser.flags.OpenFlags { bits: flags.to_i32() } }
+        }
+        28 => {
+            let fh = r.u64_le()?
+            let offset = r.u64_le()?
+            let size = r.u32_le()?
+            let _read_flags = r.u32_le()?
+            let _lock_owner = r.u64_le()?
+            let _flags = r.u32_le()?
+            let _padding = r.u32_le()?
+            Operation.ReadDir {
+                dir: bfuser.filesystem.DirectoryPosition {
+                    ino: header.nodeid,
+                    handle: bfuser.values.FileHandle { value: fh },
+                    cookie: bfuser.filesystem.DirectoryCookie { value: offset },
+                },
+                size,
+            }
+        }
+        29 => {
+            let fh = r.u64_le()?
+            let flags = r.u32_le()?
+            let _release_flags = r.u32_le()?
+            let _lock_owner = r.u64_le()?
+            Operation.ReleaseDir {
+                handle: bfuser.values.FileHandle { value: fh },
+                flags: bfuser.flags.OpenFlags { bits: flags.to_i32() },
+            }
+        }
+        30 => {
+            let fh = r.u64_le()?
+            let fsync_flags = bfuser.flags.FsyncFlags { bits: r.u32_le()? }
+            let _padding = r.u32_le()?
+            Operation.FSyncDir {
+                handle: bfuser.values.FileHandle { value: fh },
+                datasync: fsync_flags.contains(bfuser.flags.FsyncFlags.FUSE_FSYNC_FDATASYNC),
+            }
+        }
+        31 => {
+            let fh = r.u64_le()?
+            let owner_value = r.u64_le()?
+            let start = r.u64_le()?
+            let end = r.u64_le()?
+            let raw_type = r.u32_le()?.to_i32()
+            let _pid = r.u32_le()?
+            let _lk_flags = r.u32_le()?
+            let _padding = r.u32_le()?
+            let lock_type = match bfuser.flags.LockType.from_linux(raw_type) {
+                .Some(lock_type) => lock_type,
+                .None => fail RequestError.InvalidLockType,
+            }
+            Operation.GetLk {
+                handle: bfuser.values.FileHandle { value: fh },
+                owner: bfuser.values.LockOwner { value: owner_value },
+                range: bfuser.filesystem.LockRange { start, end },
+                lock_type,
+            }
+        }
+        32 | 33 => {
+            let wait = opcode.bits == 33
+            let fh = r.u64_le()?
+            let owner_value = r.u64_le()?
+            let start = r.u64_le()?
+            let end = r.u64_le()?
+            let raw_type = r.u32_le()?.to_i32()
+            let pid = r.u32_le()?
+            let lk_flags = r.u32_le()?
+            let _padding = r.u32_le()?
+            let lock_type = match bfuser.flags.LockType.from_linux(raw_type) {
+                .Some(lock_type) => lock_type,
+                .None => fail RequestError.InvalidLockType,
+            }
+            Operation.SetLk {
+                handle: bfuser.values.FileHandle { value: fh },
+                lock: bfuser.filesystem.SetLock {
+                    owner: bfuser.values.LockOwner { value: owner_value },
+                    range: bfuser.filesystem.LockRange { start, end },
+                    lock_type,
+                    pid,
+                    wait,
+                },
+                flock: (lk_flags & FUSE_LK_FLOCK) != 0,
+            }
+        }
+        34 => {
+            let mask = r.u32_le()?.to_i32()
+            let _padding = r.u32_le()?
+            Operation.Access { mask: bfuser.flags.AccessFlags { bits: mask } }
+        }
+        35 => {
+            let flags = r.u32_le()?.to_i32()
+            let mode = r.u32_le()?
+            let umask = r.u32_le()?
+            let open_flags = bfuser.flags.OpenInFlags { bits: r.u32_le()? }
+            let name = r.cstr()?
+            Operation.Create {
+                creation: creation_for(header, mode, umask, owner, move contexts),
+                name: move name,
+                flags: bfuser.flags.OpenFlags { bits: flags },
+                kill_suid_gid: open_flags.contains(bfuser.flags.OpenInFlags.FUSE_OPEN_KILL_SUIDGID),
+            }
+        }
+        36 => Operation.Interrupt { target: bfuser.values.RequestId { value: r.u64_le()? } },
+        37 => {
+            let block = r.u64_le()?
+            let block_size = r.u32_le()?
+            let _padding = r.u32_le()?
+            Operation.BMap { block_size, block }
+        }
+        38 => Operation.Destroy,
+        39 => {
+            let fh = r.u64_le()?
+            let flags = bfuser.flags.IoctlFlags { bits: r.u32_le()? }
+            let cmd = r.u32_le()?
+            let _arg = r.u64_le()?
+            let in_size = r.u32_le()?
+            let out_size = r.u32_le()?
+            let data = r.rest()
+            if in_size.to_u64() > data.len() { fail RequestError.InsufficientData }
+            let input = data[0..in_size.to_u64()].to_vec()
+            Operation.IoCtl {
+                handle: bfuser.values.FileHandle { value: fh },
+                flags,
+                cmd,
+                input: move input,
+                out_size,
+            }
+        }
+        40 => {
+            let fh = r.u64_le()?
+            let kh = r.u64_le()?
+            let flags = bfuser.flags.PollFlags { bits: r.u32_le()? }
+            let events = r.u32_le()?
+            let wake_handle: Option<bfuser.filesystem.PollHandle> =
+                if flags.contains(bfuser.flags.PollFlags.FUSE_POLL_SCHEDULE_NOTIFY) {
+                    .Some(bfuser.filesystem.PollHandle { value: kh })
+                } else {
+                    .None
+                }
+            Operation.Poll {
+                handle: bfuser.values.FileHandle { value: fh },
+                events: bfuser.flags.PollEvents { bits: events },
+                wake_handle,
+            }
+        }
+        41 => Operation.NotifyReply { data: r.rest() },
+        42 => {
+            let count = r.u32_le()?
+            let _dummy = r.u32_le()?
+            let nodes: Vec<bfuser.filesystem.Forget> = []
+            for _ in 0..count {
+                let ino = bfuser.values.INodeNo { value: r.u64_le()? }
+                let lookups = r.u64_le()?
+                nodes.push(bfuser.filesystem.Forget { ino, lookups })
+            }
+            Operation.BatchForget { nodes: move nodes }
+        }
+        43 => {
+            let fh = r.u64_le()?
+            let offset = valid_off_t(r.u64_le()?)?
+            let length = valid_off_t(r.u64_le()?)?
+            let mode = r.u32_le()?.to_i32()
+            let _padding = r.u32_le()?
+            Operation.FAllocate {
+                file: bfuser.filesystem.FilePosition {
+                    ino: header.nodeid,
+                    handle: bfuser.values.FileHandle { value: fh },
+                    offset,
+                },
+                length,
+                mode: bfuser.flags.FallocateFlags { bits: mode },
+            }
+        }
+        44 => {
+            let fh = r.u64_le()?
+            let offset = r.u64_le()?
+            let size = r.u32_le()?
+            let _read_flags = r.u32_le()?
+            let _lock_owner = r.u64_le()?
+            let _flags = r.u32_le()?
+            let _padding = r.u32_le()?
+            Operation.ReadDirPlus {
+                dir: bfuser.filesystem.DirectoryPosition {
+                    ino: header.nodeid,
+                    handle: bfuser.values.FileHandle { value: fh },
+                    cookie: bfuser.filesystem.DirectoryCookie { value: offset },
+                },
+                size,
+            }
+        }
+        45 => {
+            let new_parent = bfuser.values.INodeNo { value: r.u64_le()? }
+            let flags = bfuser.flags.RenameFlags { bits: r.u32_le()? }
+            let _padding = r.u32_le()?
+            let name = r.cstr()?
+            let new_name = r.cstr()?
+            let whiteout_owner: Option<bfuser.values.Owner> =
+                if flags.contains(bfuser.flags.RenameFlags.RENAME_WHITEOUT)
+                    && header.uid != std.u32.MAX
+                    && header.gid != std.u32.MAX
+                {
+                    .Some(owner)
+                } else {
+                    .None
+                }
+            Operation.Rename {
+                new_parent,
+                name: move name,
+                new_name: move new_name,
+                flags,
+                owner: whiteout_owner,
+            }
+        }
+        46 => {
+            let fh = r.u64_le()?
+            let raw_offset = r.i64_le()?
+            let raw_whence = r.u32_le()?.to_i32()
+            let _padding = r.u32_le()?
+            let whence = match bfuser.flags.Whence.from_linux(raw_whence) {
+                .Some(whence) => whence,
+                .None => fail RequestError.InvalidWhence,
+            }
+            if raw_offset < 0 { fail RequestError.NegativeSeekOffset }
+            Operation.Lseek {
+                file: bfuser.filesystem.FilePosition {
+                    ino: header.nodeid,
+                    handle: bfuser.values.FileHandle { value: fh },
+                    offset: raw_offset.to_u64(),
+                },
+                whence,
+            }
+        }
+        47 | 53 => {
+            let fh_in = r.u64_le()?
+            let raw_off_in = r.i64_le()?
+            let nodeid_out = bfuser.values.INodeNo { value: r.u64_le()? }
+            let fh_out = r.u64_le()?
+            let raw_off_out = r.i64_le()?
+            let length = r.u64_le()?
+            let flags = r.u64_le()?
+            if raw_off_in < 0 || raw_off_out < 0 { fail RequestError.InvalidOffset }
+            let off_in = valid_off_t(raw_off_in.to_u64())?
+            let off_out = valid_off_t(raw_off_out.to_u64())?
+            Operation.CopyFileRange {
+                source: bfuser.filesystem.FilePosition {
+                    ino: header.nodeid,
+                    handle: bfuser.values.FileHandle { value: fh_in },
+                    offset: off_in,
+                },
+                destination: bfuser.filesystem.FilePosition {
+                    ino: nodeid_out,
+                    handle: bfuser.values.FileHandle { value: fh_out },
+                    offset: off_out,
+                },
+                length,
+                flags: bfuser.flags.CopyFileRangeFlags { bits: flags },
+                wide: opcode.bits == 53,
+            }
+        }
+        50 => {
+            let _padding = r.u64_le()?
+            Operation.SyncFs
+        }
+        51 => {
+            let flags = r.u32_le()?.to_i32()
+            let mode = r.u32_le()?
+            let umask = r.u32_le()?
+            let open_flags = bfuser.flags.OpenInFlags { bits: r.u32_le()? }
+            let _placeholder = r.cstr()?
+            Operation.TmpFile {
+                creation: creation_for(header, mode, umask, owner, move contexts),
+                flags: bfuser.flags.OpenFlags { bits: flags },
+                kill_suid_gid: open_flags.contains(bfuser.flags.OpenInFlags.FUSE_OPEN_KILL_SUIDGID),
+            }
+        }
+        52 => {
+            let flags = r.u32_le()?
+            let _reserved = r.u32_le()?
+            let fh = r.u64_le()?
+            let _sx_flags = r.u32_le()?
+            let sx_mask = r.u32_le()?
+            Operation.Statx {
+                handle: decode_open_handle(flags, fh),
+                mask: bfuser.flags.StatxMask { bits: sx_mask },
+            }
+        }
+        _ => fail RequestError.UnknownOpcode(opcode.bits),
+    }
+}
+
+pub fn parse_request(data: [u8], negotiated: bfuser.flags.InitFlags) -> Request fails { RequestError } {
+    let header = RequestHeader.decode(data)?
+    if header.len < REQUEST_HEADER_SIZE.to_u32() { fail RequestError.InvalidHeaderLength }
+    if data.len() < header.len.to_u64() { fail RequestError.ShortRead }
+    let payload = data[REQUEST_HEADER_SIZE..header.len.to_u64()]
+    let extension_len = header.total_extlen.to_u64() * 8
+    if extension_len > payload.len() { fail RequestError.MalformedExtensions }
+    let argument_len = payload.len() - extension_len
+    let arguments = payload[0..argument_len]
+    let extension_bytes = payload[argument_len..]
+    let parsed = parse_extensions(extension_bytes)?
+    let groups = parsed.groups
+    let contexts = parsed.contexts
+    let hidden = negotiated.contains(bfuser.flags.InitFlags.FUSE_ALLOW_IDMAP)
+    let uid: Option<u32> = if hidden || header.uid == std.u32.MAX { .None } else { .Some(header.uid) }
+    let gid: Option<u32> = if hidden || header.gid == std.u32.MAX { .None } else { .Some(header.gid) }
+    let context = bfuser.filesystem.RequestContext {
+        id: header.unique,
+        uid,
+        gid,
+        pid: header.pid,
+    }
+    let operation = parse_operation(header, header.opcode, arguments, negotiated, groups, move contexts)?
+    Request { header, context, operation: move operation }
+}
+
+/// One framed output message. `parts[0]` is the 16-byte header; the rest are
+/// payload slices for vectored writes.
+pub struct ReplyFrame {
+    pub unique: bfuser.values.RequestId,
+    pub error: i32,
+    pub total_len: u32,
+    pub parts: Vec<Vec<u8>>,
+}
+
+pub fn ReplyFrame.to_bytes(frame: ReplyFrame) -> Vec<u8> {
+    let out = Vec.with_capacity(frame.total_len.to_u64())
+    for part in frame.parts {
+        for byte in part { out.push(byte) }
+    }
+    out
+}
+
+priv fn make_frame(
+    unique: bfuser.values.RequestId,
+    error: i32,
+    move payloads: Vec<Vec<u8>>,
+) -> ReplyFrame fails { EncodeError } {
+    let payload_len: u64 = 0
+    for payload in payloads { payload_len += payload.len() }
+    if payload_len > std.u32.MAX.to_u64() - REPLY_HEADER_SIZE { fail EncodeError.MessageTooLarge }
+    let total = REPLY_HEADER_SIZE + payload_len
+    let header = std.bytes.Bytes.new()
+    header.push_u32_le(total.to_u32())
+    header.push_u32_le(error.to_u32())
+    header.push_u64_le(unique.value)
+    let parts: Vec<Vec<u8>> = []
+    parts.push(header.into_vec())
+    for payload in move payloads { parts.push(payload) }
+    ReplyFrame { unique, error, total_len: total.to_u32(), parts: move parts }
+}
+
+priv fn single_frame(
+    unique: bfuser.values.RequestId,
+    error: i32,
+    move payload: Vec<u8>,
+) -> ReplyFrame fails { EncodeError } {
+    let payloads: Vec<Vec<u8>> = []
+    payloads.push(payload)
+    make_frame(unique, error, move payloads)?
+}
+
+priv fn small_frame(
+    unique: bfuser.values.RequestId,
+    error: i32,
+    move payloads: Vec<Vec<u8>>,
+) -> ReplyFrame {
+    let payload_len: u64 = 0
+    for payload in payloads { payload_len += payload.len() }
+    let total = REPLY_HEADER_SIZE + payload_len
+    let header = std.bytes.Bytes.new()
+    header.push_u32_le(total.to_u32())
+    header.push_u32_le(error.to_u32())
+    header.push_u64_le(unique.value)
+    let parts: Vec<Vec<u8>> = []
+    parts.push(header.into_vec())
+    for payload in move payloads { parts.push(payload) }
+    ReplyFrame { unique, error, total_len: total.to_u32(), parts: move parts }
+}
+
+pub fn encode_error(unique: bfuser.values.RequestId, error: bfuser.errno.Errno) -> ReplyFrame {
+    let payloads: Vec<Vec<u8>> = []
+    small_frame(unique, 0 - error.code(), move payloads)
+}
+
+pub fn encode_empty(unique: bfuser.values.RequestId) -> ReplyFrame {
+    let payloads: Vec<Vec<u8>> = []
+    small_frame(unique, 0, move payloads)
+}
+
+pub enum Response {
+    Empty,
+    Error(bfuser.errno.Errno),
+    Data(bfuser.filesystem.DataReply),
+    Entry(bfuser.filesystem.EntryReply),
+    Attr(bfuser.filesystem.AttrReply),
+    Statx(bfuser.filesystem.StatxReply),
+    Open(bfuser.filesystem.OpenReply),
+    Create(bfuser.filesystem.CreateReply),
+    Write(bfuser.filesystem.WriteReply),
+    Copy { reply: bfuser.filesystem.CopyReply, wide: bool },
+    Statfs(bfuser.filesystem.StatfsReply),
+    Lock(bfuser.filesystem.LockReply),
+    Block(bfuser.filesystem.BlockReply),
+    Ioctl(bfuser.filesystem.IoctlReply),
+    Poll(bfuser.flags.PollEvents),
+    Seek(bfuser.filesystem.SeekReply),
+    Xattr(bfuser.filesystem.XattrReply),
+    Directory { reply: bfuser.filesystem.DirectoryReply, size: u32 },
+    DirectoryPlus { reply: bfuser.filesystem.DirectoryPlusReply, size: u32 },
+}
+
+priv fn push_zero_bytes(mut out: std.bytes.Bytes, count: u64) {
+    loop (i: u64 = 0) {
+        if i >= count { break }
+        out.push_byte(0)
+        continue(i + 1)
+    }
+}
+
+priv fn push_attr(mut out: std.bytes.Bytes, attr: bfuser.values.FileAttr) {
+    out.push_u64_le(attr.ino.value)
+    out.push_u64_le(attr.size)
+    out.push_u64_le(attr.blocks)
+    out.push_u64_le(attr.atime.seconds.to_u64())
+    out.push_u64_le(attr.mtime.seconds.to_u64())
+    out.push_u64_le(attr.ctime.seconds.to_u64())
+    out.push_u32_le(attr.atime.nanoseconds)
+    out.push_u32_le(attr.mtime.nanoseconds)
+    out.push_u32_le(attr.ctime.nanoseconds)
+    out.push_u32_le(attr.kind.to_linux_mode() | attr.perm.bits.to_u32())
+    out.push_u32_le(attr.nlink)
+    out.push_u32_le(attr.uid)
+    out.push_u32_le(attr.gid)
+    out.push_u32_le(attr.rdev)
+    out.push_u32_le(attr.blksize)
+    out.push_u32_le(0)
+}
+
+priv fn push_entry_out(mut out: std.bytes.Bytes, entry: bfuser.filesystem.EntryReply) {
+    out.push_u64_le(entry.attr.ino.value)
+    out.push_u64_le(entry.generation.value)
+    out.push_u64_le(entry.entry_ttl.seconds)
+    out.push_u64_le(entry.attr_ttl.seconds)
+    out.push_u32_le(entry.entry_ttl.nanoseconds)
+    out.push_u32_le(entry.attr_ttl.nanoseconds)
+    push_attr(mut out, entry.attr)
+}
+
+priv fn push_open_out(mut out: std.bytes.Bytes, opened: bfuser.filesystem.OpenReply) {
+    out.push_u64_le(opened.handle.value)
+    match opened.mode() {
+        .Ordinary(flags) => {
+            out.push_u32_le(flags.bits)
+            out.push_u32_le(0)
+        }
+        .Passthrough(flags, backing) => {
+            out.push_u32_le(flags.bits)
+            out.push_u32_le(backing.raw)
+        }
+    }
+}
+
+priv fn push_sx_time(mut out: std.bytes.Bytes, time: bfuser.values.Timestamp) {
+    out.push_u64_le(time.seconds.to_u64())
+    out.push_u32_le(time.nanoseconds)
+    out.push_u32_le(0)
+}
+
+priv fn payload_statx(reply: bfuser.filesystem.StatxReply) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(288)
+    out.push_u64_le(reply.ttl.seconds)
+    out.push_u32_le(reply.ttl.nanoseconds)
+    out.push_u32_le(0)
+    out.push_u64_le(0)
+    out.push_u64_le(0)
+    let attr = reply.attr
+    let raw_mode = attr.attr.kind.to_linux_mode() | attr.attr.perm.bits.to_u32()
+    let rdev = attr.attr.rdev
+    let major = (rdev & 0x000f_ff00) >> 8
+    let minor = (rdev & 0xff) | ((rdev >> 12) & 0x000f_ff00)
+    out.push_u32_le(attr.mask().bits)
+    out.push_u32_le(attr.attr.blksize)
+    out.push_u64_le(attr.attributes.bits)
+    out.push_u32_le(attr.attr.nlink)
+    out.push_u32_le(attr.attr.uid)
+    out.push_u32_le(attr.attr.gid)
+    out.push_u16_le(raw_mode.to_u16())
+    out.push_u16_le(0)
+    out.push_u64_le(attr.attr.ino.value)
+    out.push_u64_le(attr.attr.size)
+    out.push_u64_le(attr.attr.blocks)
+    out.push_u64_le(attr.attributes_mask.bits)
+    push_sx_time(mut out, attr.attr.atime)
+    match attr.btime {
+        .Some(time) => {
+            push_sx_time(mut out, time)
+        }
+        .None => {
+            push_sx_time(mut out, bfuser.values.Timestamp.EPOCH)
+        }
+    }
+    push_sx_time(mut out, attr.attr.ctime)
+    push_sx_time(mut out, attr.attr.mtime)
+    out.push_u32_le(major)
+    out.push_u32_le(minor)
+    out.push_u32_le(0)
+    out.push_u32_le(0)
+    push_zero_bytes(mut out, 14 * 8)
+    out.into_vec()
+}
+
+priv fn payload_statfs(stats: bfuser.filesystem.StatfsReply) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(80)
+    out.push_u64_le(stats.blocks)
+    out.push_u64_le(stats.blocks_free)
+    out.push_u64_le(stats.blocks_available)
+    out.push_u64_le(stats.files)
+    out.push_u64_le(stats.files_free)
+    out.push_u32_le(stats.block_size)
+    out.push_u32_le(stats.name_limit)
+    out.push_u32_le(stats.fragment_size)
+    out.push_u32_le(0)
+    push_zero_bytes(mut out, 24)
+    out.into_vec()
+}
+
+priv fn payload_lock(lock: bfuser.filesystem.LockReply) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(24)
+    out.push_u64_le(lock.start)
+    out.push_u64_le(lock.end)
+    out.push_u32_le(lock.lock_type.to_linux().to_u32())
+    out.push_u32_le(lock.pid)
+    out.into_vec()
+}
+
+priv fn push_dirent(
+    mut out: std.bytes.Bytes,
+    ino: bfuser.values.INodeNo,
+    cookie: bfuser.filesystem.DirectoryCookie,
+    kind: bfuser.values.FileType,
+    name: [u8],
+) {
+    out.push_u64_le(ino.value)
+    out.push_u64_le(cookie.value)
+    out.push_u32_le(name.len().to_u32())
+    out.push_u32_le(kind.to_linux_mode() >> 12)
+}
+
+priv fn encode_directory_payload(reply: bfuser.filesystem.DirectoryReply, size: u32) -> Vec<u8> fails { EncodeError } {
+    let out = std.bytes.Bytes.new()
+    let limit = size.to_u64()
+    for entry in reply.entries {
+        let name_len = entry.name.len()
+        if name_len > std.u32.MAX.to_u64() { fail EncodeError.NameTooLong }
+        let entry_len = align8(24 + name_len)
+        if out.len() + entry_len > limit { break }
+        push_dirent(mut out, entry.ino, entry.next_cookie, entry.kind, entry.name)
+        out.push_bytes(entry.name)
+        push_zero_bytes(mut out, entry_len - 24 - name_len)
+    }
+    out.into_vec()
+}
+
+priv fn encode_directory_plus_payload(reply: bfuser.filesystem.DirectoryPlusReply, size: u32) -> Vec<u8> fails { EncodeError } {
+    let out = std.bytes.Bytes.new()
+    let limit = size.to_u64()
+    for item in reply.entries {
+        match item {
+            .WithoutAttr(entry) => {
+                let name_len = entry.name.len()
+                if name_len > std.u32.MAX.to_u64() { fail EncodeError.NameTooLong }
+                let entry_len = align8(152 + name_len)
+                if out.len() + entry_len > limit { break }
+                push_zero_bytes(mut out, 128)
+                push_dirent(mut out, entry.ino, entry.next_cookie, entry.kind, entry.name)
+                out.push_bytes(entry.name)
+                push_zero_bytes(mut out, entry_len - 152 - name_len)
+            }
+            .WithAttr { name, next_cookie, entry } => {
+                let name_len = name.len()
+                if name_len > std.u32.MAX.to_u64() { fail EncodeError.NameTooLong }
+                let entry_len = align8(152 + name_len)
+                if out.len() + entry_len > limit { break }
+                push_entry_out(mut out, entry)
+                push_dirent(mut out, entry.attr.ino, next_cookie, entry.attr.kind, name)
+                out.push_bytes(name)
+                push_zero_bytes(mut out, entry_len - 152 - name_len)
+            }
+        }
+    }
+    out.into_vec()
+}
+
+pub fn encode_response(unique: bfuser.values.RequestId, move response: Response) -> ReplyFrame fails { EncodeError } {
+    match move response {
+        .Empty => encode_empty(unique),
+        .Error(error) => encode_error(unique, error),
+        .Data(data) => match move data {
+            .Bytes(bytes) => {
+                if bytes.len() == 0 {
+                    make_frame(unique, 0, [])?
+                } else {
+                    single_frame(unique, 0, move bytes)?
+                }
+            }
+            .Vectored(segments) => {
+                let parts: Vec<Vec<u8>> = []
+                if segments.len() < MAX_IOVECS {
+                    for segment in move segments { parts.push(segment) }
+                } else {
+                    let joined = std.bytes.Bytes.new()
+                    for segment in segments { joined.push_bytes(segment) }
+                    if joined.len() > 0 { parts.push(joined.into_vec()) }
+                }
+                make_frame(unique, 0, move parts)?
+            }
+        },
+        .Entry(entry) => {
+            let out = std.bytes.Bytes.with_capacity(128)
+            push_entry_out(mut out, entry)
+            single_frame(unique, 0, out.into_vec())?
+        }
+        .Attr(reply) => {
+            let out = std.bytes.Bytes.with_capacity(104)
+            out.push_u64_le(reply.ttl.seconds)
+            out.push_u32_le(reply.ttl.nanoseconds)
+            out.push_u32_le(0)
+            push_attr(mut out, reply.attr)
+            single_frame(unique, 0, out.into_vec())?
+        }
+        .Statx(reply) => single_frame(unique, 0, payload_statx(reply))?,
+        .Open(opened) => {
+            let out = std.bytes.Bytes.with_capacity(16)
+            push_open_out(mut out, opened)
+            single_frame(unique, 0, out.into_vec())?
+        }
+        .Create(reply) => {
+            let out = std.bytes.Bytes.with_capacity(144)
+            push_entry_out(mut out, reply.entry)
+            push_open_out(mut out, reply.opened)
+            single_frame(unique, 0, out.into_vec())?
+        }
+        .Write(reply) => {
+            let out = std.bytes.Bytes.with_capacity(8)
+            out.push_u32_le(reply.count)
+            out.push_u32_le(0)
+            single_frame(unique, 0, out.into_vec())?
+        }
+        .Copy { reply, wide } => {
+            let out = std.bytes.Bytes.with_capacity(8)
+            if wide {
+                out.push_u64_le(reply.count)
+            } else {
+                let count = if reply.count > std.u32.MAX.to_u64() { std.u32.MAX } else { reply.count.to_u32() }
+                out.push_u32_le(count)
+                out.push_u32_le(0)
+            }
+            single_frame(unique, 0, out.into_vec())?
+        }
+        .Statfs(reply) => single_frame(unique, 0, payload_statfs(reply))?,
+        .Lock(reply) => single_frame(unique, 0, payload_lock(reply))?,
+        .Block(reply) => {
+            let out = std.bytes.Bytes.with_capacity(8)
+            out.push_u64_le(reply.block)
+            single_frame(unique, 0, out.into_vec())?
+        }
+        .Ioctl(reply) => {
+            let out = std.bytes.Bytes.with_capacity(40)
+            out.push_u32_le(reply.result.to_u32())
+            out.push_u32_le(0)
+            out.push_u32_le(1)
+            out.push_u32_le(1)
+            let payloads: Vec<Vec<u8>> = []
+            payloads.push(out.into_vec())
+            payloads.push(reply.data)
+            make_frame(unique, 0, move payloads)?
+        }
+        .Poll(events) => {
+            let out = std.bytes.Bytes.with_capacity(8)
+            out.push_u32_le(events.bits)
+            out.push_u32_le(0)
+            single_frame(unique, 0, out.into_vec())?
+        }
+        .Seek(reply) => {
+            let out = std.bytes.Bytes.with_capacity(8)
+            out.push_u64_le(reply.offset)
+            single_frame(unique, 0, out.into_vec())?
+        }
+        .Xattr(reply) => match move reply {
+            .Size(size) => {
+                let out = std.bytes.Bytes.with_capacity(8)
+                out.push_u32_le(size)
+                out.push_u32_le(0)
+                single_frame(unique, 0, out.into_vec())?
+            }
+            .Data(bytes) => {
+                if bytes.len() == 0 {
+                    make_frame(unique, 0, [])?
+                } else {
+                    single_frame(unique, 0, move bytes)?
+                }
+            }
+        },
+        .Directory { reply, size } => single_frame(unique, 0, encode_directory_payload(reply, size)?)?,
+        .DirectoryPlus { reply, size } => single_frame(unique, 0, encode_directory_plus_payload(reply, size)?)?,
+    }
+}
+
+pub fn encode_notification(notification: bfuser.session.Notification) -> ReplyFrame fails { EncodeError } {
+    match notification {
+        .Poll(handle) => {
+            let out = std.bytes.Bytes.with_capacity(8)
+            out.push_u64_le(handle.value)
+            notification_frame(NotifyCode.POLL, out.into_vec())?
+        }
+        .InvalidateInode { ino, offset, length } => {
+            let out = std.bytes.Bytes.with_capacity(24)
+            out.push_u64_le(ino.value)
+            out.push_u64_le(offset.to_u64())
+            out.push_u64_le(length.to_u64())
+            notification_frame(NotifyCode.INVAL_INODE, out.into_vec())?
+        }
+        .InvalidateEntry { parent, name } => encode_entry_notification(NotifyCode.INVAL_ENTRY, parent, name, 0)?,
+        .Store { ino, offset, data } => {
+            if data.len() > std.u32.MAX.to_u64() { fail EncodeError.MessageTooLarge }
+            let out = std.bytes.Bytes.with_capacity(24 + data.len())
+            out.push_u64_le(ino.value)
+            out.push_u64_le(offset)
+            out.push_u32_le(data.len().to_u32())
+            out.push_u32_le(0)
+            out.push_bytes(data)
+            notification_frame(NotifyCode.STORE, out.into_vec())?
+        }
+        .Delete { parent, child, name } => {
+            if name.len() > std.u32.MAX.to_u64() { fail EncodeError.NameTooLong }
+            let out = std.bytes.Bytes.with_capacity(24 + name.len() + 1)
+            out.push_u64_le(parent.value)
+            out.push_u64_le(child.value)
+            out.push_u32_le(name.len().to_u32())
+            out.push_u32_le(0)
+            out.push_bytes(name)
+            out.push_byte(0)
+            notification_frame(NotifyCode.DELETE, out.into_vec())?
+        }
+        .ExpireEntry { parent, name } => encode_entry_notification(NotifyCode.INVAL_ENTRY, parent, name, FUSE_EXPIRE_ONLY)?,
+        .IncEpoch => notification_frame(NotifyCode.INC_EPOCH, [])?,
+        .Prune(inos) => {
+            if inos.len() > std.u32.MAX.to_u64() { fail EncodeError.TooManyEntries }
+            let out = std.bytes.Bytes.with_capacity(16 + inos.len() * 8)
+            out.push_u32_le(inos.len().to_u32())
+            out.push_u32_le(0)
+            out.push_u64_le(0)
+            for ino in inos { out.push_u64_le(ino.value) }
+            notification_frame(NotifyCode.PRUNE, out.into_vec())?
+        }
+        .Resend => notification_frame(NotifyCode.RESEND, [])?,
+    }
+}
+
+priv fn encode_entry_notification(
+    code: NotifyCode,
+    parent: bfuser.values.INodeNo,
+    name: [u8],
+    flags: u32,
+) -> ReplyFrame fails { EncodeError } {
+    if name.len() > std.u32.MAX.to_u64() { fail EncodeError.NameTooLong }
+    let out = std.bytes.Bytes.with_capacity(16 + name.len() + 1)
+    out.push_u64_le(parent.value)
+    out.push_u32_le(name.len().to_u32())
+    out.push_u32_le(flags)
+    out.push_bytes(name)
+    out.push_byte(0)
+    notification_frame(code, out.into_vec())?
+}
+
+priv fn notification_frame(code: NotifyCode, move payload: Vec<u8>) -> ReplyFrame fails { EncodeError } {
+    let payloads: Vec<Vec<u8>> = []
+    if payload.len() > 0 { payloads.push(payload) }
+    make_frame(bfuser.values.RequestId { value: 0 }, code.bits.to_i32(), move payloads)?
+}
+
+pub fn init_out_size(peer_minor: u32, our_minor: u32) -> u32 {
+    let minor = if peer_minor < our_minor { peer_minor } else { our_minor }
+    if minor < 5 {
+        INIT_OUT_COMPAT_SIZE.to_u32()
+    } else if minor < 23 {
+        INIT_OUT_COMPAT_22_SIZE.to_u32()
+    } else {
+        INIT_OUT_SIZE.to_u32()
+    }
+}
+
+@derive(Copy)
+pub enum InitStart {
+    RetryNewerMajor,
+    UnsupportedVersion,
+    Config(bfuser.filesystem.KernelConfig),
+}
+
+@derive(Copy, Eq)
+pub struct InitOptions {
+    pub default_permissions: bool,
+    pub acl: bfuser.linux.SessionAcl,
+    pub page_size: u32 = 4096,
+}
+
+pub fn start_init(request: InitRequest, options: InitOptions) -> InitStart {
+    if request.version.major > ABI_VERSION.major {
+        return .RetryNewerMajor
+    }
+    if request.version < MINIMUM_ABI_VERSION {
+        return .UnsupportedVersion
+    }
+    .Config(bfuser.filesystem.KernelConfig.from_init(
+        request.version,
+        request.offered,
+        request.max_readahead,
+        options.default_permissions,
+        options.acl,
+        options.page_size,
+    ))
+}
+
+pub fn encode_init_unsupported(unique: bfuser.values.RequestId) -> ReplyFrame {
+    encode_error(unique, bfuser.errno.Errno.EPROTO)
+}
+
+pub fn encode_init_version_only(unique: bfuser.values.RequestId) -> ReplyFrame {
+    let out = std.bytes.Bytes.with_capacity(INIT_OUT_SIZE)
+    out.push_u32_le(ABI_VERSION.major)
+    out.push_u32_le(ABI_VERSION.minor)
+    push_zero_bytes(mut out, INIT_OUT_SIZE - 8)
+    let payloads: Vec<Vec<u8>> = []
+    payloads.push(out.into_vec())
+    small_frame(unique, 0, move payloads)
+}
+
+pub fn encode_init_reply(unique: bfuser.values.RequestId, config: bfuser.filesystem.KernelConfig) -> ReplyFrame {
+    let flags = config.reply_flags()
+    let low = (flags.bits & 0xffff_ffff).to_u32()
+    let high = (flags.bits >> 32).to_u32()
+    let full = std.bytes.Bytes.with_capacity(INIT_OUT_SIZE)
+    full.push_u32_le(ABI_VERSION.major)
+    full.push_u32_le(ABI_VERSION.minor)
+    full.push_u32_le(config.max_readahead)
+    full.push_u32_le(low)
+    full.push_u16_le(config.max_background)
+    full.push_u16_le(config.effective_congestion_threshold())
+    full.push_u32_le(config.max_write)
+    full.push_u32_le(config.time_granularity_ns)
+    full.push_u16_le(config.max_pages())
+    full.push_u16_le(0)
+    full.push_u32_le(high)
+    let stack_depth = if flags.contains(bfuser.flags.InitFlags.FUSE_PASSTHROUGH) { config.max_stack_depth } else { 0 }
+    let timeout = if flags.contains(bfuser.flags.InitFlags.FUSE_REQUEST_TIMEOUT) { config.request_timeout_seconds } else { 0 }
+    full.push_u32_le(stack_depth)
+    full.push_u16_le(timeout)
+    push_zero_bytes(mut full, 11 * 2)
+    let bytes = full.into_vec()
+    let size = init_out_size(config.version.minor, ABI_VERSION.minor).to_u64()
+    let payload = bytes[0..size].to_vec()
+    let payloads: Vec<Vec<u8>> = []
+    payloads.push(payload)
+    small_frame(unique, 0, move payloads)
+}
