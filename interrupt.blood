@@ -22,7 +22,7 @@ pub struct InterruptNotice {
 pub enum InterruptDecision {
     PassOn(InterruptNotice),
     Held,
-    AnswerEnosys(bfuser.values.RequestId),
+    AnswerEnosys(bfuser.values.RequestId, u64),
     Dropped,
 }
 
@@ -45,7 +45,7 @@ pub enum InterruptResult {
 pub enum InterruptFollowup {
     Done,
     RetryScheduled(u64),
-    AnswerEnosys(bfuser.values.RequestId),
+    AnswerEnosys(bfuser.values.RequestId, u64),
 }
 
 @derive(Copy)
@@ -57,6 +57,7 @@ priv struct PendingInterrupt {
 
 priv struct TrackedRequest {
     id: u64,
+    route: u64 = 0,
     interrupt: Option<PendingInterrupt> = .None,
 }
 
@@ -133,6 +134,14 @@ priv fn has_dispatching(items: Vec<u64>, id: u64) -> bool {
     false
 }
 
+priv fn tracked_route(state: view InterruptState, target: u64) -> Option<u64> {
+    let index = match find_tracked(state.tracked, target) {
+        .Some(index) => index,
+        .None => return .None,
+    }
+    .Some(state.tracked[index].route)
+}
+
 /// The event loop has read `id` and is deciding whether to dispatch it. An early interrupt
 /// for it is no longer stale while this marker is present.
 pub fn InterruptTracker.dispatching(tracker: InterruptTracker, id: bfuser.values.RequestId) {
@@ -175,7 +184,7 @@ pub fn InterruptTracker.begin_dispatch(tracker: InterruptTracker, id: bfuser.val
             }
             early = .Some(parked.notice)
         }
-        let entry = TrackedRequest { id: id.value, interrupt: .None }
+        let entry = TrackedRequest { id: id.value, route: std.tasks.job_id(), interrupt: .None }
         match find_tracked(state.tracked, id.value) {
             .Some(index) => state.tracked[index] = entry,
             .None => state.tracked.push(entry),
@@ -220,7 +229,8 @@ priv fn expire_parked(mut state: InterruptState, now_ns: u64) {
 pub fn InterruptTracker.on_interrupt(tracker: InterruptTracker, notice: InterruptNotice, now_ns: u64) -> InterruptDecision {
     std.sync.Shared.with_mutex(tracker.state, { mut state =>
         if state.unsupported || state.off {
-            return InterruptDecision.AnswerEnosys(notice.context.id)
+            let route = tracked_route(state, notice.target.value) ?? std.tasks.job_id()
+            return InterruptDecision.AnswerEnosys(notice.context.id, route)
         }
         if state.ended {
             return InterruptDecision.Dropped
@@ -346,8 +356,10 @@ pub fn InterruptTracker.complete_interrupt(tracker: InterruptTracker, notice: In
     std.sync.Shared.with_mutex(tracker.state, { mut state =>
         if result is .Unsupported {
             state.unsupported = true
-            if find_tracked(state.tracked, notice.target.value) is .Some(_) {
-                return InterruptFollowup.AnswerEnosys(notice.context.id)
+            let index = find_tracked(state.tracked, notice.target.value)
+            if index is .Some(value) {
+                let route = state.tracked[value].route
+                return InterruptFollowup.AnswerEnosys(notice.context.id, route)
             }
             return InterruptFollowup.Done
         }
@@ -388,7 +400,7 @@ pub fn InterruptTracker.complete_interrupt(tracker: InterruptTracker, notice: In
 pub fn InterruptTracker.answered(tracker: InterruptTracker, id: bfuser.values.RequestId) {
     std.sync.Shared.with_mutex(tracker.state, { mut state =>
         if find_tracked(state.tracked, id.value) is .Some(index) {
-            let _ = state.tracked.remove(index) ?? TrackedRequest { id: 0 }
+            let _ = state.tracked.remove(index) ?? TrackedRequest { id: 0, route: 0 }
         }
     })
 }

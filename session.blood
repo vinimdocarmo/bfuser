@@ -165,6 +165,7 @@ pub fn background_outcome(
 @derive(Copy)
 priv struct DestroyClaim {
     request: Option<bfuser.values.RequestId>,
+    route: u64,
     phase: SessionPhase,
 }
 
@@ -174,6 +175,7 @@ priv struct SessionState {
     workers_running: u64 = 0,
     dispatch_active: u64,
     destroy_request: Option<bfuser.values.RequestId>,
+    destroy_route: u64 = 0,
     destroy_claimed: bool,
     destroy_done: bool,
     version: Option<bfuser.values.Version>,
@@ -207,6 +209,7 @@ pub fn Session.new(id: u64) -> Session {
             workers_running: 0,
             dispatch_active: 0,
             destroy_request: .None,
+            destroy_route: 0,
             destroy_claimed: false,
             destroy_done: false,
             version: .None,
@@ -329,6 +332,11 @@ priv fn Session.queue_error(session: Session, id: bfuser.values.RequestId, error
     let _ = reply.error(error)
 }
 
+priv fn Session.queue_error_at(session: Session, id: bfuser.values.RequestId, route: u64, error: bfuser.errno.Errno) {
+    let reply: Reply<()> = session.replies.reply_with_meta(id, ReplyMeta { route })
+    let _ = reply.error(error)
+}
+
 priv fn Session.queue_outcome(session: Session, id: bfuser.values.RequestId, move outcome: ReplyOutcome) {
     let reply: Reply<()> = session.replies.reply(id)
     let _ = reply.complete_outcome(move outcome)
@@ -437,6 +445,7 @@ pub fn Session.request_destroy(session: Session, id: bfuser.values.RequestId) ->
         if state.phase is .Serving {
             state.phase = .Destroying
             state.destroy_request = .Some(id)
+            state.destroy_route = std.tasks.job_id()
         } else if !(state.phase is .Destroying) {
             return .AlreadyDestroyed
         }
@@ -455,20 +464,26 @@ pub fn Session.run_destroy(session: Session) -> bool needs { SyncFilesystem } {
             return Option<DestroyClaim>.None
         }
         state.destroy_claimed = true
-        .Some(DestroyClaim { request: state.destroy_request, phase: state.phase })
+        .Some(DestroyClaim {
+            request: state.destroy_request,
+            route: state.destroy_route,
+            phase: state.phase,
+        })
     })
     let .Some(claim) = pending else {
         return false
     }
     let request = claim.request
+    let route = claim.route
     SyncFilesystem.destroy()
     std.sync.Shared.with_mutex(session.state, { mut state =>
         state.destroy_done = true
         state.destroy_request = .None
+        state.destroy_route = 0
         state.phase = .Destroyed
     })
     if request is .Some(id) {
-        let reply: Reply<()> = session.replies.reply(id)
+        let reply: Reply<()> = session.replies.reply_with_meta(id, ReplyMeta { route })
         let _ = reply.complete(())
     }
     true
@@ -498,8 +513,8 @@ priv fn pass_interrupt(session: Session, notice: InterruptNotice, now_ns: u64) -
     match session.interrupts.complete_interrupt(notice, result, now_ns) {
         .Done => .Done,
         .RetryScheduled(at) => .Retry(move at),
-        .AnswerEnosys(id) => {
-            Session.queue_error(session, id, bfuser.errno.Errno.ENOSYS)
+        .AnswerEnosys(id, route) => {
+            Session.queue_error_at(session, id, route, bfuser.errno.Errno.ENOSYS)
             session.interrupts.kernel_took_enosys()
             .Enosys
         },
@@ -529,8 +544,8 @@ priv fn handle_interrupt(session: Session, context: bfuser.filesystem.RequestCon
             .Enosys => .InterruptEnosys,
         },
         .Held => .InterruptHeld,
-        .AnswerEnosys(interrupt_id) => {
-            Session.queue_error(session, interrupt_id, bfuser.errno.Errno.ENOSYS)
+        .AnswerEnosys(interrupt_id, route) => {
+            Session.queue_error_at(session, interrupt_id, route, bfuser.errno.Errno.ENOSYS)
             session.interrupts.kernel_took_enosys()
             .InterruptEnosys
         },
@@ -671,6 +686,7 @@ pub fn Session.flush_replies(session: Session) -> FlushReport needs { Connection
         let id = message.id
         let directory_size = message.directory_size
         let copy_wide = message.copy_wide
+        let route = message.route
         let outcome = message.outcome
         session.interrupts.answered(id)
         let encoded: Result<bfuser.protocol.ReplyFrame, bfuser.protocol.EncodeError> =
@@ -684,7 +700,7 @@ pub fn Session.flush_replies(session: Session) -> FlushReport needs { Connection
                 bfuser.protocol.encode_error(id, bfuser.errno.Errno.EIO)
             },
         }
-        let result: Result<(), bfuser.errno.Errno> = try Connection.send(move frame)
+        let result: Result<(), bfuser.errno.Errno> = try Connection.send_routed(route, move frame)
         match result {
             .Ok(()) => sent += 1,
             .Err(error) => {
@@ -858,6 +874,17 @@ priv fn handle_request_frame(session: Session, frame: Vec<u8>) -> FrameAction ne
             }
         },
     }
+}
+
+/// Run the session-owned INIT handshake until Ready, leaving the session Serving for
+/// prepared scoped workers. Callers that need to clone descriptors after INIT use this
+/// before `with_prepared_background_workers[_context]`. On failure the caller still owns
+/// and releases the session.
+pub fn Session.prepare(
+    session: Session,
+    options: bfuser.protocol.InitOptions,
+) -> () needs { Connection, SyncFilesystem, std.sys.Stdio } fails { SessionFailure } {
+    handshake_session(session, options)?
 }
 
 priv fn serve_after_init(
@@ -1283,14 +1310,9 @@ priv fn run_background_worker_tasks(
     }
 }
 
-/// Run INIT once on the caller's thread, then serve on several scoped sync workers sharing
-/// one session state, reply outbox, and interrupt tracker. The caller body gets one
-/// `SessionControl`; when it returns, all workers are stopped and joined, callbacks already
-/// in flight finish, destroy runs once, finish/flush run once, and the worker handles are
-/// released. The body callback is infallible in the `fails` row; return a `Result` as its
-/// value when errors are needed. An empty worker count is rejected before serving.
-@inline
-pub fn Session.with_background_workers<T: ?Discard>(
+/// Start scoped workers over a session that already completed INIT. The caller keeps its
+/// callback parameter out of the worker-spawning loop by using one outer scoped task.
+priv fn launch_background_workers<T: ?Discard>(
     move session: Session,
     options: bfuser.protocol.InitOptions,
     workers: u64,
@@ -1301,18 +1323,6 @@ pub fn Session.with_background_workers<T: ?Discard>(
     std.sys.Stdio,
     std.tasks.Tasks,
 } fails { SessionFailure } {
-    if workers == 0u64 {
-        Session.release(move session)
-        fail SessionFailure.Protocol
-    }
-    let handshake_result: Result<(), SessionFailure> = try { handshake_session(session, options)? }
-    match handshake_result {
-        .Ok(()) => (),
-        .Err(failure) => {
-            Session.release(move session)
-            fail failure
-        },
-    }
     std.sync.Shared.with_mutex(session.state, { mut state =>
         state.workers_running = workers
     })
@@ -1378,11 +1388,7 @@ pub fn Session.with_background_workers<T: ?Discard>(
     background
 }
 
-/// Multi-worker variant of `with_background_context`: the borrowed context is passed to the
-/// caller body alongside the shared `SessionControl`. The same one-INIT, concurrent callback,
-/// coordinated destroy/finish, and once-only join contract applies.
-@inline
-pub fn Session.with_background_workers_context<T: ?Discard, C: ?Discard>(
+priv fn launch_background_workers_context<T: ?Discard, C: ?Discard>(
     move session: Session,
     options: bfuser.protocol.InitOptions,
     workers: u64,
@@ -1394,18 +1400,6 @@ pub fn Session.with_background_workers_context<T: ?Discard, C: ?Discard>(
     std.sys.Stdio,
     std.tasks.Tasks,
 } fails { SessionFailure } {
-    if workers == 0u64 {
-        Session.release(move session)
-        fail SessionFailure.Protocol
-    }
-    let handshake_result: Result<(), SessionFailure> = try { handshake_session(session, options)? }
-    match handshake_result {
-        .Ok(()) => (),
-        .Err(failure) => {
-            Session.release(move session)
-            fail failure
-        },
-    }
     std.sync.Shared.with_mutex(session.state, { mut state =>
         state.workers_running = workers
     })
@@ -1469,6 +1463,101 @@ pub fn Session.with_background_workers_context<T: ?Discard, C: ?Discard>(
         Session.release(move item)
     })
     background
+}
+
+/// Run INIT once on the caller's thread, then serve on several scoped sync workers sharing
+/// one session state, reply outbox, and interrupt tracker. The caller body gets one
+/// `SessionControl`; when it returns, all workers are stopped and joined, callbacks already
+/// in flight finish, destroy runs once, finish/flush run once, and the worker handles are
+/// released. The body callback is infallible in the `fails` row; return a `Result` as its
+/// value when errors are needed. An empty worker count is rejected before serving.
+pub fn Session.with_background_workers<T: ?Discard>(
+    move session: Session,
+    options: bfuser.protocol.InitOptions,
+    workers: u64,
+    body: |SessionControl| -> T from { body },
+) -> BackgroundResult<T> needs {
+    Connection,
+    SyncFilesystem,
+    std.sys.Stdio,
+    std.tasks.Tasks,
+} fails { SessionFailure } {
+    if workers == 0u64 {
+        Session.release(move session)
+        fail SessionFailure.Protocol
+    }
+    let handshake_result: Result<(), SessionFailure> = try { handshake_session(session, options)? }
+    match handshake_result {
+        .Ok(()) => (),
+        .Err(failure) => {
+            Session.release(move session)
+            fail failure
+        },
+    }
+    launch_background_workers(move session, options, workers, body)?
+}
+
+/// Multi-worker variant of `with_background_context`: the borrowed context is passed to the
+/// caller body alongside the shared `SessionControl`. The same one-INIT, concurrent callback,
+/// coordinated destroy/finish, and once-only join contract applies.
+pub fn Session.with_background_workers_context<T: ?Discard, C: ?Discard>(
+    move session: Session,
+    options: bfuser.protocol.InitOptions,
+    workers: u64,
+    context: C,
+    body: |SessionControl, C| -> T from { body },
+) -> BackgroundResult<T> needs {
+    Connection,
+    SyncFilesystem,
+    std.sys.Stdio,
+    std.tasks.Tasks,
+} fails { SessionFailure } {
+    if workers == 0u64 {
+        Session.release(move session)
+        fail SessionFailure.Protocol
+    }
+    let handshake_result: Result<(), SessionFailure> = try { handshake_session(session, options)? }
+    match handshake_result {
+        .Ok(()) => (),
+        .Err(failure) => {
+            Session.release(move session)
+            fail failure
+        },
+    }
+    launch_background_workers_context(move session, options, workers, context, body)?
+}
+
+/// Start scoped workers after the caller already completed `Session.prepare`. The worker
+/// count must be at least one; no INIT exchange or session release occurs on setup failure
+/// before workers start because the prepared session is already Serving.
+pub fn Session.with_prepared_background_workers<T: ?Discard>(
+    move session: Session,
+    options: bfuser.protocol.InitOptions,
+    workers: u64,
+    body: |SessionControl| -> T from { body },
+) -> BackgroundResult<T> needs {
+    Connection,
+    SyncFilesystem,
+    std.sys.Stdio,
+    std.tasks.Tasks,
+} fails { SessionFailure } {
+    launch_background_workers(move session, options, workers, body)?
+}
+
+/// Context-carrying prepared multi-worker variant for Linux cloned-FD mount controls.
+pub fn Session.with_prepared_background_workers_context<T: ?Discard, C: ?Discard>(
+    move session: Session,
+    options: bfuser.protocol.InitOptions,
+    workers: u64,
+    context: C,
+    body: |SessionControl, C| -> T from { body },
+) -> BackgroundResult<T> needs {
+    Connection,
+    SyncFilesystem,
+    std.sys.Stdio,
+    std.tasks.Tasks,
+} fails { SessionFailure } {
+    launch_background_workers_context(move session, options, workers, context, body)?
 }
 
 @derive(Copy, Eq)

@@ -117,16 +117,28 @@ test "ENOSYS disables interrupt callbacks and the kernel taking ENOSYS stops tra
         assert false
         return
     }
-    assert tracker.complete_interrupt(first, .Unsupported, 0) == InterruptFollowup.AnswerEnosys(req(105))
+    let followup = tracker.complete_interrupt(first, .Unsupported, 0)
+    match followup {
+        .AnswerEnosys(id, _route) => assert id == req(105),
+        _ => assert false,
+    }
     assert tracker.is_unsupported()
-    assert tracker.on_interrupt(notice(106, 14), 1) == InterruptDecision.AnswerEnosys(req(106))
+    let unsupported_decision = tracker.on_interrupt(notice(106, 14), 1)
+    match unsupported_decision {
+        .AnswerEnosys(id, _route) => assert id == req(106),
+        _ => assert false,
+    }
 
     tracker.kernel_took_enosys()
     assert tracker.is_off()
     assert !tracker.is_tracked(req(13))
     let later = tracker.begin_dispatch(req(15), 2)
     assert !later.tracked
-    assert tracker.on_interrupt(notice(107, 15), 3) == InterruptDecision.AnswerEnosys(req(107))
+    let off_decision = tracker.on_interrupt(notice(107, 15), 3)
+    match off_decision {
+        .AnswerEnosys(id, _route) => assert id == req(107),
+        _ => assert false,
+    }
     assert tracker.next_due(INTERRUPT_AGAIN_MAX_NS) is .None
 }
 

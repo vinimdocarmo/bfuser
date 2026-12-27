@@ -32,12 +32,14 @@ pub struct ReplyMessage {
     pub outcome: ReplyOutcome,
     pub directory_size: u32 = 0,
     pub copy_wide: bool = false,
+    pub route: u64 = 0,
 }
 
 @derive(Copy)
 pub struct ReplyMeta {
     pub directory_size: u32 = 0,
     pub copy_wide: bool = false,
+    pub route: u64 = 0,
 }
 
 @derive(Copy, Eq)
@@ -206,12 +208,17 @@ pub fn ReplyOutbox.reply<T>(outbox: ReplyOutbox, id: bfuser.values.RequestId) ->
 
 pub fn ReplyOutbox.reply_with_meta<T>(outbox: ReplyOutbox, id: bfuser.values.RequestId, meta: ReplyMeta) -> Reply<T> {
     std.sync.Shared.with_mutex(outbox.pending, { mut count => count += 1 })
+    let route = if meta.route == 0u64 { std.tasks.job_id() } else { meta.route }
     Reply<T> {
         id,
         state: std.sync.Shared.new_mutex(ReplyState { answered: false }),
         messages: outbox.messages.share(),
         pending: outbox.pending.share(),
-        meta,
+        meta: ReplyMeta {
+            directory_size: meta.directory_size,
+            copy_wide: meta.copy_wide,
+            route,
+        },
         marker: ReplyMarker<T> { _unused: () },
     }
 }
@@ -303,6 +310,7 @@ priv fn Reply.finish<T>(move reply: Reply<T>, move outcome: ReplyOutcome) -> boo
                 outcome: move outcome,
                 directory_size: meta.directory_size,
                 copy_wide: meta.copy_wide,
+                route: meta.route,
             })
         })
     }

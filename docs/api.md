@@ -147,23 +147,31 @@ conservative parallel-closure check for `std.tasks.Tasks` callers.
 
 `serve_device_fd_background`, `serve_mounted_background`, and
 `mount_and_serve_background` wrap the scoped worker for an external descriptor or an
-owned mount. With `n_threads` absent or `Some(1)` they keep the single-worker path; with
-`n_threads: Some(n)` and `clone_fd: false` they use the shared `/dev/fuse` descriptor
-through the existing `LinuxTransport` lanes and `Session.with_background_workers` /
-`with_background_workers_context` for `n` scoped workers with one synchronous INIT,
-concurrent callbacks on different workers, one destroy/finish/flush, and one join.
-Shutdown uses timed receives with stop polling and the transport's independent read and
-write lanes, so an unmounted or stopped session does not leave a worker blocked on a
-receive or stall a concurrent reply. The external path stops and joins once and closes
-the descriptor once. The owned-mount path passes an independent `LinuxMountControl` to
-the body: `LinuxMountControl.unmount` performs the direct lazy detach using connection
-liveness polled from the raw fd, without taking the transport read state lock, so it can
-run while a worker is blocked reading. It returns `.HelperRequired` when helper fallback
-is needed; final cleanup still runs full `MountOwner.unmount` fallback, stops and joins
-all workers once, unmounts only if still attached, and closes the connection once.
-`BackgroundServeResult` and `BackgroundMountResult` return the body value, session
-outcome, and unmount outcome. `clone_fd: true` and `n_threads: Some(0)` remain explicit
-`ServeError.UnsupportedConfig(ENOTSUP)` for background entrypoints before mounting.
+owned mount. With `n_threads: Some(n)` they run `n` scoped workers with one synchronous
+INIT, concurrent callbacks on different workers, one destroy/finish/flush, and one join.
+`clone_fd: false` uses the shared `/dev/fuse` descriptor through the transport's
+independent read and write lanes; `clone_fd: true` performs INIT on the original
+connection through `Session.prepare`, clones `n - 1` additional descriptors with
+`LinuxConnection.clone_fd`, keeps the original descriptor for the mount control and
+unmount liveness, and selects each worker task's own `LinuxTransport` state by
+`std.tasks.job_id()` through `Connection.LinuxWorkerPool`. Replies carry the route of the
+worker that read the request and `Connection.send_routed` returns them on that worker's
+descriptor. A partial clone failure closes the already-created clone transports and the
+failed target fd, runs the prepared session's one-shot destroy, unmounts any owned mount,
+and closes the original descriptor once. Normal shutdown stops and joins all workers,
+closes cloned transports once, unmounts only if still attached, and closes the original
+descriptor once; external-fd ownership still closes the original external descriptor
+once. Shutdown uses timed receives with stop polling and separate transport read/write
+lanes so an unmounted or stopped session does not leave a worker blocked on a receive or
+stall a concurrent reply. The owned-mount path passes an independent
+`LinuxMountControl` to the body: `LinuxMountControl.unmount` performs the direct lazy
+detach using connection liveness polled from the raw fd, without taking the transport
+read state lock, so it can run while workers are blocked reading. It returns
+`.HelperRequired` when helper fallback is needed; final cleanup still runs full
+`MountOwner.unmount` fallback. `BackgroundServeResult` and `BackgroundMountResult`
+return the body value, session outcome, and unmount outcome. Clone setup failures map to
+`ServeError.Session(SessionFailure.Connection(errno))`; `n_threads: Some(0)` remains
+`ServeError.UnsupportedConfig(ENOTSUP)` before mounting.
 
 `Session.with_background_workers` runs several scoped sync session workers over one
 session state, reply outbox, and interrupt tracker. INIT still runs once synchronously
@@ -180,14 +188,11 @@ calling task's entry.
 Foreground `mount_and_serve`, `serve_mounted`, and `serve_device_fd` remain single-worker
 and reject `n_threads > 1` and `clone_fd` with `ENOTSUP`. The shared-FD background path
 serializes receives on one connection read lane and shares its partial-read buffer, while
-replies and notifications write on the separate write lane. Cloned descriptors are still
-rejected with `ENOTSUP` for every entrypoint: the next seam is per-worker connection
-service selection after the one synchronous INIT, cloning `n-1` descriptors through
-`LinuxConnection.clone_fd` with partial-clone/error cleanup, and keeping the original
-connection lifetime for mount liveness while all cloned descriptors close once. Blood
-0.0.23 requires shareable state for scoped workers and does not provide detached task
-handles. An in-body unmount that needs helper fallback defers it to final cleanup. A
-legacy connection without timed receive cannot observe an idle stop request.
+replies and notifications write on the separate write lane. The cloned-FD background path
+uses per-worker transport lanes and routes replies back to the reading worker's
+descriptor. Blood 0.0.23 requires shareable state for scoped workers and does not provide
+detached task handles. An in-body unmount that needs helper fallback defers it to final
+cleanup. A legacy connection without timed receive cannot observe an idle stop request.
 
 `bfuser.filesystem.Filesystem` is a Blood service. A filesystem layer can override a
 subset of its methods, including methods that need host capabilities. Use
