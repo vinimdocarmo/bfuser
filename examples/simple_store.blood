@@ -261,7 +261,8 @@ priv fn decode_snapshot(text: str, direct_io: bool) -> (SimpleState, bool) fails
 /// Open the backing directory `data_dir` and recover the persistent tree, or initialize a fresh
 /// root when no snapshot exists. Stale atomic-write temporaries are removed, and a snapshot that
 /// cannot be parsed is refused instead of overwritten. After a crash, unlinked inodes without
-/// persisted handles are cleaned up.
+/// persisted handles are cleaned up. The directory must belong to one active server at a time;
+/// no inter-process lock is taken.
 pub fn SimpleState.load_persistent(data_dir: str, direct_io: bool) -> SimpleState needs { std.sys.Fs } fails { SimpleStoreError } {
     if data_dir.len() == 0 {
         fail SimpleStoreError.Corrupt("data directory path is empty")
@@ -322,18 +323,67 @@ pub fn SimpleState.load_persistent(data_dir: str, direct_io: bool) -> SimpleStat
     state
 }
 
-priv fn persist_after(state: view SimpleState, data_dir: str) -> () needs { std.sys.Fs } fails { bfuser.errno.Errno } {
+priv fn clone_state(state: view SimpleState) -> SimpleState {
+    let nodes: Vec<SimpleNode> = Vec.with_capacity(state.nodes.len())
+    for node in state.nodes {
+        nodes.push(SimpleNode {
+            ino: node.ino,
+            parent: node.parent,
+            name: node.name.clone(),
+            kind: node.kind,
+            perm: node.perm,
+            uid: node.uid,
+            gid: node.gid,
+            nlink: node.nlink,
+            open_handles: node.open_handles,
+            size: node.size,
+            atime: node.atime,
+            mtime: node.mtime,
+            ctime: node.ctime,
+            data: node.data.clone(),
+            children: node.children.clone(),
+            live: node.live,
+        })
+    }
+    let handles: Vec<SimpleHandle> = Vec.with_capacity(state.handles.len())
+    for handle in state.handles {
+        handles.push(SimpleHandle {
+            ino: handle.ino,
+            read: handle.read,
+            write: handle.write,
+            directory: handle.directory,
+            active: handle.active,
+        })
+    }
+    SimpleState {
+        nodes,
+        handles,
+        direct_io: state.direct_io,
+        clock_seconds: state.clock_seconds,
+    }
+}
+
+priv fn adopt_state(mut target: SimpleState, move source: SimpleState) {
+    let SimpleState { nodes, handles, direct_io, clock_seconds } = move source
+    target.nodes = move nodes
+    target.handles = move handles
+    target.direct_io = direct_io
+    target.clock_seconds = clock_seconds
+}
+
+priv fn commit_candidate(mut current: SimpleState, move next: SimpleState, data_dir: str) -> () needs { std.sys.Fs } fails { bfuser.errno.Errno } {
     let saved: Result<(), std.sys.IoError> = try {
-        state.save_persistent(data_dir)?
+        next.save_persistent(data_dir)?
     };
     match move saved {
-        .Ok(_) => (),
+        .Ok(_) => adopt_state(mut current, move next),
         .Err(_) => fail bfuser.errno.Errno.EIO,
     }
 }
 
 /// The simple filesystem over a shared in-memory tree with a durable snapshot beneath `data_dir`.
-/// Mutating callbacks persist before they answer; persistence failures map to `EIO`.
+/// Mutating callbacks build and persist a candidate state before replacing the live state, so a
+/// persistence failure answers `EIO` without applying the mutation or leaking a handle in memory.
 pub layer Filesystem.PersistentSimple(
     move state: Shared<Mutex<SimpleState>>,
     move data_dir: str,
@@ -348,8 +398,9 @@ pub layer Filesystem.PersistentSimple(
 
     fn setattr(req: bfuser.filesystem.RequestContext, ino: bfuser.values.INodeNo, handle: Option<bfuser.values.FileHandle>, changes: bfuser.values.SetAttr, kill_suid_gid: bool) -> bfuser.filesystem.AttrReply fails { bfuser.errno.Errno } {
         Shared.with_mutex(state, { mut s => {
-            let reply = setattr(mut s, req, ino, handle, changes, kill_suid_gid)?
-            persist_after(s, data_dir)?
+            let next = clone_state(s)
+            let reply = setattr(mut next, req, ino, handle, changes, kill_suid_gid)?
+            commit_candidate(mut s, move next, data_dir)?
             reply
         } })
     }
@@ -360,38 +411,43 @@ pub layer Filesystem.PersistentSimple(
 
     fn create(req: bfuser.filesystem.RequestContext, creation: bfuser.filesystem.Creation, name: [u8], flags: bfuser.flags.OpenFlags, _kill_suid_gid: bool) -> bfuser.filesystem.CreateReply fails { bfuser.errno.Errno } {
         Shared.with_mutex(state, { mut s => {
-            let reply = create(mut s, req, creation, name, flags)?
-            persist_after(s, data_dir)?
+            let next = clone_state(s)
+            let reply = create(mut next, req, creation, name, flags)?
+            commit_candidate(mut s, move next, data_dir)?
             reply
         } })
     }
 
     fn mkdir(req: bfuser.filesystem.RequestContext, creation: bfuser.filesystem.Creation, name: [u8]) -> bfuser.filesystem.EntryReply fails { bfuser.errno.Errno } {
         Shared.with_mutex(state, { mut s => {
-            let reply = mkdir(mut s, req, creation, name)?
-            persist_after(s, data_dir)?
+            let next = clone_state(s)
+            let reply = mkdir(mut next, req, creation, name)?
+            commit_candidate(mut s, move next, data_dir)?
             reply
         } })
     }
 
     fn unlink(req: bfuser.filesystem.RequestContext, parent: bfuser.values.INodeNo, name: [u8]) -> () fails { bfuser.errno.Errno } {
         Shared.with_mutex(state, { mut s => {
-            unlink(mut s, req, parent, name)?
-            persist_after(s, data_dir)?
+            let next = clone_state(s)
+            unlink(mut next, req, parent, name)?
+            commit_candidate(mut s, move next, data_dir)?
         } })
     }
 
     fn rmdir(req: bfuser.filesystem.RequestContext, parent: bfuser.values.INodeNo, name: [u8]) -> () fails { bfuser.errno.Errno } {
         Shared.with_mutex(state, { mut s => {
-            rmdir(mut s, req, parent, name)?
-            persist_after(s, data_dir)?
+            let next = clone_state(s)
+            rmdir(mut next, req, parent, name)?
+            commit_candidate(mut s, move next, data_dir)?
         } })
     }
 
     fn rename(req: bfuser.filesystem.RequestContext, parent: bfuser.values.INodeNo, name: [u8], new_parent: bfuser.values.INodeNo, new_name: [u8], flags: bfuser.flags.RenameFlags, owner: Option<bfuser.values.Owner>) -> () fails { bfuser.errno.Errno } {
         Shared.with_mutex(state, { mut s => {
-            rename(mut s, req, parent, name, new_parent, new_name, flags, owner)?
-            persist_after(s, data_dir)?
+            let next = clone_state(s)
+            rename(mut next, req, parent, name, new_parent, new_name, flags, owner)?
+            commit_candidate(mut s, move next, data_dir)?
         } })
     }
 
@@ -405,17 +461,15 @@ pub layer Filesystem.PersistentSimple(
 
     fn write(_req: bfuser.filesystem.RequestContext, file: bfuser.filesystem.FilePosition, data: [u8], write_flags: bfuser.flags.WriteFlags, _flags: bfuser.flags.OpenFlags, _lock_owner: Option<bfuser.values.LockOwner>) -> bfuser.filesystem.WriteReply fails { bfuser.errno.Errno } {
         Shared.with_mutex(state, { mut s => {
-            let reply = write(mut s, file, data, write_flags)?
-            persist_after(s, data_dir)?
+            let next = clone_state(s)
+            let reply = write(mut next, file, data, write_flags)?
+            commit_candidate(mut s, move next, data_dir)?
             reply
         } })
     }
 
     fn release(_req: bfuser.filesystem.RequestContext, ino: bfuser.values.INodeNo, handle: bfuser.values.FileHandle, _flags: bfuser.flags.OpenFlags, _lock_owner: Option<bfuser.values.LockOwner>, _flush: bool) -> () fails { bfuser.errno.Errno } {
-        Shared.with_mutex(state, { mut s => {
-            release_handle(mut s, handle, ino)
-            persist_after(s, data_dir)?
-        } })
+        Shared.with_mutex(state, { mut s => release_handle(mut s, handle, ino) })
     }
 
     fn opendir(req: bfuser.filesystem.RequestContext, ino: bfuser.values.INodeNo, flags: bfuser.flags.OpenFlags) -> bfuser.filesystem.OpenReply fails { bfuser.errno.Errno } {
@@ -427,10 +481,7 @@ pub layer Filesystem.PersistentSimple(
     }
 
     fn releasedir(_req: bfuser.filesystem.RequestContext, ino: bfuser.values.INodeNo, handle: bfuser.values.FileHandle, _flags: bfuser.flags.OpenFlags) -> () fails { bfuser.errno.Errno } {
-        Shared.with_mutex(state, { mut s => {
-            release_handle(mut s, handle, ino)
-            persist_after(s, data_dir)?
-        } })
+        Shared.with_mutex(state, { mut s => release_handle(mut s, handle, ino) })
     }
 
     fn statfs(_req: bfuser.filesystem.RequestContext, _ino: bfuser.values.INodeNo) -> bfuser.filesystem.StatfsReply fails { bfuser.errno.Errno } {

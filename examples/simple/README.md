@@ -35,7 +35,10 @@ Supported flags:
   overwrite a snapshot that is malformed or in an unsupported format. The
   snapshot stores inode metadata and file contents in Blood-native JSON with
   base64 byte fields. It is not the upstream Rust `superblock`, `inodes`,
-  `contents`, or MessagePack layout. Persistence I/O failures answer `EIO`.
+  `contents`, or MessagePack layout. Mutating callbacks persist a candidate
+  tree before replacing the live tree, so an I/O failure answers `EIO` without
+  applying the mutation or leaking handles in memory. One active server must
+  own `DIR` at a time; concurrent instances are not locked and are unsupported.
 - `--direct-io` sets `FOPEN_DIRECT_IO` on file and directory open replies
 - `--async` selects `SyncFilesystem.SessionThread` with `SessionInterrupt.Live`
   instead of the synchronous adapter; Tokio runtime modes are not provided

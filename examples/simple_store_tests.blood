@@ -286,20 +286,89 @@ test "persistent simple store refuses a corrupt snapshot without overwriting it"
     }
 }
 
-test "persistent simple layer maps snapshot write failures to EIO" {
+test "persistent simple layer maps snapshot write failures to EIO without mutating memory" {
     provide { std.sys.MemFs } {
         let state = Shared.new_mutex(
             bfuser.examples.simple.SimpleState.load_persistent("/fail", false)?
         )
         defer Shared.release_mutex(move state)
-        std.sys.Fs.remove_tree("/fail")?
         provide { bfuser.examples.simple.Filesystem.PersistentSimple(Shared.share(state), "/fail") } {
-            let result = try bfuser.filesystem.Filesystem.mkdir(
-                owner_request(),
-                creation(bfuser.values.INodeNo.ROOT, 0o755, 0),
-                std.bytes.of_str("docs"),
+            let req = owner_request()
+            let root = bfuser.values.INodeNo.ROOT
+            let flags = bfuser.flags.OpenFlags { bits: 2 }
+            let empty_flags = bfuser.flags.OpenFlags { bits: 0 }
+            let write_flags = bfuser.flags.WriteFlags.empty()
+            let keep = bfuser.filesystem.Filesystem.create(
+                req,
+                creation(root, 0o644, 0),
+                std.bytes.of_str("keep.txt"),
+                flags,
+                false,
+            )?
+            let keep_ino = keep.entry.attr.ino
+            let keep_handle = keep.opened.handle
+            bfuser.filesystem.Filesystem.write(
+                req,
+                file_at(keep_ino, keep_handle, 0),
+                std.bytes.of_str("before"),
+                write_flags,
+                flags,
+                .None,
+            )?
+
+            std.sys.Fs.remove_tree("/fail")?
+            let failed_write = try bfuser.filesystem.Filesystem.write(
+                req,
+                file_at(keep_ino, keep_handle, 0),
+                std.bytes.of_str("after"),
+                write_flags,
+                flags,
+                .None,
             )
-            assert result.err() == .Some(bfuser.errno.Errno.EIO)
+            assert failed_write.err() == .Some(bfuser.errno.Errno.EIO)
+            let kept = bfuser.filesystem.Filesystem.getattr(req, keep_ino, .None)?
+            assert kept.attr.size == 6
+            let content = bfuser.examples.support.read_bytes(
+                bfuser.filesystem.Filesystem.read(
+                    req,
+                    file_at(keep_ino, keep_handle, 0),
+                    100,
+                    empty_flags,
+                    .None,
+                )?,
+            )
+            assert content == std.bytes.of_str("before")
+            bfuser.filesystem.Filesystem.release(req, keep_ino, keep_handle, empty_flags, .None, false)?
+
+            let failed_create = try bfuser.filesystem.Filesystem.create(
+                req,
+                creation(root, 0o644, 0),
+                std.bytes.of_str("leaked"),
+                flags,
+                false,
+            )
+            assert failed_create.err() == .Some(bfuser.errno.Errno.EIO)
+            assert (try bfuser.filesystem.Filesystem.lookup(
+                req,
+                root,
+                std.bytes.of_str("leaked"),
+            )).err() == .Some(bfuser.errno.Errno.ENOENT)
+
+            std.sys.Fs.make_dir_all("/fail")?
+            let fresh = bfuser.filesystem.Filesystem.create(
+                req,
+                creation(root, 0o644, 0),
+                std.bytes.of_str("fresh"),
+                flags,
+                false,
+            )?
+            assert fresh.entry.attr.ino == bfuser.values.INodeNo { value: 3 }
+            assert fresh.opened.handle == bfuser.values.FileHandle { value: 2 }
+            let fresh_ino = fresh.entry.attr.ino
+            let fresh_handle = fresh.opened.handle
+            bfuser.filesystem.Filesystem.release(req, fresh_ino, fresh_handle, empty_flags, .None, false)?
+            bfuser.filesystem.Filesystem.unlink(req, root, std.bytes.of_str("fresh"))?
+            assert (try bfuser.filesystem.Filesystem.getattr(req, fresh_ino, .None)).err() == .Some(bfuser.errno.Errno.ENOENT)
         }
     }
 }
