@@ -66,8 +66,9 @@ pub fn ReadResponse.into_bytes(move response: ReadResponse) -> Vec<u8> {
     bytes
 }
 
-/// The bytes an async adapter would send for a read of `size`, applying the upstream
-/// clamp just as the synchronous `DataReply` encoder receives them.
+/// The bytes an async adapter would send for a read of `size`, clamping an over-long
+/// response as upstream async does. Synchronous `DataReply` is sent as provided, so use
+/// `into_data_reply` when an author wants the same clamp in the reply shape.
 pub fn ReadResponse.data_for(response: ReadResponse, size: u32) -> Vec<u8> {
     let limit = std.num.min(response.bytes.len(), size.to_u64())
     response.bytes[0..limit].to_vec()

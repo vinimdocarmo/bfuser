@@ -1318,7 +1318,7 @@ priv fn encode_directory_payload(reply: bfuser.filesystem.DirectoryReply, size: 
         if out.len() + entry_len > limit { break }
         push_dirent(mut out, entry.ino, entry.next_cookie, entry.kind, entry.name)
         out.push_bytes(entry.name)
-        push_zero_bytes(mut out, entry_len - 24 - name_len)
+        push_zero_bytes(mut out, entry_len - bfuser.filesystem.DIRECTORY_ENTRY_HEADER_SIZE - name_len)
     }
     out.into_vec()
 }
@@ -1336,7 +1336,7 @@ priv fn encode_directory_plus_payload(reply: bfuser.filesystem.DirectoryPlusRepl
                 push_zero_bytes(mut out, 128)
                 push_dirent(mut out, entry.ino, entry.next_cookie, entry.kind, entry.name)
                 out.push_bytes(entry.name)
-                push_zero_bytes(mut out, entry_len - 152 - name_len)
+                push_zero_bytes(mut out, entry_len - bfuser.filesystem.DIRECTORY_PLUS_ENTRY_HEADER_SIZE - name_len)
             }
             .WithAttr { name, next_cookie, entry } => {
                 let name_len = name.len()
@@ -1346,7 +1346,7 @@ priv fn encode_directory_plus_payload(reply: bfuser.filesystem.DirectoryPlusRepl
                 push_entry_out(mut out, entry)
                 push_dirent(mut out, entry.attr.ino, next_cookie, entry.attr.kind, name)
                 out.push_bytes(name)
-                push_zero_bytes(mut out, entry_len - 152 - name_len)
+                push_zero_bytes(mut out, entry_len - bfuser.filesystem.DIRECTORY_PLUS_ENTRY_HEADER_SIZE - name_len)
             }
         }
     }
@@ -1444,9 +1444,13 @@ pub fn encode_response(unique: bfuser.values.RequestId, move response: Response)
             single_frame(unique, 0, out.into_vec())?
         }
         .Seek(reply) => {
-            let out = std.bytes.Bytes.with_capacity(8)
-            out.push_u64_le(reply.offset)
-            single_frame(unique, 0, out.into_vec())?
+            if reply.offset > std.i64.MAX.to_u64() {
+                encode_error(unique, bfuser.errno.Errno.EOVERFLOW)
+            } else {
+                let out = std.bytes.Bytes.with_capacity(8)
+                out.push_u64_le(reply.offset)
+                single_frame(unique, 0, out.into_vec())?
+            }
         }
         .Xattr(reply) => match move reply {
             .Size(size) => {
