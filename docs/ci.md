@@ -168,11 +168,19 @@ missing native selection fail or report `not-verified` instead of passing.
 The pinned `pjdfstest` and `fuse-xfstests` suites are intentionally not bound to
 this lane. The runnable `examples/simple` persists a Blood-native snapshot
 across mounts for `--data-dir`, maps `--suid` and `--dev` to mount options, and
-supports session-thread `--async` plus shared/cloned workers, but rejects the
-fixture flags `--idmap` and `--posix-acl` and lacks the extended callbacks and
-setuid/mknod behavior those suites exercise; see
-[`examples/simple/README.md`](../examples/simple/README.md). Their status stays
-separate in `posix-suites.txt` as `not-run-fixture-incompatible`, not `pass`.
+supports session-thread `--async` plus shared/cloned workers, but still rejects
+the fixture flags `--idmap` and `--posix-acl` and lacks the extended callbacks
+and setuid/mknod behavior those suites exercise; see
+[`examples/simple/README.md`](../examples/simple/README.md). Their hosted
+workflow status stays separate in `posix-suites.txt` as
+`not-run-fixture-incompatible`, not `pass`. Separately, local arm64 pjdfstest
+sync and session-thread async runs through `examples/simple` pass all 2,732
+assertions each with no exclusions after the preceding hard-link changes and the
+`c9cb216` permission fixes
+([PJDFS-sync-arm64-20261227-b](parity/evidence/PJDFS-sync-arm64-20261227-b.md),
+[PJDFS-async-arm64-20261227-b](parity/evidence/PJDFS-async-arm64-20261227-b.md));
+that is local arm64 evidence only, not hosted CI, and x86-64 pjdfstest and
+fuse-xfstests remain pending.
 
 ## Runners and prerequisites
 
@@ -256,11 +264,12 @@ delete, inc_epoch, prune, resend): negotiated 7.45, offered flags
 capabilities `0x5ff33fffffb` on both hosted kernels; these are scoped to those
 tests and kernels, not all-kernel assumptions. Historical failed arm64 run
 [52109430119](https://github.com/vinimdocarmo/bfuser/actions/runs/52109430119)
-remains preserved as a resolved test-race result. Pinned pjdfstest and
-fuse-xfstests were reported separately as `not-run-fixture-incompatible` and
-remain pending; the canonical fetched consumer was not exercised. Full live
-async coverage, feature-specific live rows, and parity row outcomes remain
-pending. Neither workflow marks a parity row as passing.
+remains preserved as a resolved test-race result. The hosted run reported
+pinned pjdfstest and fuse-xfstests separately as `not-run-fixture-incompatible`;
+x86-64 pjdfstest, fuse-xfstests, and the canonical fetched consumer remain
+pending, while the local arm64 pjdfstest pass records above are separate local
+evidence. Full live async coverage, feature-specific live rows, and parity row
+outcomes remain pending. Neither workflow marks a parity row as passing.
 
 The live workflow's run metadata and per-case results are attached to each run
 as artifacts. A hosted live run becomes evidence only after its run record is

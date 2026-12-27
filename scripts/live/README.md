@@ -8,21 +8,29 @@ variant): see
 [`PJDFS-sync-arm64-20261227-a`](../../docs/parity/evidence/PJDFS-sync-arm64-20261227-a.md)
 and
 [`PJDFS-async-arm64-20261227-a`](../../docs/parity/evidence/PJDFS-async-arm64-20261227-a.md).
-Those are not parity passes. The separate hosted live CI lane ran the root live
-tests, unprivileged helper case, and all example smoke commands; its latest
-per-target evidence is recorded in
+Those failures remain historical baselines. After the preceding hard-link
+changes and the `c9cb216` simple permission fixes, local arm64 pinned pjdfstest
+sync and session-thread `--async` runs pass all 2,732 assertions across 205 files
+with no exclusions:
+[`PJDFS-sync-arm64-20261227-b`](../../docs/parity/evidence/PJDFS-sync-arm64-20261227-b.md)
+and
+[`PJDFS-async-arm64-20261227-b`](../../docs/parity/evidence/PJDFS-async-arm64-20261227-b.md).
+That is arm64 local evidence only, not x86-64 or hosted CI. The separate hosted
+live CI lane ran the root live tests, unprivileged helper case, and all example
+smoke commands; its latest per-target evidence is recorded in
 [`L-sync-x64-20261227-c`](../../docs/parity/evidence/L-sync-x64-20261227-c.md)
 and
 [`L-sync-arm64-20261227-e`](../../docs/parity/evidence/L-sync-arm64-20261227-e.md)
 (run 52118219591 at `6ceefa1`: 46 root-lane rows plus unprivileged helper row,
 47 total, 0 not-applicable, passthrough probe supported). Notifier tests printed
-the scoped ABI diagnostics. Pinned POSIX suites remain pending.
+the scoped ABI diagnostics. x86-64 pjdfstest and pinned xfstests remain pending.
 
-Blocked POSIX work remains until the bfuser examples and a mount fixture exist:
-bind one of the compatible fixture commands to the bfuser example filesystem,
-add Linux x86-64 and arm64 suite jobs for `/dev/fuse` with the required
-privileges/helpers, run both variants plus the idmapped and ACL groups, and
-feed the per-case results into the parity matrix owned by #13.
+Remaining POSIX work includes binding suite runs to the bfuser example filesystem
+and executable mount fixture, adding Linux x86-64 and arm64 suite jobs for
+`/dev/fuse` with the required privileges/helpers, completing the xfstests
+fixture compatibility (`--idmap`, `--posix-acl`, and extended callbacks), running
+both pjdfstest variants on x86-64 plus all xfstests groups, and feeding the
+per-case results into the parity matrix owned by #13.
 
 ## Pinned upstream inputs
 
@@ -202,8 +210,10 @@ touch a real mount.
   kernels; per-backing-test ABI/flags were not printed. Historical failed arm64
   run 52109430119 is kept in those records as a resolved release-race test
   result.
-- Re-run pjdfstest after the fixture compatibility fixes, and run pinned xfstests
-  on disposable Linux x86-64 and arm64 environments with `/dev/fuse`. Record
-  kernel, ABI, privilege, mount mode, suite revisions, exclusions, and per-case
-  outcomes in #13's matrix. Bind those suites into CI only after the fixture
-  contract is met; they are not part of `run-live-ci.sh` today.
+- The local arm64 pinned pjdfstest sync and session-thread async passes at
+  `c9cb216` are recorded in the parity evidence; run pjdfstest on x86-64 and run
+  pinned xfstests after the remaining fixture compatibility work on disposable
+  Linux x86-64 and arm64 environments with `/dev/fuse`. Record kernel, ABI,
+  privilege, mount mode, suite revisions, exclusions, and per-case outcomes in
+  #13's matrix. Bind those suites into CI only after the fixture contract is
+  met; they are not part of `run-live-ci.sh` today.
