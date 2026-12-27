@@ -148,16 +148,15 @@ touch a real mount.
 
 - Bind the fixture command to a bfuser example filesystem that can serve both
   variants and the upstream mount options (sync, idmap, ACL, auto-unmount).
-  The runnable `examples/simple` is currently an in-memory layer: it accepts
-  `--auto-unmount` and session-thread `--async` but rejects `--data-dir`,
-  `--suid`, `--dev`, `--idmap`, and `--posix-acl`, and lacks the extended
-  callbacks required by pjdfstest/xfstests. A suite run against this fixture
-  cannot meet #14 acceptance, so the pinned pjdfstest/xfstests cells remain
-  pending. See `examples/simple/README.md`.
-- Add the live mount/helper tests and backing-FD passthrough checks from the
-  pinned upstream tests once their example entry points exist. The supported
-  hello/null/simple smoke slice is recorded in
-  `docs/parity/evidence/E-arm64-20261227-a.md`; x86-64 live remains pending.
+  The runnable `examples/simple` accepts `--data-dir`, `--auto-unmount`, and
+  session-thread `--async`, and persists its Blood-native runtime tree across
+  mounts, but it uses its own snapshot format rather than the upstream Rust
+  store and rejects `--suid`, `--dev`, `--idmap`, and `--posix-acl`. It also
+  lacks the extended callbacks required by pjdfstest/xfstests. See
+  `examples/simple/README.md`.
+- Complete the remaining pinned host/session, helper, `simple`, and passthrough
+  cases. The supported hello/null/simple smoke slice is recorded in
+  [`E-arm64-20261227-a`](../../docs/parity/evidence/E-arm64-20261227-a.md).
 - Run real pjdfstest and xfstests suites on disposable Linux x86-64 and arm64
   environments with `/dev/fuse` and record kernel, ABI, privilege, mount mode,
   suite revisions, exclusions, and per-case outcomes in #13's matrix.
