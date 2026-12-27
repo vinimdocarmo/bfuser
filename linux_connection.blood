@@ -82,8 +82,16 @@ pub fn LinuxConnection.raw_fd(connection: LinuxConnection) -> i32 {
     connection.fd
 }
 
+/// The backing liveness channel for this connection. The session owns both values and
+/// must close the channel before closing the connection so managed backing IDs skip
+/// close ioctls once the connection no longer exists.
+pub fn LinuxConnection.backing_channel(connection: LinuxConnection) -> BackingChannel {
+    BackingChannel.new(connection.fd)
+}
+
 /// Closes the device descriptor. Close errors are ignored during cleanup, matching the
-/// descriptor drop behavior of the upstream device handle.
+/// descriptor drop behavior of the upstream device handle. Close backing channels created
+/// with `backing_channel()` before this call so managed backing IDs skip stale-fd ioctls.
 pub fn LinuxConnection.close(move connection: LinuxConnection) -> () needs { Kernel } {
     let closed: bool = try {
         Kernel.close(connection.fd)?

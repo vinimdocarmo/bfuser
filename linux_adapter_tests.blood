@@ -21,6 +21,8 @@ enum FakeCall {
     Fstat { fd: i32 },
     Poll { fd: i32, timeout_ms: i32 },
     IoctlClone { target: i32, source: i32 },
+    IoctlBackingOpen { device: i32, backing_fd: i32, flags: u32, padding: u64 },
+    IoctlBackingClose { device: i32, backing_id: u32 },
     Mount {
         source: Option<str>,
         target: str,
@@ -51,6 +53,9 @@ struct FakeState {
     poll_script: Vec<FakePollStep> = [],
     poll_index: u64 = 0,
     ioctl_clone_errno: i32 = 0,
+    backing_open_id: u32 = 1,
+    backing_open_errno: i32 = 0,
+    backing_close_errno: i32 = 0,
     uid: u32 = 1000,
     gid: u32 = 2000,
     page_size: u32 = 4096,
@@ -184,6 +189,37 @@ priv layer Kernel.Fake(move state: Shared<Mutex<FakeState>>): Kernel {
         let code: i32 = Shared.with_mutex(state, { mut s => {
             s.calls.push(.IoctlClone { target: target_fd, source: source_fd })
             s.ioctl_clone_errno
+        } })
+        if code != 0 {
+            fail std.os.Errno { code }
+        }
+        ()
+    }
+
+    fn ioctl_backing_open(
+        device_fd: i32,
+        backing_fd: i32,
+        flags: u32,
+        padding: u64,
+    ) -> u32 fails { std.os.Errno } {
+        let outcome: Result<u32, i32> = Shared.with_mutex(state, { mut s => {
+            s.calls.push(.IoctlBackingOpen { device: device_fd, backing_fd, flags, padding })
+            if s.backing_open_errno != 0 {
+                .Err(s.backing_open_errno)
+            } else {
+                .Ok(s.backing_open_id)
+            }
+        } })
+        match outcome {
+            .Ok(id) => id,
+            .Err(code) => fail std.os.Errno { code },
+        }
+    }
+
+    fn ioctl_backing_close(device_fd: i32, backing_id: u32) -> () fails { std.os.Errno } {
+        let code: i32 = Shared.with_mutex(state, { mut s => {
+            s.calls.push(.IoctlBackingClose { device: device_fd, backing_id })
+            s.backing_close_errno
         } })
         if code != 0 {
             fail std.os.Errno { code }
