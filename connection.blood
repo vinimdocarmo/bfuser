@@ -30,6 +30,11 @@ pub shareable service Connection {
         .Incoming(Connection.receive()?)
     }
     fn send(move frame: bfuser.protocol.ReplyFrame) fails { bfuser.errno.Errno };
+    /// Send a reply on the connection that read its request when the transport has
+    /// worker-local descriptors. Transports with one shared descriptor ignore the route.
+    fn send_routed(_route: u64, move frame: bfuser.protocol.ReplyFrame) fails { bfuser.errno.Errno } {
+        Connection.send(move frame)?
+    }
 }
 
 pub struct MemoryState {

@@ -65,9 +65,6 @@ priv fn validate_single_worker(config: view Config) -> () fails { ServeError } {
 }
 
 priv fn validate_background_workers(config: view Config) -> u64 fails { ServeError } {
-    if config.clone_fd {
-        fail ServeError.UnsupportedConfig(bfuser.errno.Errno.ENOTSUP)
-    }
     match config.n_threads {
         .None => 1u64,
         .Some(count) => {
@@ -232,6 +229,45 @@ pub fn mount_and_serve(
     serve_mounted(move mounted, config, session_id)?
 }
 
+priv fn close_cloned_transports(move clones: Vec<LinuxTransport>) needs { Kernel } {
+    clones.drain_with(|move transport| LinuxTransport.close(move transport))
+}
+
+priv fn abort_prepared_session(move session: bfuser.session.Session) needs { bfuser.session.SyncFilesystem } {
+    bfuser.session.Session.stop_delivery(session)
+    let _ = bfuser.session.Session.run_destroy(session)
+    bfuser.session.Session.release(move session)
+}
+
+priv fn clone_worker_transports(
+    transport: LinuxTransport,
+    workers: u64,
+) -> Result<Vec<LinuxTransport>, bfuser.errno.Errno> needs { Kernel } {
+    let clones = Vec.new_linear<LinuxTransport>()
+    let failure: Option<bfuser.errno.Errno> = .None
+    let index = 0u64
+    while index < (workers - 1u64) {
+        if failure is .Some(_) {
+            break
+        }
+        let attempt: Result<LinuxConnection, bfuser.errno.Errno> = try {
+            LinuxTransport.clone_connection(transport)?
+        }
+        match attempt {
+            .Ok(connection) => clones.push_linear(LinuxTransport.new(move connection)),
+            .Err(error) => failure = .Some(error),
+        }
+        index += 1u64
+    }
+    match failure {
+        .None => .Ok(move clones),
+        .Some(error) => {
+            close_cloned_transports(move clones)
+            .Err(error)
+        },
+    }
+}
+
 /// Result of a scoped background device-fd session: the caller's value plus the worker's
 /// session outcome (including runtime failures). The descriptor is closed once after the
 /// worker is joined.
@@ -354,26 +390,77 @@ priv fn serve_device_fd_background_impl<T: ?Discard>(
                 session_id,
                 ProcessIdentity.effective_uid(),
             )
-            let connection_state = transport.state()
-            let result: Result<
-                bfuser.session.BackgroundResult<T>,
-                bfuser.session.SessionFailure,
-            > = try {
-                provide { bfuser.session.Connection.Linux(connection_state) } {
-                    bfuser.session.Session.with_background_workers(
-                        session,
-                        options,
-                        workers,
-                        body,
-                    )?
+            if config.clone_fd {
+                let prepare_result: Result<(), bfuser.session.SessionFailure> = try {
+                    provide { bfuser.session.Connection.Linux(transport.state()) } {
+                        bfuser.session.Session.prepare(session, options)?
+                    }
                 }
-            }
-            match move result {
-                .Ok(background) => .Ok(BackgroundServeResult {
-                    value: background.value,
-                    session: background.outcome,
-                }),
-                .Err(failure) => .Err(ServeError.Session(move failure)),
+                match move prepare_result {
+                    .Ok(()) => {
+                        let cloned = clone_worker_transports(transport, workers)
+                        match move cloned {
+                            .Ok(clones) => {
+                                let pool = LinuxWorkerConnections.new()
+                                LinuxWorkerConnections.add(pool, transport.state())
+                                for i in 0..clones.len_linear() {
+                                    LinuxWorkerConnections.add(pool, clones.view_linear()[i].state())
+                                }
+                                let result: Result<
+                                    bfuser.session.BackgroundResult<T>,
+                                    bfuser.session.SessionFailure,
+                                > = try {
+                                    provide { bfuser.session.Connection.LinuxWorkerPool(pool) } {
+                                        bfuser.session.Session.with_prepared_background_workers(
+                                            session,
+                                            options,
+                                            workers,
+                                            body,
+                                        )?
+                                    }
+                                }
+                                close_cloned_transports(move clones)
+                                match move result {
+                                    .Ok(background) => .Ok(BackgroundServeResult {
+                                        value: background.value,
+                                        session: background.outcome,
+                                    }),
+                                    .Err(failure) => .Err(ServeError.Session(move failure)),
+                                }
+                            },
+                            .Err(error) => {
+                                abort_prepared_session(move session)
+                                .Err(ServeError.Session(bfuser.session.SessionFailure.Connection(error)))
+                            },
+                        }
+                    },
+                    .Err(failure) => {
+                        abort_prepared_session(move session)
+                        .Err(ServeError.Session(move failure))
+                    },
+                }
+            } else {
+                let connection_state = transport.state()
+                let result: Result<
+                    bfuser.session.BackgroundResult<T>,
+                    bfuser.session.SessionFailure,
+                > = try {
+                    provide { bfuser.session.Connection.Linux(connection_state) } {
+                        bfuser.session.Session.with_background_workers(
+                            session,
+                            options,
+                            workers,
+                            body,
+                        )?
+                    }
+                }
+                match move result {
+                    .Ok(background) => .Ok(BackgroundServeResult {
+                        value: background.value,
+                        session: background.outcome,
+                    }),
+                    .Err(failure) => .Err(ServeError.Session(move failure)),
+                }
             }
         },
         .Err(error) => .Err(error),
@@ -419,24 +506,73 @@ pub fn serve_mounted_background<T: ?Discard>(
                 session_id,
                 ProcessIdentity.effective_uid(),
             )
-            let connection_state = transport.state()
-            let result: Result<
-                bfuser.session.BackgroundResult<T>,
-                bfuser.session.SessionFailure,
-            > = try {
-                provide { bfuser.session.Connection.Linux(connection_state) } {
-                    bfuser.session.Session.with_background_workers_context(
-                        session,
-                        options,
-                        workers,
-                        mount_control,
-                        body,
-                    )?
+            if config.clone_fd {
+                let prepare_result: Result<(), bfuser.session.SessionFailure> = try {
+                    provide { bfuser.session.Connection.Linux(transport.state()) } {
+                        bfuser.session.Session.prepare(session, options)?
+                    }
                 }
-            }
-            match move result {
-                .Ok(background) => .Ok(background),
-                .Err(failure) => .Err(ServeError.Session(move failure)),
+                match move prepare_result {
+                    .Ok(()) => {
+                        let cloned = clone_worker_transports(transport, workers)
+                        match move cloned {
+                            .Ok(clones) => {
+                                let pool = LinuxWorkerConnections.new()
+                                LinuxWorkerConnections.add(pool, transport.state())
+                                for i in 0..clones.len_linear() {
+                                    LinuxWorkerConnections.add(pool, clones.view_linear()[i].state())
+                                }
+                                let result: Result<
+                                    bfuser.session.BackgroundResult<T>,
+                                    bfuser.session.SessionFailure,
+                                > = try {
+                                    provide { bfuser.session.Connection.LinuxWorkerPool(pool) } {
+                                        bfuser.session.Session.with_prepared_background_workers_context(
+                                            session,
+                                            options,
+                                            workers,
+                                            mount_control,
+                                            body,
+                                        )?
+                                    }
+                                }
+                                close_cloned_transports(move clones)
+                                match move result {
+                                    .Ok(background) => .Ok(background),
+                                    .Err(failure) => .Err(ServeError.Session(move failure)),
+                                }
+                            },
+                            .Err(error) => {
+                                abort_prepared_session(move session)
+                                .Err(ServeError.Session(bfuser.session.SessionFailure.Connection(error)))
+                            },
+                        }
+                    },
+                    .Err(failure) => {
+                        abort_prepared_session(move session)
+                        .Err(ServeError.Session(move failure))
+                    },
+                }
+            } else {
+                let connection_state = transport.state()
+                let result: Result<
+                    bfuser.session.BackgroundResult<T>,
+                    bfuser.session.SessionFailure,
+                > = try {
+                    provide { bfuser.session.Connection.Linux(connection_state) } {
+                        bfuser.session.Session.with_background_workers_context(
+                            session,
+                            options,
+                            workers,
+                            mount_control,
+                            body,
+                        )?
+                    }
+                }
+                match move result {
+                    .Ok(background) => .Ok(background),
+                    .Err(failure) => .Err(ServeError.Session(move failure)),
+                }
             }
         },
         .Err(error) => .Err(error),

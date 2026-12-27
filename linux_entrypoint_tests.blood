@@ -12,7 +12,13 @@ struct EntryKernelState {
     read_script: Vec<EntryReadStep> = [],
     read_index: u64 = 0,
     writes: Vec<Vec<u8>> = [],
+    write_fds: Vec<i32> = [],
+    read_fds: Vec<i32> = [],
     close_calls: Vec<i32> = [],
+    fuse_open_calls: u64 = 0,
+    next_clone_fd: i32 = 43,
+    clone_calls: u64 = 0,
+    clone_fail_at: u64 = 0,
     mount_calls: u64 = 0,
     mount_target: str = "",
     mount_source: Option<str> = .None,
@@ -31,7 +37,17 @@ struct EntryKernelState {
 priv layer Kernel.EntryFake(move state: Shared<Mutex<EntryKernelState>>): Kernel {
     fn open(path: str, _flags: i32, _mode: u32) -> i32 fails { std.os.Errno } {
         if path == FUSE_DEVICE_PATH {
-            return 41
+            return Shared.with_mutex(state, { mut s => {
+                let fd = if s.fuse_open_calls == 0u64 {
+                    41
+                } else {
+                    let clone_fd = s.next_clone_fd
+                    s.next_clone_fd += 1
+                    clone_fd
+                }
+                s.fuse_open_calls += 1u64
+                fd
+            } })
         }
         42
     }
@@ -39,7 +55,7 @@ priv layer Kernel.EntryFake(move state: Shared<Mutex<EntryKernelState>>): Kernel
     fn close(fd: i32) -> () fails { std.os.Errno } {
         Shared.with_mutex(state, { mut s => {
             s.close_calls.push(fd)
-            if fd == 41 {
+            if fd == 41 && s.mount_calls > 0u64 {
                 s.events.push(3)
             }
         } })
@@ -47,8 +63,8 @@ priv layer Kernel.EntryFake(move state: Shared<Mutex<EntryKernelState>>): Kernel
     }
 
     fn read(fd: i32, mut buf: [u8]) -> u64 fails { std.os.Errno } {
-        let _ = fd
         let step: EntryReadStep = Shared.with_mutex(state, { mut s => {
+            s.read_fds.push(fd)
             let scripted = s.read_script.get_cloned(s.read_index)
             s.read_index += 1
             match scripted {
@@ -72,13 +88,13 @@ priv layer Kernel.EntryFake(move state: Shared<Mutex<EntryKernelState>>): Kernel
     }
 
     fn writev(fd: i32, parts: [[u8]]) -> u64 fails { std.os.Errno } {
-        let _ = fd
         let total: u64 = Shared.with_mutex(state, { mut s => {
             let flat: Vec<u8> = []
             for part in parts {
                 flat.push_bytes(part)
             }
             let total = flat.len()
+            s.write_fds.push(fd)
             s.writes.push(move flat)
             total
         } })
@@ -107,7 +123,18 @@ priv layer Kernel.EntryFake(move state: Shared<Mutex<EntryKernelState>>): Kernel
 
     fn ioctl_clone(target_fd: i32, source_fd: i32) -> () fails { std.os.Errno } {
         let _ = (target_fd, source_fd)
-        fail std.os.Errno { code: std.os.ENOSYS }
+        let code = Shared.with_mutex(state, { mut s => {
+            s.clone_calls += 1u64
+            if s.clone_fail_at != 0u64 && s.clone_calls == s.clone_fail_at {
+                std.os.EINVAL
+            } else {
+                0
+            }
+        } })
+        if code != 0 {
+            fail std.os.Errno { code }
+        }
+        ()
     }
 
     fn ioctl_backing_open(
@@ -901,34 +928,11 @@ test "Linux entrypoint background device fd shared-FD workers close once" {
     assert snapshot.destroy_calls == 1
 }
 
-test "Linux background rejects cloned FDs while foreground keeps single-worker-only config" {
+test "Linux foreground keeps single-worker-only config while background shared-FD allows it" {
     let kernel = Shared.new_mutex(EntryKernelState {})
     defer Shared.release_mutex(move kernel)
     let helper = Shared.new_mutex(0u64)
     defer Shared.release_mutex(move helper)
-    let clone_config = Config {
-        mount_options: [],
-        acl: .Owner,
-        n_threads: .Some(2u64),
-        clone_fd: true,
-    }
-    let clone_result: Result<BackgroundMountResult<u64>, ServeError> = provide {
-        Kernel.EntryFake(Shared.share(kernel)),
-        MountHelperHost.EntryFake(Shared.share(helper)),
-        ProcessIdentity.EntryFake(4242),
-        bfuser.session.SyncFilesystem.Default,
-        std.sys.Stdio.Null,
-        std.tasks.PoolTasks,
-    } {
-        try { mount_and_serve_background("/mnt/cloned", clone_config, 33, |_, _| 0u64)? }
-    }
-    let .Err(clone_error) = clone_result else { assert false; return }
-    match clone_error {
-        .UnsupportedConfig(errno) => assert errno == bfuser.errno.Errno.ENOTSUP,
-        _ => assert false,
-    }
-    assert entry_mount_count(kernel) == 0
-    assert entry_close_count(kernel, 41) == 0
     let shared_config = Config {
         mount_options: [],
         acl: .Owner,
@@ -950,31 +954,260 @@ test "Linux background rejects cloned FDs while foreground keeps single-worker-o
         _ => assert false,
     }
     assert entry_mount_count(kernel) == 0
+    let device_result: Result<bfuser.session.SessionOutcome, ServeError> = provide {
+        Kernel.EntryFake(Shared.share(kernel)),
+        ProcessIdentity.EntryFake(4242),
+        bfuser.session.SyncFilesystem.Default,
+        std.sys.Stdio.Null,
+    } {
+        try { serve_device_fd(66, shared_config, 35)? }
+    }
+    let .Err(device_error) = device_result else { assert false; return }
+    match device_error {
+        .UnsupportedConfig(errno) => assert errno == bfuser.errno.Errno.ENOTSUP,
+        _ => assert false,
+    }
+    assert entry_close_count(kernel, 66) == 1
 }
 
-test "Linux background device fd rejects cloned FD before serving and closes once" {
+@timeout(ms: 5000)
+test "Linux background cloned-FD mount serves concurrent callbacks and closes original and clone once" {
     let kernel = Shared.new_mutex(EntryKernelState { poll_block: true })
     defer Shared.release_mutex(move kernel)
+    let helper = Shared.new_mutex(0u64)
+    defer Shared.release_mutex(move helper)
+    let state = Shared.new_mutex(EntryMultiState {})
+    defer Shared.release_mutex(move state)
+    entry_push_read(kernel, .Chunk(entry_init_frame(920, 0)))
+    entry_push_read(kernel, .Chunk(entry_lookup_frame(921, 4242, "first")))
+    entry_push_read(kernel, .Chunk(entry_lookup_frame(922, 4242, "second")))
+    let options: Vec<MountOption> = []
+    options.push(.FsName("bfuser-cloned-workers"))
+    options.push(.DefaultPermissions)
+    let config = Config {
+        mount_options: options,
+        acl: .Owner,
+        n_threads: .Some(2u64),
+        clone_fd: true,
+    }
+    let result = provide {
+        Kernel.EntryFake(Shared.share(kernel)),
+        MountHelperHost.EntryFake(Shared.share(helper)),
+        ProcessIdentity.EntryFake(4242),
+        EntryMultiFs(state.share()),
+        std.sys.Stdio.Null,
+        std.tasks.PoolTasks,
+    } {
+        mount_and_serve_background("/mnt/cloned-workers", config, 36, |session_control, _mount_control| {
+            let ready = bfuser.session.SessionControl.is_ready(session_control)
+            while entry_writes(kernel).len() < 3u64 {
+                entry_multi_tick()
+            }
+            bfuser.session.SessionControl.stop(session_control)
+            if ready { 1u64 } else { 0u64 }
+        })?
+    }
+    assert result.value == 1u64
+    let session_result = result.session
+    let .Ok(outcome) = session_result else { assert false; return }
+    assert outcome.session_id == 36 && outcome.destroyed
+    let unmount_result = result.unmount
+    let .Ok(unmount) = unmount_result else { assert false; return }
+    assert unmount == .Detached
+    assert entry_mount_count(kernel) == 1
+    assert entry_umount_count(kernel) == 1
+    assert entry_close_count(kernel, 41) == 1
+    assert entry_close_count(kernel, 43) == 1
+    assert entry_writes(kernel).len() == 3
+    let snapshot = Shared.with_mutex(state, { s => s })
+    assert snapshot.init_calls == 1
+    assert snapshot.lookup_calls == 2
+    assert snapshot.max_active_lookups >= 2u64
+    assert snapshot.concurrent
+    assert snapshot.destroy_calls == 1
+    let kernel_snapshot = Shared.with_mutex(kernel, { s => s.clone() })
+    assert kernel_snapshot.clone_calls == 1
+    let read_41 = false
+    let read_43 = false
+    for fd in kernel_snapshot.read_fds {
+        if fd == 41 {
+            read_41 = true
+        }
+        if fd == 43 {
+            read_43 = true
+        }
+    }
+    assert read_41
+    assert read_43
+    let wrote_41 = 0u64
+    let wrote_43 = 0u64
+    for fd in kernel_snapshot.write_fds {
+        if fd == 41 {
+            wrote_41 += 1u64
+        }
+        if fd == 43 {
+            wrote_43 += 1u64
+        }
+    }
+    assert wrote_41 == 2u64
+    assert wrote_43 == 1u64
+    assert entry_events(kernel) == [1, 2, 3]
+}
+
+@timeout(ms: 5000)
+test "Linux background cloned-FD mount partial clone failure closes clones and unmounts once" {
+    let kernel = Shared.new_mutex(EntryKernelState {
+        poll_block: true,
+        clone_fail_at: 2u64,
+    })
+    defer Shared.release_mutex(move kernel)
+    let helper = Shared.new_mutex(0u64)
+    defer Shared.release_mutex(move helper)
+    let state = Shared.new_mutex(EntryMultiState {})
+    defer Shared.release_mutex(move state)
+    entry_push_read(kernel, .Chunk(entry_init_frame(925, 0)))
+    let config = Config {
+        mount_options: [],
+        acl: .Owner,
+        n_threads: .Some(3u64),
+        clone_fd: true,
+    }
+    let result: Result<BackgroundMountResult<u64>, ServeError> = provide {
+        Kernel.EntryFake(Shared.share(kernel)),
+        MountHelperHost.EntryFake(Shared.share(helper)),
+        ProcessIdentity.EntryFake(4242),
+        EntryMultiFs(state.share()),
+        std.sys.Stdio.Null,
+        std.tasks.PoolTasks,
+    } {
+        try {
+            mount_and_serve_background("/mnt/clone-fail", config, 37, |_, _| 9u64)?
+        }
+    }
+    let .Err(error) = result else { assert false; return }
+    match error {
+        .Session(failure) => match failure {
+            .Connection(errno) => assert errno == bfuser.errno.Errno.EINVAL,
+            _ => assert false,
+        },
+        _ => assert false,
+    }
+    assert entry_mount_count(kernel) == 1
+    assert entry_umount_count(kernel) == 1
+    assert entry_close_count(kernel, 41) == 1
+    assert entry_close_count(kernel, 43) == 1
+    assert entry_close_count(kernel, 44) == 1
+    assert entry_writes(kernel).len() == 1
+    let snapshot = Shared.with_mutex(state, { s => s })
+    assert snapshot.init_calls == 1
+    assert snapshot.lookup_calls == 0
+    assert snapshot.destroy_calls == 1
+    let kernel_snapshot = Shared.with_mutex(kernel, { s => s.clone() })
+    assert kernel_snapshot.clone_calls == 2
+}
+
+@timeout(ms: 5000)
+test "Linux background cloned-FD device fd serves concurrent callbacks and closes once" {
+    let kernel = Shared.new_mutex(EntryKernelState { poll_block: true })
+    defer Shared.release_mutex(move kernel)
+    let state = Shared.new_mutex(EntryMultiState {})
+    defer Shared.release_mutex(move state)
+    entry_push_read(kernel, .Chunk(entry_init_frame(930, 0)))
+    entry_push_read(kernel, .Chunk(entry_lookup_frame(931, 4242, "first")))
+    entry_push_read(kernel, .Chunk(entry_lookup_frame(932, 4242, "second")))
     let config = Config {
         mount_options: [],
         acl: .Owner,
         n_threads: .Some(2u64),
         clone_fd: true,
     }
-    let result: Result<BackgroundServeResult<u64>, ServeError> = provide {
+    let result = provide {
         Kernel.EntryFake(Shared.share(kernel)),
         ProcessIdentity.EntryFake(4242),
-        bfuser.session.SyncFilesystem.Default,
+        EntryMultiFs(state.share()),
         std.sys.Stdio.Null,
         std.tasks.PoolTasks,
     } {
-        try { serve_device_fd_background(63, config, 35, |_| 1u64)? }
+        serve_device_fd_background(64, config, 38, |control| {
+            let ready = bfuser.session.SessionControl.is_ready(control)
+            while entry_writes(kernel).len() < 3u64 {
+                entry_multi_tick()
+            }
+            bfuser.session.SessionControl.stop(control)
+            if ready { 1u64 } else { 0u64 }
+        })?
+    }
+    assert result.value == 1u64
+    let session_result = result.session
+    let .Ok(outcome) = session_result else { assert false; return }
+    assert outcome.session_id == 38 && outcome.destroyed
+    assert entry_close_count(kernel, 64) == 1
+    assert entry_close_count(kernel, 41) == 1
+    assert entry_mount_count(kernel) == 0
+    assert entry_umount_count(kernel) == 0
+    assert entry_writes(kernel).len() == 3
+    let snapshot = Shared.with_mutex(state, { s => s })
+    assert snapshot.init_calls == 1
+    assert snapshot.lookup_calls == 2
+    assert snapshot.max_active_lookups >= 2u64
+    assert snapshot.destroy_calls == 1
+    let kernel_snapshot = Shared.with_mutex(kernel, { s => s.clone() })
+    assert kernel_snapshot.clone_calls == 1
+    let wrote_64 = 0u64
+    let wrote_41 = 0u64
+    for fd in kernel_snapshot.write_fds {
+        if fd == 64 {
+            wrote_64 += 1u64
+        }
+        if fd == 41 {
+            wrote_41 += 1u64
+        }
+    }
+    assert wrote_64 == 2u64
+    assert wrote_41 == 1u64
+}
+
+@timeout(ms: 5000)
+test "Linux background cloned-FD device fd partial clone failure closes clones and original once" {
+    let kernel = Shared.new_mutex(EntryKernelState {
+        poll_block: true,
+        clone_fail_at: 2u64,
+    })
+    defer Shared.release_mutex(move kernel)
+    let state = Shared.new_mutex(EntryMultiState {})
+    defer Shared.release_mutex(move state)
+    entry_push_read(kernel, .Chunk(entry_init_frame(935, 0)))
+    let config = Config {
+        mount_options: [],
+        acl: .Owner,
+        n_threads: .Some(3u64),
+        clone_fd: true,
+    }
+    let result: Result<BackgroundServeResult<u64>, ServeError> = provide {
+        Kernel.EntryFake(Shared.share(kernel)),
+        ProcessIdentity.EntryFake(4242),
+        EntryMultiFs(state.share()),
+        std.sys.Stdio.Null,
+        std.tasks.PoolTasks,
+    } {
+        try { serve_device_fd_background(65, config, 39, |_| 9u64)? }
     }
     let .Err(error) = result else { assert false; return }
     match error {
-        .UnsupportedConfig(errno) => assert errno == bfuser.errno.Errno.ENOTSUP,
+        .Session(failure) => match failure {
+            .Connection(errno) => assert errno == bfuser.errno.Errno.EINVAL,
+            _ => assert false,
+        },
         _ => assert false,
     }
-    assert entry_close_count(kernel, 63) == 1
-    assert entry_writes(kernel).len() == 0
+    assert entry_close_count(kernel, 65) == 1
+    assert entry_close_count(kernel, 41) == 1
+    assert entry_close_count(kernel, 43) == 1
+    assert entry_writes(kernel).len() == 1
+    let snapshot = Shared.with_mutex(state, { s => s })
+    assert snapshot.init_calls == 1
+    assert snapshot.lookup_calls == 0
+    assert snapshot.destroy_calls == 1
+    let kernel_snapshot = Shared.with_mutex(kernel, { s => s.clone() })
+    assert kernel_snapshot.clone_calls == 2
 }
