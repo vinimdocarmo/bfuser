@@ -1,0 +1,159 @@
+namespace bfuser.filesystem
+
+/// Nonnegative cache lifetime in seconds and fractional nanoseconds.
+@derive(Copy, Eq)
+pub struct CacheTime {
+    pub seconds: u64,
+    pub nanoseconds: std.time.Nano = 0,
+}
+
+@derive(Eq)
+pub struct EntryReply {
+    pub attr: bfuser.values.FileAttr,
+    pub generation: bfuser.values.Generation,
+    pub entry_ttl: CacheTime,
+    pub attr_ttl: CacheTime,
+}
+
+@derive(Eq)
+pub struct AttrReply {
+    pub attr: bfuser.values.FileAttr,
+    pub ttl: CacheTime,
+}
+
+pub struct StatxReply {
+    pub attr: bfuser.values.StatxAttr,
+    pub ttl: CacheTime,
+}
+
+/// The numeric backing ID in an open reply. The Linux adapter owns its registration.
+@derive(Copy, Eq)
+pub struct BackingId {
+    pub raw: u32,
+}
+
+@derive(Copy, Eq)
+pub enum OpenMode {
+    Ordinary(bfuser.flags.FopenFlags),
+    Passthrough(bfuser.flags.FopenFlags, BackingId),
+}
+
+@derive(Copy, Eq)
+pub struct OpenReply {
+    pub handle: bfuser.values.FileHandle,
+    priv mode: OpenMode,
+}
+
+pub const OpenReply.STATELESS: OpenReply = OpenReply {
+    handle: bfuser.values.FileHandle.STATELESS,
+    mode: .Ordinary(bfuser.flags.FopenFlags { bits: 0 }),
+}
+
+pub fn OpenReply.ordinary(handle: bfuser.values.FileHandle, flags: bfuser.flags.FopenFlags) -> OpenReply fails { bfuser.errno.Errno } {
+    if flags.contains(bfuser.flags.FopenFlags.FOPEN_PASSTHROUGH) {
+        fail bfuser.errno.Errno.EINVAL
+    }
+    OpenReply { handle, mode: .Ordinary(flags) }
+}
+
+pub fn OpenReply.passthrough(handle: bfuser.values.FileHandle, flags: bfuser.flags.FopenFlags, backing_id: BackingId) -> OpenReply {
+    OpenReply {
+        handle,
+        mode: .Passthrough(flags.union(bfuser.flags.FopenFlags.FOPEN_PASSTHROUGH), backing_id),
+    }
+}
+
+pub fn OpenReply.mode(reply: OpenReply) -> OpenMode {
+    reply.mode
+}
+
+pub struct CreateReply {
+    pub entry: EntryReply,
+    pub opened: OpenReply,
+}
+
+/// The protocol can send segments without concatenating them.
+pub enum DataReply {
+    Bytes(Vec<u8>),
+    Vectored(Vec<Vec<u8>>),
+}
+
+@derive(Copy, Eq)
+pub struct WriteReply {
+    pub count: u32,
+}
+
+@derive(Copy, Eq)
+pub struct CopyReply {
+    pub count: u64,
+}
+
+@derive(Copy, Eq)
+pub struct StatfsReply {
+    pub blocks: u64 = 0,
+    pub blocks_free: u64 = 0,
+    pub blocks_available: u64 = 0,
+    pub files: u64 = 0,
+    pub files_free: u64 = 0,
+    pub block_size: u32 = 512,
+    pub name_limit: u32 = 255,
+    pub fragment_size: u32 = 0,
+}
+
+@derive(Copy, Eq)
+pub struct LockReply {
+    pub start: u64,
+    pub end: u64,
+    pub lock_type: bfuser.flags.LockType,
+    pub pid: u32,
+}
+
+@derive(Copy, Eq)
+pub struct BlockReply {
+    pub block: u64,
+}
+
+pub struct IoctlReply {
+    pub result: i32,
+    pub data: Vec<u8>,
+}
+
+@derive(Copy, Eq)
+pub struct SeekReply {
+    pub offset: u64,
+}
+
+pub enum XattrReply {
+    Size(u32),
+    Data(Vec<u8>),
+}
+
+/// Apply the get/list size contract to an owned attribute value or list of names.
+pub fn XattrReply.from_bytes(move data: Vec<u8>, size: u32) -> XattrReply fails { bfuser.errno.Errno } {
+    let len = data.len()
+    if len > std.u32.MAX.to_u64() || (size != 0 && len > size.to_u64()) {
+        fail bfuser.errno.Errno.ERANGE
+    }
+    if size == 0 { .Size(len.to_u32()) } else { .Data(move data) }
+}
+
+pub struct DirectoryEntry {
+    pub ino: bfuser.values.INodeNo,
+    pub kind: bfuser.values.FileType,
+    pub name: Vec<u8>,
+    pub next_offset: u64,
+}
+
+/// An unattributed entry does not add a lookup or populate the inode cache.
+pub enum DirectoryPlusEntry {
+    WithoutAttr(DirectoryEntry),
+    WithAttr { name: Vec<u8>, next_offset: u64, entry: EntryReply },
+}
+
+pub struct DirectoryReply {
+    pub entries: Vec<DirectoryEntry>,
+}
+
+pub struct DirectoryPlusReply {
+    pub entries: Vec<DirectoryPlusEntry>,
+}

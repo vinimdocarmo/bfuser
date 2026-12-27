@@ -1,0 +1,75 @@
+namespace bfuser.errno
+
+test "errno preserves positive numbers and normalizes nonpositive numbers" {
+    assert Errno.from_i32(1) == Errno.EPERM
+    assert Errno.from_i32(2147483647).code() == 2147483647
+    assert Errno.from_i32(0).code() == 5
+    assert Errno.from_i32(-1).code() == 5
+    assert Errno.from_i32(std.i32.MIN).code() == 5
+}
+
+test "errno uses Linux numbers for FUSE operation and xattr errors" {
+    assert Errno.ENOSYS.code() == 38
+    assert Errno.EOPNOTSUPP.code() == 95
+    assert Errno.ENOTSUP == Errno.EOPNOTSUPP
+    assert Errno.NO_XATTR.code() == 61
+    assert Errno.NO_XATTR == Errno.ENODATA
+    assert Errno.EWOULDBLOCK == Errno.EAGAIN
+}
+
+test "portable I/O kinds map to the Linux ABI" {
+    let cases: [(IoKind, i32)] = [
+        (.NotFound, 2),
+        (.PermissionDenied, 13),
+        (.ConnectionRefused, 111),
+        (.ConnectionReset, 104),
+        (.HostUnreachable, 113),
+        (.NetworkUnreachable, 101),
+        (.ConnectionAborted, 103),
+        (.NotConnected, 107),
+        (.AddrInUse, 98),
+        (.AddrNotAvailable, 99),
+        (.NetworkDown, 100),
+        (.BrokenPipe, 32),
+        (.AlreadyExists, 17),
+        (.WouldBlock, 11),
+        (.NotADirectory, 20),
+        (.IsADirectory, 21),
+        (.DirectoryNotEmpty, 39),
+        (.ReadOnlyFilesystem, 30),
+        (.StaleNetworkFileHandle, 116),
+        (.InvalidInput, 22),
+        (.TimedOut, 110),
+        (.StorageFull, 28),
+        (.NotSeekable, 29),
+        (.QuotaExceeded, 122),
+        (.FileTooLarge, 27),
+        (.ResourceBusy, 16),
+        (.ExecutableFileBusy, 26),
+        (.Deadlock, 35),
+        (.CrossesDevices, 18),
+        (.TooManyLinks, 31),
+        (.ArgumentListTooLong, 7),
+        (.Interrupted, 4),
+        (.Unsupported, 95),
+        (.OutOfMemory, 12),
+        (.UnexpectedEof, 5),
+        (.Other, 5),
+    ]
+    for (kind, code) in cases {
+        assert Errno.from_io_kind(kind).code() == code
+    }
+}
+
+test "raw I/O errors take precedence over the portable kind" {
+    assert Errno.from_io_parts(.Some(1), .PermissionDenied).code() == 1
+    assert Errno.from_io_parts(.None, .PermissionDenied).code() == 13
+    assert Errno.from_io_parts(.Some(-1), .PermissionDenied).code() == 5
+}
+
+test "Blood system I/O errors convert to Linux errno" {
+    let not_found = std.sys.IoError { kind: .NotFound, path: "missing" }
+    let raw = std.sys.IoError { kind: .Other { code: 95 }, path: "" }
+    assert Errno.from_io_error(not_found).code() == 2
+    assert Errno.from_io_error(raw).code() == 95
+}

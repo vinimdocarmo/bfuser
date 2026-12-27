@@ -1,0 +1,113 @@
+# Linux API inventory map
+
+Reference: [fuser `b5b0f1d681914755582087bfe8b86bf754ff6509`][fuser],
+the [archived API inventory][inventory], and the [Blood API contract][contract].
+The target is GNU/Linux on x86-64 and arm64. The API can be compiled and tested without a mount.
+
+## Module boundaries
+
+| Module | Responsibility |
+| --- | --- |
+| `bfuser.filesystem` | Filesystem service, request context, typed results, and the public inputs to FUSE encoding. [#3][protocol] adds Linux wire records and negotiation. |
+| `bfuser.values`, `bfuser.flags`, `bfuser.errno` | IDs, inode metadata, native serialization, flag domains, and positive Linux error codes. |
+| `bfuser.session` | Notification inputs. [#4][session] adds dispatch, mount-independent connection handling, reply lifetimes, interrupts, and teardown. |
+| `bfuser.linux` | Linux mount configuration. [#5][linux] and [#6][helper] add the native connection, mount ownership, helper handoff, and unmount. |
+
+`bfuser.filesystem.Filesystem` is a Blood service. A filesystem layer can override a
+subset of its methods, including methods that need host capabilities. Use
+`Filesystem.Default` for the upstream defaults. The operation tests invoke the
+service directly. Session policy such as caching an `ENOSYS` response belongs at
+dispatch.
+
+## Filesystem callbacks
+
+All names in the table are operations on `bfuser.filesystem.Filesystem`. The result
+column names types in `bfuser.filesystem` unless stated otherwise. The default is
+`ENOSYS` where the last column does not name another outcome.
+
+| Operations | Successful result | Default and contract |
+| --- | --- | --- |
+| `init`, `destroy` | `()` | No-op. `init` receives `KernelConfig` before the session serves requests. |
+| `forget`, `batch_forget` | No reply | `forget` does nothing. `batch_forget` calls `forget` with each `Forget`. |
+| `interrupt` | `()` | `ENOSYS` disables interrupts. A handler can return `EAGAIN` to ask the session to retry. The original request keeps its own result. |
+| `lookup` | `EntryReply` | The inode generation and the separate name and attribute cache lifetimes travel with the attributes. |
+| `getattr`, `setattr` | `AttrReply` | Both accept an optional open handle. `setattr` carries `SetAttr` and the Linux kill-suid/sgid request. |
+| `statx` | `StatxReply` | Linux 7.39+. Carries the requested mask and can report birth time. The pinned kernel path discards reply attribute bits. `ENOSYS` allows fallback to `getattr`. |
+| `readlink` | `DataReply` | Symlink contents are raw bytes. |
+| `mknod`, `mkdir` | `EntryReply` | `Creation` carries parent, permissions, umask, owner, and security labels. `mknod` also takes file type and device number. |
+| `symlink`, `link` | `EntryReply` | `EPERM`. Symlink targets may contain non-UTF-8 bytes. |
+| `unlink`, `rmdir`, `rename` | `()` | `rename` takes caller flags and receives creation ownership only for a whiteout. Unhandled rename flags should return `EINVAL`. |
+| `create`, `tmpfile` | `CreateReply` | Entry plus open reply. The kernel can fall back to `mknod` and `open` for `create`. `ENOSYS` on `tmpfile` makes future `O_TMPFILE` calls fail with `EOPNOTSUPP`. |
+| `open`, `opendir` | `OpenReply` | Handle zero and empty reply flags. The kernel can suppress later opens after `ENOSYS` if the corresponding no-open capability is negotiated. |
+| `read` | `DataReply` | A byte vector or a sequence of byte vectors. The request names the handle, offset, maximum size, open flags, and optional lock owner. |
+| `write` | `WriteReply` | 32-bit count. The request includes write flags separately from open flags. |
+| `flush`, `fsync`, `fsyncdir` | `()` | Flush may run repeatedly for duplicated descriptors. `fsync` and `fsyncdir` carry the data-only choice. |
+| `release`, `releasedir` | `()` | Success. Release is the final callback for a handle. File release errors do not reach `close` or `munmap`. |
+| `readdir`, `readdirplus` | `DirectoryReply`, `DirectoryPlusReply` | Offsets are opaque resume cookies. The request supplies a byte limit. [#3][protocol] implements serialized bounds, including headers and alignment. `DirectoryPlusEntry.WithoutAttr` does not add a lookup or populate the inode cache. |
+| `statfs` | `StatfsReply` | Empty counts, block size 512, name limit 255, and fragment size zero. |
+| `access` | `()` | Takes an access mask. The kernel performs checks instead when `DefaultPermissions` applies. |
+| `setxattr`, `removexattr` | `()` | `setxattr` carries Linux's ACL-related `kill_sgid` bit. There is no macOS resource fork position. A missing attribute uses `Errno.NO_XATTR`. |
+| `getxattr`, `listxattr` | `XattrReply` | Size zero queries bytes required; otherwise answer with the bytes or `ERANGE`. List names are NUL-separated. `XattrReply.from_bytes` applies this size contract. |
+| `getlk`, `setlk`, `flock` | `LockReply` for `getlk`; `()` otherwise | `flock` defaults to `setlk` on `0..=i64.MAX`, preserving owner, type, PID, and wait choice. The kernel negotiates POSIX and BSD flock separately. |
+| `bmap` | `BlockReply` | Applies to block-device backed filesystems. |
+| `ioctl` | `IoctlReply` | Integer result and bounded output bytes. The session rejects unrestricted ioctl with `ENOSYS` before calling the filesystem. |
+| `poll` | `bfuser.flags.PollEvents` | `bfuser.flags.PollFlags.FUSE_POLL_SCHEDULE_NOTIFY` requests wakeups. The callback receives a `PollHandle` only when the kernel sets that bit. |
+| `fallocate` | `()` | Uses file position, length, and allocation flags. |
+| `lseek` | `SeekReply` | Uses file position and seek origin. |
+| `copy_file_range` | `CopyReply` | Independent source and destination positions, 64-bit length and count, and a distinct 64-bit flag type. |
+| `syncfs` | `()` | Whole-filesystem durability. Delivery depends on ABI, `FUSE_HAS_SYNCFS`, and kernel privilege and mount-type rules. |
+
+Rust binds a typed sync reply to the request and wraps typed async results in
+futures. The foundation exposes the shared operation results and one set of
+defaults through `Filesystem`. [#4][session] adds deferred sync completion with
+abandonment returning `EIO`, and session-worker execution with selective
+interruption. A callback can borrow request bytes. Work that keeps them after the
+callback must own a copy. Sync interrupt delivery differs from async cancellation,
+and forget never sends a reply. Tokio runtime modes are outside the contract.
+
+## Values and serialization
+
+| Upstream capability | Blood API |
+| --- | --- |
+| Request, inode, generation, file handle, and lock owner IDs | `bfuser.values.RequestId`, `INodeNo`, `Generation`, `FileHandle`, `LockOwner`. Root has inode number 1. |
+| Credentials, creation ownership, and security labels | `bfuser.filesystem.Request`, `bfuser.values.Owner`, `bfuser.filesystem.SecurityContext`. Request UID and GID can be absent, independently of creation ownership. Labels use byte names and values. |
+| Metadata, partial updates, and Unix times | `bfuser.values.FileType`, `FileAttr`, `StatxAttr`, `SetAttr`, `TimeOrNow`, `Timestamp`. `FileAttr.blocks` counts allocated 512-byte blocks. `StatxAttr` carries optional birth time separately. Filesystem authors construct `FileAttr` explicitly. Blood's portable `std.sys.Stat` lacks fields such as UID and allocated blocks, so there is no automatic conversion from it. |
+| Linux mode, caller flags, reply flags, and capability flags | `bfuser.flags` has separate types for each flag domain, including `OpenFlags`, `FopenFlags`, and `InitFlags`. Exposing a bit does not mean a session requests it from the kernel. |
+| Native errors and I/O conversion | `bfuser.errno.Errno` preserves positive Linux codes and uses `EIO` for invalid numeric values. Recognized I/O kinds map to their native equivalents, including `ENOTSUP` for unsupported I/O. |
+| Seven upstream serializable types | Use `std.json.encode` and `std.json.decode<T>` for `FileType`, `FileAttr`, `RequestId`, `INodeNo`, `FileHandle`, `LockOwner`, and `Version`. Blood-native JSON is independent of FUSE frames and Rust Serde. |
+
+## Session and Linux adapter capabilities
+
+| Upstream capability | Foundation value and implementation issue |
+| --- | --- |
+| INIT ABI, offered flags, atomic add and remove, and negotiated limits | `Version`, `InitFlags`, and `KernelConfig`. [#3][protocol] implements the handshake, capability checks, and limit setters. |
+| `mount`, `spawn_mount`, owned external `from_fd`, session `run` and `spawn` | `bfuser.linux.Config` records mount options, ACL, worker count, and fd cloning. The session owns readiness and INIT. The Linux adapter owns the mount and device fd. External fds carry no mount ownership. [#4][session], [#5][linux], [#6][helper]. |
+| Unmounter, join, unmount-then-join, and background teardown | [#4][session] owns serving and destroy ordering. [#5][linux] owns native unmount and detach outcomes. |
+| Kernel poll wakeup, entry and inode invalidation, store, delete, expiry, epoch, prune, and resend | `bfuser.session.Notification` has a variant for each. [#7][notifier] adds the connection-bound notifier, capability gates, and transport error handling. |
+| Linux backing-file registration and passthrough | `OpenReply.passthrough` takes a `BackingId`, also usable in `CreateReply`. [#8][backing] adds registration lifetime, raw fd operations, and eligibility checks. `OpenReply.ordinary` returns `EINVAL` if given the passthrough flag. |
+
+## Backend availability
+
+There is no live backend in the foundation. The planned GNU/Linux `/dev/fuse`
+backend uses native FUSE with an ABI ceiling of 7.47. The negotiated ABI and kernel
+offer determine whether a feature is usable. Unrestricted ioctl gets an explicit
+`ENOSYS`. Unsupported notifier calls get `ENOTSUP`. An operation such as `statx`
+can stop arriving after `ENOSYS`. These are different outcomes.
+
+macOS backends are outside this Linux port. The upstream FSKit backend cannot
+deliver Linux kernel notification effects and may report a successful `chown`
+without a callback. Upstream experimental NFS does not deliver operations such as
+xattr and `readdirplus`. Its successful store notification invalidates instead of
+storing supplied bytes. `setvolname` is macOS-only and has no Linux callback here.
+Linux io_uring transport, passthrough V2 `BACKING_CREATE`, and virtiofs-only
+features are also outside scope at the pinned revision.
+
+[fuser]: https://github.com/cberner/fuser/tree/b5b0f1d681914755582087bfe8b86bf754ff6509
+[inventory]: https://github.com/vinimdocarmo/bfuser-sha256-archive/issues/3
+[contract]: https://github.com/vinimdocarmo/bfuser-sha256-archive/issues/5
+[protocol]: https://github.com/vinimdocarmo/bfuser/issues/3
+[session]: https://github.com/vinimdocarmo/bfuser/issues/4
+[linux]: https://github.com/vinimdocarmo/bfuser/issues/5
+[helper]: https://github.com/vinimdocarmo/bfuser/issues/6
+[notifier]: https://github.com/vinimdocarmo/bfuser/issues/7
+[backing]: https://github.com/vinimdocarmo/bfuser/issues/8

@@ -1,0 +1,62 @@
+namespace bfuser.linux
+
+@derive(Copy, Eq, Show)
+pub enum SessionAcl {
+    /// Allow requests from any user through Linux `allow_other`.
+    All,
+    /// Allow the mount owner and root. Linux mounts with `allow_other` and
+    /// the session filters access at open and on other caller-checked requests.
+    /// Open handles and kernel-cached results can bypass session checks.
+    RootAndOwner,
+    /// Let the kernel restrict access to the mount owner.
+    Owner,
+}
+
+@derive(Eq, Show)
+pub enum MountOption {
+    /// Source name shown in the mount table. The value cannot contain NUL.
+    FsName(str),
+    /// Filesystem subtype shown in the mount table. NUL, commas, and backslashes
+    /// cannot appear in the value.
+    Subtype(str),
+    /// Option for the kernel that this enum does not name. NUL, commas, and
+    /// backslashes cannot appear in the value.
+    Custom(str),
+    /// Request unmount on process exit through the mount helper.
+    AutoUnmount,
+    /// Enable kernel permission checks.
+    DefaultPermissions,
+    Dev,
+    NoDev,
+    Suid,
+    NoSuid,
+    ReadOnly,
+    ReadWrite,
+    Exec,
+    NoExec,
+    Atime,
+    NoAtime,
+    DirSync,
+    Sync,
+    Async,
+}
+
+@derive(Eq, Show)
+pub struct Config {
+    pub mount_options: Vec<MountOption>,
+    pub acl: SessionAcl,
+    /// `None` selects one session worker.
+    pub n_threads: Option<u64>,
+    /// Give each worker a separate device fd using `FUSE_DEV_IOC_CLONE`
+    /// on Linux 4.5 or later.
+    pub clone_fd: bool,
+}
+
+pub fn Config.default() -> Config {
+    Config {
+        mount_options: [],
+        acl: .Owner,
+        n_threads: .None,
+        clone_fd: false,
+    }
+}

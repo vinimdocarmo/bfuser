@@ -1,0 +1,110 @@
+namespace bfuser.values_tests
+
+test "native JSON preserves opaque identifiers at the u64 boundary" {
+    let request = bfuser.values.RequestId { value: std.u64.MAX }
+    let inode = bfuser.values.INodeNo { value: std.u64.MAX - 1 }
+    let handle = bfuser.values.FileHandle { value: std.u64.MAX - 2 }
+    let owner = bfuser.values.LockOwner { value: std.u64.MAX - 3 }
+
+    assert std.json.decode<bfuser.values.RequestId>(std.json.encode(request))? == request
+    assert std.json.decode<bfuser.values.INodeNo>(std.json.encode(inode))? == inode
+    assert std.json.decode<bfuser.values.FileHandle>(std.json.encode(handle))? == handle
+    assert std.json.decode<bfuser.values.LockOwner>(std.json.encode(owner))? == owner
+    assert bfuser.values.INodeNo.ROOT.value == 1
+    assert bfuser.values.FileHandle.STATELESS.value == 0
+}
+
+test "native JSON preserves the FUSE ABI version" {
+    let version = bfuser.values.Version { major: 7, minor: 47 }
+    assert std.json.decode<bfuser.values.Version>(std.json.encode(version))? == version
+    assert bfuser.values.Version { major: 7, minor: 6 } < version
+    assert bfuser.values.Version { major: 8, minor: 0 } > version
+}
+
+test "file kinds preserve their Linux mode and survive native JSON" {
+    let kinds: [bfuser.values.FileType; 7] = [
+        .NamedPipe, .CharDevice, .BlockDevice, .Directory, .RegularFile, .Symlink, .Socket,
+    ]
+    let modes: [u32; 7] = [0o010000, 0o020000, 0o060000, 0o040000, 0o100000, 0o120000, 0o140000]
+    for i in 0..7 {
+        let kind = kinds[i]
+        assert kind.to_linux_mode() == modes[i]
+        assert bfuser.values.FileType.from_linux_mode(modes[i] | 0o1755) == .Some(kind)
+        assert std.json.decode<bfuser.values.FileType>(std.json.encode(kind))? == kind
+    }
+    assert bfuser.values.FileType.from_linux_mode(0o644) == .Some(.RegularFile)
+    assert bfuser.values.FileType.from_linux_mode(0o030644).is_none()
+}
+
+priv fn example_attr() -> bfuser.values.FileAttr {
+    bfuser.values.FileAttr {
+        ino: bfuser.values.INodeNo { value: std.u64.MAX },
+        size: std.u64.MAX - 4,
+        blocks: 8,
+        atime: bfuser.values.Timestamp { seconds: -2, nanoseconds: 800_000_000 },
+        mtime: bfuser.values.Timestamp { seconds: 1_700_000_000, nanoseconds: 123_456_789 },
+        ctime: bfuser.values.Timestamp { seconds: 33, nanoseconds: 999_999_999 },
+        crtime: bfuser.values.Timestamp.EPOCH,
+        kind: .RegularFile,
+        perm: bfuser.flags.Mode.permissions_of(0o106755),
+        nlink: 3,
+        uid: 1001,
+        gid: 1002,
+        rdev: 0,
+        blksize: 4096,
+        flags: 0,
+    }
+}
+
+test "native JSON preserves attributes including pre-epoch time and allocated blocks" {
+    let attr = example_attr()
+    let decoded = std.json.decode<bfuser.values.FileAttr>(std.json.encode(attr))?
+    assert decoded == attr
+    assert decoded.blocks == 8
+    assert decoded.blksize == 4096
+    assert decoded.atime.seconds == -2
+    assert decoded.atime.nanoseconds == 800_000_000
+    assert decoded.perm.bits == 0o6755
+}
+
+test "native JSON rejects a timestamp with invalid nanoseconds" {
+    let result = try std.json.decode<bfuser.values.Timestamp>(r#"{"seconds":0,"nanoseconds":1000000000}"#)
+    assert result.is_err()
+}
+
+test "statx advertises birth time only when present" {
+    let attr = example_attr()
+    let basic = bfuser.values.StatxAttr.from_attr(attr.clone())
+    assert basic.attr == attr
+    assert basic.btime.is_none()
+    assert basic.attributes.bits == 0
+    assert basic.attributes_mask.bits == 0
+    assert basic.mask().bits == 0x07ff
+
+    let with_birth = bfuser.values.StatxAttr { btime: .Some(bfuser.values.Timestamp.EPOCH), ..basic }
+    assert with_birth.mask().bits == 0x0fff
+}
+
+test "setattr distinguishes unspecified fields from explicit time requests" {
+    let empty = bfuser.values.SetAttr.default()
+    assert empty.mode.is_none()
+    assert empty.uid.is_none()
+    assert empty.gid.is_none()
+    assert empty.size.is_none()
+    assert empty.atime.is_none()
+    assert empty.mtime.is_none()
+    assert empty.ctime.is_none()
+    assert empty.crtime.is_none()
+    assert empty.chgtime.is_none()
+    assert empty.bkuptime.is_none()
+    assert empty.flags.is_none()
+
+    let changes = bfuser.values.SetAttr {
+        atime: .Some(.Now),
+        mtime: .Some(.SpecificTime(bfuser.values.Timestamp.EPOCH)),
+        ..empty
+    }
+    assert changes.atime == .Some(.Now)
+    assert changes.mtime == .Some(.SpecificTime(bfuser.values.Timestamp.EPOCH))
+    assert changes.ctime.is_none()
+}
