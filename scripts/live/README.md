@@ -151,9 +151,13 @@ touch a real mount.
   The runnable `examples/simple` is currently an in-memory layer: it accepts
   `--auto-unmount` and session-thread `--async` but rejects `--data-dir`,
   `--suid`, `--dev`, `--idmap`, and `--posix-acl`, and lacks the extended
-  callbacks required by pjdfstest/xfstests. See `examples/simple/README.md`.
-- Add the live mount/helper tests, `simple` smoke, and backing-FD passthrough
-  checks from the pinned upstream tests once their example entry points exist.
+  callbacks required by pjdfstest/xfstests. A suite run against this fixture
+  cannot meet #14 acceptance, so the pinned pjdfstest/xfstests cells remain
+  pending. See `examples/simple/README.md`.
+- Add the live mount/helper tests and backing-FD passthrough checks from the
+  pinned upstream tests once their example entry points exist. The supported
+  hello/null/simple smoke slice is recorded in
+  `docs/parity/evidence/E-arm64-20261227-a.md`; x86-64 live remains pending.
 - Run real pjdfstest and xfstests suites on disposable Linux x86-64 and arm64
   environments with `/dev/fuse` and record kernel, ABI, privilege, mount mode,
   suite revisions, exclusions, and per-case outcomes in #13's matrix.
