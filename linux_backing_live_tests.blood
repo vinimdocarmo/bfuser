@@ -344,8 +344,8 @@ priv fn live_client_ops(
 
     live_stage(obs, 7)
     let tail: Vec<u8> = std.bytes.of_str(LIVE_TAIL)
-    let tail_written = std.sys.Fs.write_at(second_fd, LIVE_REPORTED_SIZE, tail)?
-    let final_expected = std.bytes.Bytes.with_capacity(LIVE_INITIAL.len() + LIVE_TAIL.len())
+    let tail_written = std.sys.Fs.write_at(second_fd, LIVE_UPDATED.len(), tail)?
+    let final_expected = std.bytes.Bytes.with_capacity(LIVE_UPDATED.len() + LIVE_TAIL.len())
     final_expected.push_str(LIVE_UPDATED)
     final_expected.push_str(LIVE_TAIL)
     let backing_bytes = std.sys.Fs.read(backing_path)?
@@ -389,6 +389,7 @@ priv fn live_client_worker(
 
 test "live Linux passthrough holds one owned backing through release and serves backing bytes" {
     if !std.os.linux() {
+        std.test.skip("requires Linux /dev/fuse")
         return
     }
     provide {
@@ -427,6 +428,7 @@ test "live Linux passthrough holds one owned backing through release and serves 
                     || err == bfuser.errno.Errno.EACCES
                     || err == bfuser.errno.Errno.EPERM
                     || err == bfuser.errno.Errno.ENODEV {
+                    std.test.skip("requires privileged direct /dev/fuse mount")
                     return
                 }
                 fail err
@@ -437,6 +439,7 @@ test "live Linux passthrough holds one owned backing through release and serves 
             .Mounted { connection, owner } => .Some(Mounted { connection, owner }),
         };
         let .Some(mounted) = mounted_opt else {
+            std.test.skip("requires privileged direct /dev/fuse mount")
             return
         };
         let Mounted { connection, owner } = move mounted
@@ -449,7 +452,8 @@ test "live Linux passthrough holds one owned backing through release and serves 
         let client_obs = Shared.new_mutex(LiveClientOutcome {})
         defer Shared.release_mutex(move client_obs)
         let transport = LinuxTransport.new(connection)
-        let session = bfuser.session.Session.new_with_owner(71, Kernel.getuid())
+        let owner_uid = std.os.current_euid() ?? Kernel.getuid()
+        let session = bfuser.session.Session.new_with_owner(71, owner_uid)
         defer bfuser.session.Session.release(move session)
         let outcome_result: Result<bfuser.session.SessionOutcome, bfuser.session.SessionFailure> =
             scope {
@@ -463,6 +467,9 @@ test "live Linux passthrough holds one owned backing through release and serves 
                     std.sys.Stdio.Null,
                 } {
                     try bfuser.session.Session.run(session, init)
+                }
+                if run_session.is_err() {
+                    live_unmount(mountpoint)
                 }
                 let client_code = client.join_ok()
                 Shared.with_mutex(client_obs, { mut o => o.worker_code = client_code })
