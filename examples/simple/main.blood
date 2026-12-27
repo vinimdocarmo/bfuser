@@ -38,10 +38,14 @@ priv fn config_from(args: view bfuser.examples.simple_cli.SimpleArgs) -> bfuser.
     }
 }
 
-priv fn load_state(args: view bfuser.examples.simple_cli.SimpleArgs) -> bfuser.examples.simple.SimpleState needs { std.sys.Fs } fails { bfuser.examples.simple.SimpleStoreError } {
+priv fn load_state(args: view bfuser.examples.simple_cli.SimpleArgs) -> (bfuser.examples.simple.SimpleState, Option<std.sys.Fs.Lock>) needs { std.sys.Fs } fails { bfuser.examples.simple.SimpleStoreError } {
     match args.data_dir {
-        .None => bfuser.examples.simple.SimpleState.new_with(args.direct_io),
-        .Some(data_dir) => bfuser.examples.simple.SimpleState.load_persistent(data_dir, args.direct_io)?,
+        .None => (bfuser.examples.simple.SimpleState.new_with(args.direct_io), .None),
+        .Some(data_dir) => {
+            let opened = bfuser.examples.simple.SimpleState.load_persistent(data_dir, args.direct_io)?
+            let (state, lock) = opened
+            (state, .Some(move lock))
+        },
     }
 }
 
@@ -78,12 +82,19 @@ priv fn serve_sync(move args: bfuser.examples.simple_cli.SimpleArgs) -> u8 needs
     std.sys.Fs,
     std.sys.Stdio,
 } {
-    let loaded: Result<bfuser.examples.simple.SimpleState, bfuser.examples.simple.SimpleStoreError> =
+    let loaded: Result<(bfuser.examples.simple.SimpleState, Option<std.sys.Fs.Lock>), bfuser.examples.simple.SimpleStoreError> =
         try { load_state(args)? }
-    let initial = match move loaded {
-        .Ok(state) => state,
+    let opened = match move loaded {
+        .Ok(value) => value,
         .Err(error) => return store_error(error),
     };
+    let (initial, lease) = opened
+    defer {
+        match move lease {
+            .Some(lock) => std.sys.Fs.Lock.release(move lock),
+            .None => (),
+        }
+    }
     let state = std.sync.Shared.new_mutex(initial)
     defer std.sync.Shared.release_mutex(move state)
     let persistent = args.data_dir.clone()
@@ -110,12 +121,19 @@ priv fn serve_async(move args: bfuser.examples.simple_cli.SimpleArgs) -> u8 need
     std.sys.Fs,
     std.sys.Stdio,
 } {
-    let loaded: Result<bfuser.examples.simple.SimpleState, bfuser.examples.simple.SimpleStoreError> =
+    let loaded: Result<(bfuser.examples.simple.SimpleState, Option<std.sys.Fs.Lock>), bfuser.examples.simple.SimpleStoreError> =
         try { load_state(args)? }
-    let initial = match move loaded {
-        .Ok(state) => state,
+    let opened = match move loaded {
+        .Ok(value) => value,
         .Err(error) => return store_error(error),
     };
+    let (initial, lease) = opened
+    defer {
+        match move lease {
+            .Some(lock) => std.sys.Fs.Lock.release(move lock),
+            .None => (),
+        }
+    }
     let state = std.sync.Shared.new_mutex(initial)
     defer std.sync.Shared.release_mutex(move state)
     let control = bfuser.session.SessionInterrupt.new_state()

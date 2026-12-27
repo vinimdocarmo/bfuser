@@ -10,11 +10,16 @@ TMP_ROOT="$(cd "$TMP_ROOT" && pwd -P)"
 BIN="$TMP_ROOT/bfuser-example-simple"
 DATA="$TMP_ROOT/data"
 MNT="$TMP_ROOT/mnt"
+MNT2="$TMP_ROOT/mnt2"
 OUT="$TMP_ROOT/server.out"
 ERR="$TMP_ROOT/server.err"
-mkdir "$MNT"
+OUT2="$TMP_ROOT/server2.out"
+ERR2="$TMP_ROOT/server2.err"
+mkdir "$MNT" "$MNT2"
 MNT="$(cd "$MNT" && pwd -P)"
+MNT2="$(cd "$MNT2" && pwd -P)"
 SERVER_PID=""
+SECOND_PID=""
 
 mountinfo_escape() {
     local value=$1
@@ -25,32 +30,46 @@ mountinfo_escape() {
     printf '%s' "$value"
 }
 
-is_mounted() {
+is_mounted_at() {
     local escaped
-    escaped="$(mountinfo_escape "$MNT")"
+    escaped="$(mountinfo_escape "$1")"
     grep -Fq " $escaped " /proc/self/mounts 2>/dev/null
 }
 
-unmount_mount() {
+is_mounted() {
+    is_mounted_at "$MNT"
+}
+
+unmount_at() {
+    local path=$1
     if command -v fusermount3 >/dev/null 2>&1; then
-        fusermount3 -u -q -z -- "$MNT"
+        fusermount3 -u -q -z -- "$path"
     elif command -v fusermount >/dev/null 2>&1; then
-        fusermount -u -q -z -- "$MNT"
+        fusermount -u -q -z -- "$path"
     elif command -v umount >/dev/null 2>&1; then
-        umount -l -- "$MNT"
+        umount -l -- "$path"
     else
         return 1
     fi
 }
 
+unmount_mount() {
+    unmount_at "$MNT"
+}
+
 cleanup() {
     rc=$?
-    unmount_mount 2>/dev/null || true
+    unmount_at "$MNT" 2>/dev/null || true
+    unmount_at "$MNT2" 2>/dev/null || true
+    if [ -n "$SECOND_PID" ] && kill -0 "$SECOND_PID" 2>/dev/null; then
+        kill "$SECOND_PID" 2>/dev/null || true
+        wait "$SECOND_PID" 2>/dev/null || true
+    fi
     if [ -n "$SERVER_PID" ] && kill -0 "$SERVER_PID" 2>/dev/null; then
         kill "$SERVER_PID" 2>/dev/null || true
         wait "$SERVER_PID" 2>/dev/null || true
     fi
-    if ! is_mounted; then
+    if ! is_mounted_at "$MNT" && ! is_mounted_at "$MNT2"; then
         rm -rf "$TMP_ROOT"
     fi
     return "$rc"
@@ -116,8 +135,52 @@ chmod 640 "$MNT/dir/note.txt"
 printf 'renamed data' > "$MNT/old.txt"
 mv "$MNT/old.txt" "$MNT/renamed.txt"
 printf 'root data' > "$MNT/root.txt"
-stop_server
 test -f "$DATA/simple-state.json"
+test -f "$DATA/.simple-state.json.lock"
+
+# A second active server on the same store must fail before touching contents.
+cp "$DATA/simple-state.json" "$TMP_ROOT/snapshot.before"
+"$BIN" --data-dir "$DATA" --mount-point "$MNT2" "$@" >"$OUT2" 2>"$ERR2" &
+SECOND_PID=$!
+second_exited=0
+for _ in $(seq 1 100); do
+    if ! kill -0 "$SECOND_PID" 2>/dev/null; then
+        second_exited=1
+        break
+    fi
+    sleep 0.05
+done
+if [ "$second_exited" -ne 1 ]; then
+    echo "persistence smoke: second server did not reject locked store" >&2
+    cat "$OUT2" >&2 || true
+    cat "$ERR2" >&2 || true
+    exit 1
+fi
+if wait "$SECOND_PID"; then
+    second_rc=0
+else
+    second_rc=$?
+fi
+SECOND_PID=""
+if [ "$second_rc" -eq 0 ]; then
+    echo "persistence smoke: second server unexpectedly succeeded" >&2
+    exit 1
+fi
+if is_mounted_at "$MNT2"; then
+    echo "persistence smoke: second server left a mount behind" >&2
+    exit 1
+fi
+if ! grep -Fq "persistent simple store is already locked" "$ERR2"; then
+    echo "persistence smoke: second server lacked locked-store diagnostic" >&2
+    cat "$ERR2" >&2 || true
+    exit 1
+fi
+if ! cmp -s "$TMP_ROOT/snapshot.before" "$DATA/simple-state.json"; then
+    echo "persistence smoke: rejected second server modified the snapshot" >&2
+    exit 1
+fi
+test "$(cat "$MNT/dir/note.txt")" = "first mount"
+stop_server
 
 # Second mount: read back every persisted effect, then modify through the remount.
 start_server "$@"
@@ -142,4 +205,4 @@ test "$(cat "$MNT/dir/note.txt")" = "first mount + second mount"
 test "$(stat -c %s "$MNT/dir/note.txt")" = 26
 stop_server
 
-echo "simple persistence smoke passed: write, unmount, remount, read, modify, remount, read"
+echo "simple persistence smoke passed: lock rejection, write, unmount, remount, read, modify, remount, read"
