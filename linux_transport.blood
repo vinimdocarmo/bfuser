@@ -79,6 +79,14 @@ pub fn LinuxTransport.close(move transport: LinuxTransport) -> () needs { Kernel
     }
 }
 
+priv fn incoming_from_event(move outcome: ReadEvent) -> bfuser.session.Incoming {
+    match move outcome {
+        .Request(frame) => .Request(move frame),
+        .EndOfStream => .EndOfStream,
+        .Disconnected => .Disconnected,
+    }
+}
+
 priv fn receive_event(
     state: view std.sync.Shared<std.sync.Mutex<LinuxTransportState>>,
 ) -> ReadEvent needs { Kernel } fails { bfuser.errno.Errno } {
@@ -97,6 +105,35 @@ priv fn receive_event(
     })
     match outcome {
         .Ok(event) => event,
+        .Err(error) => fail error,
+    }
+}
+
+priv fn receive_timeout_event(
+    state: view std.sync.Shared<std.sync.Mutex<LinuxTransportState>>,
+    timeout_ns: u64,
+) -> bfuser.session.ReceiveResult needs { Kernel } fails { bfuser.errno.Errno } {
+    let outcome: Result<bfuser.session.ReceiveResult, bfuser.errno.Errno> =
+        std.sync.Shared.with_mutex(state, { mut current =>
+            match move current.connection {
+                .Some(connection) => {
+                    let timed: Result<Option<ReadEvent>, bfuser.errno.Errno> =
+                        try connection.read_request_timeout(timeout_ns)
+                    current.connection = .Some(move connection)
+                    match timed {
+                        .Ok(.Some(event)) => .Ok(.Incoming(incoming_from_event(move event))),
+                        .Ok(.None) => .Ok(.Timeout),
+                        .Err(error) => .Err(error),
+                    }
+                },
+                .None => {
+                    current.connection = .None
+                    .Ok(.Incoming(.Disconnected))
+                },
+            }
+        })
+    match outcome {
+        .Ok(result) => result,
         .Err(error) => fail error,
     }
 }
@@ -134,11 +171,11 @@ pub layer bfuser.session.Connection.Linux(
 
     fn receive() -> bfuser.session.Incoming fails { bfuser.errno.Errno } {
         let outcome: ReadEvent = receive_event(state)?
-        match move outcome {
-            .Request(frame) => .Request(move frame),
-            .EndOfStream => .EndOfStream,
-            .Disconnected => .Disconnected,
-        }
+        incoming_from_event(move outcome)
+    }
+
+    fn receive_timeout(timeout_ns: u64) -> bfuser.session.ReceiveResult fails { bfuser.errno.Errno } {
+        receive_timeout_event(state, timeout_ns)?
     }
 
     fn send(move frame: bfuser.protocol.ReplyFrame) fails { bfuser.errno.Errno } {
