@@ -53,6 +53,7 @@ pub enum DispatchResult {
     InterruptEnosys,
     InterruptRetryScheduled(u64),
     RefusedEio,
+    RefusedEacces,
     Dropped,
     Destroyed,
     DestroyWaiting,
@@ -154,7 +155,6 @@ priv struct DestroyClaim {
     phase: SessionPhase,
 }
 
-@derive(Copy)
 priv struct SessionState {
     phase: SessionPhase,
     dispatch_active: u64,
@@ -165,6 +165,8 @@ priv struct SessionState {
     negotiated: bfuser.flags.InitFlags,
     kernel_capabilities: bfuser.flags.InitFlags,
     page_size: u32,
+    acl: bfuser.linux.SessionAcl,
+    owner_uid: Option<u32>,
 }
 
 pub linear struct Session {
@@ -187,10 +189,37 @@ pub fn Session.new(id: u64) -> Session {
             negotiated: bfuser.flags.InitFlags.empty(),
             kernel_capabilities: bfuser.flags.InitFlags.empty(),
             page_size: 4096,
+            acl: .Owner,
+            owner_uid: .None,
         }),
         replies: ReplyOutbox.new(),
         interrupts: InterruptTracker.new(),
     }
+}
+
+/// Construct a session with the process identity used by the caller ACL. The adapter
+/// supplies the effective owner UID before serving requests.
+pub fn Session.new_with_owner(id: u64, owner_uid: u32) -> Session {
+    let session = Session.new(id)
+    Session.set_owner_uid(session, owner_uid)
+    session
+}
+
+/// Supply or replace the session owner UID used for `SessionAcl.Owner` and
+/// `SessionAcl.RootAndOwner` filtering. An adapter must call this (or `new_with_owner`)
+/// before dispatching protected operations.
+pub fn Session.set_owner_uid(session: Session, owner_uid: u32) {
+    std.sync.Shared.with_mutex(session.state, { mut state =>
+        state.owner_uid = .Some(owner_uid)
+    })
+}
+
+pub fn Session.owner_uid(session: Session) -> Option<u32> {
+    std.sync.Shared.with_mutex(session.state, { state => state.owner_uid })
+}
+
+pub fn Session.caller_acl(session: Session) -> bfuser.linux.SessionAcl {
+    std.sync.Shared.with_mutex(session.state, { state => state.acl })
 }
 
 pub fn Session.release(move session: Session) {
@@ -289,6 +318,7 @@ pub fn Session.handshake_frame(
                                 state.negotiated = negotiated
                                 state.kernel_capabilities = capabilities
                                 state.page_size = page_size
+                                state.acl = options.acl
                             })
                             let reply: Reply<bfuser.filesystem.KernelConfig> = session.replies.reply(unique)
                             let _ = reply.complete(working_config)
@@ -467,6 +497,9 @@ pub fn Session.dispatch(session: Session, move request: bfuser.protocol.Request,
         Session.queue_error(session, id, bfuser.errno.Errno.EIO)
         return .RefusedEio
     }
+    let acl = std.sync.Shared.with_mutex(session.state, { state => state.acl })
+    let owner_uid = std.sync.Shared.with_mutex(session.state, { state => state.owner_uid })
+    let allowed = caller_allowed(request.operation, acl, owner_uid, context.uid)
     match move request.operation {
         .Destroy => {
             match Session.request_destroy(session, id) {
@@ -499,7 +532,11 @@ pub fn Session.dispatch(session: Session, move request: bfuser.protocol.Request,
                 session.interrupts.dispatching(id)
                 let _ = session.interrupts.begin_dispatch(id, now_ns)
             }
-            dispatch_operation(header, context, move other, session.replies, page_size)
+            if allowed {
+                dispatch_operation(header, context, move other, session.replies, page_size)
+            } else {
+                Session.queue_error(session, id, bfuser.errno.Errno.EACCES)
+            }
             if expects_reply {
                 session.interrupts.dispatched(id)
                 if session.replies.has_message(id) {
@@ -516,7 +553,7 @@ pub fn Session.dispatch(session: Session, move request: bfuser.protocol.Request,
                 let _ = Session.run_destroy(session)
             }
             if expects_reply {
-                .Dispatched
+                if allowed { .Dispatched } else { .RefusedEacces }
             } else {
                 .NoReply
             }
