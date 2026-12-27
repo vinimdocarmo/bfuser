@@ -63,7 +63,7 @@ the value. A run covers one or more values and records them in its metadata.
 | Privilege | Elevated with root or `CAP_SYS_ADMIN`, unprivileged | Live runs for each mode. Record effective IDs, capabilities, and helper availability. | pending [mount, helper, live] |
 | Descriptor topology | Shared `/dev/fuse` fd, cloned fd per worker with multiple workers | Live runs with `clone_fd` false and true and more than one worker | pending [mount, live] |
 | Connection source | Owned mount, external fd | Mount-free socket or fd tests and live external connection run | pending [session, mount, live] |
-| Backing | Backing open and close, passthrough | Live run with ABI 7.40 or later, root in the initial user namespace, and `CAP_SYS_ADMIN` | partial: P-arm64 arm64 direct passthrough recorded; x64 and live async pending [backing, live] |
+| Backing | Backing open and close, passthrough | Live run with ABI 7.40 or later, root in the initial user namespace, and `CAP_SYS_ADMIN` | partial: P-arm64 direct passthrough recorded; x64 and live async pending [backing, live] |
 | Interrupts | Sync `EINTR` and `EAGAIN` retry, sync `ENOSYS` disable, async interruptible cancellation | Deterministic frames and live blocked-request runs | partial: deterministic frame/tracker cases recorded; live and async pending [session, runner, live] |
 | Notifications | Poll, entry invalidation, inode invalidation, store, delete, entry expiry, epoch, prune, resend | Deterministic encoding and gate tests plus live effect runs on capable ABIs | partial: deterministic encoding and gate cases recorded; live effect runs pending [notifier, runner, live] |
 | Linux operations | Statx, tmpfile, security contexts, idmapped mounts, xattrs and ACLs, locks, bmap, ioctl, poll, fallocate, lseek, copy_file_range, syncfs | Per-callback rows and live runs on a capable kernel and ABI | partial: deterministic codec/session cells recorded; live runs pending [callbacks, live] |
@@ -121,7 +121,7 @@ run and link it from the changed matrix cells.
 | Evidence ID | Lane | Target | Environment summary | Scope | Outcome | Record |
 | --- | --- | --- | --- | --- | --- | --- |
 | D-arm64-20261227-a | D-arm64 | linux-arm64 | Ubuntu 20.04.6, glibc 2.31, Linux 7.0.14-linuxkit Docker container, Blood 0.0.23, mount-free | Deterministic codec/session tests for capability IDs in the run record | pass | [D-arm64-20261227-a](evidence/D-arm64-20261227-a.md) |
-| P-arm64-20261227-a | P-arm64 | linux-arm64 | Ubuntu 20.04.6, glibc 2.31, Linux 7.0.14-linuxkit privileged Docker container, Blood 0.0.23, direct `/dev/fuse`, FUSE ABI 7.45 | Linux backing passthrough live test for PR-51, PR-53, and PR-54 | pass | [P-arm64-20261227-a](evidence/P-arm64-20261227-a.md) |
+| P-arm64-20261227-a | P-arm64 | linux-arm64 | Ubuntu 20.04.6, glibc 2.31, Linux 7.0.14-linuxkit privileged Docker container, Blood 0.0.23, direct `/dev/fuse`, FUSE ABI 7.45 | Linux backing passthrough live test for the PR-51 open-reply path, PR-53, and PR-54 | pass | [P-arm64-20261227-a](evidence/P-arm64-20261227-a.md) |
 
 [reference]: https://github.com/cberner/fuser/tree/b5b0f1d681914755582087bfe8b86bf754ff6509
 [issue-12]: https://github.com/vinimdocarmo/bfuser/issues/12
