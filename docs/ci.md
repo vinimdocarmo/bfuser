@@ -68,10 +68,11 @@ and adds `blood` to `GITHUB_PATH`.
 ## Scope and pending evidence
 
 `blood test` discovers `*_tests.blood` files, so executable protocol and session
-tests added by issues #3 and #4 run here automatically once they land. The
-current slice is the mount-free runner only. Per-row parity evidence and the
-matrix cells stay blocked on codec (#3) and session (#4) work; this workflow does
-not mark any parity row as passing.
+tests run here. One local Linux arm64 mount-free run is recorded in
+[D-arm64-20261227-a](parity/evidence/D-arm64-20261227-a.md) for deterministic
+protocol cells only. No hosted CI run, x86-64 evidence, live mount, async
+evidence, or parity row outcome is recorded; this workflow does not mark any
+parity row as passing.
 
 [hosted-runners]: https://docs.github.com/en/actions/reference/runners/github-hosted-runners
 [actions-billing]: https://docs.github.com/en/billing/concepts/product-billing/github-actions
