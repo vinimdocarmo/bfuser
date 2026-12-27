@@ -228,6 +228,135 @@ priv fn is_owner(req: bfuser.filesystem.RequestContext, uid: u32) -> bool {
     }
 }
 
+priv fn caller_groups(pid: u32) -> Vec<u32> needs { std.sys.Fs } {
+    let groups: Vec<u32> = []
+    let path = "/proc/${pid}/task/${pid}/status"
+    let content: str = try {
+        std.sys.Fs.read_text(path)?
+    } catch {
+        std.sys.IoError { .. } => return groups,
+        std.Malformed { .. } => return groups,
+    };
+    for line in content.lines() {
+        if line.starts_with("Groups:") {
+            let rest = line[7..].trim()
+            for token in rest.split(" ") {
+                if token.len() > 0 {
+                    let value = 0u64
+                    let valid = true
+                    for i in 0..token.len() {
+                        let byte = token.byte(i).to_u64()
+                        if byte >= 48 && byte <= 57 {
+                            value = value * 10 + (byte - 48)
+                        } else {
+                            valid = false
+                        }
+                    }
+                    if valid && value <= std.u32.MAX.to_u64() {
+                        groups.push(value.to_u32())
+                    }
+                }
+            }
+        }
+    }
+    groups
+}
+
+priv fn caller_in_group(req: bfuser.filesystem.RequestContext, gid: u32) -> bool needs { std.sys.Fs } {
+    if req.gid is .Some(primary) {
+        if primary == gid {
+            return true
+        }
+    }
+    let groups = caller_groups(req.pid)
+    for group in groups {
+        if group == gid {
+            return true
+        }
+    }
+    false
+}
+
+priv fn directory_searchable(state: view SimpleState, req: bfuser.filesystem.RequestContext, dir_index: u64) -> bool {
+    let current_ino = dir_index + 1
+    let searchable = true
+    while current_ino != 0 {
+        if current_ino == 0 || current_ino > state.nodes.len() {
+            searchable = false
+            current_ino = 0
+        } else {
+            let node = state.nodes[current_ino - 1]
+            if !node.live || node.kind != .Directory || !allowed(req, node, bfuser.flags.AccessFlags.X_OK) {
+                searchable = false
+                current_ino = 0
+            } else if node.ino == 1 {
+                current_ino = 0
+            } else if node.parent == 0 || node.parent > state.nodes.len() {
+                searchable = false
+                current_ino = 0
+            } else {
+                current_ino = node.parent
+            }
+        }
+    }
+    searchable
+}
+
+priv fn inode_searchable(state: view SimpleState, req: bfuser.filesystem.RequestContext, ino: bfuser.values.INodeNo) -> bool {
+    if ino.value == 1 {
+        return true
+    }
+    let found = false
+    let accessible = false
+    let node_count = state.nodes.len()
+    for i in 0..node_count {
+        if state.nodes[i].live && state.nodes[i].kind == .Directory {
+            let child_count = state.nodes[i].children.len()
+            for j in 0..child_count {
+                if state.nodes[i].children[j].ino == ino.value {
+                    found = true
+                    if directory_searchable(state, req, i) {
+                        accessible = true
+                    }
+                }
+            }
+        }
+    }
+    if !found {
+        return true
+    }
+    accessible
+}
+
+priv fn sticky_denied(req: bfuser.filesystem.RequestContext, parent_node: SimpleNode, child_node: SimpleNode) -> bool {
+    if !parent_node.perm.contains(bfuser.flags.Mode.S_ISVTX) {
+        return false
+    }
+    if is_root(req) {
+        return false
+    }
+    if is_owner(req, parent_node.uid) || is_owner(req, child_node.uid) {
+        return false
+    }
+    true
+}
+
+priv fn validate_time_change(req: bfuser.filesystem.RequestContext, node: SimpleNode, value: bfuser.values.TimeOrNow) -> () fails { bfuser.errno.Errno } {
+    if !is_owner(req, node.uid) {
+        let specific = match value {
+            .Now => false,
+            .SpecificTime(_) => true,
+        }
+        if specific && !is_root(req) {
+            fail bfuser.errno.Errno.EPERM
+        }
+        if !allowed(req, node, bfuser.flags.AccessFlags.W_OK) {
+            fail bfuser.errno.Errno.EACCES
+        }
+    }
+    ()
+}
+
 priv fn validate_name(name: [u8]) -> () fails { bfuser.errno.Errno } {
     if name.len() > MAX_NAME_LENGTH {
         fail bfuser.errno.Errno.ENAMETOOLONG
@@ -426,7 +555,7 @@ priv fn lookup(state: view SimpleState, req: bfuser.filesystem.RequestContext, p
     if parent_node.kind != .Directory {
         fail bfuser.errno.Errno.ENOTDIR
     }
-    if !allowed(req, parent_node, bfuser.flags.AccessFlags.X_OK) {
+    if !directory_searchable(state, req, parent_index) {
         fail bfuser.errno.Errno.EACCES
     }
     if bytes_eq_text(name, ".") {
@@ -445,13 +574,19 @@ priv fn lookup(state: view SimpleState, req: bfuser.filesystem.RequestContext, p
     entry_reply(node_attr(state.nodes[child_ino - 1]))
 }
 
-priv fn getattr(state: view SimpleState, ino: bfuser.values.INodeNo) -> bfuser.filesystem.AttrReply fails { bfuser.errno.Errno } {
+priv fn getattr(state: view SimpleState, req: bfuser.filesystem.RequestContext, ino: bfuser.values.INodeNo, handle: Option<bfuser.values.FileHandle>) -> bfuser.filesystem.AttrReply fails { bfuser.errno.Errno } {
     let index = require_node(state, ino)?
+    if handle is .None && !inode_searchable(state, req, ino) {
+        fail bfuser.errno.Errno.EACCES
+    }
     attr_reply(node_attr(state.nodes[index]))
 }
 
-priv fn readlink(state: view SimpleState, ino: bfuser.values.INodeNo) -> bfuser.filesystem.DataReply fails { bfuser.errno.Errno } {
+priv fn readlink(state: view SimpleState, req: bfuser.filesystem.RequestContext, ino: bfuser.values.INodeNo) -> bfuser.filesystem.DataReply fails { bfuser.errno.Errno } {
     let index = require_node(state, ino)?
+    if !inode_searchable(state, req, ino) {
+        fail bfuser.errno.Errno.EACCES
+    }
     let node = state.nodes[index]
     if node.kind != .Symlink {
         fail bfuser.errno.Errno.EINVAL
@@ -459,8 +594,11 @@ priv fn readlink(state: view SimpleState, ino: bfuser.values.INodeNo) -> bfuser.
     .Bytes(node.data.clone())
 }
 
-priv fn setattr(mut state: SimpleState, req: bfuser.filesystem.RequestContext, ino: bfuser.values.INodeNo, handle: Option<bfuser.values.FileHandle>, changes: bfuser.values.SetAttr, kill_suid_gid: bool) -> bfuser.filesystem.AttrReply fails { bfuser.errno.Errno } {
+priv fn setattr(mut state: SimpleState, req: bfuser.filesystem.RequestContext, ino: bfuser.values.INodeNo, handle: Option<bfuser.values.FileHandle>, changes: bfuser.values.SetAttr, kill_suid_gid: bool) -> bfuser.filesystem.AttrReply needs { std.sys.Fs } fails { bfuser.errno.Errno } {
     let index = require_node(state, ino)?
+    if handle is .None && !inode_searchable(state, req, ino) {
+        fail bfuser.errno.Errno.EACCES
+    }
     let now = tick_time(mut state)
     let metadata_changed = false
     if changes.size is .Some(size) {
@@ -500,9 +638,22 @@ priv fn setattr(mut state: SimpleState, req: bfuser.filesystem.RequestContext, i
     }
     if changes.uid is .Some(uid) {
         let old_uid = state.nodes[index].uid
-        if !is_root(req) && uid != old_uid {
+        let no_op_by_owner = uid == old_uid && is_owner(req, old_uid)
+        if !is_root(req) && !no_op_by_owner {
             fail bfuser.errno.Errno.EPERM
         }
+    }
+    if changes.gid is .Some(gid) {
+        if !is_root(req) {
+            if !is_owner(req, state.nodes[index].uid) {
+                fail bfuser.errno.Errno.EPERM
+            }
+            if !caller_in_group(req, gid) {
+                fail bfuser.errno.Errno.EPERM
+            }
+        }
+    }
+    if changes.uid is .Some(uid) {
         state.nodes[index].uid = uid
         if kill_suid_gid {
             let perm = state.nodes[index].perm
@@ -511,16 +662,18 @@ priv fn setattr(mut state: SimpleState, req: bfuser.filesystem.RequestContext, i
         metadata_changed = true
     }
     if changes.gid is .Some(gid) {
-        let old_gid = state.nodes[index].gid
-        if !is_root(req) && gid != old_gid {
-            fail bfuser.errno.Errno.EPERM
-        }
         state.nodes[index].gid = gid
         if kill_suid_gid {
             let perm = state.nodes[index].perm
             state.nodes[index].perm = clear_suid_sgid(perm)
         }
         metadata_changed = true
+    }
+    if changes.atime is .Some(atime) {
+        validate_time_change(req, state.nodes[index], atime)?
+    }
+    if changes.mtime is .Some(mtime) {
+        validate_time_change(req, state.nodes[index], mtime)?
     }
     if changes.atime is .Some(atime) {
         state.nodes[index].atime = time_value(atime, now)
@@ -540,6 +693,9 @@ priv fn setattr(mut state: SimpleState, req: bfuser.filesystem.RequestContext, i
 
 priv fn access(state: view SimpleState, req: bfuser.filesystem.RequestContext, ino: bfuser.values.INodeNo, mask: bfuser.flags.AccessFlags) -> () fails { bfuser.errno.Errno } {
     let index = require_node(state, ino)?
+    if !inode_searchable(state, req, ino) {
+        fail bfuser.errno.Errno.EACCES
+    }
     if !allowed(req, state.nodes[index], mask) {
         fail bfuser.errno.Errno.EACCES
     }
@@ -553,7 +709,7 @@ priv fn create(mut state: SimpleState, req: bfuser.filesystem.RequestContext, cr
     if parent_node.kind != .Directory {
         fail bfuser.errno.Errno.ENOTDIR
     }
-    if !allowed(req, parent_node, bfuser.flags.AccessFlags.W_OK) {
+    if !allowed(req, parent_node, bfuser.flags.AccessFlags.W_OK) || !directory_searchable(state, req, parent_index) {
         fail bfuser.errno.Errno.EACCES
     }
     if find_child(state, parent_index, name) is .Some(_) {
@@ -601,7 +757,7 @@ priv fn mkdir(mut state: SimpleState, req: bfuser.filesystem.RequestContext, cre
     if parent_node.kind != .Directory {
         fail bfuser.errno.Errno.ENOTDIR
     }
-    if !allowed(req, parent_node, bfuser.flags.AccessFlags.W_OK) {
+    if !allowed(req, parent_node, bfuser.flags.AccessFlags.W_OK) || !directory_searchable(state, req, parent_index) {
         fail bfuser.errno.Errno.EACCES
     }
     if find_child(state, parent_index, name) is .Some(_) {
@@ -644,7 +800,7 @@ priv fn symlink(mut state: SimpleState, req: bfuser.filesystem.RequestContext, p
     if parent_node.kind != .Directory {
         fail bfuser.errno.Errno.ENOTDIR
     }
-    if !allowed(req, parent_node, bfuser.flags.AccessFlags.W_OK) {
+    if !allowed(req, parent_node, bfuser.flags.AccessFlags.W_OK) || !directory_searchable(state, req, parent_index) {
         fail bfuser.errno.Errno.EACCES
     }
     if find_child(state, parent_index, name) is .Some(_) {
@@ -681,6 +837,9 @@ priv fn symlink(mut state: SimpleState, req: bfuser.filesystem.RequestContext, p
 priv fn link(mut state: SimpleState, req: bfuser.filesystem.RequestContext, ino: bfuser.values.INodeNo, new_parent: bfuser.values.INodeNo, new_name: [u8]) -> bfuser.filesystem.EntryReply fails { bfuser.errno.Errno } {
     validate_name(new_name)?
     let index = require_node(state, ino)?
+    if !inode_searchable(state, req, ino) {
+        fail bfuser.errno.Errno.EACCES
+    }
     let target = state.nodes[index]
     if target.nlink == 0 {
         fail bfuser.errno.Errno.ENOENT
@@ -693,7 +852,7 @@ priv fn link(mut state: SimpleState, req: bfuser.filesystem.RequestContext, ino:
     if parent_node.kind != .Directory {
         fail bfuser.errno.Errno.ENOTDIR
     }
-    if !allowed(req, parent_node, bfuser.flags.AccessFlags.W_OK) {
+    if !allowed(req, parent_node, bfuser.flags.AccessFlags.W_OK) || !directory_searchable(state, req, new_parent_index) {
         fail bfuser.errno.Errno.EACCES
     }
     if find_child(state, new_parent_index, new_name) is .Some(_) {
@@ -710,6 +869,9 @@ priv fn link(mut state: SimpleState, req: bfuser.filesystem.RequestContext, ino:
 
 priv fn open(mut state: SimpleState, req: bfuser.filesystem.RequestContext, ino: bfuser.values.INodeNo, flags: bfuser.flags.OpenFlags) -> bfuser.filesystem.OpenReply fails { bfuser.errno.Errno } {
     let index = require_node(state, ino)?
+    if !inode_searchable(state, req, ino) {
+        fail bfuser.errno.Errno.EACCES
+    }
     let node = state.nodes[index]
     if node.kind == .Directory {
         fail bfuser.errno.Errno.EISDIR
@@ -727,6 +889,9 @@ priv fn open(mut state: SimpleState, req: bfuser.filesystem.RequestContext, ino:
 
 priv fn opendir(mut state: SimpleState, req: bfuser.filesystem.RequestContext, ino: bfuser.values.INodeNo, flags: bfuser.flags.OpenFlags) -> bfuser.filesystem.OpenReply fails { bfuser.errno.Errno } {
     let index = require_node(state, ino)?
+    if !inode_searchable(state, req, ino) {
+        fail bfuser.errno.Errno.EACCES
+    }
     let node = state.nodes[index]
     if node.kind != .Directory {
         fail bfuser.errno.Errno.ENOTDIR
@@ -806,7 +971,7 @@ priv fn unlink(mut state: SimpleState, req: bfuser.filesystem.RequestContext, pa
     if parent_node.kind != .Directory {
         fail bfuser.errno.Errno.ENOTDIR
     }
-    if !allowed(req, parent_node, bfuser.flags.AccessFlags.W_OK) {
+    if !allowed(req, parent_node, bfuser.flags.AccessFlags.W_OK) || !directory_searchable(state, req, parent_index) {
         fail bfuser.errno.Errno.EACCES
     }
     let .Some(child_ino) = find_child(state, parent_index, name) else {
@@ -815,6 +980,9 @@ priv fn unlink(mut state: SimpleState, req: bfuser.filesystem.RequestContext, pa
     let child_index = child_ino - 1
     if state.nodes[child_index].kind == .Directory {
         fail bfuser.errno.Errno.EISDIR
+    }
+    if sticky_denied(req, parent_node, state.nodes[child_index]) {
+        fail bfuser.errno.Errno.EACCES
     }
     let now = tick_time(mut state)
     remove_child(mut state.nodes[parent_index].children, name)
@@ -835,7 +1003,7 @@ priv fn rmdir(mut state: SimpleState, req: bfuser.filesystem.RequestContext, par
     if parent_node.kind != .Directory {
         fail bfuser.errno.Errno.ENOTDIR
     }
-    if !allowed(req, parent_node, bfuser.flags.AccessFlags.W_OK) {
+    if !allowed(req, parent_node, bfuser.flags.AccessFlags.W_OK) || !directory_searchable(state, req, parent_index) {
         fail bfuser.errno.Errno.EACCES
     }
     let .Some(child_ino) = find_child(state, parent_index, name) else {
@@ -848,6 +1016,9 @@ priv fn rmdir(mut state: SimpleState, req: bfuser.filesystem.RequestContext, par
     }
     if child.children.len() > 0 {
         fail bfuser.errno.Errno.ENOTEMPTY
+    }
+    if sticky_denied(req, parent_node, child) {
+        fail bfuser.errno.Errno.EACCES
     }
     let now = tick_time(mut state)
     remove_child(mut state.nodes[parent_index].children, name)
@@ -872,35 +1043,46 @@ priv fn rename(mut state: SimpleState, req: bfuser.filesystem.RequestContext, pa
     if parent_node.kind != .Directory {
         fail bfuser.errno.Errno.ENOTDIR
     }
-    if !allowed(req, parent_node, bfuser.flags.AccessFlags.W_OK) {
-        fail bfuser.errno.Errno.EACCES
-    }
     let new_parent_index = require_node(state, new_parent)?
     let new_parent_node = state.nodes[new_parent_index]
     if new_parent_node.kind != .Directory {
         fail bfuser.errno.Errno.ENOTDIR
     }
-    if !allowed(req, new_parent_node, bfuser.flags.AccessFlags.W_OK) {
+    if !allowed(req, parent_node, bfuser.flags.AccessFlags.W_OK) || !directory_searchable(state, req, parent_index) {
+        fail bfuser.errno.Errno.EACCES
+    }
+    if !allowed(req, new_parent_node, bfuser.flags.AccessFlags.W_OK) || !directory_searchable(state, req, new_parent_index) {
         fail bfuser.errno.Errno.EACCES
     }
     let .Some(child_ino) = find_child(state, parent_index, name) else {
         fail bfuser.errno.Errno.ENOENT
     }
     let child_index = child_ino - 1
+    let source_node = state.nodes[child_index]
     if parent.value == new_parent.value && bytes_eq(name, new_name) {
         return
     }
-    let source_kind = state.nodes[child_index].kind
-    let now = tick_time(mut state)
-    if find_child(state, new_parent_index, new_name) is .Some(dest_ino) {
+    if sticky_denied(req, parent_node, source_node) {
+        fail bfuser.errno.Errno.EACCES
+    }
+    let source_kind = source_node.kind
+    if source_kind == .Directory && parent.value != new_parent.value && !allowed(req, source_node, bfuser.flags.AccessFlags.W_OK) {
+        fail bfuser.errno.Errno.EACCES
+    }
+    let dest_ino = find_child(state, new_parent_index, new_name) ?? 0
+    if dest_ino != 0 {
+        let dest_index = dest_ino - 1
+        let dest_node = state.nodes[dest_index]
+        if sticky_denied(req, new_parent_node, dest_node) {
+            fail bfuser.errno.Errno.EACCES
+        }
         if no_replace {
             fail bfuser.errno.Errno.EEXIST
         }
         if dest_ino == child_ino {
             return
         }
-        let dest_index = dest_ino - 1
-        let dest_kind = state.nodes[dest_index].kind
+        let dest_kind = dest_node.kind
         if dest_kind == .Directory {
             if state.nodes[dest_index].children.len() > 0 {
                 fail bfuser.errno.Errno.ENOTEMPTY
@@ -911,6 +1093,11 @@ priv fn rename(mut state: SimpleState, req: bfuser.filesystem.RequestContext, pa
         } else if source_kind == .Directory {
             fail bfuser.errno.Errno.ENOTDIR
         }
+    }
+    let now = tick_time(mut state)
+    if dest_ino != 0 {
+        let dest_index = dest_ino - 1
+        let dest_kind = state.nodes[dest_index].kind
         remove_child(mut state.nodes[new_parent_index].children, new_name)
         if dest_kind == .Directory {
             state.nodes[dest_index].nlink = 0
@@ -1009,17 +1196,17 @@ priv fn statfs(state: view SimpleState) -> bfuser.filesystem.StatfsReply {
 }
 
 /// The upstream simple filesystem reduced to the in-memory basic author workflows.
-pub layer Filesystem.Simple(move state: Shared<Mutex<SimpleState>>): bfuser.filesystem.Filesystem {
+pub layer Filesystem.Simple(move state: Shared<Mutex<SimpleState>>): bfuser.filesystem.Filesystem needs { std.sys.Fs } {
     fn lookup(req: bfuser.filesystem.RequestContext, parent: bfuser.values.INodeNo, name: [u8]) -> bfuser.filesystem.EntryReply fails { bfuser.errno.Errno } {
         Shared.with_mutex(state, { s => lookup(s, req, parent, name)? })
     }
 
-    fn getattr(_req: bfuser.filesystem.RequestContext, ino: bfuser.values.INodeNo, _handle: Option<bfuser.values.FileHandle>) -> bfuser.filesystem.AttrReply fails { bfuser.errno.Errno } {
-        Shared.with_mutex(state, { s => getattr(s, ino)? })
+    fn getattr(req: bfuser.filesystem.RequestContext, ino: bfuser.values.INodeNo, handle: Option<bfuser.values.FileHandle>) -> bfuser.filesystem.AttrReply fails { bfuser.errno.Errno } {
+        Shared.with_mutex(state, { s => getattr(s, req, ino, handle)? })
     }
 
-    fn readlink(_req: bfuser.filesystem.RequestContext, ino: bfuser.values.INodeNo) -> bfuser.filesystem.DataReply fails { bfuser.errno.Errno } {
-        Shared.with_mutex(state, { s => readlink(s, ino)? })
+    fn readlink(req: bfuser.filesystem.RequestContext, ino: bfuser.values.INodeNo) -> bfuser.filesystem.DataReply fails { bfuser.errno.Errno } {
+        Shared.with_mutex(state, { s => readlink(s, req, ino)? })
     }
 
     fn setattr(req: bfuser.filesystem.RequestContext, ino: bfuser.values.INodeNo, handle: Option<bfuser.values.FileHandle>, changes: bfuser.values.SetAttr, kill_suid_gid: bool) -> bfuser.filesystem.AttrReply fails { bfuser.errno.Errno } {
