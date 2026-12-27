@@ -132,7 +132,15 @@ The upstream scripts and their Linux assumptions:
   `--suid` option because their FUSE `security.capability` getxattr rejects
   mounted exec with `EINVAL`; other kernels keep it unchanged. The upstream
   scripts write mount logs to `/code/logs`. `check` retains `Not run` entries
-  and writes `.notrun` result files under its results directory.
+  and writes `.notrun` result files under its results directory. On the same
+  linuxkit kernel (which includes Linux commit `539dce114465`, "fs: refuse
+  O_TMPFILE creation with an unmapped fsuid or fsgid"), `vfs_tmpfile` rejects a
+  caller whose uid/gid (uid 0 in the harness) is unmapped by the test's
+  idmapped-mount user namespace (`0 10000 10000`) with `EOVERFLOW` before the
+  FUSE callback; this reproduces on ext4 and tmpfs, so `generic/696` and the
+  idmapped suite in `generic/697` log `openat_tmpfile_supported - Value too
+  large for defined data type`. That is an environment/kernel limitation
+  rather than a fixture failure.
 - `fuser@pin/tests/macos_pjdfs.sh` excludes macOS limit and switch-user cases.
   Those are macOS-specific and are not applied to the Linux runner.
 
