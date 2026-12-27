@@ -318,7 +318,21 @@ pub fn MountOwner.try_unmount(
     if !owner.is_attached() {
         return .AlreadyDetached
     }
-    if !connection.is_alive()? {
+    let alive: bool = connection.is_alive()?
+    owner.try_unmount_alive(alive)?
+}
+
+/// Same lazy detach decision with connection liveness supplied by the caller. A background
+/// unmount handle uses this to avoid taking the transport state lock while the serving
+/// worker is blocked in a read on the same connection.
+pub fn MountOwner.try_unmount_alive(
+    mut owner: MountOwner,
+    alive: bool,
+) -> UnmountOutcome needs { Kernel } fails { bfuser.errno.Errno } {
+    if !owner.is_attached() {
+        return .AlreadyDetached
+    }
+    if !alive {
         owner.state = .Detached
         return .ConnectionGone
     }
@@ -499,8 +513,28 @@ pub fn MountOwner.unmount(
     mut owner: MountOwner,
     connection: view LinuxConnection,
 ) -> UnmountOutcome needs { Kernel, MountHelperHost } fails { bfuser.errno.Errno } {
+    if !owner.is_attached() {
+        return .AlreadyDetached
+    }
+    let alive: Result<bool, bfuser.errno.Errno> = try { connection.is_alive()? }
+    match alive {
+        .Ok(value) => owner.unmount_alive(value)?,
+        .Err(error) => {
+            let _ = release_auto_unmount(mut owner)
+            fail error
+        },
+    }
+}
+
+/// Full owner unmount with liveness supplied by the caller so a background unmount action
+/// never has to lock the transport read state. Helper fallback and AutoUnmount release are
+/// the same as [[MountOwner.unmount]].
+pub fn MountOwner.unmount_alive(
+    mut owner: MountOwner,
+    alive: bool,
+) -> UnmountOutcome needs { Kernel, MountHelperHost } fails { bfuser.errno.Errno } {
     let attempt: Result<UnmountOutcome, bfuser.errno.Errno> = try {
-        owner.try_unmount(connection)?
+        owner.try_unmount_alive(alive)?
     };
     match attempt {
         .Ok(.HelperRequired) => {

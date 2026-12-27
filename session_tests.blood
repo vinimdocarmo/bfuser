@@ -1072,3 +1072,193 @@ test "background outcomes distinguish waiting, unmounting, self-join, and detach
     assert background_outcome(1, 2, .OwnedMount, .UnmountAndJoin, ok) == .UnmountThenWait
     assert background_outcome(1, 2, .OwnedMount, .Drop, ok) == .UnmountThenWait
 }
+
+@timeout(ms: 5000)
+test "scoped background serves on a worker while caller continues and stops once" {
+    let state = new_fs_state()
+    defer release_defer_state(move state)
+    let link = MemoryConnection.new()
+    defer link.release()
+    link.hold_open(true)
+    link.push(init_frame(700, 7, 47, offered_flags().bits))
+    let session = Session.new_with_owner(80, 1000)
+    let background = provide {
+        Connection.Memory(link.state()),
+        RecordingFs(state.share()),
+        std.sys.Stdio.Null,
+        std.tasks.PoolTasks,
+    } {
+        Session.with_background(session, options(), |control| {
+            let ready = SessionControl.is_ready(control)
+            link.push(lookup_frame(701, 1, [97]))
+            while link.sent_count() < 2u64 {
+                let pause = std.sync.WaitFlag.new()
+                let _ = pause.wait_timeout(200_000u64)
+                pause.close()
+            }
+            control.stop()
+            (7u64, ready)
+        })?
+    }
+    assert background.value.0 == 7u64
+    assert background.value.1
+    let outcome_result = background.outcome
+    let .Ok(outcome) = outcome_result else { assert false; return }
+    assert outcome.session_id == 80
+    assert outcome.destroyed
+    let sent = link.sent_frames()
+    assert sent.len() == 2
+    assert frame_unique(sent[0]) == 700 && frame_error(sent[0]) == 0
+    assert frame_unique(sent[1]) == 701 && frame_error(sent[1]) == 0
+    let snapshot = fs_snapshot(state)
+    assert snapshot.events == [1, 2, 9]
+    assert snapshot.lookup_calls == 1
+    assert snapshot.destroy_calls == 1
+}
+
+@timeout(ms: 5000)
+test "scoped background stop is idempotent and destroy runs once before join" {
+    let state = new_fs_state()
+    defer release_defer_state(move state)
+    let link = MemoryConnection.new()
+    defer link.release()
+    link.hold_open(true)
+    link.push(init_frame(710, 7, 47, offered_flags().bits))
+    let session = Session.new_with_owner(81, 1000)
+    let background = provide {
+        Connection.Memory(link.state()),
+        RecordingFs(state.share()),
+        std.sys.Stdio.Null,
+        std.tasks.PoolTasks,
+    } {
+        Session.with_background(session, options(), |control| {
+            control.stop()
+            control.stop()
+            let stopped = SessionControl.is_stop_requested(control)
+            (11u64, stopped)
+        })?
+    }
+    assert background.value.0 == 11u64
+    assert background.value.1
+    let outcome_result = background.outcome
+    let .Ok(outcome) = outcome_result else { assert false; return }
+    assert outcome.destroyed
+    let snapshot = fs_snapshot(state)
+    assert snapshot.events == [1, 9]
+    assert snapshot.lookup_calls == 0
+    assert snapshot.destroy_calls == 1
+    assert link.sent_frames().len() == 1
+}
+
+@timeout(ms: 5000)
+test "scoped background polls idle receive so independent stop is observed" {
+    let state = new_fs_state()
+    defer release_defer_state(move state)
+    let link = MemoryConnection.new()
+    defer link.release()
+    link.hold_open(true)
+    link.push(init_frame(720, 7, 47, offered_flags().bits))
+    let session = Session.new_with_owner(82, 1000)
+    let background = provide {
+        Connection.Memory(link.state()),
+        RecordingFs(state.share()),
+        std.sys.Stdio.Null,
+        std.tasks.PoolTasks,
+    } {
+        Session.with_background(session, options(), |control| {
+            while link.timeout_calls() == 0u64 {
+                let pause = std.sync.WaitFlag.new()
+                let _ = pause.wait_timeout(200_000u64)
+                pause.close()
+            }
+            control.stop()
+            3u64
+        })?
+    }
+    assert background.value == 3u64
+    let outcome_result = background.outcome
+    let .Ok(outcome) = outcome_result else { assert false; return }
+    assert outcome.destroyed
+    let history = link.timeout_history()
+    assert history.len() >= 1u64
+    assert history[0] == SESSION_BACKGROUND_POLL_NS
+    assert fs_snapshot(state).destroy_calls == 1
+}
+
+@timeout(ms: 5000)
+test "scoped background returns a connection failure after one-shot cleanup" {
+    let state = new_fs_state()
+    defer release_defer_state(move state)
+    let link = MemoryConnection.new()
+    defer link.release()
+    link.hold_open(true)
+    link.push(init_frame(730, 7, 47, offered_flags().bits))
+    link.fail_receive(bfuser.errno.Errno.ENXIO)
+    let session = Session.new_with_owner(83, 1000)
+    let background = provide {
+        Connection.Memory(link.state()),
+        RecordingFs(state.share()),
+        std.sys.Stdio.Null,
+        std.tasks.PoolTasks,
+    } {
+        Session.with_background(session, options(), |control| {
+            let _ = control
+            while fs_snapshot(state).destroy_calls == 0u64 {
+                let pause = std.sync.WaitFlag.new()
+                let _ = pause.wait_timeout(200_000u64)
+                pause.close()
+            }
+            5u64
+        })?
+    }
+    assert background.value == 5u64
+    let outcome_result = background.outcome
+    let .Err(failure) = outcome_result else { assert false; return }
+    match failure {
+        .Connection(error) => assert error == bfuser.errno.Errno.ENXIO,
+        _ => assert false,
+    }
+    let snapshot = fs_snapshot(state)
+    assert snapshot.events == [1, 9]
+    assert snapshot.destroy_calls == 1
+}
+
+@timeout(ms: 5000)
+test "scoped background destroy request answers once and stop after it stays clean" {
+    let state = new_fs_state()
+    defer release_defer_state(move state)
+    let link = MemoryConnection.new()
+    defer link.release()
+    link.hold_open(true)
+    link.push(init_frame(740, 7, 47, offered_flags().bits))
+    link.push(destroy_frame(741))
+    let session = Session.new_with_owner(84, 1000)
+    let background = provide {
+        Connection.Memory(link.state()),
+        RecordingFs(state.share()),
+        std.sys.Stdio.Null,
+        std.tasks.PoolTasks,
+    } {
+        Session.with_background(session, options(), |control| {
+            let ready = SessionControl.is_ready(control)
+            while link.sent_count() < 2u64 {
+                let pause = std.sync.WaitFlag.new()
+                let _ = pause.wait_timeout(200_000u64)
+                pause.close()
+            }
+            control.stop()
+            (9u64, ready)
+        })?
+    }
+    assert background.value.0 == 9u64
+    assert background.value.1
+    let outcome_result = background.outcome
+    let .Ok(outcome) = outcome_result else { assert false; return }
+    assert outcome.destroyed
+    let snapshot = fs_snapshot(state)
+    assert snapshot.events == [1, 9]
+    assert snapshot.destroy_calls == 1
+    let sent = link.sent_frames()
+    assert sent.len() == 2
+    assert frame_unique(sent[1]) == 741 && frame_error(sent[1]) == 0
+}
