@@ -3,7 +3,8 @@ namespace bfuser.examples.simple
 priv const STATE_FILE: str = "simple-state.json"
 priv const LOG_FILE: str = "simple-state.log"
 priv const STATE_TEMP_PREFIX: str = ".simple-state.json.blood-tmp-"
-priv const SNAPSHOT_VERSION: u64 = 2
+priv const SNAPSHOT_VERSION: u64 = 3
+priv const SNAPSHOT_VERSION_V2: u64 = 2
 priv const SNAPSHOT_VERSION_V1: u64 = 1
 priv const STORE_LOG_COMPACT_BYTES: u64 = 128 * 1024 * 1024
 priv const STORE_SMALL_MAX_NODES: u64 = 32
@@ -29,9 +30,9 @@ pub fn SimpleStoreError.message(error: SimpleStoreError) -> str {
 @derive(std.Json)
 priv struct StoredNode {
     ino: u64,
-    /// Parent inode for directories in v2; legacy single-link parent in v1.
+    /// Parent inode for directories; legacy single-link parent in v1.
     parent: u64,
-    /// Legacy v1 single-link raw name bytes as base64; empty in v2.
+    /// Legacy v1 single-link raw name bytes as base64; empty in v2 and v3.
     name: str,
     kind: bfuser.values.FileType,
     perm: bfuser.flags.Mode,
@@ -42,7 +43,7 @@ priv struct StoredNode {
     atime: bfuser.values.Timestamp,
     mtime: bfuser.values.Timestamp,
     ctime: bfuser.values.Timestamp,
-    /// Base64 of the regular file bytes or symlink target.
+    /// Legacy inline base64 of regular-file bytes or symlink target in v1/v2; empty in v3.
     data: str,
     live: bool,
     rdev: u32 = 0,
@@ -102,7 +103,7 @@ priv fn write_utf8(fd: std.os.Fd, text: str) -> () needs { std.sys.Fs } fails { 
     std.sys.Fs.write_all(fd, bytes.view_of())?
 }
 
-priv fn encode_node_record(node: SimpleNode) -> StoredNode {
+priv fn encode_node_record(state: view SimpleState, node: SimpleNode) -> StoredNode {
     if node.live && node.nlink > 0 {
         StoredNode {
             ino: node.ino,
@@ -117,7 +118,7 @@ priv fn encode_node_record(node: SimpleNode) -> StoredNode {
             atime: node.atime,
             mtime: node.mtime,
             ctime: node.ctime,
-            data: std.enc.base64_str(node.data.view_of(), .Standard),
+            data: if state.disk_backed { "" } else { std.enc.base64_str(node.data.view_of(), .Standard) },
             live: true,
             rdev: node.rdev,
             crtime: node.crtime,
@@ -145,14 +146,15 @@ priv fn encode_node_record(node: SimpleNode) -> StoredNode {
 
 priv fn write_snapshot_stream(state: view SimpleState, data_dir: str) -> () needs { std.sys.Fs } fails { std.sys.IoError } {
     let temp = std.path.join(data_dir, "${STATE_TEMP_PREFIX}current")
+    let snapshot_version = if state.disk_backed { SNAPSHOT_VERSION } else { SNAPSHOT_VERSION_V2 }
     let fd = std.sys.Fs.open(temp, .Truncate)?
     let result: Result<(), std.sys.IoError> = try {
-        write_utf8(fd, "{\"version\":${SNAPSHOT_VERSION},\"clock_seconds\":${state.clock_seconds},\"nodes\":[")?
+        write_utf8(fd, "{\"version\":${snapshot_version},\"clock_seconds\":${state.clock_seconds},\"nodes\":[")?
         for i in 0..state.nodes.len() {
             if i > 0 {
                 write_utf8(fd, ",")?
             }
-            let stored = encode_node_record(state.nodes[i])
+            let stored = encode_node_record(state, state.nodes[i])
             let text = std.json.encode(stored)
             write_utf8(fd, text)?
         }
@@ -211,10 +213,12 @@ priv fn write_snapshot_stream(state: view SimpleState, data_dir: str) -> () need
 }
 
 /// Durably replace this state's base snapshot beneath `data_dir` through a streamed sibling
-/// temporary file and atomic rename. Handles are transient and are not written; an inode with no
-/// remaining link is written as a dead slot so restart cannot revive an unlinked file. The
-/// snapshot records the last log sequence already incorporated so leftover log records are ignored
-/// until the log is truncated.
+/// temporary file and atomic rename. Disk-backed states write a version 3 metadata-only snapshot
+/// whose regular-file and symlink content lives in `data_dir/contents/<ino>`; in-memory states
+/// still write the legacy inline version 2 form. Handles are transient and are not written; an
+/// inode with no remaining link is written as a dead slot so restart cannot revive an unlinked
+/// file. The snapshot records the last log sequence already incorporated so leftover log records
+/// are ignored until the log is truncated.
 pub fn SimpleState.save_persistent(state: view SimpleState, data_dir: str) needs { std.sys.Fs } fails { std.sys.IoError } {
     write_snapshot_stream(state, data_dir)?
 }
@@ -226,7 +230,9 @@ priv fn snapshot_is_small(state: view SimpleState) -> bool {
     let data_bytes = 0u64
     let entry_count = 0u64
     for i in 0..state.nodes.len() {
-        data_bytes += state.nodes[i].data.len()
+        if !state.disk_backed {
+            data_bytes += state.nodes[i].data.len()
+        }
         entry_count += state.nodes[i].children.len()
         if data_bytes > STORE_SMALL_MAX_DATA || entry_count > STORE_SMALL_MAX_ENTRIES {
             return false
@@ -366,18 +372,19 @@ priv fn replay_log(mut state: SimpleState, data_dir: str) -> () needs { std.sys.
     ()
 }
 
-priv fn decode_snapshot(text: str, direct_io: bool) -> (SimpleState, bool) fails { SimpleStoreError } {
+priv fn decode_snapshot(text: str, direct_io: bool, data_dir: str) -> (SimpleState, bool, bool) fails { SimpleStoreError } {
     let snapshot: StoredSnapshot = std.json.decode<StoredSnapshot>(text) catch {
         bad => fail SimpleStoreError.Corrupt("invalid JSON: ${bad.format()}"),
     };
-    if snapshot.version != SNAPSHOT_VERSION && snapshot.version != SNAPSHOT_VERSION_V1 {
+    if snapshot.version != SNAPSHOT_VERSION && snapshot.version != SNAPSHOT_VERSION_V2 && snapshot.version != SNAPSHOT_VERSION_V1 {
         fail SimpleStoreError.Corrupt("unsupported snapshot version ${snapshot.version}")
     }
     if snapshot.nodes.len() == 0 {
         fail SimpleStoreError.Corrupt("snapshot has no root inode")
     }
-    let legacy = snapshot.version == SNAPSHOT_VERSION_V1
-    if legacy && snapshot.entries.len() != 0 {
+    let inline_legacy = snapshot.version != SNAPSHOT_VERSION
+    let legacy_v1 = snapshot.version == SNAPSHOT_VERSION_V1
+    if legacy_v1 && snapshot.entries.len() != 0 {
         fail SimpleStoreError.Corrupt("version 1 snapshot carries directory entries")
     }
 
@@ -399,32 +406,49 @@ priv fn decode_snapshot(text: str, direct_io: bool) -> (SimpleState, bool) fails
                 && stored.kind != .CharDevice && stored.kind != .BlockDevice {
                 fail SimpleStoreError.Corrupt("inode ${stored.ino} has an unsupported file type")
             }
-            let data: Vec<u8> = std.enc.base64_decode_vec(stored.data, .Standard) catch {
-                std.Malformed { .. } => fail SimpleStoreError.Corrupt("inode ${stored.ino} has invalid content encoding"),
-            };
-            if (stored.kind == .RegularFile || stored.kind == .Symlink) && stored.size != data.len() {
-                fail SimpleStoreError.Corrupt("inode ${stored.ino} content length does not match its size")
-            }
-            if stored.kind == .Directory && data.len() != 0 {
-                fail SimpleStoreError.Corrupt("inode ${stored.ino} directory carries file contents")
-            }
-            if stored.kind == .Symlink && data.len() == 0 {
-                fail SimpleStoreError.Corrupt("inode ${stored.ino} symlink target is empty")
-            }
-            if stored.kind == .Symlink && data.len() > MAX_SYMLINK_TARGET {
-                fail SimpleStoreError.Corrupt("inode ${stored.ino} symlink target is too long")
-            }
-            if stored.kind == .Symlink {
-                for i in 0..data.len() {
-                    if data[i] == 0 {
-                        fail SimpleStoreError.Corrupt("inode ${stored.ino} symlink target contains NUL")
+            let data: Vec<u8> = if inline_legacy {
+                let decoded: Vec<u8> = std.enc.base64_decode_vec(stored.data, .Standard) catch {
+                    std.Malformed { .. } => fail SimpleStoreError.Corrupt("inode ${stored.ino} has invalid content encoding"),
+                };
+                if (stored.kind == .RegularFile || stored.kind == .Symlink) && stored.size != decoded.len() {
+                    fail SimpleStoreError.Corrupt("inode ${stored.ino} content length does not match its size")
+                }
+                if stored.kind == .Directory && decoded.len() != 0 {
+                    fail SimpleStoreError.Corrupt("inode ${stored.ino} directory carries file contents")
+                }
+                if stored.kind == .Symlink && decoded.len() == 0 {
+                    fail SimpleStoreError.Corrupt("inode ${stored.ino} symlink target is empty")
+                }
+                if stored.kind == .Symlink && decoded.len() > MAX_SYMLINK_TARGET {
+                    fail SimpleStoreError.Corrupt("inode ${stored.ino} symlink target is too long")
+                }
+                if stored.kind == .Symlink {
+                    for i in 0..decoded.len() {
+                        if decoded[i] == 0 {
+                            fail SimpleStoreError.Corrupt("inode ${stored.ino} symlink target contains NUL")
+                        }
                     }
                 }
-            }
+                decoded
+            } else {
+                if stored.data.len() != 0 {
+                    fail SimpleStoreError.Corrupt("inode ${stored.ino} carries inline content in version 3 snapshot")
+                }
+                if stored.kind == .RegularFile && stored.size > MAX_FILE_SIZE {
+                    fail SimpleStoreError.Corrupt("inode ${stored.ino} size exceeds the maximum file size")
+                }
+                if stored.kind == .Symlink && stored.size == 0 {
+                    fail SimpleStoreError.Corrupt("inode ${stored.ino} symlink target is empty")
+                }
+                if stored.kind == .Symlink && stored.size > MAX_SYMLINK_TARGET {
+                    fail SimpleStoreError.Corrupt("inode ${stored.ino} symlink target is too long")
+                }
+                []
+            };
             if stored.ino == 1 && stored.parent != 1 {
                 fail SimpleStoreError.Corrupt("root inode is missing or invalid")
             }
-            if legacy {
+            if legacy_v1 {
                 let name: Vec<u8> = std.enc.base64_decode_vec(stored.name, .Standard) catch {
                     std.Malformed { .. } => fail SimpleStoreError.Corrupt("inode ${stored.ino} has an invalid name encoding"),
                 };
@@ -498,6 +522,7 @@ priv fn decode_snapshot(text: str, direct_io: bool) -> (SimpleState, bool) fails
     }
 
     let handles: Vec<SimpleHandle> = []
+    let content_dir = std.path.join(data_dir, CONTENTS_DIR)
     let state = SimpleState {
         nodes,
         handles,
@@ -505,9 +530,11 @@ priv fn decode_snapshot(text: str, direct_io: bool) -> (SimpleState, bool) fails
         clock_seconds: snapshot.clock_seconds,
         store_seq: snapshot.log_seq,
         store_log_end: 0,
+        disk_backed: true,
+        content_dir,
     }
 
-    if legacy {
+    if legacy_v1 {
         for legacy_entry in legacy_entries {
             if legacy_entry.parent == 0 || legacy_entry.parent > state.nodes.len() || legacy_entry.parent == legacy_entry.ino {
                 fail SimpleStoreError.Corrupt("inode ${legacy_entry.ino} has an invalid parent")
@@ -624,7 +651,114 @@ priv fn decode_snapshot(text: str, direct_io: bool) -> (SimpleState, bool) fails
         walk_index += 1
     }
 
-    (state, legacy || cleaned)
+    (state, inline_legacy || cleaned, inline_legacy)
+}
+
+priv fn migrate_legacy_contents(mut state: SimpleState) -> () needs { std.sys.Fs } fails { SimpleStoreError } {
+    let made: Result<(), std.sys.IoError> = try { std.sys.Fs.make_dir_all(state.content_dir)? };
+    match move made {
+        .Ok(_) => (),
+        .Err(error) => fail SimpleStoreError.Io(move error),
+    }
+    for i in 0..state.nodes.len() {
+        if state.nodes[i].live && node_has_content(state.nodes[i].kind) {
+            let ino = state.nodes[i].ino
+            let written: Result<(), std.sys.IoError> = try { content_create_or_replace(state, ino, state.nodes[i].data.view_of())? };
+            match move written {
+                .Ok(_) => (),
+                .Err(error) => fail SimpleStoreError.Io(move error),
+            }
+            state.nodes[i].data.clear()
+        }
+    }
+}
+
+priv fn verify_content_state(state: view SimpleState) -> () needs { std.sys.Fs } fails { SimpleStoreError } {
+    for i in 0..state.nodes.len() {
+        if state.nodes[i].live && node_has_content(state.nodes[i].kind) {
+            let ino = state.nodes[i].ino
+            let expected = state.nodes[i].size
+            let actual = match content_file_size(state, ino) {
+                .Some(size) => size,
+                .None => fail SimpleStoreError.Corrupt("inode ${ino} content file is missing"),
+            };
+            if actual != expected {
+                fail SimpleStoreError.Corrupt("inode ${ino} content length ${actual} does not match its size ${expected}")
+            }
+            if state.nodes[i].kind == .Symlink {
+                let read_result: Result<Vec<u8>, bfuser.errno.Errno> = try { content_read_exact(state, ino, 0, expected)? };
+                let target = match move read_result {
+                    .Ok(value) => value,
+                    .Err(_) => fail SimpleStoreError.Corrupt("inode ${ino} content file is unreadable"),
+                };
+                if target.len() == 0 {
+                    fail SimpleStoreError.Corrupt("inode ${ino} symlink target is empty")
+                }
+                if target.len() > MAX_SYMLINK_TARGET {
+                    fail SimpleStoreError.Corrupt("inode ${ino} symlink target is too long")
+                }
+                for j in 0..target.len() {
+                    if target[j] == 0 {
+                        fail SimpleStoreError.Corrupt("inode ${ino} symlink target contains NUL")
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn parse_content_name(name: str) -> Option<u64> {
+    let parsed: u64 = try { std.num.parse_u64(name)? } catch {
+        std.Malformed { .. } | std.Overflow { .. } => return .None,
+    };
+    .Some(parsed)
+}
+
+priv fn cleanup_orphan_contents(state: view SimpleState) -> () needs { std.sys.Fs } fails { SimpleStoreError } {
+    let listed: Result<Vec<std.sys.DirEntry>, std.sys.IoError> = try { std.sys.Fs.list(state.content_dir)? };
+    let entries = match move listed {
+        .Ok(value) => value,
+        .Err(error) => fail SimpleStoreError.Io(move error),
+    };
+    for entry in entries {
+        let parsed = parse_content_name(entry.name)
+        let keep = true
+        if entry.name.starts_with(CONTENT_TEMP_PREFIX) {
+            keep = false
+        } else {
+            if parsed is .Some(ino) {
+                keep = ino > 0 && ino <= state.nodes.len() && state.nodes[ino - 1].live && node_has_content(state.nodes[ino - 1].kind)
+            }
+        }
+        if !keep {
+            let path = std.path.join(state.content_dir, entry.name)
+            let removed: Result<(), std.sys.IoError> = try { std.sys.Fs.remove(path)? };
+            match move removed {
+                .Ok(_) => (),
+                .Err(_) => (),
+            }
+        }
+    }
+}
+
+priv fn rollback_log_to(mut state: SimpleState, data_dir: str, old_seq: u64, old_end: u64) -> () needs { std.sys.Fs } {
+    let opened: Result<std.os.Fd, std.sys.IoError> = try { std.sys.Fs.open(log_path(data_dir), .ReadWriteCreate)? };
+    let fd = match move opened {
+        .Ok(value) => value,
+        .Err(_) => {
+            state.store_seq = old_seq
+            state.store_log_end = old_end
+            return ()
+        },
+    };
+    let truncated: Result<(), std.sys.IoError> = try { std.sys.Fs.truncate(fd, old_end)? };
+    std.sys.Fs.close_quiet(fd)
+    match move truncated {
+        .Ok(_) => (),
+        .Err(_) => (),
+    }
+    state.store_seq = old_seq
+    state.store_log_end = old_end
 }
 
 priv fn load_locked(data_dir: str, direct_io: bool) -> SimpleState needs { std.sys.Fs } fails { SimpleStoreError } {
@@ -663,7 +797,16 @@ priv fn load_locked(data_dir: str, direct_io: bool) -> SimpleState needs { std.s
                 fail SimpleStoreError.Corrupt("base snapshot is missing while a store log is present")
             }
         }
+        let content_dir = std.path.join(data_dir, CONTENTS_DIR)
+        let created_contents: Result<(), std.sys.IoError> = try { std.sys.Fs.make_dir_all(content_dir)? };
+        match move created_contents {
+            .Ok(_) => (),
+            .Err(error) => fail SimpleStoreError.Io(move error),
+        }
         let state = SimpleState.new_with(direct_io)
+        state.disk_backed = true
+        state.content_dir = content_dir
+        cleanup_orphan_contents(state)?
         let saved: Result<(), std.sys.IoError> = try {
             state.save_persistent(data_dir)?
         };
@@ -683,8 +826,11 @@ priv fn load_locked(data_dir: str, direct_io: bool) -> SimpleState needs { std.s
     let text: str = std.bytes.to_str(bytes.view_of()) catch {
         std.Malformed { .. } => fail SimpleStoreError.Corrupt("snapshot is not valid UTF-8"),
     };
-    let decoded = decode_snapshot(text, direct_io)?
-    let (state, needs_rewrite) = decoded
+    let decoded = decode_snapshot(text, direct_io, data_dir)?
+    let (state, needs_rewrite, inline_legacy) = decoded
+    if inline_legacy {
+        migrate_legacy_contents(mut state)?
+    }
     if needs_rewrite {
         let saved: Result<(), std.sys.IoError> = try {
             state.save_persistent(data_dir)?
@@ -695,16 +841,28 @@ priv fn load_locked(data_dir: str, direct_io: bool) -> SimpleState needs { std.s
         }
     }
     replay_log(mut state, data_dir)?
+    discard_unlinked(mut state)
+    verify_content_state(state)?
+    let created_contents: Result<(), std.sys.IoError> = try { std.sys.Fs.make_dir_all(state.content_dir)? };
+    match move created_contents {
+        .Ok(_) => (),
+        .Err(error) => fail SimpleStoreError.Io(move error),
+    }
+    cleanup_orphan_contents(state)?
     state
 }
 
 /// Open the backing directory `data_dir`, acquire its process-held exclusive OS lock, and recover
-/// the persistent tree, or initialize a fresh root when no snapshot exists. The lock sentinel is
-/// `<data_dir>/.simple-state.json.lock`; it is never unlinked, and the caller holds the returned
-/// guard until serving ends. Another process opening the same store fails `SimpleStoreError.Busy`
-/// before cleanup or snapshot access. Stale atomic-write temporaries are removed, and a snapshot
-/// that cannot be parsed is refused instead of overwritten. After a crash, unlinked inodes without
-/// persisted handles are cleaned up.
+/// the persistent disk-backed tree, or initialize a fresh root when no snapshot exists. Regular
+/// file and symlink bytes live in `data_dir/contents/<ino>`; legacy inline version 1/2 snapshots
+/// migrate into that directory and are rewritten as metadata-only version 3 snapshots. The lock
+/// sentinel is `<data_dir>/.simple-state.json.lock`; it is never unlinked, and the caller holds
+/// the returned guard until serving ends. Another process opening the same store fails
+/// `SimpleStoreError.Busy` before cleanup or snapshot access. Stale atomic-write and content
+/// temporaries and unreferenced content files are removed after recovery, every live content file
+/// is checked against its metadata size, and a snapshot that cannot be parsed is refused instead
+/// of overwritten. After a crash, unlinked inodes without persisted handles stay dead and their
+/// content files are collected.
 pub fn SimpleState.load_persistent(data_dir: str, direct_io: bool) -> (SimpleState, std.sys.Fs.Lock) needs { std.sys.Fs } fails { SimpleStoreError } {
     if data_dir.len() == 0 {
         fail SimpleStoreError.Corrupt("data directory path is empty")
@@ -740,14 +898,23 @@ pub fn SimpleState.load_persistent(data_dir: str, direct_io: bool) -> (SimpleSta
 }
 
 priv fn persist_and_apply(mut state: SimpleState, data_dir: str, move record: StoreRecord) needs { std.sys.Fs } fails { bfuser.errno.Errno } {
+    let old_seq = state.store_seq
+    let old_end = state.store_log_end
     let logged = append_log_record(mut state, data_dir, record)?
     if !apply_record(mut state, move logged) {
+        rollback_log_to(mut state, data_dir, old_seq, old_end)
         fail bfuser.errno.Errno.EIO
     }
     if should_compact(state) {
         compact_log(mut state, data_dir)
     }
     ()
+}
+
+priv fn persistent_copy_file_range(mut state: SimpleState, data_dir: str, req: bfuser.filesystem.RequestContext, source: bfuser.filesystem.FilePosition, destination: bfuser.filesystem.FilePosition, length: u64, flags: bfuser.flags.CopyFileRangeFlags) -> bfuser.filesystem.CopyReply needs { std.sys.Fs } fails { bfuser.errno.Errno } {
+    let (record, copied) = prepare_copy_file_range(state, req, source, destination, length, flags)?
+    persist_and_apply(mut state, data_dir, move record)?
+    bfuser.filesystem.CopyReply { count: copied }
 }
 
 /// The simple filesystem over a shared in-memory tree with durable persistence beneath `data_dir`.
@@ -931,11 +1098,7 @@ pub layer Filesystem.PersistentSimple(
     }
 
     fn copy_file_range(req: bfuser.filesystem.RequestContext, source: bfuser.filesystem.FilePosition, destination: bfuser.filesystem.FilePosition, length: u64, flags: bfuser.flags.CopyFileRangeFlags) -> bfuser.filesystem.CopyReply fails { bfuser.errno.Errno } {
-        Shared.with_mutex(state, { mut s => {
-            let (record, copied) = prepare_copy_file_range(s, req, source, destination, length, flags)?
-            persist_and_apply(mut s, data_dir, move record)?
-            bfuser.filesystem.CopyReply { count: copied }
-        } })
+        Shared.with_mutex(state, { mut s => persistent_copy_file_range(mut s, data_dir, req, source, destination, length, flags)? })
     }
 
     fn setxattr(req: bfuser.filesystem.RequestContext, ino: bfuser.values.INodeNo, name: [u8], value: [u8], flags: bfuser.flags.XattrFlags, kill_sgid: bool) -> () fails { bfuser.errno.Errno } {

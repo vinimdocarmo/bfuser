@@ -30,35 +30,61 @@ destroy signal before the API stops and joins the workers.
 Supported flags:
 
 - `--mount-point DIR` or positional `DIR`
-- `--data-dir DIR` or `--data-dir=DIR` enables durable backing beneath `DIR`.
-  The store creates `DIR` and keeps a streamed version 2 base snapshot in
-  `simple-state.json` plus a bounded append-only mutation log in
-  `simple-state.log`. Each mutating callback validates without touching live
-  state, appends a compact effect record to the log, and applies the mutation
-  to memory only after that append succeeds; a failed append answers `EIO`
-  without applying the mutation, leaking handles, or corrupting the prior base
-  and log. Small states are compacted after each mutation, larger states append
-  until the log reaches 128 MiB or the filesystem `destroy`/unmount callback
-  compacts it. Base snapshots are written through a streamed sibling temp file
-  and atomic rename, record the last log sequence already included, and let
-  reload ignore any older leftover records or an incomplete trailing log line
-  left by an interrupted append. Normal unmount and remount replay the log when
-  it has not been compacted; log writes are not fsync'd per mutation, so an
-  abrupt host/power loss may lose an unflushed tail rather than being promised
-  power-loss durability. On startup it removes stale
-  `.simple-state.json.blood-tmp-*` files, treats unlinked open inodes as
-  unlinked after restart, and refuses to overwrite a base snapshot that is
-  malformed or in an unsupported format. The version 2 base stores inode
-  metadata, directory entries, file contents, and symlink targets in
-  Blood-native JSON with base64 byte fields, so hard links share one inode
-  record and keep separate names. Existing version 1 snapshots load through a
-  migration path and are rewritten as version 2 during load. The format is not
-  the upstream Rust `superblock`, `inodes`, `contents`, or MessagePack layout.
+- `--data-dir DIR` or `--data-dir=DIR` enables durable disk-backed storage
+  beneath `DIR`. Regular-file and symlink content lives in per-inode files
+  under `DIR/contents/<ino>` (decimal inode number, matching the upstream
+  simple idea), while inode metadata, directory entries, xattrs, and timestamps
+  live in a streamed version 3 base snapshot in `simple-state.json` plus a
+  bounded append-only mutation log in `simple-state.log`. Hard links share one
+  inode and therefore one content file; symlink targets use that same per-inode
+  content file and directory entries remain in metadata. The snapshot never
+  embeds regular-file or symlink content.
+  Legacy version 1 and version 2 snapshots, which stored content inline as
+  base64, load through a migration path that writes the content files and
+  rewrites the base as version 3.
+  Each mutating callback validates against live state without touching it,
+  appends an effect record to the log, then applies the mutation to metadata
+  and the content file. Write records carry their payload so reload can replay
+  them; disk-backed `copy_file_range` records carry only the source and
+  destination ranges and stream content through a temporary staging file, so
+  the log remains bounded rather than embedding copied bytes. A failed log
+  append answers `EIO` without applying the mutation or changing live memory or
+  content. Content application failure after an append rolls the log back when
+  possible and answers `EIO` without updating metadata; bytes already written
+  to a content file are not unwound, and a later load rejects a length
+  mismatch. Small metadata states are compacted after each mutation, larger
+  states append until the log reaches 128 MiB or the filesystem
+  `destroy`/unmount callback compacts it; compaction writes the metadata-only
+  snapshot and truncates the log. Normal unmount and remount replay complete
+  log records when the log has not been compacted; log writes and content
+  writes are not fsync'd per mutation, so an abrupt host/power loss may lose an
+  unflushed tail rather than promising power-loss durability.
+  Base snapshots are written through a streamed sibling temp file and atomic
+  rename, record the last log sequence already included, and let reload ignore
+  older leftover records or an incomplete trailing log line left by an
+  interrupted append. Load verifies that every live regular file and symlink
+  has a regular content file (not a symlink) whose length matches metadata,
+  validates symlink targets, removes stale `.simple-state.json.blood-tmp-*`
+  files, owned `.tmp-*` content temporaries and orphan numeric content entries,
+  and refuses a malformed, unsupported, or missing-content store instead of
+  overwriting it. Fresh initialization also removes owned numeric and `.tmp-*`
+  entries already in `DIR/contents/` while leaving unrelated files alone. After
+  a crash, unlinked or anonymous inodes without persisted handles are discarded
+  after log replay together with their content files; during serving, the
+  filesystem removes their content files when the last handle closes.
+  The store owns numeric content entries and `.tmp-*` temporaries under
+  `DIR/contents/`; external removal, symlink/non-regular replacement, or a
+  length change of a live content file is reported as an I/O or corruption
+  error, while replacing a live content file with a same-length regular file is
+  not detected.
+  The format is not the upstream Rust `superblock`, `inodes`, `contents`, or
+  MessagePack layout.
   Startup takes a nonblocking exclusive OS lock on the sentinel
   `DIR/.simple-state.json.lock` before cleanup or snapshot loading and holds it
   for the mounted server's lifetime. A second server on the same `DIR` exits 1
   with an already-locked diagnostic without touching the snapshot; the sentinel
   is never deleted and the kernel releases the lock on process exit or crash.
+  Without `--data-dir`, the callback layer keeps contents in memory as before.
 - `--direct-io` sets `FOPEN_DIRECT_IO` on file and directory open replies
 - `--async` selects `SyncFilesystem.SessionThread` with `SessionInterrupt.Live`
   instead of the synchronous adapter; Tokio runtime modes are not provided
@@ -167,10 +193,13 @@ by issue #14:
   permissions, chown/supplementary-group rules, timestamp rules, `mknod`,
   `tmpfile`, `statx`, `fallocate` (except collapse/insert ranges), `lseek`,
   `copy_file_range`, `flush`/`fsync`/`fsyncdir`/`syncfs`, `readdirplus`, and
-  `user.*`/POSIX ACL xattrs with access/default inheritance. The durable log
-  and version 2 snapshots persist these mutations with EIO rollback.
+  `user.*`/POSIX ACL xattrs with access/default inheritance. The durable log,
+  version 3 metadata snapshots, and per-inode content files persist these
+  mutations with EIO rollback, and legacy version 1/2 snapshots migrate to the
+  disk-backed format.
 - Remaining gaps are locks, bmap, ioctl, poll, immutable/append-only flags,
-  block/sparse backing-file semantics, and complete upstream example parity.
+  backing-file block accounting for sparse files, and complete upstream example
+  parity.
   Those callbacks remain explicit defaults rather than no-ops. Symlink targets
   are returned verbatim for kernel traversal.
 
