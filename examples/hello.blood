@@ -1,15 +1,15 @@
 namespace bfuser.examples.hello
 
-const HELLO_TXT_CONTENT: str = "Hello World!\n"
-const BLOCK_SIZE: u32 = 512
-const TTL: bfuser.filesystem.CacheTime = bfuser.filesystem.CacheTime { seconds: 1 }
-const ZERO_TTL: bfuser.filesystem.CacheTime = bfuser.filesystem.CacheTime { seconds: 0 }
+priv const HELLO_TXT_CONTENT: str = "Hello World!\n"
+priv const BLOCK_SIZE: u32 = 512
+priv const TTL: bfuser.filesystem.CacheTime = bfuser.filesystem.CacheTime { seconds: 1 }
+priv const ZERO_TTL: bfuser.filesystem.CacheTime = bfuser.filesystem.CacheTime { seconds: 0 }
 
 /// Per-session-worker request counts backing the upstream `stats-per-thread` file.
 pub struct HelloState {
-    requests_per_thread: Vec<u64>,
-    next_thread_index: u64 = 0,
-    thread_slots: Map<u64, u64> = Map.new(),
+    priv requests_per_thread: Vec<u64>,
+    priv next_thread_index: u64 = 0,
+    priv thread_slots: Map<u64, u64> = Map.new(),
 }
 
 pub fn HelloState.new(workers: u64) -> HelloState {

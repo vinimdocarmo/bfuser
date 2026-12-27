@@ -1,7 +1,7 @@
 # Author examples
 
-These are Blood ports of the in-scope upstream fuser examples at pinned revision
-`b5b0f1d681914755582087bfe8b86bf754ff6509` (manifest version 0.23.0). They are
+These are Blood ports of the in-scope upstream fuser examples at Reference
+revision `b5b0f1d681914755582087bfe8b86bf754ff6509` (manifest version 0.23.0). They are
 filesystem callback layers over the stable `bfuser.filesystem.Filesystem`
 service, so they build and run mount-free without `/dev/fuse`, a mount helper,
 or mount privileges.
@@ -40,7 +40,7 @@ follows. Unsupported options are not converted into no-ops.
 | Upstream option | Current status |
 | --- | --- |
 | `--direct-io` | `SimpleState.new_with(true)` sets `FOPEN_DIRECT_IO` on file and directory open replies. |
-| `--data-dir` | Not ported; this slice keeps an in-memory tree. |
+| `--data-dir` | Not ported; this slice keeps an in-memory tree with a deterministic logical timestamp clock instead of wall time. |
 | `--n-threads`, `--async` | Wait on session core and session-thread async selection (#4). Tokio-only modes are out of scope. |
 | `--auto-unmount` | Waits on mount-helper support (#6). |
 | `--fsck` | Not ported; the upstream flag is accepted by the CLI but this callback slice adds no consistency checker. |

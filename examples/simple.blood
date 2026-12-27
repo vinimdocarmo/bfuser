@@ -1,48 +1,47 @@
 namespace bfuser.examples.simple
 
-const BLOCK_SIZE: u32 = 512
-const MAX_NAME_LENGTH: u64 = 255
-const MAX_FILE_SIZE: u64 = 1024 * 1024 * 1024 * 1024
-const TOTAL_BLOCKS: u64 = 2048
-const TOTAL_FILES: u64 = 1024
-const TTL: bfuser.filesystem.CacheTime = bfuser.filesystem.CacheTime { seconds: 1 }
-const EPOCH: bfuser.values.Timestamp = bfuser.values.Timestamp.EPOCH
+priv const BLOCK_SIZE: u32 = 512
+priv const MAX_NAME_LENGTH: u64 = 255
+priv const MAX_FILE_SIZE: u64 = 1024 * 1024 * 1024 * 1024
+priv const TOTAL_BLOCKS: u64 = 2048
+priv const TOTAL_FILES: u64 = 1024
+priv const TTL: bfuser.filesystem.CacheTime = bfuser.filesystem.CacheTime { seconds: 1 }
+priv const EPOCH: bfuser.values.Timestamp = bfuser.values.Timestamp.EPOCH
 
 @derive(Copy, Eq)
-pub struct SimpleHandle {
-    ino: u64,
-    read: bool,
-    write: bool,
-    directory: bool,
-    active: bool,
+priv struct SimpleHandle {
+    priv ino: u64,
+    priv read: bool,
+    priv write: bool,
+    priv directory: bool,
+    priv active: bool,
 }
 
-pub struct SimpleNode {
-    ino: u64,
-    parent: u64,
-    name: Vec<u8>,
-    kind: bfuser.values.FileType,
-    perm: bfuser.flags.Mode,
-    uid: u32,
-    gid: u32,
-    nlink: u32,
-    open_handles: u32 = 0,
-    size: u64,
-    atime: bfuser.values.Timestamp,
-    mtime: bfuser.values.Timestamp,
-    ctime: bfuser.values.Timestamp,
-    crtime: bfuser.values.Timestamp,
-    data: Vec<u8>,
-    children: Vec<u64>,
-    live: bool,
+priv struct SimpleNode {
+    priv ino: u64,
+    priv parent: u64,
+    priv name: Vec<u8>,
+    priv kind: bfuser.values.FileType,
+    priv perm: bfuser.flags.Mode,
+    priv uid: u32,
+    priv gid: u32,
+    priv nlink: u32,
+    priv open_handles: u32 = 0,
+    priv size: u64,
+    priv atime: bfuser.values.Timestamp,
+    priv mtime: bfuser.values.Timestamp,
+    priv ctime: bfuser.values.Timestamp,
+    priv data: Vec<u8>,
+    priv children: Vec<u64>,
+    priv live: bool,
 }
 
 /// In-memory state shared by the simple filesystem's callback layer.
 pub struct SimpleState {
-    nodes: Vec<SimpleNode>,
-    handles: Vec<SimpleHandle>,
-    direct_io: bool,
-    clock_seconds: i64 = 0,
+    priv nodes: Vec<SimpleNode>,
+    priv handles: Vec<SimpleHandle>,
+    priv direct_io: bool,
+    priv clock_seconds: i64 = 0,
 }
 
 pub fn SimpleState.new() -> SimpleState {
@@ -64,7 +63,6 @@ pub fn SimpleState.new_with(direct_io: bool) -> SimpleState {
         atime: EPOCH,
         mtime: EPOCH,
         ctime: EPOCH,
-        crtime: EPOCH,
         data: [],
         children: [],
         live: true,
@@ -147,7 +145,7 @@ priv fn node_attr(node: SimpleNode) -> bfuser.values.FileAttr {
         atime: node.atime,
         mtime: node.mtime,
         ctime: node.ctime,
-        crtime: node.crtime,
+        crtime: EPOCH,
         kind: node.kind,
         perm: node.perm,
         nlink: node.nlink,
@@ -553,7 +551,6 @@ priv fn create(mut state: SimpleState, req: bfuser.filesystem.RequestContext, cr
         atime: now,
         mtime: now,
         ctime: now,
-        crtime: now,
         data: [],
         children: [],
         live: true,
@@ -601,7 +598,6 @@ priv fn mkdir(mut state: SimpleState, req: bfuser.filesystem.RequestContext, cre
         atime: now,
         mtime: now,
         ctime: now,
-        crtime: now,
         data: [],
         children: [],
         live: true,
@@ -899,7 +895,7 @@ priv fn statfs(state: view SimpleState) -> bfuser.filesystem.StatfsReply {
         files: TOTAL_FILES,
         files_free,
         block_size: BLOCK_SIZE,
-        name_limit: 255,
+        name_limit: MAX_NAME_LENGTH.to_u32(),
         fragment_size: BLOCK_SIZE,
     }
 }

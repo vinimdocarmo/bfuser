@@ -7,28 +7,11 @@ priv const REQUEST: bfuser.filesystem.RequestContext = bfuser.filesystem.Request
 
 priv const ROOT: bfuser.values.INodeNo = bfuser.values.INodeNo.ROOT
 
-priv fn text_bytes(text: str) -> Vec<u8> {
-    std.bytes.of_str(text)
-}
-
-priv fn read_bytes(reply: bfuser.filesystem.DataReply) -> Vec<u8> {
-    match reply {
-        .Bytes(bytes) => bytes.clone(),
-        .Vectored(parts) => {
-            let joined: Vec<u8> = []
-            for part in parts {
-                joined.push_bytes(part.view_of())
-            }
-            joined
-        },
-    }
-}
-
 test "hello lookup returns fixed and per-worker stat entries" {
     let state = Shared.new_mutex(HelloState.new(2))
     defer Shared.release_mutex(move state)
     provide { Filesystem.Hello(Shared.share(state)) } {
-        let txt = bfuser.filesystem.Filesystem.lookup(REQUEST, ROOT, text_bytes("hello.txt"))?
+        let txt = bfuser.filesystem.Filesystem.lookup(REQUEST, ROOT, std.bytes.of_str("hello.txt"))?
         assert txt.attr.ino == bfuser.values.INodeNo { value: 2 }
         assert txt.attr.size == 13
         assert txt.attr.blocks == 1
@@ -42,7 +25,7 @@ test "hello lookup returns fixed and per-worker stat entries" {
         assert txt.entry_ttl == TTL
         assert txt.attr_ttl == TTL
 
-        let stats = bfuser.filesystem.Filesystem.lookup(REQUEST, ROOT, text_bytes("stats-per-thread"))?
+        let stats = bfuser.filesystem.Filesystem.lookup(REQUEST, ROOT, std.bytes.of_str("stats-per-thread"))?
         assert stats.attr.ino == bfuser.values.INodeNo { value: 3 }
         assert stats.attr.kind == .RegularFile
         assert stats.attr.perm.bits == 0o444
@@ -50,8 +33,8 @@ test "hello lookup returns fixed and per-worker stat entries" {
         assert stats.entry_ttl == ZERO_TTL
         assert stats.attr_ttl == ZERO_TTL
 
-        assert (try bfuser.filesystem.Filesystem.lookup(REQUEST, ROOT, text_bytes("missing"))).err() == .Some(bfuser.errno.Errno.ENOENT)
-        assert (try bfuser.filesystem.Filesystem.lookup(REQUEST, bfuser.values.INodeNo { value: 2 }, text_bytes("hello.txt"))).err() == .Some(bfuser.errno.Errno.ENOENT)
+        assert (try bfuser.filesystem.Filesystem.lookup(REQUEST, ROOT, std.bytes.of_str("missing"))).err() == .Some(bfuser.errno.Errno.ENOENT)
+        assert (try bfuser.filesystem.Filesystem.lookup(REQUEST, bfuser.values.INodeNo { value: 2 }, std.bytes.of_str("hello.txt"))).err() == .Some(bfuser.errno.Errno.ENOENT)
     }
 }
 
@@ -99,11 +82,11 @@ test "hello open marks stats direct and read slices hello content at EOF" {
             handle: bfuser.values.FileHandle.STATELESS,
             offset: 0,
         }
-        let whole = read_bytes(bfuser.filesystem.Filesystem.read(REQUEST, file, 100, flags, .None)?)
-        assert whole == text_bytes("Hello World!\n")
-        let middle = read_bytes(bfuser.filesystem.Filesystem.read(REQUEST, bfuser.filesystem.FilePosition { offset: 6, ..file }, 5, flags, .None)?)
-        assert middle == text_bytes("World")
-        let eof = read_bytes(bfuser.filesystem.Filesystem.read(REQUEST, bfuser.filesystem.FilePosition { offset: 20, ..file }, 5, flags, .None)?)
+        let whole = bfuser.examples.support.read_bytes(bfuser.filesystem.Filesystem.read(REQUEST, file, 100, flags, .None)?)
+        assert whole == std.bytes.of_str("Hello World!\n")
+        let middle = bfuser.examples.support.read_bytes(bfuser.filesystem.Filesystem.read(REQUEST, bfuser.filesystem.FilePosition { offset: 6, ..file }, 5, flags, .None)?)
+        assert middle == std.bytes.of_str("World")
+        let eof = bfuser.examples.support.read_bytes(bfuser.filesystem.Filesystem.read(REQUEST, bfuser.filesystem.FilePosition { offset: 20, ..file }, 5, flags, .None)?)
         assert eof.len() == 0
         assert (try bfuser.filesystem.Filesystem.read(REQUEST, bfuser.filesystem.FilePosition { ino: bfuser.values.INodeNo { value: 9 }, ..file }, 1, flags, .None)).err() == .Some(bfuser.errno.Errno.ENOENT)
     }
@@ -119,10 +102,10 @@ test "hello stats file zero-pads one line per configured worker" {
             handle: bfuser.values.FileHandle.STATELESS,
             offset: 0,
         }
-        let content = read_bytes(bfuser.filesystem.Filesystem.read(REQUEST, file, 4096, flags, .None)?)
-        assert content == text_bytes("00000000000000000001\n00000000000000000000\n")
-        let second = read_bytes(bfuser.filesystem.Filesystem.read(REQUEST, file, 4096, flags, .None)?)
-        assert second == text_bytes("00000000000000000002\n00000000000000000000\n")
+        let content = bfuser.examples.support.read_bytes(bfuser.filesystem.Filesystem.read(REQUEST, file, 4096, flags, .None)?)
+        assert content == std.bytes.of_str("00000000000000000001\n00000000000000000000\n")
+        let second = bfuser.examples.support.read_bytes(bfuser.filesystem.Filesystem.read(REQUEST, file, 4096, flags, .None)?)
+        assert second == std.bytes.of_str("00000000000000000002\n00000000000000000000\n")
     }
 }
 
@@ -136,16 +119,16 @@ test "hello readdir returns entries after the resume cookie" {
             cookie: bfuser.filesystem.DirectoryCookie { value: 0 },
         }, 4096)?
         assert first.entries.len() == 4
-        assert first.entries[0].name == text_bytes(".")
+        assert first.entries[0].name == std.bytes.of_str(".")
         assert first.entries[0].ino == ROOT
         assert first.entries[0].kind == .Directory
         assert first.entries[0].next_cookie.value == 1
-        assert first.entries[1].name == text_bytes("..")
+        assert first.entries[1].name == std.bytes.of_str("..")
         assert first.entries[1].next_cookie.value == 2
-        assert first.entries[2].name == text_bytes("hello.txt")
+        assert first.entries[2].name == std.bytes.of_str("hello.txt")
         assert first.entries[2].ino == bfuser.values.INodeNo { value: 2 }
         assert first.entries[2].next_cookie.value == 3
-        assert first.entries[3].name == text_bytes("stats-per-thread")
+        assert first.entries[3].name == std.bytes.of_str("stats-per-thread")
         assert first.entries[3].ino == bfuser.values.INodeNo { value: 3 }
         assert first.entries[3].next_cookie.value == 4
 
@@ -155,7 +138,7 @@ test "hello readdir returns entries after the resume cookie" {
             cookie: bfuser.filesystem.DirectoryCookie { value: 2 },
         }, 4096)?
         assert resumed.entries.len() == 2
-        assert resumed.entries[0].name == text_bytes("hello.txt")
+        assert resumed.entries[0].name == std.bytes.of_str("hello.txt")
         assert resumed.entries[0].next_cookie.value == 3
         assert (try bfuser.filesystem.Filesystem.readdir(REQUEST, bfuser.filesystem.DirectoryPosition {
             ino: bfuser.values.INodeNo { value: 2 },
@@ -169,7 +152,7 @@ test "hello leaves untouched callbacks at the filesystem defaults" {
     let state = Shared.new_mutex(HelloState.new(1))
     defer Shared.release_mutex(move state)
     provide { Filesystem.Hello(Shared.share(state)) } {
-        let name = text_bytes("hello.txt")
+        let name = std.bytes.of_str("hello.txt")
         assert (try bfuser.filesystem.Filesystem.link(REQUEST, ROOT, ROOT, name)).err() == .Some(bfuser.errno.Errno.EPERM)
         let stats = bfuser.filesystem.Filesystem.statfs(REQUEST, ROOT)?
         assert stats.block_size == 512
