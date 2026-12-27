@@ -1,0 +1,74 @@
+namespace bfuser.session
+
+test "a reply completes once with its typed payload" {
+    let outbox = ReplyOutbox.new()
+    defer outbox.release()
+    let id = bfuser.values.RequestId { value: 11 }
+    let reply: Reply<bfuser.filesystem.WriteReply> = outbox.reply(id)
+    assert reply.id() == id
+    assert reply.complete(bfuser.filesystem.WriteReply { count: 7 })
+    assert outbox.pending_count() == 1
+
+    let messages = outbox.take()
+    assert messages.len() == 1
+    assert messages[0].id == id
+    let .Write(reply) = messages[0].outcome else {
+        assert false
+        return
+    }
+    assert reply.count == 7
+}
+
+test "abandoning an unanswered reply sends EIO" {
+    let outbox = ReplyOutbox.new()
+    defer outbox.release()
+    let id = bfuser.values.RequestId { value: 12 }
+    let reply: Reply<bfuser.filesystem.EntryReply> = outbox.reply(id)
+    assert reply.abandon()
+    let messages = outbox.take()
+    assert messages.len() == 1
+    let .Error(error) = messages[0].outcome else {
+        assert false
+        return
+    }
+    assert error == bfuser.errno.Errno.EIO
+}
+
+test "a deferred reply token moves through a channel and answers later" {
+    let outbox = ReplyOutbox.new()
+    defer outbox.release()
+    let channels: std.sync.Channel<Reply<bfuser.flags.PollEvents>> = std.sync.Channel.new(1)
+    let id = bfuser.values.RequestId { value: 13 }
+    let reply: Reply<bfuser.flags.PollEvents> = outbox.reply(id)
+    match channels.try_send(move reply) {
+        .Ok(()) => (),
+        .Err(.Full { item }) => { let _ = item.abandon(); assert false }
+        .Err(.Closed { item }) => { let _ = item.abandon(); assert false }
+    }
+    defer channels.close_drain(|move item| { let _ = item.abandon() })
+
+    let deferred = channels.recv()?
+    assert deferred.complete(bfuser.flags.PollEvents { bits: 42 })
+    let messages = outbox.take()
+    assert messages.len() == 1
+    let .Poll(events) = messages[0].outcome else {
+        assert false
+        return
+    }
+    assert events.bits == 42
+}
+
+test "reply errors preserve the requested errno" {
+    let outbox = ReplyOutbox.new()
+    defer outbox.release()
+    let id = bfuser.values.RequestId { value: 14 }
+    let reply: Reply<bfuser.filesystem.AttrReply> = outbox.reply(id)
+    assert reply.error(bfuser.errno.Errno.ENOENT)
+    let messages = outbox.take()
+    assert messages.len() == 1
+    let .Error(error) = messages[0].outcome else {
+        assert false
+        return
+    }
+    assert error == bfuser.errno.Errno.ENOENT
+}
