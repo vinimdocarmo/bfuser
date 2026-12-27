@@ -1,0 +1,217 @@
+namespace bfuser.examples.notify_inval_entry
+
+priv const FILE_INO: bfuser.values.INodeNo = bfuser.values.INodeNo { value: 2 }
+
+/// Which supported notifier effect refreshes the cached clock entry.
+@derive(Copy, Eq)
+pub enum EntryNotifyMode {
+    /// Invalidate the old directory entry name.
+    Invalidate,
+    /// Ask the kernel to expire the old entry instead of detaching it.
+    Expire,
+    /// Refresh author state without a notification, matching upstream `--no-notify`.
+    Disabled,
+}
+
+/// Deterministic clock filename, timeout, and lookup count for the upstream
+/// `notify_inval_entry` example.
+pub struct EntryClockState {
+    priv clock_seconds: u64,
+    priv name: Vec<u8>,
+    priv timeout: bfuser.filesystem.CacheTime,
+    priv lookup_count: u64,
+}
+
+priv fn entry_name(seconds: u64) -> str {
+    "Time_is_$seconds"
+}
+
+pub fn EntryClockState.new(seconds: u64, timeout: bfuser.filesystem.CacheTime) -> EntryClockState {
+    EntryClockState {
+        clock_seconds: seconds,
+        name: std.bytes.of_str(entry_name(seconds)),
+        timeout,
+        lookup_count: 0,
+    }
+}
+
+priv fn bytes_eq(left: [u8], right: view Vec<u8>) -> bool {
+    if left.len() != right.len() {
+        return false
+    }
+    for i in 0..left.len() {
+        if left[i] != right[i] {
+            return false
+        }
+    }
+    true
+}
+
+priv fn timestamp(state: view EntryClockState) -> bfuser.values.Timestamp {
+    bfuser.values.Timestamp {
+        seconds: state.clock_seconds.to_i64(),
+        nanoseconds: std.time.Nano(0),
+    }
+}
+
+priv fn root_attr(now: bfuser.values.Timestamp) -> bfuser.values.FileAttr {
+    bfuser.values.FileAttr {
+        ino: bfuser.values.INodeNo.ROOT,
+        size: 0,
+        blocks: 0,
+        atime: now,
+        mtime: now,
+        ctime: now,
+        crtime: now,
+        kind: .Directory,
+        perm: bfuser.flags.Mode.permissions_of(0o755),
+        nlink: 1,
+        uid: 0,
+        gid: 0,
+        rdev: 0,
+        blksize: 0,
+        flags: 0,
+    }
+}
+
+priv fn file_attr(now: bfuser.values.Timestamp) -> bfuser.values.FileAttr {
+    bfuser.values.FileAttr {
+        ino: FILE_INO,
+        size: 0,
+        blocks: 0,
+        atime: now,
+        mtime: now,
+        ctime: now,
+        crtime: now,
+        kind: .RegularFile,
+        perm: bfuser.flags.Mode.permissions_of(0o000),
+        nlink: 1,
+        uid: 0,
+        gid: 0,
+        rdev: 0,
+        blksize: 0,
+        flags: 0,
+    }
+}
+
+priv fn entry_reply(attr: bfuser.values.FileAttr, timeout: bfuser.filesystem.CacheTime) -> bfuser.filesystem.EntryReply {
+    bfuser.filesystem.EntryReply {
+        attr: attr.clone(),
+        generation: bfuser.values.Generation { value: 0 },
+        entry_ttl: timeout,
+        attr_ttl: timeout,
+    }
+}
+
+priv fn lookup(
+    mut state: EntryClockState,
+    parent: bfuser.values.INodeNo,
+    name: [u8],
+) -> bfuser.filesystem.EntryReply fails { bfuser.errno.Errno } {
+    if parent.value != bfuser.values.INodeNo.ROOT.value || !bytes_eq(name, state.name) {
+        fail bfuser.errno.Errno.ENOENT
+    }
+    state.lookup_count += 1
+    let now = timestamp(state)
+    entry_reply(file_attr(now), state.timeout)
+}
+
+priv fn forget(mut state: EntryClockState, node: bfuser.filesystem.Forget) {
+    if node.ino.value == FILE_INO.value {
+        if state.lookup_count >= node.lookups {
+            state.lookup_count -= node.lookups
+        } else {
+            state.lookup_count = 0
+        }
+    }
+}
+
+priv fn getattr(
+    state: view EntryClockState,
+    ino: bfuser.values.INodeNo,
+) -> bfuser.filesystem.AttrReply fails { bfuser.errno.Errno } {
+    let now = timestamp(state)
+    if ino.value == bfuser.values.INodeNo.ROOT.value {
+        return bfuser.filesystem.AttrReply { attr: root_attr(now), ttl: state.timeout }
+    }
+    if ino.value == FILE_INO.value {
+        return bfuser.filesystem.AttrReply { attr: file_attr(now), ttl: state.timeout }
+    }
+    fail bfuser.errno.Errno.ENOENT
+}
+
+priv fn readdir(
+    state: view EntryClockState,
+    dir: bfuser.filesystem.DirectoryPosition,
+) -> bfuser.filesystem.DirectoryReply fails { bfuser.errno.Errno } {
+    if dir.ino.value != bfuser.values.INodeNo.ROOT.value {
+        fail bfuser.errno.Errno.ENOTDIR
+    }
+    let entries: Vec<bfuser.filesystem.DirectoryEntry> = []
+    if dir.cookie.value == 0 {
+        entries.push(bfuser.filesystem.DirectoryEntry {
+            ino: FILE_INO,
+            kind: .RegularFile,
+            name: state.name.clone(),
+            next_cookie: bfuser.filesystem.DirectoryCookie { value: 1 },
+        })
+    }
+    bfuser.filesystem.DirectoryReply { entries }
+}
+
+/// Advance the clock and emit the selected supported notifier effect when the
+/// kernel has looked up the entry. `Expire` surfaces `ENOTSUP` through the
+/// notifier when the kernel did not offer `FUSE_HAS_EXPIRE_ONLY`.
+pub fn update_name(
+    state: Shared<Mutex<EntryClockState>>,
+    now_seconds: u64,
+    mode: EntryNotifyMode,
+    notifier: bfuser.notifier.Notifier,
+    send: [u8] -> Result<(), std.sys.IoError>,
+) -> () fails { bfuser.notifier.NotifierError } {
+    let (old_name, lookups) = Shared.with_mutex(state, { mut s => {
+        let old_name = s.name.clone()
+        s.clock_seconds = now_seconds
+        s.name = std.bytes.of_str(entry_name(now_seconds))
+        (old_name, s.lookup_count)
+    }})
+    if lookups == 0 || mode is .Disabled {
+        return
+    }
+    if mode is .Invalidate {
+        bfuser.notifier.Notifier.inval_entry(notifier, bfuser.values.INodeNo.ROOT, old_name, send)?
+    } else {
+        bfuser.notifier.Notifier.expire_entry(notifier, bfuser.values.INodeNo.ROOT, old_name, send)?
+    }
+}
+
+/// The upstream `notify_inval_entry` clock filesystem author layer.
+pub layer Filesystem.EntryClock(move state: Shared<Mutex<EntryClockState>>): bfuser.filesystem.Filesystem {
+    fn lookup(
+        _req: bfuser.filesystem.RequestContext,
+        parent: bfuser.values.INodeNo,
+        name: [u8],
+    ) -> bfuser.filesystem.EntryReply fails { bfuser.errno.Errno } {
+        Shared.with_mutex(state, { mut s => lookup(mut s, parent, name)? })
+    }
+
+    fn forget(_req: bfuser.filesystem.RequestContext, node: bfuser.filesystem.Forget) -> () {
+        Shared.with_mutex(state, { mut s => forget(mut s, node) })
+    }
+
+    fn getattr(
+        _req: bfuser.filesystem.RequestContext,
+        ino: bfuser.values.INodeNo,
+        _handle: Option<bfuser.values.FileHandle>,
+    ) -> bfuser.filesystem.AttrReply fails { bfuser.errno.Errno } {
+        Shared.with_mutex(state, { s => getattr(s, ino)? })
+    }
+
+    fn readdir(
+        _req: bfuser.filesystem.RequestContext,
+        dir: bfuser.filesystem.DirectoryPosition,
+        _size: u32,
+    ) -> bfuser.filesystem.DirectoryReply fails { bfuser.errno.Errno } {
+        Shared.with_mutex(state, { s => readdir(s, dir)? })
+    }
+}

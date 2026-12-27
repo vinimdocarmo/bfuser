@@ -1,0 +1,139 @@
+namespace bfuser.examples.poll
+
+priv const REQUEST: bfuser.filesystem.RequestContext = bfuser.filesystem.RequestContext {
+    id: bfuser.values.RequestId { value: 1 },
+    pid: 7,
+}
+
+priv const ROOT: bfuser.values.INodeNo = bfuser.values.INodeNo.ROOT
+priv const READ_FLAGS: bfuser.flags.OpenFlags = bfuser.flags.OpenFlags { bits: 0 }
+priv const WRITE_FLAGS: bfuser.flags.OpenFlags = bfuser.flags.OpenFlags { bits: 1 }
+
+priv fn dir_at(ino: bfuser.values.INodeNo, cookie: u64) -> bfuser.filesystem.DirectoryPosition {
+    bfuser.filesystem.DirectoryPosition {
+        ino,
+        handle: bfuser.values.FileHandle.STATELESS,
+        cookie: bfuser.filesystem.DirectoryCookie { value: cookie },
+    }
+}
+
+priv fn file_at(ino: bfuser.values.INodeNo, handle: bfuser.values.FileHandle) -> bfuser.filesystem.FilePosition {
+    bfuser.filesystem.FilePosition {
+        ino,
+        handle,
+        offset: 0,
+    }
+}
+
+test "poll lookup, readdir, open handles, and release follow the upstream fsel layout" {
+    let state = Shared.new_mutex(PollState.new())
+    defer Shared.release_mutex(move state)
+    provide { Filesystem.Poll(Shared.share(state)) } {
+        let root = bfuser.filesystem.Filesystem.getattr(REQUEST, ROOT, .None)?
+        assert root.attr.kind == .Directory
+        assert root.attr.perm.bits == 0o555
+        assert root.attr.nlink == 2
+        assert root.attr.blksize == 0
+        assert root.ttl == ZERO_TTL
+
+        let first = bfuser.filesystem.Filesystem.lookup(REQUEST, ROOT, std.bytes.of_str("0"))?
+        assert first.attr.ino == bfuser.values.INodeNo { value: 2 }
+        assert first.attr.kind == .RegularFile
+        assert first.attr.perm.bits == 0o444
+        assert first.attr.size == 0
+        assert first.attr.blocks == 0
+        assert first.attr.blksize == 0
+        assert first.entry_ttl == ZERO_TTL
+        let last = bfuser.filesystem.Filesystem.lookup(REQUEST, ROOT, std.bytes.of_str("F"))?
+        assert last.attr.ino == bfuser.values.INodeNo { value: 17 }
+        assert (try bfuser.filesystem.Filesystem.lookup(REQUEST, ROOT, std.bytes.of_str("G"))).err() == .Some(bfuser.errno.Errno.ENOENT)
+        assert (try bfuser.filesystem.Filesystem.lookup(REQUEST, ROOT, std.bytes.of_str("10"))).err() == .Some(bfuser.errno.Errno.ENOENT)
+        assert (try bfuser.filesystem.Filesystem.lookup(REQUEST, bfuser.values.INodeNo { value: 2 }, std.bytes.of_str("0"))).err() == .Some(bfuser.errno.Errno.ENOENT)
+        assert (try bfuser.filesystem.Filesystem.getattr(REQUEST, bfuser.values.INodeNo { value: 18 }, .None)).err() == .Some(bfuser.errno.Errno.ENOENT)
+
+        let listing = bfuser.filesystem.Filesystem.readdir(REQUEST, dir_at(ROOT, 0), 4096)?
+        assert listing.entries.len() == 16
+        assert listing.entries[0].name == std.bytes.of_str("0")
+        assert listing.entries[0].ino == bfuser.values.INodeNo { value: 2 }
+        assert listing.entries[0].next_cookie.value == 1
+        assert listing.entries[9].name == std.bytes.of_str("9")
+        assert listing.entries[10].name == std.bytes.of_str("A")
+        assert listing.entries[10].ino == bfuser.values.INodeNo { value: 12 }
+        assert listing.entries[15].name == std.bytes.of_str("F")
+        assert listing.entries[15].ino == bfuser.values.INodeNo { value: 17 }
+        assert listing.entries[15].next_cookie.value == 16
+        let resumed = bfuser.filesystem.Filesystem.readdir(REQUEST, dir_at(ROOT, 15), 4096)?
+        assert resumed.entries.len() == 1
+        assert resumed.entries[0].name == std.bytes.of_str("F")
+        let exhausted = bfuser.filesystem.Filesystem.readdir(REQUEST, dir_at(ROOT, 16), 4096)?
+        assert exhausted.entries.len() == 0
+        assert (try bfuser.filesystem.Filesystem.readdir(REQUEST, dir_at(ROOT, 256), 4096)).err() == .Some(bfuser.errno.Errno.EINVAL)
+        assert (try bfuser.filesystem.Filesystem.readdir(REQUEST, dir_at(bfuser.values.INodeNo { value: 2 }, 0), 4096)).err() == .Some(bfuser.errno.Errno.ENOTDIR)
+
+        let opened = bfuser.filesystem.Filesystem.open(REQUEST, bfuser.values.INodeNo { value: 2 }, READ_FLAGS, false)?
+        assert opened.handle == bfuser.values.FileHandle { value: 0 }
+        let .Ordinary(open_flags) = opened.mode() else {
+            assert false
+            return
+        }
+        assert open_flags == bfuser.flags.FopenFlags.FOPEN_DIRECT_IO.union(bfuser.flags.FopenFlags.FOPEN_NONSEEKABLE)
+        assert (try bfuser.filesystem.Filesystem.open(REQUEST, bfuser.values.INodeNo { value: 2 }, READ_FLAGS, false)).err() == .Some(bfuser.errno.Errno.EBUSY)
+        assert (try bfuser.filesystem.Filesystem.open(REQUEST, bfuser.values.INodeNo { value: 3 }, WRITE_FLAGS, false)).err() == .Some(bfuser.errno.Errno.EACCES)
+        assert (try bfuser.filesystem.Filesystem.open(REQUEST, bfuser.values.INodeNo { value: 99 }, READ_FLAGS, false)).err() == .Some(bfuser.errno.Errno.ENOENT)
+        bfuser.filesystem.Filesystem.release(REQUEST, bfuser.values.INodeNo { value: 2 }, opened.handle, READ_FLAGS, .None, false)?
+        assert (try bfuser.filesystem.Filesystem.release(REQUEST, bfuser.values.INodeNo { value: 2 }, bfuser.values.FileHandle { value: 16 }, READ_FLAGS, .None, false)).err() == .Some(bfuser.errno.Errno.EBADF)
+        let reopened = bfuser.filesystem.Filesystem.open(REQUEST, bfuser.values.INodeNo { value: 2 }, READ_FLAGS, false)?
+        assert reopened.handle.value == 0
+    }
+}
+
+test "poll readiness and producer wakeups send encoded poll notification frames" {
+    let state = Shared.new_mutex(PollState.new())
+    defer Shared.release_mutex(move state)
+    provide { Filesystem.Poll(Shared.share(state)) } {
+        let opened = bfuser.filesystem.Filesystem.open(REQUEST, bfuser.values.INodeNo { value: 2 }, READ_FLAGS, false)?
+        let handle = opened.handle
+        let first_wake = bfuser.filesystem.PollHandle { value: 0x1234 }
+        let before = bfuser.filesystem.Filesystem.poll(REQUEST, bfuser.values.INodeNo { value: 2 }, handle, bfuser.flags.PollEvents.POLLIN, .Some(first_wake))?
+        assert before == bfuser.flags.PollEvents.empty()
+
+        let notifier = bfuser.notifier.Notifier.new(bfuser.flags.InitFlags.empty(), .None)
+        let sent: Vec<Vec<u8>> = []
+        produce(state, notifier, {
+            bytes => {
+                sent.push(bytes.to_vec())
+                .Ok(())
+            }
+        })?
+        assert sent.len() == 1
+        let expected = bfuser.protocol.encode_notification(.Poll(first_wake))?.to_bytes()
+        assert sent[0] == expected
+
+        let ready = bfuser.filesystem.Filesystem.poll(REQUEST, bfuser.values.INodeNo { value: 2 }, handle, bfuser.flags.PollEvents.POLLIN, .None)?
+        assert ready == bfuser.flags.PollEvents.POLLIN
+        let one = bfuser.examples.support.read_bytes(bfuser.filesystem.Filesystem.read(REQUEST, file_at(bfuser.values.INodeNo { value: 2 }, handle), 10, READ_FLAGS, .None)?)
+        assert one == std.bytes.of_str("0")
+        let drained = bfuser.filesystem.Filesystem.poll(REQUEST, bfuser.values.INodeNo { value: 2 }, handle, bfuser.flags.PollEvents.POLLIN, .None)?
+        assert drained == bfuser.flags.PollEvents.empty()
+
+        let opened_one = bfuser.filesystem.Filesystem.open(REQUEST, bfuser.values.INodeNo { value: 3 }, READ_FLAGS, false)?
+        let one_handle = opened_one.handle
+        let second_wake = bfuser.filesystem.PollHandle { value: 0x5678 }
+        assert bfuser.filesystem.Filesystem.poll(REQUEST, bfuser.values.INodeNo { value: 3 }, one_handle, bfuser.flags.PollEvents.POLLIN, .Some(second_wake))? == bfuser.flags.PollEvents.empty()
+        produce(state, notifier, {
+            bytes => {
+                sent.push(bytes.to_vec())
+                .Ok(())
+            }
+        })?
+        assert sent.len() == 2
+        assert sent[1] == bfuser.protocol.encode_notification(.Poll(second_wake))?.to_bytes()
+        let ready_one = bfuser.filesystem.Filesystem.poll(REQUEST, bfuser.values.INodeNo { value: 3 }, one_handle, bfuser.flags.PollEvents.POLLIN, .None)?
+        assert ready_one == bfuser.flags.PollEvents.POLLIN
+        let one_data = bfuser.examples.support.read_bytes(bfuser.filesystem.Filesystem.read(REQUEST, file_at(bfuser.values.INodeNo { value: 3 }, one_handle), 10, READ_FLAGS, .None)?)
+        assert one_data == std.bytes.of_str("1")
+
+        assert (try bfuser.filesystem.Filesystem.poll(REQUEST, bfuser.values.INodeNo { value: 2 }, bfuser.values.FileHandle { value: 256 }, bfuser.flags.PollEvents.POLLIN, .None)).err() == .Some(bfuser.errno.Errno.EINVAL)
+        assert (try bfuser.filesystem.Filesystem.poll(REQUEST, bfuser.values.INodeNo { value: 2 }, bfuser.values.FileHandle { value: 16 }, bfuser.flags.PollEvents.POLLIN, .None)).err() == .Some(bfuser.errno.Errno.EBADF)
+    }
+}
