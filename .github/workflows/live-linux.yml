@@ -1,9 +1,10 @@
 name: Live Linux CI
 
-# This privileged lane never runs on pull_request events: it must not execute
+# This live lane never runs on pull_request events: it must not execute
 # untrusted PR code on a runner where it can mount filesystems. It runs only by
 # explicit dispatch or an intentional push to an integration branch touching
-# the live lane inputs. No secrets are referenced.
+# the live lane inputs. No secrets are referenced. The unprivileged helper case
+# runs as the non-root runner before the privileged root lane.
 on:
   workflow_dispatch:
   push:
@@ -107,7 +108,23 @@ jobs:
           rm -rf "${RUNNER_TEMP}/bfuser-live-ci"
           mkdir -p "${RUNNER_TEMP}/bfuser-live-ci"
 
+      - name: Run native unprivileged /dev/fuse helper case
+        id: unprivileged
+        continue-on-error: true
+        shell: bash
+        env:
+          EXPECTED_MACHINE: ${{ matrix.machine }}
+          EXPECTED_TARGET: ${{ matrix.target }}
+          EXPECTED_BLOOD_VERSION: ${{ env.BLOOD_VERSION }}
+          RUNNER_LABEL: ${{ matrix.runner }}
+          LIVE_LOG_DIR: ${{ runner.temp }}/bfuser-live-ci
+        run: |
+          set -euo pipefail
+          bash scripts/live/run-live-ci-unprivileged.sh --log-dir "$LIVE_LOG_DIR"
+
       - name: Run native privileged /dev/fuse live lane
+        id: root
+        if: ${{ !cancelled() }}
         shell: bash
         env:
           EXPECTED_MACHINE: ${{ matrix.machine }}
@@ -145,9 +162,14 @@ jobs:
         run: |
           set -euo pipefail
           {
-            printf '## Live CI metadata\n\n```text\n'
+            printf '## Unprivileged helper metadata\n\n```text\n'
+            cat "$LIVE_LOG_DIR/unprivileged-metadata.txt" 2>/dev/null || printf 'unprivileged metadata unavailable\n'
+            printf '```\n\n## Unprivileged helper results\n\n```text\n'
+            cat "$LIVE_LOG_DIR/unprivileged-results.tsv" 2>/dev/null || printf 'unprivileged results unavailable\n'
+            printf '```\n'
+            printf '## Privileged root live CI metadata\n\n```text\n'
             cat "$LIVE_LOG_DIR/metadata.txt" 2>/dev/null || printf 'metadata unavailable\n'
-            printf '```\n\n## Live CI results\n\n```text\n'
+            printf '```\n\n## Privileged root live CI results\n\n```text\n'
             cat "$LIVE_LOG_DIR/results.tsv" 2>/dev/null || printf 'results unavailable\n'
             printf '```\n\n## Pinned POSIX suites (separate status)\n\n```text\n'
             cat "$LIVE_LOG_DIR/posix-suites.txt" 2>/dev/null || printf 'status unavailable\n'
@@ -161,3 +183,16 @@ jobs:
           name: live-ci-${{ matrix.target }}-${{ github.run_id }}-${{ github.run_attempt }}
           path: ${{ runner.temp }}/bfuser-live-ci
           if-no-files-found: warn
+
+      - name: Enforce live lane outcomes
+        if: always()
+        shell: bash
+        env:
+          UNPRIVILEGED_OUTCOME: ${{ steps.unprivileged.outcome }}
+          ROOT_OUTCOME: ${{ steps.root.outcome }}
+        run: |
+          set -euo pipefail
+          printf 'unprivileged=%s root=%s\n' "$UNPRIVILEGED_OUTCOME" "$ROOT_OUTCOME"
+          if [ "$UNPRIVILEGED_OUTCOME" != "success" ] || [ "$ROOT_OUTCOME" != "success" ]; then
+            exit 1
+          fi

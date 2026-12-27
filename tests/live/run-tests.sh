@@ -790,6 +790,7 @@ LIVE_CI_REPO="$TMP_ROOT/live-ci-repo"
 mkdir -p "$LIVE_CI_REPO/scripts/live/lib" "$LIVE_CI_REPO/examples/hello" \
     "$LIVE_CI_REPO/examples/null" "$LIVE_CI_REPO/examples/simple"
 cp "$LIVE_DIR/run-live-ci.sh" "$LIVE_CI_REPO/scripts/live/run-live-ci.sh"
+cp "$LIVE_DIR/run-live-ci-unprivileged.sh" "$LIVE_CI_REPO/scripts/live/run-live-ci-unprivileged.sh"
 cp "$LIVE_DIR/lib/live-common.sh" "$LIVE_CI_REPO/scripts/live/lib/live-common.sh"
 for example in hello null simple; do
     cat > "$LIVE_CI_REPO/examples/$example/smoke.sh" <<'EOF'
@@ -827,6 +828,22 @@ Uid:	0	0	0	0
 Gid:	0	0	0	0
 CapEff:	0000000000000000
 CapBnd:	0000000000000000
+EOF
+CI_STATUS_UNPRIV="$TMP_ROOT/ci-status-unpriv"
+cat > "$CI_STATUS_UNPRIV" <<'EOF'
+Name:	test
+Uid:	1001	1001	1001	1001
+Gid:	1001	1001	1001	1001
+CapEff:	0000000000000000
+CapBnd:	000001ffffffffff
+EOF
+CI_STATUS_UNPRIV_EUID0="$TMP_ROOT/ci-status-unpriv-euid0"
+cat > "$CI_STATUS_UNPRIV_EUID0" <<'EOF'
+Name:	test
+Uid:	1001	0	1001	1001
+Gid:	1001	1001	1001	1001
+CapEff:	0000000000000000
+CapBnd:	000001ffffffffff
 EOF
 CI_FILESYSTEMS="$TMP_ROOT/ci-filesystems"
 printf 'nodev\tfuse\n' > "$CI_FILESYSTEMS"
@@ -879,6 +896,35 @@ run_live_ci() {
         SMOKE_FAIL_MATCH="${SMOKE_FAIL_MATCH:-}" \
         MOCK_UID="${MOCK_UID:-0}" \
         bash "$LIVE_CI_REPO/scripts/live/run-live-ci.sh" --log-dir "$log_dir"
+}
+
+run_live_ci_unprivileged() {
+    local log_dir=$1 status_file=$2
+    env \
+        GITHUB_SHA=testsha \
+        EXPECTED_MACHINE="${CI_EXPECTED_MACHINE:-x86_64}" \
+        EXPECTED_TARGET="${CI_EXPECTED_TARGET:-linux-x64}" \
+        EXPECTED_BLOOD_VERSION=0.0.23 \
+        RUNNER_LABEL=ubuntu-24.04 \
+        RUNNER_NAME=test-runner \
+        RUNNER_OS=Linux \
+        RUNNER_ARCH=X64 \
+        RUNNER_ENVIRONMENT=github-hosted \
+        ImageOS=ubuntu24 \
+        ImageVersion=test \
+        BFUSER_LIVE_DEV_FUSE="${CI_DEV_FUSE:-/dev/null}" \
+        BFUSER_LIVE_PROC_STATUS="$status_file" \
+        BFUSER_LIVE_PROC_FILESYSTEMS="$CI_FILESYSTEMS" \
+        BFUSER_LIVE_UID_MAP="$CI_UID_MAP" \
+        BFUSER_LIVE_GID_MAP="$CI_GID_MAP" \
+        BFUSER_LIVE_FUSE_CONF="$CI_FUSE_CONF" \
+        FUSERMOUNT_PATH="${CI_HELPER_PATH:-$CI_HELPER}" \
+        MOCK_BLOOD_LOG="${MOCK_BLOOD_LOG:?}" \
+        MOCK_BLOOD_TEST_OUTPUT="${MOCK_BLOOD_TEST_OUTPUT:-}" \
+        MOCK_BLOOD_TEST_SUMMARY="${MOCK_BLOOD_TEST_SUMMARY:-}" \
+        MOCK_BLOOD_TEST_EXIT="${MOCK_BLOOD_TEST_EXIT:-0}" \
+        MOCK_UID="${MOCK_UID:-1001}" \
+        bash "$LIVE_CI_REPO/scripts/live/run-live-ci-unprivileged.sh" --log-dir "$log_dir"
 }
 
 ci_ok_logs="$TMP_ROOT/ci-ok-logs"
@@ -1109,6 +1155,164 @@ assert_contains "$(cat "$ci_wrong_logs/metadata.txt")" "target_check=failed" "wr
 assert_not_contains "$(cat "$MOCK_BLOOD_LOG")" "test" "wrong machine does not run blood test"
 ok "live CI rejects a non-native machine/target mismatch"
 
+CI_NATIVE_LINE="bfuser.linux.Linux unprivileged unified mount falls back to helper and unmounts through helper (depth 0, Direct) native"
+ci_unpriv_ok_logs="$TMP_ROOT/ci-unpriv-ok-logs"
+MOCK_BLOOD_LOG="$TMP_ROOT/ci-unpriv-ok-blood.log"
+CI_DEV_FUSE=/dev/null
+CI_HELPER_PATH="$CI_HELPER"
+CI_EXPECTED_MACHINE=x86_64
+CI_EXPECTED_TARGET=linux-x64
+MOCK_BLOOD_TEST_OUTPUT="$CI_NATIVE_LINE"
+MOCK_BLOOD_TEST_SUMMARY="ok listed=0 picked=1 executed=1 passed=1 failed=0 skipped=0 refused=0"
+MOCK_BLOOD_TEST_EXIT=0
+MOCK_UID=1001
+: > "$MOCK_BLOOD_LOG"
+set +u
+output=$(run_live_ci_unprivileged "$ci_unpriv_ok_logs" "$CI_STATUS_UNPRIV" 2>&1)
+status=$?
+set -u
+assert_eq "$status" "0" "unprivileged live CI success exit status"
+assert_contains "$(cat "$ci_unpriv_ok_logs/unprivileged-metadata.txt")" "outcome=pass" "unprivileged success metadata outcome"
+assert_contains "$(cat "$ci_unpriv_ok_logs/unprivileged-metadata.txt")" "non_root_check=ok" "unprivileged non-root check"
+assert_contains "$(cat "$ci_unpriv_ok_logs/unprivileged-metadata.txt")" "privilege=uid=1001 euid=1001 gid=1001 egid=1001" "unprivileged identity metadata"
+assert_contains "$(cat "$ci_unpriv_ok_logs/unprivileged-metadata.txt")" "cap_eff=0000000000000000" "unprivileged capability metadata"
+assert_contains "$(cat "$ci_unpriv_ok_logs/unprivileged-metadata.txt")" "cap_sys_admin=no" "unprivileged no CAP_SYS_ADMIN"
+assert_contains "$(cat "$ci_unpriv_ok_logs/unprivileged-metadata.txt")" "fuse_helper_version=fusermount3 version: 3.14.0" "unprivileged helper version metadata"
+assert_contains "$(cat "$ci_unpriv_ok_logs/unprivileged-metadata.txt")" "ci-fusermount3" "unprivileged helper info metadata"
+assert_contains "$(cat "$ci_unpriv_ok_logs/unprivileged-metadata.txt")" "fuse_conf=user_allow_other-commented" "unprivileged fuse.conf metadata"
+assert_contains "$(cat "$ci_unpriv_ok_logs/unprivileged-metadata.txt")" "mount_mode=helper (unprivileged fallback)" "unprivileged mount mode metadata"
+assert_contains "$(cat "$ci_unpriv_ok_logs/unprivileged-metadata.txt")" "test_selection_picked=1" "unprivileged selected count metadata"
+assert_contains "$(cat "$ci_unpriv_ok_logs/unprivileged-metadata.txt")" "test_selection_skipped=0" "unprivileged skipped count metadata"
+assert_contains "$(cat "$ci_unpriv_ok_logs/unprivileged-metadata.txt")" "test_selection_native=yes" "unprivileged native selection metadata"
+assert_contains "$(cat "$ci_unpriv_ok_logs/unprivileged-metadata.txt")" "posix_suites_status=not-run-fixture-incompatible" "unprivileged POSIX status separate"
+assert_contains "$(cat "$ci_unpriv_ok_logs/unprivileged-results.tsv")" $'unprivileged-helper-tests\tblood test --no-color --show-output --engine native --tag live-unprivileged\tpass\t0' "unprivileged result row"
+assert_contains "$(cat "$MOCK_BLOOD_LOG")" "test --no-color --show-output --engine native --tag live-unprivileged" "unprivileged test command"
+assert_no_file "$ci_unpriv_ok_logs/metadata.txt"
+MOCK_BLOOD_TEST_OUTPUT=""
+MOCK_BLOOD_TEST_SUMMARY=""
+ok "live CI runs non-root unprivileged helper case with separate metadata and outcome"
+
+ci_unpriv_euid0_logs="$TMP_ROOT/ci-unpriv-euid0-logs"
+MOCK_BLOOD_LOG="$TMP_ROOT/ci-unpriv-euid0-blood.log"
+CI_DEV_FUSE=/dev/null
+CI_HELPER_PATH="$CI_HELPER"
+MOCK_BLOOD_TEST_OUTPUT="$CI_NATIVE_LINE"
+MOCK_BLOOD_TEST_SUMMARY="ok listed=0 picked=1 executed=1 passed=1 failed=0 skipped=0 refused=0"
+: > "$MOCK_BLOOD_LOG"
+set +u
+output=$(run_live_ci_unprivileged "$ci_unpriv_euid0_logs" "$CI_STATUS_UNPRIV_EUID0" 2>&1)
+status=$?
+set -u
+if [ "$status" -eq 0 ]; then
+    fail "unprivileged live CI must reject effective uid 0"
+fi
+assert_contains "$(cat "$ci_unpriv_euid0_logs/unprivileged-metadata.txt")" "outcome=not-verified" "euid 0 outcome not-verified"
+assert_contains "$(cat "$ci_unpriv_euid0_logs/unprivileged-metadata.txt")" "non_root_check=failed" "euid 0 check failed"
+assert_contains "$(cat "$ci_unpriv_euid0_logs/unprivileged-metadata.txt")" "privilege=uid=1001 euid=0" "euid 0 recorded"
+assert_contains "$(cat "$ci_unpriv_euid0_logs/unprivileged-metadata.txt")" "outcome_reason=missing prerequisite: real non-root uid/euid" "euid 0 reason"
+assert_contains "$(cat "$ci_unpriv_euid0_logs/unprivileged-results.tsv")" $'unprivileged-helper-tests\tblood test --no-color --show-output --engine native --tag live-unprivileged\tnot-verified' "euid 0 result not-verified"
+assert_not_contains "$(cat "$MOCK_BLOOD_LOG")" "test" "euid 0 does not run blood test"
+ok "live CI unprivileged case requires a real non-root effective UID"
+
+ci_unpriv_helper_logs="$TMP_ROOT/ci-unpriv-helper-logs"
+MOCK_BLOOD_LOG="$TMP_ROOT/ci-unpriv-helper-blood.log"
+CI_DEV_FUSE=/dev/null
+CI_HELPER_PATH="$TMP_ROOT/ci-missing-unprivileged-helper"
+: > "$MOCK_BLOOD_LOG"
+set +u
+output=$(run_live_ci_unprivileged "$ci_unpriv_helper_logs" "$CI_STATUS_UNPRIV" 2>&1)
+status=$?
+set -u
+if [ "$status" -eq 0 ]; then
+    fail "unprivileged live CI missing helper must fail"
+fi
+assert_contains "$(cat "$ci_unpriv_helper_logs/unprivileged-metadata.txt")" "fuse_helper=missing" "unprivileged missing helper metadata"
+assert_contains "$(cat "$ci_unpriv_helper_logs/unprivileged-metadata.txt")" "outcome=not-verified" "unprivileged missing helper outcome"
+assert_contains "$(cat "$ci_unpriv_helper_logs/unprivileged-results.tsv")" "not-verified" "unprivileged missing helper result"
+assert_not_contains "$(cat "$MOCK_BLOOD_LOG")" "test" "unprivileged missing helper does not run blood test"
+ok "live CI unprivileged case reports missing helper as not-verified"
+
+ci_unpriv_fuse_logs="$TMP_ROOT/ci-unpriv-fuse-logs"
+MOCK_BLOOD_LOG="$TMP_ROOT/ci-unpriv-fuse-blood.log"
+CI_DEV_FUSE="$TMP_ROOT/ci-missing-unprivileged-dev-fuse"
+CI_HELPER_PATH="$CI_HELPER"
+: > "$MOCK_BLOOD_LOG"
+set +u
+output=$(run_live_ci_unprivileged "$ci_unpriv_fuse_logs" "$CI_STATUS_UNPRIV" 2>&1)
+status=$?
+set -u
+CI_DEV_FUSE=/dev/null
+if [ "$status" -eq 0 ]; then
+    fail "unprivileged live CI missing /dev/fuse must fail"
+fi
+assert_contains "$(cat "$ci_unpriv_fuse_logs/unprivileged-metadata.txt")" "dev_fuse=missing" "unprivileged missing /dev/fuse metadata"
+assert_contains "$(cat "$ci_unpriv_fuse_logs/unprivileged-metadata.txt")" "outcome=not-verified" "unprivileged missing /dev/fuse outcome"
+assert_contains "$(cat "$ci_unpriv_fuse_logs/unprivileged-results.tsv")" "not-verified" "unprivileged missing /dev/fuse result"
+assert_not_contains "$(cat "$MOCK_BLOOD_LOG")" "test" "unprivileged missing /dev/fuse does not run blood test"
+ok "live CI unprivileged case reports missing /dev/fuse as not-verified"
+
+ci_unpriv_skip_logs="$TMP_ROOT/ci-unpriv-skip-logs"
+MOCK_BLOOD_LOG="$TMP_ROOT/ci-unpriv-skip-blood.log"
+CI_DEV_FUSE=/dev/null
+CI_HELPER_PATH="$CI_HELPER"
+MOCK_BLOOD_TEST_OUTPUT="$CI_NATIVE_LINE"
+MOCK_BLOOD_TEST_SUMMARY="ok listed=0 picked=1 executed=1 passed=0 failed=0 skipped=1 refused=0"
+: > "$MOCK_BLOOD_LOG"
+set +u
+output=$(run_live_ci_unprivileged "$ci_unpriv_skip_logs" "$CI_STATUS_UNPRIV" 2>&1)
+status=$?
+set -u
+if [ "$status" -eq 0 ]; then
+    fail "unprivileged live CI skipped selection must fail"
+fi
+assert_contains "$(cat "$ci_unpriv_skip_logs/unprivileged-metadata.txt")" "outcome=not-verified" "unprivileged skipped outcome"
+assert_contains "$(cat "$ci_unpriv_skip_logs/unprivileged-metadata.txt")" "test_selection_skipped=1" "unprivileged skipped count"
+assert_contains "$(cat "$ci_unpriv_skip_logs/unprivileged-results.tsv")" $'unprivileged-helper-tests\tblood test --no-color --show-output --engine native --tag live-unprivileged\tnot-verified' "unprivileged skipped result not-verified"
+MOCK_BLOOD_TEST_OUTPUT=""
+MOCK_BLOOD_TEST_SUMMARY=""
+ok "live CI unprivileged case never passes a skipped selection"
+
+ci_unpriv_empty_logs="$TMP_ROOT/ci-unpriv-empty-logs"
+MOCK_BLOOD_LOG="$TMP_ROOT/ci-unpriv-empty-blood.log"
+CI_DEV_FUSE=/dev/null
+CI_HELPER_PATH="$CI_HELPER"
+MOCK_BLOOD_TEST_OUTPUT=""
+MOCK_BLOOD_TEST_SUMMARY="ok listed=0 picked=0 executed=0 passed=0 failed=0 skipped=0 refused=0"
+: > "$MOCK_BLOOD_LOG"
+set +u
+output=$(run_live_ci_unprivileged "$ci_unpriv_empty_logs" "$CI_STATUS_UNPRIV" 2>&1)
+status=$?
+set -u
+if [ "$status" -eq 0 ]; then
+    fail "unprivileged live CI empty selection must fail"
+fi
+assert_contains "$(cat "$ci_unpriv_empty_logs/unprivileged-metadata.txt")" "outcome=fail" "unprivileged empty outcome fail"
+assert_contains "$(cat "$ci_unpriv_empty_logs/unprivileged-metadata.txt")" "test_selection_picked=0" "unprivileged empty picked count"
+assert_contains "$(cat "$ci_unpriv_empty_logs/unprivileged-results.tsv")" $'unprivileged-helper-tests\tblood test --no-color --show-output --engine native --tag live-unprivileged\tfail' "unprivileged empty result fail"
+MOCK_BLOOD_TEST_SUMMARY=""
+ok "live CI unprivileged case rejects an empty test selection"
+
+ci_unpriv_vm_logs="$TMP_ROOT/ci-unpriv-vm-logs"
+MOCK_BLOOD_LOG="$TMP_ROOT/ci-unpriv-vm-blood.log"
+CI_DEV_FUSE=/dev/null
+CI_HELPER_PATH="$CI_HELPER"
+MOCK_BLOOD_TEST_OUTPUT="bfuser.linux.Linux unprivileged unified mount falls back to helper and unmounts through helper (depth 0, Direct) vm"
+MOCK_BLOOD_TEST_SUMMARY="ok listed=0 picked=1 executed=1 passed=1 failed=0 skipped=0 refused=0"
+: > "$MOCK_BLOOD_LOG"
+set +u
+output=$(run_live_ci_unprivileged "$ci_unpriv_vm_logs" "$CI_STATUS_UNPRIV" 2>&1)
+status=$?
+set -u
+MOCK_BLOOD_TEST_OUTPUT=""
+MOCK_BLOOD_TEST_SUMMARY=""
+if [ "$status" -eq 0 ]; then
+    fail "unprivileged live CI non-native selection must fail"
+fi
+assert_contains "$(cat "$ci_unpriv_vm_logs/unprivileged-metadata.txt")" "outcome=fail" "unprivileged non-native outcome"
+assert_contains "$(cat "$ci_unpriv_vm_logs/unprivileged-metadata.txt")" "test_selection_native=no" "unprivileged non-native metadata"
+assert_contains "$(cat "$ci_unpriv_vm_logs/unprivileged-results.tsv")" $'unprivileged-helper-tests\tblood test --no-color --show-output --engine native --tag live-unprivileged\tfail' "unprivileged non-native result fail"
+ok "live CI unprivileged case requires a native test selection"
+
 WORKFLOW="$REPO_ROOT/.github/workflows/live-linux.yml"
 assert_file "$WORKFLOW"
 if grep -Eq '^[[:space:]]*pull_request:' "$WORKFLOW"; then
@@ -1124,7 +1328,18 @@ assert_contains "$(cat "$WORKFLOW")" "22bc7b4896607dfc0d69dab91db54416b94367b816
 assert_contains "$(cat "$WORKFLOW")" "d91624e00ac7560d213b17b6e0e44bd147710971a15a4fbd6985bf6efb506d7e" "live workflow arm64 Blood checksum"
 assert_contains "$(cat "$WORKFLOW")" "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1" "live workflow checkout pin"
 assert_contains "$(cat "$WORKFLOW")" "sudo -n env" "live workflow privileged root lane"
-ok "live workflow is dispatch/integration-branch scoped, pinned, and secret-free"
+assert_contains "$(cat "$WORKFLOW")" "run-live-ci-unprivileged.sh" "live workflow unprivileged case"
+assert_contains "$(cat "$WORKFLOW")" "continue-on-error: true" "live workflow unprivileged failure does not skip root"
+assert_contains "$(cat "$WORKFLOW")" 'if: ${{ !cancelled() }}' "live workflow root lane still runs"
+assert_contains "$(cat "$WORKFLOW")" "Enforce live lane outcomes" "live workflow combines both outcomes"
+assert_contains "$(cat "$WORKFLOW")" "unprivileged-metadata.txt" "live workflow publishes unprivileged metadata"
+assert_contains "$(cat "$WORKFLOW")" "unprivileged-results.tsv" "live workflow publishes unprivileged results"
+unpriv_line=$(grep -n 'run-live-ci-unprivileged.sh' "$WORKFLOW" | head -n 1 | cut -d: -f1)
+root_line=$(grep -n 'sudo -n env' "$WORKFLOW" | head -n 1 | cut -d: -f1)
+if [ -z "$unpriv_line" ] || [ -z "$root_line" ] || [ "$unpriv_line" -ge "$root_line" ]; then
+    fail "unprivileged case must run before the privileged root lane"
+fi
+ok "live workflow is dispatch/integration-branch scoped, pinned, secret-free, and preserves both lanes"
 
 # --- help and preparation script checks ------------------------------------
 
