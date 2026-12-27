@@ -26,6 +26,19 @@ pub service Kernel {
     /// `target_fd`.
     fn ioctl_clone(target_fd: i32, source_fd: i32) -> () fails { std.os.Errno };
 
+    /// Performs `FUSE_DEV_IOC_BACKING_OPEN` with the complete `fuse_backing_map`
+    /// arguments and returns the kernel's positive backing ID.
+    fn ioctl_backing_open(
+        device_fd: i32,
+        backing_fd: i32,
+        flags: u32,
+        padding: u64,
+    ) -> u32 fails { std.os.Errno };
+
+    /// Performs `FUSE_DEV_IOC_BACKING_CLOSE` with the backing ID in a `u32` ioctl
+    /// argument.
+    fn ioctl_backing_close(device_fd: i32, backing_id: u32) -> () fails { std.os.Errno };
+
     fn getuid() -> u32;
     fn getgid() -> u32;
 
@@ -81,9 +94,36 @@ priv shareable extern service NativeWritevSys {
     fn writev(fd: i32, iov: [NativeSlice]) -> i64 fails { std.os.Errno } = "bfuser_writev";
 }
 
-/// Production Linux syscall implementation. Device I/O and liveness use `std.os.Libc`;
-/// vectored writes use the narrow `NativeWritevSys` bridge, and mount, unmount, and
-/// process IDs come from `MountSyscalls`.
+/// Linux FUSE device ioctls used by backing registration. The request values are
+/// `_IOW(229, 1, struct fuse_backing_map)` and `_IOW(229, 2, uint32_t)` from the
+/// asm-generic ioctl ABI shared by x86-64 and arm64.
+pub const FUSE_DEV_IOC_BACKING_OPEN: u64 = 0x4010_e501
+pub const FUSE_DEV_IOC_BACKING_CLOSE: u64 = 0x4004_e502
+/// `struct fuse_backing_map` is `{ int32_t fd; uint32_t flags; uint64_t padding }`.
+pub const FUSE_BACKING_MAP_BYTES: u64 = 16
+
+/// Pack the exact `fuse_backing_map` payload for `FUSE_DEV_IOC_BACKING_OPEN`.
+pub fn backing_open_ioctl_value(
+    backing_fd: i32,
+    flags: u32,
+    padding: u64,
+) -> std.os.SockValue {
+    let value = std.os.SockValue { bytes: [0; 128] }
+    value.put_u32_le(0, backing_fd.to_u32())
+    value.put_u32_le(4, flags)
+    value.put_u64_le(8, padding)
+    value
+}
+
+/// Pack the `uint32_t` argument for `FUSE_DEV_IOC_BACKING_CLOSE`.
+pub fn backing_close_ioctl_value(backing_id: u32) -> std.os.SockValue {
+    let value = std.os.SockValue { bytes: [0; 128] }
+    value.put_u32_le(0, backing_id)
+    value
+}
+
+/// Device I/O, liveness, and ioctls use `std.os.Libc`. Vectored writes use
+/// `NativeWritevSys`; mount, unmount, and process IDs use `MountSyscalls`.
 pub layer Kernel.Libc: Kernel needs { std.os.Libc, MountSyscalls, NativeWritevSys } {
     fn open(path: str, flags: i32, mode: u32) -> i32 fails { std.os.Errno } {
         std.os.Libc.open(path, flags, mode)?
@@ -129,6 +169,23 @@ pub layer Kernel.Libc: Kernel needs { std.os.Libc, MountSyscalls, NativeWritevSy
         value.put_u32_le(0, source_fd.to_u32())
         let rc = std.os.Libc.ioctl(target_fd, FUSE_DEV_IOC_CLONE, mut value)?
         let _ = rc
+        ()
+    }
+
+    fn ioctl_backing_open(
+        device_fd: i32,
+        backing_fd: i32,
+        flags: u32,
+        padding: u64,
+    ) -> u32 fails { std.os.Errno } {
+        let value = backing_open_ioctl_value(backing_fd, flags, padding)
+        let id = std.os.Libc.ioctl(device_fd, FUSE_DEV_IOC_BACKING_OPEN, mut value)?
+        id.to_u32()
+    }
+
+    fn ioctl_backing_close(device_fd: i32, backing_id: u32) -> () fails { std.os.Errno } {
+        let value = backing_close_ioctl_value(backing_id)
+        let _ = std.os.Libc.ioctl(device_fd, FUSE_DEV_IOC_BACKING_CLOSE, mut value)?
         ()
     }
 

@@ -36,6 +36,7 @@ test "privileged Linux direct mount smoke test mounts and detaches" {
         match result {
             .Fallback(_) => return,
             .Mounted { connection, owner } => {
+                defer LinuxConnection.close(move connection)
                 let mounts = std.sys.Fs.read_text("/proc/self/mounts") ?? ""
                 assert mounts.contains(mountpoint)
                 let detached = owner.try_unmount(connection)?
@@ -43,7 +44,6 @@ test "privileged Linux direct mount smoke test mounts and detaches" {
                 assert !owner.is_attached()
                 let after = std.sys.Fs.read_text("/proc/self/mounts") ?? ""
                 assert !after.contains(mountpoint)
-                connection.close()
             },
         }
     }
@@ -81,6 +81,7 @@ test "Linux production writev preserves backing slices and reports syscall error
         let frame_fd = std.os.open(protocol_path, O_WRONLY | O_CREAT | O_TRUNC, 0o600)?
         let frame_raw = std.os.into_raw(move frame_fd)
         let connection = LinuxConnection.from_external_fd_with_limit(frame_raw, 128)
+        defer LinuxConnection.close(move connection)
         let segments: Vec<Vec<u8>> = [[0x68, 0x65], [0x6c, 0x6c, 0x6f]]
         let frame = bfuser.protocol.encode_response(
             bfuser.values.RequestId { value: 7 },
@@ -90,10 +91,10 @@ test "Linux production writev preserves backing slices and reports syscall error
         assert frame.parts.len() == 3
         let sent = connection.write_frame(frame)?
         assert sent == expected.len()
-        connection.close()
         assert std.sys.Fs.read(protocol_path)? == expected
 
         let bad = LinuxConnection.from_external_fd_with_limit(-1, 128)
+        defer LinuxConnection.close(move bad)
         let source: Vec<Vec<u8>> = [[1], [2]]
         let bad_frame = bfuser.protocol.encode_response(
             bfuser.values.RequestId { value: 8 },
@@ -101,6 +102,5 @@ test "Linux production writev preserves backing slices and reports syscall error
         )?
         let rejected = try bad.write_frame(bad_frame)
         assert rejected.err() == .Some(bfuser.errno.Errno.EBADF)
-        bad.close()
     }
 }

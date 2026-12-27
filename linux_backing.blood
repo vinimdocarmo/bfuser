@@ -1,0 +1,293 @@
+/// Linux backing-file registration, typed ownership, and the FUSE device ioctl seam.
+/// Raw operations mirror upstream `BackingId::create_raw`/`into_raw`; managed IDs observe
+/// one `LinuxConnection`'s liveness and close through the connection's device fd only while
+/// that connection still exists. Managed close errors are intentionally ignored, matching
+/// upstream's `Drop` behavior.
+namespace bfuser.linux
+
+/// Whether a negotiated INIT configuration meets Linux's requirements for enabling
+/// passthrough: a capped ABI of 7.40 or later, negotiated `FUSE_PASSTHROUGH`, a stack
+/// depth in `1..=2`, and no writeback cache conflict. Runtime checks such as
+/// `CAP_SYS_ADMIN`, `CONFIG_FUSE_PASSTHROUGH`, backing filesystem stack depth, and fd
+/// validity stay with the kernel and surface as ioctl errors.
+@derive(Copy, Eq, Show)
+pub enum BackingEligibility {
+    Eligible,
+    UnsupportedAbi,
+    CapabilityNotNegotiated,
+    InvalidStackDepth,
+    WritebackCacheConflict,
+}
+
+const MINIMUM_BACKING_ABI: bfuser.values.Version = bfuser.values.Version { major: 7, minor: 40 }
+const MAXIMUM_BACKING_STACK_DEPTH: u32 = 2
+
+fn capped_abi(version: bfuser.values.Version) -> bfuser.values.Version {
+    let ceiling = bfuser.protocol.ABI_VERSION
+    if version.major > ceiling.major {
+        return ceiling
+    }
+    if version.major == ceiling.major && version.minor > ceiling.minor {
+        return bfuser.values.Version { major: version.major, minor: ceiling.minor }
+    }
+    version
+}
+
+pub fn BackingEligibility.from_config(
+    config: bfuser.filesystem.KernelConfig,
+) -> BackingEligibility {
+    if capped_abi(config.version) < MINIMUM_BACKING_ABI {
+        return .UnsupportedAbi
+    }
+    let flags = config.reply_flags()
+    if !flags.contains(bfuser.flags.InitFlags.FUSE_PASSTHROUGH) {
+        return .CapabilityNotNegotiated
+    }
+    if config.max_stack_depth == 0 || config.max_stack_depth > MAXIMUM_BACKING_STACK_DEPTH {
+        return .InvalidStackDepth
+    }
+    if flags.contains(bfuser.flags.InitFlags.FUSE_WRITEBACK_CACHE) {
+        return .WritebackCacheConflict
+    }
+    .Eligible
+}
+
+pub fn BackingEligibility.is_eligible(eligibility: BackingEligibility) -> bool {
+    eligibility == .Eligible
+}
+
+/// Shared lifetime state for one Linux connection. The connection owns one strong handle;
+/// `BackingChannel.share` adds strong handles that keep the descriptor open, while managed
+/// IDs retain only an observer reference (upstream `Weak<DevFuse>`). All descriptor closes
+/// and backing ioctls run under this state's mutex so close cannot race an ioctl on a reused
+/// descriptor.
+@derive(Copy)
+struct BackingChannelState {
+    priv fd: i32,
+    priv owners: u64,
+}
+
+/// A connection's backing liveness handle. `LinuxConnection` owns one strong handle and
+/// `LinuxConnection.backing_channel()` shares that same lifetime. Closing the last strong
+/// handle closes the owned device descriptor.
+pub linear struct BackingChannel {
+    priv state: Shared<Mutex<BackingChannelState>>,
+}
+
+/// Take ownership of `device_fd` as a standalone channel. The last close releases the
+/// descriptor through `Kernel.close`.
+pub fn BackingChannel.new(device_fd: i32) -> BackingChannel {
+    BackingChannel {
+        state: Shared.new_mutex(BackingChannelState { fd: device_fd, owners: 1 }),
+    }
+}
+
+/// Add a strong handle over the same connection lifetime. The descriptor stays open until
+/// every strong handle closes.
+pub fn BackingChannel.share(channel: BackingChannel) -> BackingChannel {
+    Shared.with_mutex(channel.state, { mut s => { s.owners += 1 } })
+    BackingChannel { state: channel.state.share() }
+}
+
+pub fn BackingChannel.is_alive(channel: BackingChannel) -> bool {
+    Shared.with_mutex(channel.state, { s => s.owners > 0 })
+}
+
+/// The owned descriptor, or `-1` after the last strong handle closed it.
+pub fn BackingChannel.raw_fd(channel: BackingChannel) -> i32 {
+    Shared.with_mutex(channel.state, { s => s.fd })
+}
+
+fn close_descriptor_quiet(fd: i32) needs { Kernel } {
+    let closed: bool = try {
+        Kernel.close(fd)?
+        true
+    } catch {
+        std.os.Errno { code } => {
+            let _ = code
+            false
+        }
+    };
+    let _ = closed
+    ()
+}
+
+/// Releases one strong handle under the lifetime lock. Closing the last strong handle
+/// closes the owned descriptor before releasing the lock, so managed open or close cannot
+/// observe or use a stale descriptor number.
+pub fn BackingChannel.close(move channel: BackingChannel) -> () needs { Kernel } {
+    let BackingChannel { state } = move channel
+    Shared.with_mutex(state, { mut s => {
+        if s.owners > 0 {
+            s.owners -= 1
+            if s.owners == 0 {
+                let fd = s.fd
+                s.fd = -1
+                close_descriptor_quiet(fd)
+            }
+        }
+    } })
+    Shared.release_mutex(move state)
+}
+
+fn observer(
+    channel: BackingChannel,
+) -> Shared<Mutex<BackingChannelState>> {
+    channel.state.share()
+}
+
+fn backing_mapped(error: std.os.Errno) -> bfuser.errno.Errno {
+    bfuser.errno.Errno.from_i32(error.code)
+}
+
+fn backing_open_locked(
+    fuse_dev_fd: i32,
+    backing_fd: i32,
+) -> Result<u32, bfuser.errno.Errno> needs { Kernel } {
+    try BackingId.create_raw(fuse_dev_fd, backing_fd)
+}
+
+fn backing_close_quiet(
+    fuse_dev_fd: i32,
+    backing_id: u32,
+) -> () needs { Kernel } {
+    let closed: bool = try {
+        BackingId.close_raw(fuse_dev_fd, backing_id)?
+        true
+    } catch {
+        error => {
+            let _ = error
+            false
+        },
+    };
+    let _ = closed
+    ()
+}
+
+/// A managed backing registration tied to one connection. Blood has no destructor, so a
+/// managed value is linear: consume it with `BackingId.close` to perform the upstream
+/// drop-close while the connection still exists, or with `BackingId.into_raw` to transfer
+/// close responsibility to the caller. Read `.raw()` or `.wire()` to reuse the registration
+/// across open handles and create replies without duplicating the ID.
+pub linear struct BackingId {
+    priv raw: u32,
+    priv state: Shared<Mutex<BackingChannelState>>,
+}
+
+/// Register `backing_fd` on a raw FUSE device fd and return the raw backing ID. The caller
+/// owns the returned ID and must later close it with `FUSE_DEV_IOC_BACKING_CLOSE`
+/// (`BackingId.close_raw` or the adapter seam). Kernel failures keep their errno.
+pub fn BackingId.create_raw(
+    fuse_dev_fd: i32,
+    backing_fd: i32,
+) -> u32 needs { Kernel } fails { bfuser.errno.Errno } {
+    let id: u32 = try {
+        Kernel.ioctl_backing_open(fuse_dev_fd, backing_fd, 0, 0)?
+    } catch {
+        error => fail backing_mapped(error),
+    };
+    id
+}
+
+/// Close a raw backing ID on a raw FUSE device fd. Kernel failures keep their errno.
+pub fn BackingId.close_raw(
+    fuse_dev_fd: i32,
+    backing_id: u32,
+) -> () needs { Kernel } fails { bfuser.errno.Errno } {
+    let closed: bool = try {
+        Kernel.ioctl_backing_close(fuse_dev_fd, backing_id)?
+        true
+    } catch {
+        error => fail backing_mapped(error),
+    };
+    let _ = closed
+    ()
+}
+
+/// Register `backing_fd` on a connection's `channel` and return a managed ID. The kernel
+/// refuses registration unless passthrough was negotiated and the connection is eligible;
+/// failures such as `EPERM`, `EINVAL`, `EBADF`, `ELOOP`, and `EOPNOTSUPP` are preserved.
+/// The lifetime lock is held through the ioctl so a concurrent last channel close cannot
+/// close or recycle the descriptor first.
+pub fn BackingId.create(
+    channel: BackingChannel,
+    backing_fd: i32,
+) -> BackingId needs { Kernel } fails { bfuser.errno.Errno } {
+    let outcome: Result<u32, bfuser.errno.Errno> = Shared.with_mutex(channel.state, { s => {
+        if s.owners == 0 {
+            .Err(bfuser.errno.Errno.ENODEV)
+        } else {
+            backing_open_locked(s.fd, backing_fd)
+        }
+    } })
+    let raw = match outcome {
+        .Ok(id) => id,
+        .Err(error) => fail error,
+    }
+    BackingId { raw, state: observer(channel) }
+}
+
+/// Take ownership of an existing raw backing ID that belongs to `channel`'s connection.
+/// The caller must ensure the ID is open and not already owned elsewhere; `BackingId.close`
+/// will send `FUSE_DEV_IOC_BACKING_CLOSE` if the connection still exists.
+pub fn BackingId.wrap_raw(channel: BackingChannel, backing_id: u32) -> BackingId {
+    BackingId { raw: backing_id, state: observer(channel) }
+}
+
+/// The numeric backing ID for reply payloads or reuse checks.
+pub fn BackingId.raw(backing: BackingId) -> u32 {
+    backing.raw
+}
+
+/// The copyable wire form accepted by `OpenReply.passthrough` and `CreateReply`. Reuse this
+/// while any open handle still references the registration.
+pub fn BackingId.wire(backing: BackingId) -> bfuser.filesystem.BackingId {
+    bfuser.filesystem.BackingId { raw: backing.raw }
+}
+
+/// Consume this managed ID and transfer close responsibility to the caller. No close ioctl
+/// is sent; the returned raw ID may be passed back to `BackingId.wrap_raw` later.
+pub fn BackingId.into_raw(move backing: BackingId) -> u32 {
+    let BackingId { raw, state } = move backing
+    Shared.release_mutex(move state)
+    raw
+}
+
+/// Consume this managed ID, sending `FUSE_DEV_IOC_BACKING_CLOSE` only if its connection
+/// still exists. Kernel close errors are ignored, matching upstream `Drop` behavior. The
+/// lifetime lock is held through the ioctl so the last channel close cannot close and
+/// recycle the descriptor mid-call; once the lock is released the descriptor is either
+/// still open or marked closed before a close could run.
+pub fn BackingId.close(move backing: BackingId) -> () needs { Kernel } {
+    let BackingId { raw, state } = move backing
+    Shared.with_mutex(state, { s => {
+        if s.owners > 0 {
+            backing_close_quiet(s.fd, raw)
+        }
+    } })
+    Shared.release_mutex(move state)
+}
+
+/// Build an ordinary typed open reply for this passthrough registration. The managed ID is
+/// borrowed and remains owned by the caller for reuse across open handles.
+pub fn BackingId.open_reply(
+    backing: BackingId,
+    handle: bfuser.values.FileHandle,
+    flags: bfuser.flags.FopenFlags,
+) -> bfuser.filesystem.OpenReply {
+    bfuser.filesystem.OpenReply.passthrough(handle, flags, backing.wire())
+}
+
+/// Build a create reply whose entry and open handle use this passthrough registration.
+/// The managed ID is borrowed and remains owned by the caller for reuse across handles.
+pub fn BackingId.create_reply(
+    backing: BackingId,
+    move entry: bfuser.filesystem.EntryReply,
+    handle: bfuser.values.FileHandle,
+    flags: bfuser.flags.FopenFlags,
+) -> bfuser.filesystem.CreateReply {
+    bfuser.filesystem.CreateReply {
+        entry,
+        opened: bfuser.filesystem.OpenReply.passthrough(handle, flags, backing.wire()),
+    }
+}
