@@ -8,7 +8,7 @@ priv fn args_of(values: [str]) -> Vec<str> {
     args
 }
 
-test "simple CLI parses mount point, direct-io, async, auto-unmount, and options" {
+test "simple CLI parses mount point, direct-io, async, auto-unmount, workers, and options" {
     let args = args_of([
         "--mount-point",
         "/mnt/simple",
@@ -16,7 +16,10 @@ test "simple CLI parses mount point, direct-io, async, auto-unmount, and options
         "--async",
         "--auto-unmount",
         "--n-threads",
-        "1",
+        "2",
+        "--clone-fd",
+        "--suid",
+        "--dev",
         "-o",
         "noatime",
         "--option=fsname=ignored",
@@ -31,6 +34,10 @@ test "simple CLI parses mount point, direct-io, async, auto-unmount, and options
     assert serve.direct_io
     assert serve.async_mode
     assert serve.auto_unmount
+    assert serve.n_threads == 2
+    assert serve.clone_fd
+    assert serve.suid
+    assert serve.dev
     assert serve.options.len() == 2
     assert serve.options[0] == "noatime"
     assert serve.options[1] == "fsname=ignored"
@@ -73,7 +80,7 @@ test "simple CLI parses --data-dir in both forms and keeps in-memory by default"
     }
 }
 
-test "simple CLI accepts a positional mount point and equals form" {
+test "simple CLI accepts a positional mount point, defaults, and equals form" {
     let positional = parse(args_of(["/mnt/one"]).view_of())
     let .Serve(one) = move positional else {
         assert false
@@ -82,13 +89,18 @@ test "simple CLI accepts a positional mount point and equals form" {
     assert one.mountpoint == "/mnt/one"
     assert !one.direct_io
     assert !one.async_mode
+    assert one.n_threads == 1
+    assert !one.clone_fd
+    assert !one.suid
+    assert !one.dev
 
-    let equals = parse(args_of(["--mount-point=/mnt/two", "--n-threads=1"]).view_of())
+    let equals = parse(args_of(["--mount-point=/mnt/two", "--n-threads=4"]).view_of())
     let .Serve(two) = move equals else {
         assert false
         return
     };
     assert two.mountpoint == "/mnt/two"
+    assert two.n_threads == 4
     assert two.options.len() == 0
 }
 
@@ -111,20 +123,25 @@ test "simple CLI reports help and rejects missing or duplicate mount points" {
     }
 }
 
-test "simple CLI rejects unsupported upstream flags instead of ignoring them" {
+test "simple CLI rejects invalid workers and unsupported idmap, ACL, and fsck flags" {
+    let zero = parse(args_of(["/mnt", "--n-threads", "0"]).view_of())
+    match move zero {
+        .Error(message) => assert message == "--n-threads requires at least one worker",
+        _ => assert false,
+    }
+    let invalid = parse(args_of(["/mnt", "--n-threads", "many"]).view_of())
+    match move invalid {
+        .Error(message) => assert message == "--n-threads requires a positive integer",
+        _ => assert false,
+    }
+    let missing = parse(args_of(["/mnt", "--n-threads"]).view_of())
+    match move missing {
+        .Error(message) => assert message == "--n-threads requires a worker count",
+        _ => assert false,
+    }
     let fsck = parse(args_of(["/mnt", "--fsck"]).view_of())
     match move fsck {
         .Error(message) => assert message.starts_with("--fsck is not supported"),
-        _ => assert false,
-    }
-    let suid = parse(args_of(["/mnt", "--suid"]).view_of())
-    match move suid {
-        .Error(message) => assert message.starts_with("--suid is not supported"),
-        _ => assert false,
-    }
-    let dev = parse(args_of(["/mnt", "--dev"]).view_of())
-    match move dev {
-        .Error(message) => assert message.starts_with("--dev is not supported"),
         _ => assert false,
     }
     let idmap = parse(args_of(["/mnt", "--idmap"]).view_of())
@@ -135,16 +152,6 @@ test "simple CLI rejects unsupported upstream flags instead of ignoring them" {
     let acl = parse(args_of(["/mnt", "--posix-acl"]).view_of())
     match move acl {
         .Error(message) => assert message.starts_with("--posix-acl is not supported"),
-        _ => assert false,
-    }
-    let workers = parse(args_of(["/mnt", "--n-threads", "2"]).view_of())
-    match move workers {
-        .Error(message) => assert message == "--n-threads supports only one worker",
-        _ => assert false,
-    }
-    let clone = parse(args_of(["/mnt", "--clone-fd"]).view_of())
-    match move clone {
-        .Error(message) => assert message.starts_with("--clone-fd is not supported"),
         _ => assert false,
     }
     let unknown = parse(args_of(["/mnt", "--bogus"]).view_of())

@@ -1,6 +1,6 @@
 namespace bfuser.examples.simple_cli
 
-pub const USAGE: str = "usage: bfuser-example-simple [--mount-point DIR | DIR] [--data-dir DIR] [--direct-io] [--async] [--auto-unmount] [--n-threads 1] [-o OPTION]"
+pub const USAGE: str = "usage: bfuser-example-simple [--mount-point DIR | DIR] [--data-dir DIR] [--direct-io] [--async] [--auto-unmount] [--n-threads N] [--clone-fd] [--suid] [--dev] [-o OPTION]"
 
 pub struct SimpleArgs {
     pub mountpoint: str,
@@ -8,6 +8,10 @@ pub struct SimpleArgs {
     pub direct_io: bool,
     pub async_mode: bool,
     pub auto_unmount: bool,
+    pub n_threads: u64,
+    pub clone_fd: bool,
+    pub suid: bool,
+    pub dev: bool,
     pub options: Vec<str>,
 }
 
@@ -36,6 +40,10 @@ pub fn parse(args: [str]) -> SimpleCli {
     let direct_io = false
     let async_mode = false
     let auto_unmount = false
+    let n_threads = 1u64
+    let clone_fd = false
+    let suid = false
+    let dev = false
     let options: Vec<str> = []
     let index = 0u64
     while index < args.len() {
@@ -122,21 +130,25 @@ pub fn parse(args: [str]) -> SimpleCli {
             let .Some(value) = count else {
                 return .Error("--n-threads requires a positive integer")
             };
-            if value != 1 {
-                return .Error("--n-threads supports only one worker")
+            if value == 0u64 {
+                return .Error("--n-threads requires at least one worker")
             }
+            n_threads = value
+        } else if arg == "--clone-fd" {
+            clone_fd = true
+            index += 1
+        } else if arg == "--suid" {
+            suid = true
+            index += 1
+        } else if arg == "--dev" {
+            dev = true
+            index += 1
         } else if arg == "--fsck" {
             return .Error("--fsck is not supported: the simple example has no consistency checker")
-        } else if arg == "--suid" {
-            return .Error("--suid is not supported: the simple layer does not implement setuid support")
-        } else if arg == "--dev" {
-            return .Error("--dev is not supported: the simple layer does not implement device nodes")
         } else if arg == "--idmap" {
             return .Error("--idmap is not supported: the simple layer does not negotiate idmapped mounts")
         } else if arg == "--posix-acl" {
             return .Error("--posix-acl is not supported: the simple layer does not implement POSIX ACLs")
-        } else if arg == "--clone-fd" {
-            return .Error("--clone-fd is not supported: only one session worker is available")
         } else if is_option(arg) {
             return .Error("unsupported option: $arg")
         } else {
@@ -159,6 +171,10 @@ pub fn parse(args: [str]) -> SimpleCli {
         direct_io,
         async_mode,
         auto_unmount,
+        n_threads,
+        clone_fd,
+        suid,
+        dev,
         options,
     })
 }

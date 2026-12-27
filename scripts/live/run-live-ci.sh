@@ -65,7 +65,7 @@ POSIX_STATUS="$LOG_DIR/posix-suites.txt"
 printf 'case\tcommand\toutcome\texit_status\tnotes\n' > "$RESULTS"
 {
     printf 'suite=pjdfstest status=not-run reason=fixture-incompatible: examples/simple lacks required extended callbacks; see examples/simple/README.md\n'
-    printf 'suite=fuse-xfstests status=not-run reason=fixture-incompatible: examples/simple rejects --suid/--dev/--idmap/--posix-acl and lacks extended callbacks; see examples/simple/README.md\n'
+    printf 'suite=fuse-xfstests status=not-run reason=fixture-incompatible: examples/simple rejects --idmap/--posix-acl and lacks extended callbacks; see examples/simple/README.md\n'
 } > "$POSIX_STATUS"
 
 CLEANUP_PROBE_DIR=""
@@ -109,12 +109,19 @@ record_all_not_verified() {
 root-live-tests|blood test --no-color --show-output --tag live --skip-tag live-unprivileged|root live-tagged tests; excludes live-unprivileged
 hello-sync|bash examples/hello/smoke.sh|direct mount; synchronous entrypoint
 hello-async|bash examples/hello/smoke.sh --async|direct mount; session-thread async
+hello-shared-workers|bash examples/hello/smoke.sh --n-threads 2|direct mount; 2 shared-FD workers; session-thread sync
+hello-cloned-workers|bash examples/hello/smoke.sh --n-threads 2 --clone-fd|direct mount; 2 cloned-FD workers; session-thread sync
 hello-auto-unmount|bash examples/hello/smoke.sh --auto-unmount --allow-root|AutoUnmount helper; --allow-root
 null-sync|bash examples/null/smoke.sh|direct mount; synchronous entrypoint
+null-shared-workers|bash examples/null/smoke.sh --n-threads 2|direct mount; 2 shared-FD workers
+null-cloned-workers|bash examples/null/smoke.sh --n-threads 2 --clone-fd|direct mount; 2 cloned-FD workers
 null-auto-unmount|bash examples/null/smoke.sh --auto-unmount --allow-root|AutoUnmount helper; --allow-root
-simple-sync|bash examples/simple/smoke.sh|direct mount; synchronous entrypoint
+simple-sync|bash examples/simple/smoke.sh|direct mount; synchronous entrypoint; nosuid,nodev
 simple-async|bash examples/simple/smoke.sh --async|direct mount; session-thread async
 simple-direct-io|bash examples/simple/smoke.sh --direct-io|direct mount; direct-io entrypoint
+simple-shared-workers|bash examples/simple/smoke.sh --n-threads 2|direct mount; 2 shared-FD workers
+simple-cloned-workers|bash examples/simple/smoke.sh --n-threads 2 --clone-fd|direct mount; 2 cloned-FD workers
+simple-suid-dev|bash examples/simple/smoke.sh --suid --dev|direct mount; cleared nosuid and nodev mount flags
 simple-auto-unmount|bash examples/simple/smoke.sh --auto-unmount|AutoUnmount helper; simple fixture smoke
 simple-persistence-sync|bash examples/simple/persistence_smoke.sh|direct mount; --data-dir persistence and exclusive-lock smoke; synchronous entrypoint
 simple-persistence-async|bash examples/simple/persistence_smoke.sh --async|direct mount; --data-dir persistence and exclusive-lock smoke; session-thread async
@@ -412,14 +419,14 @@ else
 fi
 
 meta mount_mode "direct + helper (AutoUnmount smoke uses helper)"
-meta workers "1 (examples use default single worker)"
-meta descriptor_mode "shared (examples use clone_fd false)"
-meta connection_kind "owned mount through bfuser.linux.mount_and_serve"
+meta workers "1 default plus 2-worker shared and cloned smokes"
+meta descriptor_mode "shared default plus shared 2-worker and cloned 2-worker smokes"
+meta connection_kind "owned foreground and scoped background mounts through bfuser.linux.mount_and_serve and mount_and_serve_background"
 meta backing_mode "none for FUSE backing in examples (simple --data-dir uses persistent snapshots); root live suite includes privileged backing passthrough test"
 meta suite_revisions "bfuser ${repo_revision} root live tests and examples/hello, examples/null, examples/simple smoke and persistence smoke; pinned pjdfstest and fuse-xfstests not run"
-meta filters_and_exclusions "root live tests: --tag live --skip-tag live-unprivileged with --show-output; eleven verified hello/null/simple smoke and persistence commands; pinned POSIX suites excluded separately"
+meta filters_and_exclusions "root live tests: --tag live --skip-tag live-unprivileged with --show-output; eighteen verified hello/null/simple smoke and persistence commands; pinned POSIX suites excluded separately"
 meta posix_suites_status "not-run-fixture-incompatible"
-meta posix_suites_reason "examples/simple persists a Blood-native snapshot but rejects --suid/--dev/--idmap/--posix-acl and lacks extended callbacks; see examples/simple/README.md"
+meta posix_suites_reason "examples/simple persists a Blood-native snapshot and accepts --suid/--dev but rejects --idmap/--posix-acl and lacks extended callbacks; see examples/simple/README.md"
 meta command "$0 --log-dir $LOG_DIR"
 
 if [ "$PREREQ_OK" -ne 1 ]; then
@@ -511,12 +518,19 @@ run_smoke_case() {
 run_root_live_tests
 run_smoke_case hello-sync "direct mount; synchronous entrypoint" examples/hello/smoke.sh
 run_smoke_case hello-async "direct mount; session-thread async" examples/hello/smoke.sh --async
+run_smoke_case hello-shared-workers "direct mount; 2 shared-FD workers; session-thread sync" examples/hello/smoke.sh --n-threads 2
+run_smoke_case hello-cloned-workers "direct mount; 2 cloned-FD workers; session-thread sync" examples/hello/smoke.sh --n-threads 2 --clone-fd
 run_smoke_case hello-auto-unmount "AutoUnmount helper; --allow-root" examples/hello/smoke.sh --auto-unmount --allow-root
 run_smoke_case null-sync "direct mount; synchronous entrypoint" examples/null/smoke.sh
+run_smoke_case null-shared-workers "direct mount; 2 shared-FD workers" examples/null/smoke.sh --n-threads 2
+run_smoke_case null-cloned-workers "direct mount; 2 cloned-FD workers" examples/null/smoke.sh --n-threads 2 --clone-fd
 run_smoke_case null-auto-unmount "AutoUnmount helper; --allow-root" examples/null/smoke.sh --auto-unmount --allow-root
-run_smoke_case simple-sync "direct mount; synchronous entrypoint" examples/simple/smoke.sh
+run_smoke_case simple-sync "direct mount; synchronous entrypoint; nosuid,nodev" examples/simple/smoke.sh
 run_smoke_case simple-async "direct mount; session-thread async" examples/simple/smoke.sh --async
 run_smoke_case simple-direct-io "direct mount; direct-io entrypoint" examples/simple/smoke.sh --direct-io
+run_smoke_case simple-shared-workers "direct mount; 2 shared-FD workers" examples/simple/smoke.sh --n-threads 2
+run_smoke_case simple-cloned-workers "direct mount; 2 cloned-FD workers" examples/simple/smoke.sh --n-threads 2 --clone-fd
+run_smoke_case simple-suid-dev "direct mount; cleared nosuid and nodev mount flags" examples/simple/smoke.sh --suid --dev
 run_smoke_case simple-auto-unmount "AutoUnmount helper; simple fixture smoke" examples/simple/smoke.sh --auto-unmount
 run_smoke_case simple-persistence-sync "direct mount; --data-dir persistence and exclusive-lock smoke; synchronous entrypoint" examples/simple/persistence_smoke.sh
 run_smoke_case simple-persistence-async "direct mount; --data-dir persistence and exclusive-lock smoke; session-thread async" examples/simple/persistence_smoke.sh --async

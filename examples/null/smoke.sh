@@ -89,6 +89,33 @@ if [ "$mounted" -ne 1 ]; then
     exit 1
 fi
 
+n_threads=1
+clone_fd=0
+arg_index=1
+while [ "$arg_index" -le "$#" ]; do
+    arg="${!arg_index}"
+    case "$arg" in
+        --clone-fd) clone_fd=1 ;;
+        --n-threads)
+            arg_index=$((arg_index + 1))
+            n_threads="${!arg_index}"
+            ;;
+        --n-threads=*) n_threads="${arg#--n-threads=}" ;;
+    esac
+    arg_index=$((arg_index + 1))
+done
+if [ "$clone_fd" -eq 1 ] && [ "$n_threads" -gt 1 ]; then
+    expected_fuse_fds="$n_threads"
+else
+    expected_fuse_fds=1
+fi
+fuse_fds="$(ls -l "/proc/$SERVER_PID/fd" 2>/dev/null | grep -c ' /dev/fuse$' || true)"
+if [ "$fuse_fds" -ne "$expected_fuse_fds" ]; then
+    echo "smoke: expected $expected_fuse_fds /dev/fuse descriptor(s), found $fuse_fds" >&2
+    ls -l "/proc/$SERVER_PID/fd" >&2 || true
+    exit 1
+fi
+
 # The null example keeps default callbacks, so lookup/readdir must be refused.
 if ls "$MNT" >/dev/null 2>&1; then
     echo "smoke: null lookup unexpectedly succeeded" >&2
@@ -115,4 +142,4 @@ if is_mounted; then
     echo "smoke: mount remained after external unmount" >&2
     exit 1
 fi
-echo "null smoke passed: mount appears, default lookup refused, external unmount"
+echo "null smoke passed: worker descriptors, mount appears, default lookup refused, external unmount"

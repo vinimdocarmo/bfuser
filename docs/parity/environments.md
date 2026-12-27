@@ -95,14 +95,18 @@ records both the kernel-visible result and the filesystem callback or reply wher
 that adds evidence.
 
 The pinned pjdfstest and fuse-xfstests suites remain pending. At the hosted live
-tested revision `04a75d4`, `examples/simple` accepts its own `--data-dir` Blood
-snapshot format, `--auto-unmount`, and session-thread `--async`, but still rejects
-the pinned fixture flags `--suid`, `--dev`, `--idmap`, and `--posix-acl`, as well
-as `--fsck`, extra workers, and `--clone-fd`, and lacks the extended callbacks
-required by those suites: symlink, hard link, mknod, tmpfile, xattr and POSIX
-ACL operations, locks, bmap, ioctl, poll, fallocate, lseek, copy_file_range,
-syncfs, readdirplus, statx, and durable/backing-file semantics. The hosted live
-lane reports both suites as `not-run-fixture-incompatible` in `posix-suites.txt`.
+tested revision `04a75d4`, `examples/simple` accepted its own `--data-dir` Blood
+snapshot format, `--auto-unmount`, and session-thread `--async`, but still
+rejected the pinned fixture flags `--suid`, `--dev`, `--idmap`, and
+`--posix-acl`, as well as `--fsck`, extra workers, and `--clone-fd`, and lacked
+the extended callbacks required by those suites. The current runnable launcher
+adds `--suid`/`--dev` mount-option mapping and `--n-threads N`/`--clone-fd`
+shared and cloned worker modes, while still rejecting `--idmap`/`--posix-acl`
+and lacking hard link, mknod, tmpfile, xattr and POSIX ACL operations, locks,
+bmap, ioctl, poll, fallocate, lseek, copy_file_range, syncfs, readdirplus,
+statx, setuid privilege negotiation, and durable/backing-file semantics. The
+hosted live lane reports both suites as `not-run-fixture-incompatible` in
+`posix-suites.txt`.
 A suite run against this fixture would fail or skip those paths and cannot meet
 #14 acceptance; see [`examples/simple/README.md`](../../examples/simple/README.md)
 and the hosted live records below.

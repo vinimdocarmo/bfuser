@@ -23,11 +23,15 @@ Supported common flags:
 - `--auto-unmount` uses the Linux mount helper and sets the `All` ACL unless
   `--allow-root` selects `RootAndOwner`
 - `--allow-root` selects the `RootAndOwner` ACL
-- `--n-threads 1` (one worker only; other counts are rejected)
+- `--n-threads N` accepts any positive worker count; one worker stays on the
+  foreground path, while `N > 1` uses scoped shared-FD background workers
+- `--clone-fd` selects production cloned-FD background workers when combined
+  with `--n-threads N` (`N > 1`); with the default one worker there are no
+  extra descriptors to clone
 - `-o OPTION` / `--option OPTION` passes `MountOption.Custom`
 - `-h` / `--help`
 
-`--clone-fd`, extra workers, and unknown options fail with exit code 2.
+`--n-threads 0`, invalid counts, and unknown options fail with exit code 2.
 
 ## Smoke check
 
@@ -37,6 +41,8 @@ server exits cleanly:
 
 ```sh
 examples/null/smoke.sh
+examples/null/smoke.sh --n-threads 2
+examples/null/smoke.sh --n-threads 2 --clone-fd
 examples/null/smoke.sh --auto-unmount --allow-root
 ```
 

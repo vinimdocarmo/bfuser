@@ -18,6 +18,15 @@ pub fn usage_error(program: str, message: str, usage: str) -> u8 needs { std.sys
     2
 }
 
+/// Forwarding filesystem wrapper that wakes `stop` after the inner destroy callback runs.
+pub layer Filesystem.StopSignal(move stop: std.sync.Shared<std.sync.WaitFlag>): bfuser.filesystem.Filesystem needs { bfuser.filesystem.Filesystem } {
+    fn destroy() -> () {
+        bfuser.filesystem.Filesystem.destroy()
+        std.sync.Shared.with(stop, { flag => std.sync.WaitFlag.notify_all(flag) })
+    }
+    ..
+}
+
 /// Report one mount/serve failure with the program prefix, returning exit code 1.
 pub fn serve_error(program: str, error: bfuser.linux.ServeError) -> u8 needs { std.sys.Stdio } {
     match error {
@@ -36,4 +45,41 @@ pub fn serve_error(program: str, error: bfuser.linux.ServeError) -> u8 needs { s
         ),
     }
     1
+}
+
+/// Report a background mount result whose body returns whether it observed the destroy signal.
+pub fn background_status(program: str, move background: bfuser.linux.BackgroundMountResult<bool>) -> u8 needs { std.sys.Stdio } {
+    let bfuser.linux.BackgroundMountResult { value, session, unmount } = move background
+    if !value {
+        match unmount {
+            .Ok(_) => (),
+            .Err(error) => std.sys.Stdio.eprintln(
+                "$program: unmount cleanup failed with errno ${error.code()}",
+            ),
+        }
+        return serve_error(
+            program,
+            bfuser.linux.ServeError.Session(bfuser.session.SessionFailure.Protocol),
+        )
+    }
+    match (move session, move unmount) {
+        (.Ok(_), .Ok(_)) => 0,
+        (.Ok(_), .Err(error)) => serve_error(
+            program,
+            bfuser.linux.ServeError.Unmount(error),
+        ),
+        (.Err(failure), .Ok(_)) => serve_error(
+            program,
+            bfuser.linux.ServeError.Session(failure),
+        ),
+        (.Err(failure), .Err(cleanup_error)) => {
+            std.sys.Stdio.eprintln(
+                "$program: unmount cleanup failed with errno ${cleanup_error.code()}",
+            )
+            serve_error(
+                program,
+                bfuser.linux.ServeError.Session(failure),
+            )
+        },
+    }
 }

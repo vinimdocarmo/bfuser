@@ -89,6 +89,33 @@ if [ "$mounted" -ne 1 ]; then
     exit 1
 fi
 
+n_threads=1
+clone_fd=0
+arg_index=1
+while [ "$arg_index" -le "$#" ]; do
+    arg="${!arg_index}"
+    case "$arg" in
+        --clone-fd) clone_fd=1 ;;
+        --n-threads)
+            arg_index=$((arg_index + 1))
+            n_threads="${!arg_index}"
+            ;;
+        --n-threads=*) n_threads="${arg#--n-threads=}" ;;
+    esac
+    arg_index=$((arg_index + 1))
+done
+if [ "$clone_fd" -eq 1 ] && [ "$n_threads" -gt 1 ]; then
+    expected_fuse_fds="$n_threads"
+else
+    expected_fuse_fds=1
+fi
+fuse_fds="$(ls -l "/proc/$SERVER_PID/fd" 2>/dev/null | grep -c ' /dev/fuse$' || true)"
+if [ "$fuse_fds" -ne "$expected_fuse_fds" ]; then
+    echo "smoke: expected $expected_fuse_fds /dev/fuse descriptor(s), found $fuse_fds" >&2
+    ls -l "/proc/$SERVER_PID/fd" >&2 || true
+    exit 1
+fi
+
 content="$(cat "$MNT/hello.txt")"
 if [ "$content" != "Hello World!" ]; then
     echo "smoke: unexpected hello.txt content: $content" >&2
@@ -100,10 +127,15 @@ case "$listing" in
     *) echo "smoke: hello.txt missing from readdir" >&2; exit 1 ;;
 esac
 stats="$(cat "$MNT/stats-per-thread")"
-case "$stats" in
-    [0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9]) ;;
-    *) echo "smoke: unexpected stats-per-thread content: $stats" >&2; exit 1 ;;
-esac
+stats_lines="$(printf '%s\n' "$stats" | wc -l | tr -d ' ')"
+if [ "$stats_lines" -ne "$n_threads" ]; then
+    echo "smoke: expected $n_threads stats lines, got $stats_lines: $stats" >&2
+    exit 1
+fi
+if ! printf '%s\n' "$stats" | awk 'length($0) != 20 || $0 !~ /^[0-9]+$/ { bad = 1 } END { exit bad }'; then
+    echo "smoke: unexpected stats-per-thread content: $stats" >&2
+    exit 1
+fi
 
 unmount_mount
 if ! wait "$SERVER_PID"; then
@@ -118,4 +150,4 @@ if is_mounted; then
     echo "smoke: mount remained after external unmount" >&2
     exit 1
 fi
-echo "hello smoke passed: cat hello.txt, readdir, stats, external unmount"
+echo "hello smoke passed: worker descriptors, cat hello.txt, readdir, stats, external unmount"

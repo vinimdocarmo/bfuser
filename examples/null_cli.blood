@@ -1,11 +1,13 @@
 namespace bfuser.examples.null_cli
 
-pub const USAGE: str = "usage: bfuser-example-null [--mount-point DIR | DIR] [--auto-unmount] [--allow-root] [--n-threads 1] [-o OPTION]"
+pub const USAGE: str = "usage: bfuser-example-null [--mount-point DIR | DIR] [--auto-unmount] [--allow-root] [--n-threads N] [--clone-fd] [-o OPTION]"
 
 pub struct NullArgs {
     pub mountpoint: str,
     pub auto_unmount: bool,
     pub allow_root: bool,
+    pub n_threads: u64,
+    pub clone_fd: bool,
     pub options: Vec<str>,
 }
 
@@ -32,6 +34,8 @@ pub fn parse(args: [str]) -> NullCli {
     let mountpoint: Option<str> = .None
     let auto_unmount = false
     let allow_root = false
+    let n_threads = 1u64
+    let clone_fd = false
     let options: Vec<str> = []
     let index = 0u64
     while index < args.len() {
@@ -92,11 +96,13 @@ pub fn parse(args: [str]) -> NullCli {
             let .Some(value) = count else {
                 return .Error("--n-threads requires a positive integer")
             };
-            if value != 1 {
-                return .Error("--n-threads supports only one worker")
+            if value == 0u64 {
+                return .Error("--n-threads requires at least one worker")
             }
+            n_threads = value
         } else if arg == "--clone-fd" {
-            return .Error("--clone-fd is not supported: only one session worker is available")
+            clone_fd = true
+            index += 1
         } else if is_option(arg) {
             return .Error("unsupported option: $arg")
         } else {
@@ -113,5 +119,12 @@ pub fn parse(args: [str]) -> NullCli {
     let .Some(mountpoint) = mountpoint else {
         return .Error("missing mount point")
     };
-    .Serve(NullArgs { mountpoint, auto_unmount, allow_root, options })
+    .Serve(NullArgs {
+        mountpoint,
+        auto_unmount,
+        allow_root,
+        n_threads,
+        clone_fd,
+        options,
+    })
 }

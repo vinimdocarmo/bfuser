@@ -21,8 +21,11 @@ mkdir -p /tmp/bfuser-simple-mnt
 
 The program mounts with `FsName("fuser")`, the default `Owner` ACL unless
 `/etc/fuse.conf` allows `user_allow_other` or `--auto-unmount` is selected, one
-session worker, and a shared descriptor. It serves until the mount is
-unmounted independently and exits after cleaning up.
+session worker by default, and a shared descriptor. It serves until the mount is
+unmounted independently and exits after cleaning up. Default single-worker runs
+keep the foreground `mount_and_serve` path; `--n-threads N` with `N > 1` or
+`--clone-fd` uses the scoped background worker API and waits on the session
+destroy signal before the API stops and joins the workers.
 
 Supported flags:
 
@@ -48,27 +51,41 @@ Supported flags:
   instead of the synchronous adapter; Tokio runtime modes are not provided
 - `--auto-unmount` passes `MountOption.AutoUnmount` and sets the `All` ACL as
   upstream `simple` does; this needs a working mount helper
-- `--n-threads 1` (one worker only; other counts are rejected)
+- `--n-threads N` accepts any positive worker count; one worker keeps the
+  foreground path, and `N > 1` runs `N` scoped workers sharing one `/dev/fuse`
+  descriptor without `--clone-fd`
+- `--clone-fd` selects production cloned-FD workers with `N` descriptors when
+  combined with `--n-threads N` (`N > 1`); with the default one worker there are
+  no extra descriptors to clone
+- `--suid` and `--dev` map to `MountOption.Suid` and `MountOption.Dev`; direct
+  mounts default to `nosuid,nodev`, and the selected flag clears its own default.
+  The callback layer still does not implement setuid privilege negotiation or
+  device-node `mknod`
 - `-o OPTION` / `--option OPTION` passes `MountOption.Custom` through the
   existing mount option validation
 - `-h` / `--help`
 
 Unsupported upstream flags fail with exit code 2 instead of becoming no-ops:
-`--fsck`, `--suid`, `--dev`, `--idmap`, `--posix-acl`, `--clone-fd`, extra
-workers, and verbosity flags.
+`--fsck`, `--idmap`, `--posix-acl`, and verbosity flags. `--n-threads 0` and
+invalid worker counts are also rejected.
 
 ## Smoke checks
 
-[`smoke.sh`](smoke.sh) builds the example, mounts it, creates two empty files
-and a regular file, exercises write, append, read, stat, `chmod`, truncate,
-`mkdir`, rename, listing, `unlink`, and `rmdir` through the real kernel, then
-unmounts externally and verifies the server exits cleanly. Extra arguments go
-to the server:
+[`smoke.sh`](smoke.sh) builds the example, mounts it, checks the expected
+`nosuid`/`nodev`, selected `--suid`/`--dev`, and `/dev/fuse` descriptor count
+for shared or cloned workers, creates two empty files and a regular file,
+exercises write, append, read, stat, `chmod`, truncate, `mkdir`, rename,
+listing, `unlink`, and `rmdir` through the real kernel, then unmounts externally
+and verifies the server exits cleanly. Extra arguments go to the server:
 
 ```sh
 examples/simple/smoke.sh
 examples/simple/smoke.sh --direct-io
 examples/simple/smoke.sh --async
+examples/simple/smoke.sh --n-threads 2
+examples/simple/smoke.sh --n-threads 2 --clone-fd
+examples/simple/smoke.sh --n-threads 2 --clone-fd --async
+examples/simple/smoke.sh --suid --dev
 examples/simple/smoke.sh --auto-unmount
 ```
 
@@ -111,9 +128,11 @@ by issue #14:
 - The pinned `fuse-xfstests/common/fuser` contract runs
   `fuser --data-dir DATA --mount-point MNT --suid` plus
   `--auto-unmount --dev [--idmap|--posix-acl] [--async]`. This package accepts
-  `--data-dir`, `--auto-unmount`, and `--async` (session-thread), but rejects
-  `--suid`, `--dev`, `--idmap`, and `--posix-acl`; it does not silently accept
-  those ACL, idmap, or device effects.
+  `--data-dir`, `--auto-unmount`, `--async` (session-thread), `--suid`, and
+  `--dev`, mapping the last two to `MountOption.Suid` and `MountOption.Dev`.
+  It still rejects `--idmap` and `--posix-acl` rather than accepting unsupported
+  ACL or idmap effects, and its callback layer still lacks setuid privilege
+  negotiation and device-node `mknod`.
 - The in-memory layer implements `symlink`/`readlink` with raw Unix names and
   targets, 0777 metadata, and rename/unlink compatibility, and the durable
   snapshot stores the target bytes. It still lacks the extended simple
