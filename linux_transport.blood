@@ -87,23 +87,31 @@ priv fn incoming_from_event(move outcome: ReadEvent) -> bfuser.session.Incoming 
     }
 }
 
+/// Take a strong handle over the currently owned connection without holding the transport
+/// state lock across blocking I/O. The handle keeps the descriptor alive even if ownership
+/// is taken or closed while a read or write is in flight.
+priv fn shared_connection(
+    state: view std.sync.Shared<std.sync.Mutex<LinuxTransportState>>,
+) -> Option<LinuxConnection> {
+    std.sync.Shared.with_mutex(state, { current =>
+        if current.connection is .Some(connection) {
+            .Some(connection.share())
+        } else {
+            .None
+        }
+    })
+}
+
 priv fn receive_event(
     state: view std.sync.Shared<std.sync.Mutex<LinuxTransportState>>,
 ) -> ReadEvent needs { Kernel } fails { bfuser.errno.Errno } {
-    let outcome: Result<ReadEvent, bfuser.errno.Errno> = std.sync.Shared.with_mutex(state, { mut current =>
-        match move current.connection {
-            .Some(connection) => {
-                let event: Result<ReadEvent, bfuser.errno.Errno> = try connection.read_request()
-                current.connection = .Some(move connection)
-                event
-            },
-            .None => {
-                current.connection = .None
-                .Ok(.Disconnected)
-            },
-        }
-    })
-    match outcome {
+    let shared = shared_connection(state)
+    let .Some(connection) = shared else {
+        return .Disconnected
+    };
+    defer LinuxConnection.close(move connection)
+    let event: Result<ReadEvent, bfuser.errno.Errno> = try connection.read_request()
+    match event {
         .Ok(event) => event,
         .Err(error) => fail error,
     }
@@ -113,27 +121,16 @@ priv fn receive_timeout_event(
     state: view std.sync.Shared<std.sync.Mutex<LinuxTransportState>>,
     timeout_ns: u64,
 ) -> bfuser.session.ReceiveResult needs { Kernel } fails { bfuser.errno.Errno } {
-    let outcome: Result<bfuser.session.ReceiveResult, bfuser.errno.Errno> =
-        std.sync.Shared.with_mutex(state, { mut current =>
-            match move current.connection {
-                .Some(connection) => {
-                    let timed: Result<Option<ReadEvent>, bfuser.errno.Errno> =
-                        try connection.read_request_timeout(timeout_ns)
-                    current.connection = .Some(move connection)
-                    match timed {
-                        .Ok(.Some(event)) => .Ok(.Incoming(incoming_from_event(move event))),
-                        .Ok(.None) => .Ok(.Timeout),
-                        .Err(error) => .Err(error),
-                    }
-                },
-                .None => {
-                    current.connection = .None
-                    .Ok(.Incoming(.Disconnected))
-                },
-            }
-        })
-    match outcome {
-        .Ok(result) => result,
+    let shared = shared_connection(state)
+    let .Some(connection) = shared else {
+        return .Incoming(.Disconnected)
+    };
+    defer LinuxConnection.close(move connection)
+    let timed: Result<Option<ReadEvent>, bfuser.errno.Errno> =
+        try connection.read_request_timeout(timeout_ns)
+    match timed {
+        .Ok(.Some(event)) => .Incoming(incoming_from_event(move event)),
+        .Ok(.None) => .Timeout,
         .Err(error) => fail error,
     }
 }
@@ -142,20 +139,13 @@ priv fn send_frame(
     state: view std.sync.Shared<std.sync.Mutex<LinuxTransportState>>,
     frame: bfuser.protocol.ReplyFrame,
 ) -> u64 needs { Kernel } fails { bfuser.errno.Errno } {
-    let outcome: Result<u64, bfuser.errno.Errno> = std.sync.Shared.with_mutex(state, { mut current =>
-        match move current.connection {
-            .Some(connection) => {
-                let written: Result<u64, bfuser.errno.Errno> = try connection.write_frame(frame)
-                current.connection = .Some(move connection)
-                written
-            },
-            .None => {
-                current.connection = .None
-                .Err(bfuser.errno.Errno.EBADF)
-            },
-        }
-    })
-    match outcome {
+    let shared = shared_connection(state)
+    let .Some(connection) = shared else {
+        fail bfuser.errno.Errno.EBADF
+    };
+    defer LinuxConnection.close(move connection)
+    let written: Result<u64, bfuser.errno.Errno> = try connection.write_frame(frame)
+    match written {
         .Ok(written) => written,
         .Err(error) => fail error,
     }

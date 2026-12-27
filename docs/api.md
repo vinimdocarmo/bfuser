@@ -107,8 +107,13 @@ unchanged. `send` hands the complete vectored `ReplyFrame` to `LinuxConnection.w
 so payload parts are not flattened, maps write errno values unchanged, and reports a short
 write as `EIO`. The connection remains the descriptor owner: session end never closes it,
 `close` closes it once through `LinuxConnection.close`, and `take_connection` hands the
-same ownership back without closing. This pure transport adapter does not construct a
-`Session`. The Linux entrypoint constructs `Session.new_with_owner` with
+same ownership back without closing. Read buffering and write serialization use separate
+connection lanes, and each in-flight receive or send holds a strong `LinuxConnection`
+handle over the shared `BackingChannel`; a blocked receive therefore does not block a
+concurrent reply or notification, and `take_connection`/`close` defer the actual close
+until in-flight syscalls finish rather than issuing them on a stale descriptor. This pure
+transport adapter does not construct a `Session`. The Linux entrypoint constructs
+`Session.new_with_owner` with
 `ProcessIdentity.effective_uid()` (`geteuid`, not `getuid`) before serving so the default
 `SessionAcl.Owner` and `RootAndOwner` checks have the process effective owner UID.
 
@@ -153,12 +158,17 @@ read state lock, so it can run while the worker is blocked reading. It returns
 attached, and closes the connection once. `BackgroundServeResult` and
 `BackgroundMountResult` return the body value, session outcome, and unmount outcome.
 Remaining gaps are explicit: real `n_threads > 1` shared-FD or cloned-FD workers are not
-implemented or claimed (Blood scoped tasks share only `Shareable` service state, and the
-Linux transport currently holds its state mutex across a blocking read, which would
-serialize concurrent workers and block concurrent replies); detached background handles
-do not exist in Blood 0.0.23, so the API stays scope-bound; helper fallback during an
-in-body background unmount is deferred to final cleanup; and a non-timed legacy
-`Connection` cannot observe an idle stop request.
+implemented or claimed by the mount/serve entrypoints, and the session scheduler does not
+spawn multiple workers. The transport now allows a send to run while another task blocks
+in receive, and a shared `LinuxConnection`/`Connection.Linux` can serve concurrent sends
+with serialized writes and serialized reads over one descriptor; cloned descriptors from
+`LinuxConnection.clone_fd` each get independent read/write lanes but still need a
+multi-worker session owner. Multiple workers sharing one `Connection` still serialize
+receives (and share its partial-read buffer), so one blocked shared-FD receive prevents a
+second receive, though not a send. Detached background handles do not exist in Blood
+0.0.23, so the API stays scope-bound; helper fallback during an in-body background unmount
+is deferred to final cleanup; and a non-timed legacy `Connection` cannot observe an idle
+stop request.
 
 `bfuser.filesystem.Filesystem` is a Blood service. A filesystem layer can override a
 subset of its methods, including methods that need host capabilities. Use

@@ -830,6 +830,140 @@ test "Linux transport take_connection preserves existing descriptor ownership" {
     assert Shared.with_mutex(state, { s => s.read_fds.clone() }).is_empty()
 }
 
+@timeout(ms: 5000)
+test "Linux transport send failure while receive waits keeps receive usable and closes once" {
+    let state = Shared.new_mutex(TransportFakeState { poll_block: true })
+    defer Shared.release_mutex(move state)
+    let request = transport_request_frame([31, 32])
+    transport_push_read(state, .Chunk(request.clone()))
+    let pause = std.sync.WaitFlag.new()
+    defer pause.close()
+    let transport = LinuxTransport.new(LinuxConnection.from_external_fd_with_limit(58, 128))
+    let layer_state = transport.state()
+    provide { Kernel.TransportFake(Shared.share(state)), std.tasks.PoolTasks } {
+        provide { bfuser.session.Connection.Linux(layer_state) } {
+            scope {
+                let receiver = fork {
+                    let result: Result<bfuser.session.ReceiveResult, bfuser.errno.Errno> =
+                        try bfuser.session.Connection.receive_timeout(500_000_000u64)
+                    result
+                }
+                while transport_polls(state).is_empty() {
+                    let _ = pause.wait_timeout(200_000u64)
+                }
+                Shared.with_mutex(state, { mut s => s.writev_errno = bfuser.errno.Errno.EPIPE.code() })
+                let started = std.perf.now_ns()
+                let broken = try bfuser.session.Connection.send(
+                    bfuser.protocol.encode_empty(transport_request_id(71)),
+                )
+                assert broken.err() == .Some(bfuser.errno.Errno.EPIPE)
+                Shared.with_mutex(state, { mut s => {
+                    s.writev_errno = 0
+                    s.writev_limit = 10
+                } })
+                let short = try bfuser.session.Connection.send(
+                    bfuser.protocol.encode_empty(transport_request_id(72)),
+                )
+                assert short.err() == .Some(bfuser.errno.Errno.EIO)
+                Shared.with_mutex(state, { mut s => s.writev_limit = 0 })
+                let send_result: Result<(), bfuser.errno.Errno> =
+                    try bfuser.session.Connection.send(
+                        bfuser.protocol.encode_empty(transport_request_id(73)),
+                    )
+                let sent_ok = match send_result {
+                    .Ok(()) => true,
+                    .Err(_) => false,
+                }
+                assert sent_ok
+                let elapsed = std.perf.now_ns() - started
+                assert elapsed < 250_000_000u64
+                let timed = receiver.join_ok()
+                match timed {
+                    .Ok(.Timeout) => (),
+                    _ => assert false,
+                }
+            }
+            let received_result: Result<bfuser.session.Incoming, bfuser.errno.Errno> =
+                try bfuser.session.Connection.receive()
+            transport.close()
+            let received = match received_result {
+                .Ok(value) => value,
+                .Err(error) => fail error,
+            }
+            match received {
+                .Request(bytes) => assert bytes == request,
+                _ => assert false,
+            }
+        }
+    }
+    let closes = Shared.with_mutex(state, { s => s.close_calls.clone() })
+    assert closes == [58]
+    assert Shared.with_mutex(state, { s => s.read_fds.clone() }) == [58]
+    assert transport_polls(state).len() == 1
+    let writes = Shared.with_mutex(state, { s => s.write_calls.clone() })
+    assert writes.len() == 3
+    assert writes[0].fd == 58 && writes[1].fd == 58 && writes[2].fd == 58
+}
+
+@timeout(ms: 5000)
+test "Linux transport take and close keep descriptor alive until a blocked receive returns once" {
+    let state = Shared.new_mutex(TransportFakeState { poll_block: true })
+    defer Shared.release_mutex(move state)
+    let pause = std.sync.WaitFlag.new()
+    defer pause.close()
+    let transport = LinuxTransport.new(LinuxConnection.from_external_fd_with_limit(59, 128))
+    let layer_state = transport.state()
+    provide { Kernel.TransportFake(Shared.share(state)), std.tasks.PoolTasks } {
+        provide { bfuser.session.Connection.Linux(layer_state) } {
+            scope {
+                let receiver = fork {
+                    let result: Result<bfuser.session.ReceiveResult, bfuser.errno.Errno> =
+                        try bfuser.session.Connection.receive_timeout(400_000_000u64)
+                    result
+                }
+                while transport_polls(state).is_empty() {
+                    let _ = pause.wait_timeout(200_000u64)
+                }
+                let taken = LinuxTransport.take_connection(move transport)
+                let .Some(connection) = taken else {
+                    let _ = receiver.join_ok()
+                    assert false
+                    return
+                };
+                assert connection.raw_fd() == 59
+                connection.close()
+                assert Shared.with_mutex(state, { s => s.close_calls.is_empty() })
+                let receive_result: Result<bfuser.session.Incoming, bfuser.errno.Errno> =
+                    try bfuser.session.Connection.receive()
+                match receive_result {
+                    .Ok(.Disconnected) => (),
+                    _ => assert false,
+                }
+                let timeout_result: Result<bfuser.session.ReceiveResult, bfuser.errno.Errno> =
+                    try bfuser.session.Connection.receive_timeout(0u64)
+                match timeout_result {
+                    .Ok(.Incoming(.Disconnected)) => (),
+                    _ => assert false,
+                }
+                let sent = try bfuser.session.Connection.send(
+                    bfuser.protocol.encode_empty(transport_request_id(74)),
+                )
+                assert sent.err() == .Some(bfuser.errno.Errno.EBADF)
+                let timed = receiver.join_ok()
+                match timed {
+                    .Ok(.Timeout) => (),
+                    _ => assert false,
+                }
+            }
+        }
+    }
+    let closes = Shared.with_mutex(state, { s => s.close_calls.clone() })
+    assert closes == [59]
+    assert Shared.with_mutex(state, { s => s.read_fds.is_empty() })
+    assert Shared.with_mutex(state, { s => s.write_calls.is_empty() })
+    assert transport_polls(state).len() == 1
+}
+
 test "Linux transport keeps the default Owner ACL init options and page size" {
     let state = Shared.new_mutex(TransportFakeState {})
     defer Shared.release_mutex(move state)

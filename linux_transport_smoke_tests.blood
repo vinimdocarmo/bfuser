@@ -50,6 +50,20 @@ priv fn smoke_write_all(fd: i32, bytes: [u8]) -> () needs { std.os.Libc } fails 
     }
 }
 
+priv fn smoke_read_exact(fd: i32, length: u64) -> Vec<u8> needs { std.os.Libc } fails { std.os.Errno } {
+    let out: Vec<u8> = []
+    while out.len() < length {
+        let remaining = length - out.len()
+        let scratch = std.Vec.zeroed_u8(remaining)
+        let count: i64 = std.os.Libc.read(fd, mut scratch.view_of_mut())?
+        if count <= 0 {
+            fail std.os.Errno { code: std.os.EIO }
+        }
+        out.push_bytes(scratch.view_range(0, count.to_u64()))
+    }
+    out
+}
+
 @derive(Copy)
 priv struct SmokeDeferredState {
     lookup_calls: u64,
@@ -239,6 +253,83 @@ test "real Linux transport timed receive waits on idle poll and wakes on a concu
                     _ => assert false,
                 }
                 assert wake_elapsed >= 5_000_000u64 && wake_elapsed < 1_000_000_000u64
+            }
+        }
+    }
+}
+
+@target(os: "linux")
+@timeout(ms: 5000)
+test "real Linux transport send wakes a peer while another task is blocked receiving" {
+    if !std.os.linux() {
+        return
+    }
+    provide { std.os.Libc, MountSyscalls.Native, NativeWritevSys, Kernel.Libc, std.tasks.PoolTasks } {
+        let (peer_owned, device_owned) = std.os.unix_pair()?
+        let peer_raw = std.os.into_raw(move peer_owned)
+        let device_raw = std.os.into_raw(move device_owned)
+        let peer = std.os.from_raw(peer_raw)
+        defer std.os.close_quiet(move peer)
+        let segments: Vec<Vec<u8>> = [[0x68, 0x65], [0x6c, 0x6c, 0x6f]]
+        let frame = bfuser.protocol.encode_response(
+            bfuser.values.RequestId { value: 7 },
+            .Data(.Vectored(segments)),
+        )?
+        let expected = frame.to_bytes()
+        let expected_len = expected.len()
+        let request = smoke_request_frame([9, 8, 7])
+        let receive_started = std.sync.WaitFlag.new()
+        defer receive_started.close()
+        let pause = std.sync.WaitFlag.new()
+        defer pause.close()
+        let transport = LinuxTransport.new(LinuxConnection.from_external_fd_with_limit(device_raw, 128))
+        defer transport.close()
+        provide { bfuser.session.Connection.Linux(transport.state()) } {
+            scope {
+                let receiver = fork {
+                    receive_started.notify_all()
+                    let incoming: Result<bfuser.session.Incoming, bfuser.errno.Errno> =
+                        try bfuser.session.Connection.receive()
+                    incoming
+                }
+                let peer_reader = fork {
+                    let bytes: Result<Vec<u8>, std.os.Errno> =
+                        try smoke_read_exact(peer_raw, expected_len)
+                    bytes
+                }
+                while !receive_started.is_set() {
+                    let _ = pause.wait_timeout(200_000u64)
+                }
+                let _ = pause.wait_timeout(50_000_000u64)
+                let send_started = std.perf.now_ns()
+                let send_result: Result<(), bfuser.errno.Errno> =
+                    try bfuser.session.Connection.send(move frame)
+                let send_elapsed = std.perf.now_ns() - send_started
+                let write_result: Result<(), std.os.Errno> =
+                    try smoke_write_all(peer_raw, request)
+                let read_result = peer_reader.join_ok()
+                let receive_result = receiver.join_ok()
+                match send_result {
+                    .Ok(()) => assert send_elapsed < 1_000_000_000u64,
+                    .Err(error) => fail error,
+                }
+                let received = match read_result {
+                    .Ok(bytes) => bytes,
+                    .Err(error) => fail error,
+                }
+                assert received == expected
+                match write_result {
+                    .Ok(()) => (),
+                    .Err(error) => fail error,
+                }
+                let incoming = match receive_result {
+                    .Ok(value) => value,
+                    .Err(error) => fail error,
+                }
+                match incoming {
+                    .Request(bytes) => assert bytes == request,
+                    _ => assert false,
+                }
             }
         }
     }
