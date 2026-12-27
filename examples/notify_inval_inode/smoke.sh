@@ -136,5 +136,5 @@ fi
 if [ "$EXPECT_CHANGE" -eq 1 ]; then
     echo "notify_inval_inode smoke passed: clock refresh, lookup-gated notification, external unmount"
 else
-    echo "notify_inval_inode smoke passed: no-notify cached content, external unmount"
+    echo "notify_inval_inode smoke passed: no-notify content readable, external unmount"
 fi
