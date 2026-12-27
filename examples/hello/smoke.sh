@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Live smoke check for the runnable hello example. Requires Linux, /dev/fuse,
-# and direct mount permission or a usable fusermount helper.
+# and direct mount permission or a usable fusermount helper. Extra arguments
+# are passed to the server, for example --async.
 set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd -P)"
@@ -65,7 +66,7 @@ if [ ! -e /dev/fuse ]; then
 fi
 
 (cd "$REPO_ROOT" && blood build bfuser_example_hello.main -o "$BIN") >/dev/null
-"$BIN" --mount-point "$MNT" >"$OUT" 2>"$ERR" &
+"$BIN" --mount-point "$MNT" "$@" >"$OUT" 2>"$ERR" &
 SERVER_PID=$!
 
 mounted=0

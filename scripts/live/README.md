@@ -148,6 +148,10 @@ touch a real mount.
 
 - Bind the fixture command to a bfuser example filesystem that can serve both
   variants and the upstream mount options (sync, idmap, ACL, auto-unmount).
+  The runnable `examples/simple` is currently an in-memory layer: it accepts
+  `--auto-unmount` and session-thread `--async` but rejects `--data-dir`,
+  `--suid`, `--dev`, `--idmap`, and `--posix-acl`, and lacks the extended
+  callbacks required by pjdfstest/xfstests. See `examples/simple/README.md`.
 - Add the live mount/helper tests, `simple` smoke, and backing-FD passthrough
   checks from the pinned upstream tests once their example entry points exist.
 - Run real pjdfstest and xfstests suites on disposable Linux x86-64 and arm64

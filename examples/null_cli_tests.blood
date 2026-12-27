@@ -1,0 +1,51 @@
+namespace bfuser.examples.null_cli
+
+priv fn args_of(values: [str]) -> Vec<str> {
+    let args: Vec<str> = []
+    for value in values {
+        args.push(value.clone())
+    }
+    args
+}
+
+test "null CLI parses common flags and rejects unsupported ones" {
+    let parsed = parse(args_of([
+        "/mnt/null",
+        "--auto-unmount",
+        "--allow-root",
+        "--n-threads",
+        "1",
+        "-o",
+        "noatime",
+    ]).view_of())
+    let .Serve(serve) = move parsed else {
+        assert false
+        return
+    };
+    assert serve.mountpoint == "/mnt/null"
+    assert serve.auto_unmount
+    assert serve.allow_root
+    assert serve.options.len() == 1
+    assert serve.options[0] == "noatime"
+
+    match parse(args_of(["--help"]).view_of()) {
+        .Help => (),
+        _ => assert false,
+    }
+    match parse(args_of([]).view_of()) {
+        .Error(message) => assert message == "missing mount point",
+        _ => assert false,
+    }
+    match parse(args_of(["/mnt", "--clone-fd"]).view_of()) {
+        .Error(message) => assert message.starts_with("--clone-fd is not supported"),
+        _ => assert false,
+    }
+    match parse(args_of(["/mnt", "--n-threads", "2"]).view_of()) {
+        .Error(message) => assert message == "--n-threads supports only one worker",
+        _ => assert false,
+    }
+    match parse(args_of(["/mnt", "--async"]).view_of()) {
+        .Error(message) => assert message == "unsupported option: --async",
+        _ => assert false,
+    }
+}
