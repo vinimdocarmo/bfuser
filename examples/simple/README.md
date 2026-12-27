@@ -31,20 +31,30 @@ Supported flags:
 
 - `--mount-point DIR` or positional `DIR`
 - `--data-dir DIR` or `--data-dir=DIR` enables durable backing beneath `DIR`.
-  The store creates `DIR`, writes `simple-state.json` with an atomic sibling
-  temp file and rename on every mutating callback, and reloads it on the next
-  mount. On startup it removes stale `.simple-state.json.blood-tmp-*` files,
-  treats unlinked open inodes as unlinked after restart, and refuses to
-  overwrite a snapshot that is malformed or in an unsupported format. The
-  version 2 snapshot stores inode metadata, directory entries, file contents,
-  and symlink targets in Blood-native JSON with base64 byte fields, so hard
-  links share one inode record and keep separate names. Existing version 1
-  snapshots load through a migration path and are rewritten as version 2 on
-  the next mutation. The format is not the upstream Rust `superblock`,
-  `inodes`, `contents`, or MessagePack layout. Mutating callbacks persist a
-  candidate tree before replacing the live tree, so an I/O failure answers
-  `EIO` without applying the mutation or leaking handles in memory. Startup
-  takes a nonblocking exclusive OS lock on the sentinel
+  The store creates `DIR` and keeps a streamed version 2 base snapshot in
+  `simple-state.json` plus a bounded append-only mutation log in
+  `simple-state.log`. Each mutating callback validates without touching live
+  state, appends a compact effect record to the log, and applies the mutation
+  to memory only after that append succeeds; a failed append answers `EIO`
+  without applying the mutation, leaking handles, or corrupting the prior base
+  and log. Small states are compacted after each mutation, larger states append
+  until the log reaches 128 MiB or the filesystem `destroy`/unmount callback
+  compacts it. Base snapshots are written through a streamed sibling temp file
+  and atomic rename, record the last log sequence already included, and let
+  reload ignore any older leftover records or an incomplete trailing log line
+  left by an interrupted append. Normal unmount and remount replay the log when
+  it has not been compacted; log writes are not fsync'd per mutation, so an
+  abrupt host/power loss may lose an unflushed tail rather than being promised
+  power-loss durability. On startup it removes stale
+  `.simple-state.json.blood-tmp-*` files, treats unlinked open inodes as
+  unlinked after restart, and refuses to overwrite a base snapshot that is
+  malformed or in an unsupported format. The version 2 base stores inode
+  metadata, directory entries, file contents, and symlink targets in
+  Blood-native JSON with base64 byte fields, so hard links share one inode
+  record and keep separate names. Existing version 1 snapshots load through a
+  migration path and are rewritten as version 2 during load. The format is not
+  the upstream Rust `superblock`, `inodes`, `contents`, or MessagePack layout.
+  Startup takes a nonblocking exclusive OS lock on the sentinel
   `DIR/.simple-state.json.lock` before cleanup or snapshot loading and holds it
   for the mounted server's lifetime. A second server on the same `DIR` exits 1
   with an already-locked diagnostic without touching the snapshot; the sentinel
