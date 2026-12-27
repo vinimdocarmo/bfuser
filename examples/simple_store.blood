@@ -2,7 +2,8 @@ namespace bfuser.examples.simple
 
 priv const STATE_FILE: str = "simple-state.json"
 priv const STATE_TEMP_PREFIX: str = ".simple-state.json.blood-tmp-"
-priv const SNAPSHOT_VERSION: u64 = 1
+priv const SNAPSHOT_VERSION: u64 = 2
+priv const SNAPSHOT_VERSION_V1: u64 = 1
 
 /// Why a persistent simple backing directory could not be opened.
 pub enum SimpleStoreError {
@@ -23,8 +24,9 @@ pub fn SimpleStoreError.message(error: SimpleStoreError) -> str {
 @derive(std.Json)
 priv struct StoredNode {
     ino: u64,
+    /// Parent inode for directories in v2; legacy single-link parent in v1.
     parent: u64,
-    /// Base64 of the raw inode name bytes.
+    /// Legacy v1 single-link raw name bytes as base64; empty in v2.
     name: str,
     kind: bfuser.values.FileType,
     perm: bfuser.flags.Mode,
@@ -35,9 +37,17 @@ priv struct StoredNode {
     atime: bfuser.values.Timestamp,
     mtime: bfuser.values.Timestamp,
     ctime: bfuser.values.Timestamp,
-    /// Base64 of the regular file bytes.
+    /// Base64 of the regular file bytes or symlink target.
     data: str,
     live: bool,
+}
+
+@derive(std.Json)
+priv struct StoredEntry {
+    parent: u64,
+    /// Base64 of the raw directory-entry name bytes.
+    name: str,
+    ino: u64,
 }
 
 @derive(std.Json)
@@ -45,6 +55,13 @@ priv struct StoredSnapshot {
     version: u64,
     clock_seconds: i64,
     nodes: Vec<StoredNode>,
+    entries: Vec<StoredEntry> = [],
+}
+
+priv struct LegacyEntry {
+    parent: u64,
+    name: Vec<u8>,
+    ino: u64,
 }
 
 priv fn state_path(data_dir: str) -> str {
@@ -62,12 +79,14 @@ priv fn cleanup_stale_temps(data_dir: str) -> () needs { std.sys.Fs } fails { st
 
 priv fn encode_snapshot(state: view SimpleState) -> StoredSnapshot {
     let nodes: Vec<StoredNode> = Vec.with_capacity(state.nodes.len())
-    for node in state.nodes {
+    let node_count = state.nodes.len()
+    for i in 0..node_count {
+        let node = state.nodes[i]
         if node.live && node.nlink > 0 {
             nodes.push(StoredNode {
                 ino: node.ino,
                 parent: node.parent,
-                name: std.enc.base64_str(node.name.view_of(), .Standard),
+                name: "",
                 kind: node.kind,
                 perm: node.perm,
                 uid: node.uid,
@@ -99,10 +118,25 @@ priv fn encode_snapshot(state: view SimpleState) -> StoredSnapshot {
             })
         }
     }
+    let entries: Vec<StoredEntry> = []
+    for i in 0..node_count {
+        let node = state.nodes[i]
+        if node.live && node.nlink > 0 && node.kind == .Directory {
+            let child_count = node.children.len()
+            for j in 0..child_count {
+                entries.push(StoredEntry {
+                    parent: node.ino,
+                    name: std.enc.base64_str(state.nodes[i].children[j].name.view_of(), .Standard),
+                    ino: state.nodes[i].children[j].ino,
+                })
+            }
+        }
+    }
     StoredSnapshot {
         version: SNAPSHOT_VERSION,
         clock_seconds: state.clock_seconds,
         nodes,
+        entries,
     }
 }
 
@@ -119,14 +153,19 @@ priv fn decode_snapshot(text: str, direct_io: bool) -> (SimpleState, bool) fails
     let snapshot: StoredSnapshot = std.json.decode<StoredSnapshot>(text) catch {
         bad => fail SimpleStoreError.Corrupt("invalid JSON: ${bad.format()}"),
     };
-    if snapshot.version != SNAPSHOT_VERSION {
+    if snapshot.version != SNAPSHOT_VERSION && snapshot.version != SNAPSHOT_VERSION_V1 {
         fail SimpleStoreError.Corrupt("unsupported snapshot version ${snapshot.version}")
     }
     if snapshot.nodes.len() == 0 {
         fail SimpleStoreError.Corrupt("snapshot has no root inode")
     }
+    let legacy = snapshot.version == SNAPSHOT_VERSION_V1
+    if legacy && snapshot.entries.len() != 0 {
+        fail SimpleStoreError.Corrupt("version 1 snapshot carries directory entries")
+    }
 
     let nodes: Vec<SimpleNode> = Vec.with_capacity(snapshot.nodes.len())
+    let legacy_entries: Vec<LegacyEntry> = []
     let cleaned = false
     let slot = 1u64
     for stored in snapshot.nodes {
@@ -141,9 +180,6 @@ priv fn decode_snapshot(text: str, direct_io: bool) -> (SimpleState, bool) fails
             if stored.kind != .Directory && stored.kind != .RegularFile && stored.kind != .Symlink {
                 fail SimpleStoreError.Corrupt("inode ${stored.ino} has an unsupported file type")
             }
-            let name: Vec<u8> = std.enc.base64_decode_vec(stored.name, .Standard) catch {
-                std.Malformed { .. } => fail SimpleStoreError.Corrupt("inode ${stored.ino} has an invalid name encoding"),
-            };
             let data: Vec<u8> = std.enc.base64_decode_vec(stored.data, .Standard) catch {
                 std.Malformed { .. } => fail SimpleStoreError.Corrupt("inode ${stored.ino} has invalid content encoding"),
             };
@@ -166,18 +202,34 @@ priv fn decode_snapshot(text: str, direct_io: bool) -> (SimpleState, bool) fails
                     }
                 }
             }
-            if stored.ino != 1 {
-                if name.len() == 0 || name.len() > MAX_NAME_LENGTH {
-                    fail SimpleStoreError.Corrupt("inode ${stored.ino} has an invalid name length")
-                }
-                if bytes_eq_text(name, ".") || bytes_eq_text(name, "..") {
-                    fail SimpleStoreError.Corrupt("inode ${stored.ino} has a reserved name")
+            if stored.ino == 1 && stored.parent != 1 {
+                fail SimpleStoreError.Corrupt("root inode is missing or invalid")
+            }
+            if legacy {
+                let name: Vec<u8> = std.enc.base64_decode_vec(stored.name, .Standard) catch {
+                    std.Malformed { .. } => fail SimpleStoreError.Corrupt("inode ${stored.ino} has an invalid name encoding"),
+                };
+                if stored.ino == 1 {
+                    if stored.parent != 1 || name.len() != 0 {
+                        fail SimpleStoreError.Corrupt("root inode is missing or invalid")
+                    }
+                } else {
+                    if name.len() == 0 || name.len() > MAX_NAME_LENGTH {
+                        fail SimpleStoreError.Corrupt("inode ${stored.ino} has an invalid name length")
+                    }
+                    if bytes_eq_text(name, ".") || bytes_eq_text(name, "..") {
+                        fail SimpleStoreError.Corrupt("inode ${stored.ino} has a reserved name")
+                    }
+                    legacy_entries.push(LegacyEntry {
+                        parent: stored.parent,
+                        name,
+                        ino: stored.ino,
+                    })
                 }
             }
             nodes.push(SimpleNode {
                 ino: stored.ino,
-                parent: stored.parent,
-                name,
+                parent: if stored.ino == 1 { 1 } else { 0 },
                 kind: stored.kind,
                 perm: stored.perm,
                 uid: stored.uid,
@@ -196,7 +248,6 @@ priv fn decode_snapshot(text: str, direct_io: bool) -> (SimpleState, bool) fails
             nodes.push(SimpleNode {
                 ino: stored.ino,
                 parent: 0,
-                name: [],
                 kind: .RegularFile,
                 perm: bfuser.flags.Mode.empty(),
                 uid: 0,
@@ -216,55 +267,125 @@ priv fn decode_snapshot(text: str, direct_io: bool) -> (SimpleState, bool) fails
     }
 
     let root = nodes[0]
-    if !root.live || root.kind != .Directory || root.parent != 1 || root.name.len() != 0 || root.nlink < 2 {
+    if !root.live || root.kind != .Directory || root.nlink < 2 {
         fail SimpleStoreError.Corrupt("root inode is missing or invalid")
     }
 
     let handles: Vec<SimpleHandle> = []
     let state = SimpleState { nodes, handles, direct_io, clock_seconds: snapshot.clock_seconds }
 
-    let index = 1u64
-    while index < state.nodes.len() {
-        if state.nodes[index].live {
-            let ino = index + 1
-            let parent_ino = state.nodes[index].parent
-            if parent_ino == 0 || parent_ino > state.nodes.len() || parent_ino == ino {
-                fail SimpleStoreError.Corrupt("inode ${ino} has an invalid parent")
+    if legacy {
+        for legacy_entry in legacy_entries {
+            if legacy_entry.parent == 0 || legacy_entry.parent > state.nodes.len() || legacy_entry.parent == legacy_entry.ino {
+                fail SimpleStoreError.Corrupt("inode ${legacy_entry.ino} has an invalid parent")
             }
-            let parent_index = parent_ino - 1
+            let parent_index = legacy_entry.parent - 1
             let parent = state.nodes[parent_index]
             if !parent.live || parent.kind != .Directory {
-                fail SimpleStoreError.Corrupt("inode ${ino} has a missing or non-directory parent")
+                fail SimpleStoreError.Corrupt("inode ${legacy_entry.ino} has a missing or non-directory parent")
             }
-            let name = state.nodes[index].name.clone()
-            if find_child(state, parent_index, name) is .Some(_) {
-                fail SimpleStoreError.Corrupt("inode ${ino} duplicates a sibling name")
+            if find_child(state, parent_index, legacy_entry.name.view_of()) is .Some(_) {
+                fail SimpleStoreError.Corrupt("inode ${legacy_entry.ino} duplicates a sibling name")
             }
-            insert_child_sorted(mut state, parent_index, ino)
+            let target_index = legacy_entry.ino - 1
+            if state.nodes[target_index].kind == .Directory {
+                if state.nodes[target_index].parent != 0 {
+                    fail SimpleStoreError.Corrupt("inode ${legacy_entry.ino} directory has multiple directory entries")
+                }
+                state.nodes[target_index].parent = legacy_entry.parent
+            }
+            insert_child_sorted(mut state, parent_index, legacy_entry.name.view_of(), legacy_entry.ino)
         }
-        index += 1
+    } else {
+        for stored_entry in snapshot.entries {
+            if stored_entry.parent == 0 || stored_entry.parent > state.nodes.len() {
+                fail SimpleStoreError.Corrupt("directory entry has an invalid parent")
+            }
+            if stored_entry.ino == 0 || stored_entry.ino > state.nodes.len() {
+                fail SimpleStoreError.Corrupt("directory entry has an invalid inode")
+            }
+            let name: Vec<u8> = std.enc.base64_decode_vec(stored_entry.name, .Standard) catch {
+                std.Malformed { .. } => fail SimpleStoreError.Corrupt("inode ${stored_entry.ino} has an invalid name encoding"),
+            };
+            if name.len() == 0 || name.len() > MAX_NAME_LENGTH {
+                fail SimpleStoreError.Corrupt("inode ${stored_entry.ino} has an invalid name length")
+            }
+            if bytes_eq_text(name, ".") || bytes_eq_text(name, "..") {
+                fail SimpleStoreError.Corrupt("inode ${stored_entry.ino} has a reserved name")
+            }
+            let parent_index = stored_entry.parent - 1
+            let parent = state.nodes[parent_index]
+            if !parent.live || parent.kind != .Directory {
+                fail SimpleStoreError.Corrupt("inode ${stored_entry.ino} has a missing or non-directory parent")
+            }
+            let target_index = stored_entry.ino - 1
+            if !state.nodes[target_index].live {
+                fail SimpleStoreError.Corrupt("directory entry points to dead inode ${stored_entry.ino}")
+            }
+            if find_child(state, parent_index, name.view_of()) is .Some(_) {
+                fail SimpleStoreError.Corrupt("inode ${stored_entry.ino} duplicates a sibling name")
+            }
+            if state.nodes[target_index].kind == .Directory {
+                if state.nodes[target_index].parent != 0 {
+                    fail SimpleStoreError.Corrupt("inode ${stored_entry.ino} directory has multiple directory entries")
+                }
+                state.nodes[target_index].parent = stored_entry.parent
+            }
+            insert_child_sorted(mut state, parent_index, name.view_of(), stored_entry.ino)
+        }
     }
 
-    let visited: Vec<u8> = Vec.filled(state.nodes.len(), 0)
-    visited[0] = 1
+    let entry_counts: Vec<u32> = Vec.filled(state.nodes.len(), 0)
+    let node_count = state.nodes.len()
+    for i in 0..node_count {
+        if state.nodes[i].live && state.nodes[i].kind == .Directory {
+            let child_count = state.nodes[i].children.len()
+            for j in 0..child_count {
+                let child_ino = state.nodes[i].children[j].ino
+                entry_counts[child_ino - 1] += 1
+            }
+        }
+    }
+    for i in 0..node_count {
+        if state.nodes[i].live {
+            let ino = i + 1
+            if state.nodes[i].kind == .Directory {
+                if i == 0 {
+                    if entry_counts[i] != 0 {
+                        fail SimpleStoreError.Corrupt("root inode has a directory entry")
+                    }
+                } else if entry_counts[i] != 1 {
+                    fail SimpleStoreError.Corrupt("directory inode ${ino} has multiple directory entries")
+                }
+            } else if entry_counts[i] != state.nodes[i].nlink {
+                fail SimpleStoreError.Corrupt("inode ${ino} link count does not match its directory entries")
+            }
+        }
+    }
+
+    let visited_dirs: Vec<u8> = Vec.filled(state.nodes.len(), 0)
+    visited_dirs[0] = 1
     let stack: Vec<u64> = []
     stack.push(1)
     while stack.len() > 0 {
         let ino = stack.pop() ?? break
-        let children = state.nodes[ino - 1].children.view_of()
-        for i in 0..children.len() {
-            let child_ino = children[i]
+        let dir_index = ino - 1
+        let child_count = state.nodes[dir_index].children.len()
+        for i in 0..child_count {
+            let child_ino = state.nodes[dir_index].children[i].ino
             let child_index = child_ino - 1
-            if visited[child_index] != 0 {
-                fail SimpleStoreError.Corrupt("inode ${child_ino} is linked twice")
+            if state.nodes[child_index].kind == .Directory {
+                if visited_dirs[child_index] != 0 {
+                    fail SimpleStoreError.Corrupt("directory inode ${child_ino} is linked twice")
+                }
+                visited_dirs[child_index] = 1
+                stack.push(child_ino)
             }
-            visited[child_index] = 1
-            stack.push(child_ino)
         }
     }
     let walk_index = 0u64
     while walk_index < state.nodes.len() {
-        if state.nodes[walk_index].live && visited[walk_index] == 0 {
+        if state.nodes[walk_index].live && state.nodes[walk_index].kind == .Directory && visited_dirs[walk_index] == 0 {
             fail SimpleStoreError.Corrupt("inode ${walk_index + 1} is unreachable from the root")
         }
         walk_index += 1
@@ -366,11 +487,18 @@ pub fn SimpleState.load_persistent(data_dir: str, direct_io: bool) -> (SimpleSta
 
 priv fn clone_state(state: view SimpleState) -> SimpleState {
     let nodes: Vec<SimpleNode> = Vec.with_capacity(state.nodes.len())
-    for node in state.nodes {
+    for i in 0..state.nodes.len() {
+        let node = state.nodes[i]
+        let children: Vec<SimpleEntry> = Vec.with_capacity(node.children.len())
+        for j in 0..node.children.len() {
+            children.push(SimpleEntry {
+                name: node.children[j].name.clone(),
+                ino: node.children[j].ino,
+            })
+        }
         nodes.push(SimpleNode {
             ino: node.ino,
             parent: node.parent,
-            name: node.name.clone(),
             kind: node.kind,
             perm: node.perm,
             uid: node.uid,
@@ -382,7 +510,7 @@ priv fn clone_state(state: view SimpleState) -> SimpleState {
             mtime: node.mtime,
             ctime: node.ctime,
             data: node.data.clone(),
-            children: node.children.clone(),
+            children,
             live: node.live,
         })
     }
@@ -476,6 +604,15 @@ pub layer Filesystem.PersistentSimple(
         Shared.with_mutex(state, { mut s => {
             let next = clone_state(s)
             let reply = symlink(mut next, req, parent, name, target, owner, security_contexts)?
+            commit_candidate(mut s, move next, data_dir)?
+            reply
+        } })
+    }
+
+    fn link(req: bfuser.filesystem.RequestContext, ino: bfuser.values.INodeNo, new_parent: bfuser.values.INodeNo, new_name: [u8]) -> bfuser.filesystem.EntryReply fails { bfuser.errno.Errno } {
+        Shared.with_mutex(state, { mut s => {
+            let next = clone_state(s)
+            let reply = link(mut next, req, ino, new_parent, new_name)?
             commit_candidate(mut s, move next, data_dir)?
             reply
         } })
