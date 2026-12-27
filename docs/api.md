@@ -189,7 +189,7 @@ and forget never sends a reply. Tokio runtime modes are outside the contract.
 | INIT ABI, offered flags, atomic add and remove, and negotiated limits | `Version`, `InitFlags`, and `KernelConfig`. The protocol layer implements handshake decisions, capability checks, defaults, limit setters, and INIT reply encoding; the session owns the handshake. |
 | `mount`, `spawn_mount`, owned external `from_fd`, session `run` and `spawn` | `bfuser.linux.Config` records mount options, ACL, worker count, and fd cloning. The session owns readiness and INIT. The Linux adapter owns the mount and device fd. External fds carry no mount ownership. [#4][session], [#5][linux], [#6][helper]. |
 | Unmounter, join, unmount-then-join, and background teardown | [#4][session] owns serving and destroy ordering. [#5][linux] owns native unmount and detach outcomes. |
-| Kernel poll wakeup, entry and inode invalidation, store, delete, expiry, epoch, prune, and resend | `bfuser.session.Notification` has a variant for each. `bfuser.notifier` implements the capability and ABI gates, `ENOENT` policy, `PollNotifier`, session metadata helpers, callback delivery, and connection-bound delivery over `bfuser.session.Connection.send(ReplyFrame)`. Codec and session dispatch preserve the full received request ID, including the kernel's resend high bit; live kernel effects remain pending. |
+| Kernel poll wakeup, entry and inode invalidation, store, delete, expiry, epoch, prune, and resend | `bfuser.session.Notification` has a variant for each. `bfuser.notifier` implements the capability and ABI gates, `ENOENT` policy, `PollNotifier`, session metadata helpers, callback delivery, and connection-bound delivery over `bfuser.session.Connection.send(ReplyFrame)`. Codec and session dispatch preserve the full received request ID, including the kernel's resend high bit. [E-arm64-20261227-b](parity/evidence/E-arm64-20261227-b.md) records live arm64 poll, inode invalidation/store, and entry invalidation/expiry effects through the example callback seam; connection-bound live kernel effects remain pending. |
 | Linux backing-file registration and passthrough | `OpenReply.passthrough` takes a wire `bfuser.filesystem.BackingId`, also usable in `CreateReply`. `bfuser.linux.BackingId` implements raw and managed registration lifetime, `BackingChannel` liveness, reuse helpers, the ioctl seam, and `BackingEligibility`. `OpenReply.ordinary` returns `EINVAL` if given the passthrough flag. [P-arm64-20261227-a](parity/evidence/P-arm64-20261227-a.md) records the live arm64 open-reply path; general session reply wiring through `RequestContext` remains pending. |
 
 ### Mount helper boundary and consumer authority
@@ -242,7 +242,10 @@ backend uses native FUSE with an ABI ceiling of 7.47. The negotiated ABI and ker
 offer determine whether a feature is usable. Unrestricted ioctl gets an explicit
 `ENOSYS`. Unsupported notifier calls get `ENOTSUP`; connection-bound notifier methods send
 through the session's `Connection` service, while callback methods remain for tests and
-examples. Live kernel notification effects are not verified here. An operation such as
+examples. Live arm64 poll, inode invalidation/store, and entry invalidation/expiry
+effects are recorded in [E-arm64-20261227-b](parity/evidence/E-arm64-20261227-b.md)
+through the example callback seam; connection-bound live effects are not verified here.
+An operation such as
 `statx` can stop arriving after `ENOSYS`. These are different outcomes.
 
 Backing passthrough has deterministic adapter and reply-encoding tests plus a privileged
