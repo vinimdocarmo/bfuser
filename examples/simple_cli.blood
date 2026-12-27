@@ -1,6 +1,6 @@
 namespace bfuser.examples.simple_cli
 
-pub const USAGE: str = "usage: bfuser-example-simple [--mount-point DIR | DIR] [--data-dir DIR] [--direct-io] [--async] [--auto-unmount] [--n-threads N] [--clone-fd] [--suid] [--dev] [-o OPTION]"
+pub const USAGE: str = "usage: bfuser-example-simple [--mount-point DIR | DIR] [--data-dir DIR] [--direct-io] [--async] [--auto-unmount] [--n-threads N] [--clone-fd] [--suid] [--dev] [--idmap] [--posix-acl] [-o OPTION]"
 
 pub struct SimpleArgs {
     pub mountpoint: str,
@@ -12,6 +12,8 @@ pub struct SimpleArgs {
     pub clone_fd: bool,
     pub suid: bool,
     pub dev: bool,
+    pub idmap: bool,
+    pub posix_acl: bool,
     pub options: Vec<str>,
 }
 
@@ -44,6 +46,8 @@ pub fn parse(args: [str]) -> SimpleCli {
     let clone_fd = false
     let suid = false
     let dev = false
+    let idmap = false
+    let posix_acl = false
     let options: Vec<str> = []
     let index = 0u64
     while index < args.len() {
@@ -146,9 +150,11 @@ pub fn parse(args: [str]) -> SimpleCli {
         } else if arg == "--fsck" {
             return .Error("--fsck is not supported: the simple example has no consistency checker")
         } else if arg == "--idmap" {
-            return .Error("--idmap is not supported: the simple layer does not negotiate idmapped mounts")
+            idmap = true
+            index += 1
         } else if arg == "--posix-acl" {
-            return .Error("--posix-acl is not supported: the simple layer does not implement POSIX ACLs")
+            posix_acl = true
+            index += 1
         } else if is_option(arg) {
             return .Error("unsupported option: $arg")
         } else {
@@ -175,6 +181,8 @@ pub fn parse(args: [str]) -> SimpleCli {
         clone_fd,
         suid,
         dev,
+        idmap,
+        posix_acl,
         options,
     })
 }

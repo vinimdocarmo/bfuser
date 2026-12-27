@@ -45,6 +45,9 @@ priv struct StoredNode {
     /// Base64 of the regular file bytes or symlink target.
     data: str,
     live: bool,
+    rdev: u32 = 0,
+    crtime: bfuser.values.Timestamp = bfuser.values.Timestamp.EPOCH,
+    xattrs: Vec<StoredXattr> = [],
 }
 
 @derive(std.Json)
@@ -116,6 +119,9 @@ priv fn encode_node_record(node: SimpleNode) -> StoredNode {
             ctime: node.ctime,
             data: std.enc.base64_str(node.data.view_of(), .Standard),
             live: true,
+            rdev: node.rdev,
+            crtime: node.crtime,
+            xattrs: encode_xattrs(node.xattrs.view_of()),
         }
     } else {
         StoredNode {
@@ -388,7 +394,9 @@ priv fn decode_snapshot(text: str, direct_io: bool) -> (SimpleState, bool) fails
             cleaned = true
         }
         if live {
-            if stored.kind != .Directory && stored.kind != .RegularFile && stored.kind != .Symlink {
+            if stored.kind != .Directory && stored.kind != .RegularFile && stored.kind != .Symlink
+                && stored.kind != .NamedPipe && stored.kind != .Socket
+                && stored.kind != .CharDevice && stored.kind != .BlockDevice {
                 fail SimpleStoreError.Corrupt("inode ${stored.ino} has an unsupported file type")
             }
             let data: Vec<u8> = std.enc.base64_decode_vec(stored.data, .Standard) catch {
@@ -438,6 +446,9 @@ priv fn decode_snapshot(text: str, direct_io: bool) -> (SimpleState, bool) fails
                     })
                 }
             }
+            let .Some(decoded_xattrs) = decode_xattrs(stored.xattrs.view_of()) else {
+                fail SimpleStoreError.Corrupt("inode ${stored.ino} has an invalid extended attribute encoding")
+            };
             nodes.push(SimpleNode {
                 ino: stored.ino,
                 parent: if stored.ino == 1 { 1 } else { 0 },
@@ -454,6 +465,10 @@ priv fn decode_snapshot(text: str, direct_io: bool) -> (SimpleState, bool) fails
                 data,
                 children: [],
                 live: true,
+                rdev: stored.rdev,
+                crtime: stored.crtime,
+                xattrs: decoded_xattrs,
+                anonymous: false,
             })
         } else {
             nodes.push(SimpleNode {
@@ -744,6 +759,17 @@ pub layer Filesystem.PersistentSimple(
     move state: Shared<Mutex<SimpleState>>,
     move data_dir: str,
 ): bfuser.filesystem.Filesystem needs { std.sys.Fs } {
+    fn init(_req: bfuser.filesystem.RequestContext, mut config: bfuser.filesystem.KernelConfig) -> () fails { bfuser.filesystem.InitError } {
+        let features = Shared.with_mutex(state, { s => (s.idmapped, s.posix_acl, s.suid_support) })
+        let (idmapped, posix_acl, suid_support) = features
+        let (killpriv_negotiated, suid) = init_features(idmapped, posix_acl, suid_support, mut config)?
+        Shared.with_mutex(state, { mut s => {
+            s.killpriv_negotiated = killpriv_negotiated
+            s.suid_support = suid
+            ()
+        } })
+    }
+
     fn destroy() -> () {
         Shared.with_mutex(state, { mut s => {
             if s.store_log_end > 0 {
@@ -866,6 +892,90 @@ pub layer Filesystem.PersistentSimple(
 
     fn releasedir(_req: bfuser.filesystem.RequestContext, ino: bfuser.values.INodeNo, handle: bfuser.values.FileHandle, _flags: bfuser.flags.OpenFlags) -> () fails { bfuser.errno.Errno } {
         Shared.with_mutex(state, { mut s => release_handle(mut s, handle, ino) })
+    }
+
+    fn statx(req: bfuser.filesystem.RequestContext, ino: bfuser.values.INodeNo, handle: Option<bfuser.values.FileHandle>, _mask: bfuser.flags.StatxMask) -> bfuser.filesystem.StatxReply fails { bfuser.errno.Errno } {
+        Shared.with_mutex(state, { s => statx(s, req, ino, handle)? })
+    }
+
+    fn mknod(req: bfuser.filesystem.RequestContext, creation: bfuser.filesystem.Creation, name: [u8], kind: bfuser.values.FileType, rdev: u32) -> bfuser.filesystem.EntryReply fails { bfuser.errno.Errno } {
+        Shared.with_mutex(state, { mut s => {
+            let record = prepare_mknod(s, req, creation, name, kind, rdev)?
+            persist_and_apply(mut s, data_dir, move record)?
+            finish_entry(s)
+        } })
+    }
+
+    fn tmpfile(req: bfuser.filesystem.RequestContext, creation: bfuser.filesystem.Creation, flags: bfuser.flags.OpenFlags, _kill_suid_gid: bool) -> bfuser.filesystem.CreateReply fails { bfuser.errno.Errno } {
+        Shared.with_mutex(state, { mut s => {
+            let record = prepare_tmpfile(s, req, creation, flags)?
+            persist_and_apply(mut s, data_dir, move record)?
+            finish_tmpfile(mut s, flags)?
+        } })
+    }
+
+    fn readdirplus(_req: bfuser.filesystem.RequestContext, dir: bfuser.filesystem.DirectoryPosition, _size: u32) -> bfuser.filesystem.DirectoryPlusReply fails { bfuser.errno.Errno } {
+        Shared.with_mutex(state, { s => readdirplus(s, dir)? })
+    }
+
+    fn lseek(_req: bfuser.filesystem.RequestContext, file: bfuser.filesystem.FilePosition, whence: bfuser.flags.Whence) -> bfuser.filesystem.SeekReply fails { bfuser.errno.Errno } {
+        Shared.with_mutex(state, { s => lseek(s, file, whence)? })
+    }
+
+    fn fallocate(req: bfuser.filesystem.RequestContext, file: bfuser.filesystem.FilePosition, length: u64, mode: bfuser.flags.FallocateFlags) -> () fails { bfuser.errno.Errno } {
+        Shared.with_mutex(state, { mut s => {
+            let record = prepare_fallocate(s, req, file, length, mode)?
+            persist_and_apply(mut s, data_dir, move record)?
+            ()
+        } })
+    }
+
+    fn copy_file_range(req: bfuser.filesystem.RequestContext, source: bfuser.filesystem.FilePosition, destination: bfuser.filesystem.FilePosition, length: u64, flags: bfuser.flags.CopyFileRangeFlags) -> bfuser.filesystem.CopyReply fails { bfuser.errno.Errno } {
+        Shared.with_mutex(state, { mut s => {
+            let (record, copied) = prepare_copy_file_range(s, req, source, destination, length, flags)?
+            persist_and_apply(mut s, data_dir, move record)?
+            bfuser.filesystem.CopyReply { count: copied }
+        } })
+    }
+
+    fn setxattr(req: bfuser.filesystem.RequestContext, ino: bfuser.values.INodeNo, name: [u8], value: [u8], flags: bfuser.flags.XattrFlags, kill_sgid: bool) -> () fails { bfuser.errno.Errno } {
+        Shared.with_mutex(state, { mut s => {
+            let record = prepare_setxattr(s, req, ino, name, value, flags, kill_sgid)?
+            persist_and_apply(mut s, data_dir, move record)?
+            ()
+        } })
+    }
+
+    fn getxattr(req: bfuser.filesystem.RequestContext, ino: bfuser.values.INodeNo, name: [u8], size: u32) -> bfuser.filesystem.XattrReply fails { bfuser.errno.Errno } {
+        Shared.with_mutex(state, { s => getxattr(s, req, ino, name, size)? })
+    }
+
+    fn listxattr(req: bfuser.filesystem.RequestContext, ino: bfuser.values.INodeNo, size: u32) -> bfuser.filesystem.XattrReply fails { bfuser.errno.Errno } {
+        Shared.with_mutex(state, { s => listxattr(s, req, ino, size)? })
+    }
+
+    fn removexattr(req: bfuser.filesystem.RequestContext, ino: bfuser.values.INodeNo, name: [u8]) -> () fails { bfuser.errno.Errno } {
+        Shared.with_mutex(state, { mut s => {
+            let record = prepare_removexattr(s, req, ino, name)?
+            persist_and_apply(mut s, data_dir, move record)?
+            ()
+        } })
+    }
+
+    fn flush(_req: bfuser.filesystem.RequestContext, _ino: bfuser.values.INodeNo, _handle: bfuser.values.FileHandle, _lock_owner: bfuser.values.LockOwner) -> () fails { bfuser.errno.Errno } {
+        ()
+    }
+
+    fn fsync(_req: bfuser.filesystem.RequestContext, _ino: bfuser.values.INodeNo, _handle: bfuser.values.FileHandle, _datasync: bool) -> () fails { bfuser.errno.Errno } {
+        ()
+    }
+
+    fn fsyncdir(_req: bfuser.filesystem.RequestContext, _ino: bfuser.values.INodeNo, _handle: bfuser.values.FileHandle, _datasync: bool) -> () fails { bfuser.errno.Errno } {
+        ()
+    }
+
+    fn syncfs(_req: bfuser.filesystem.RequestContext, _ino: bfuser.values.INodeNo) -> () fails { bfuser.errno.Errno } {
+        ()
     }
 
     fn statfs(_req: bfuser.filesystem.RequestContext, _ino: bfuser.values.INodeNo) -> bfuser.filesystem.StatfsReply fails { bfuser.errno.Errno } {

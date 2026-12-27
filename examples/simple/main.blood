@@ -26,6 +26,9 @@ priv fn config_from(args: view bfuser.examples.simple_cli.SimpleArgs) -> bfuser.
     if args.dev {
         mount_options.push(.Dev)
     }
+    if args.idmap {
+        mount_options.push(.DefaultPermissions)
+    }
     if args.auto_unmount {
         mount_options.push(.AutoUnmount)
     }
@@ -33,7 +36,10 @@ priv fn config_from(args: view bfuser.examples.simple_cli.SimpleArgs) -> bfuser.
         mount_options.push(.Custom(option.clone()))
     }
     let acl: bfuser.linux.SessionAcl = if fuse_allow_other_enabled() { .All } else { .Owner }
-    if args.auto_unmount {
+    if args.idmap {
+        acl = .All
+    }
+    if args.auto_unmount && acl != .RootAndOwner {
         acl = .All
     }
     bfuser.linux.Config {
@@ -46,10 +52,17 @@ priv fn config_from(args: view bfuser.examples.simple_cli.SimpleArgs) -> bfuser.
 
 priv fn load_state(args: view bfuser.examples.simple_cli.SimpleArgs) -> (bfuser.examples.simple.SimpleState, Option<std.sys.Fs.Lock>) needs { std.sys.Fs } fails { bfuser.examples.simple.SimpleStoreError } {
     match args.data_dir {
-        .None => (bfuser.examples.simple.SimpleState.new_with(args.direct_io), .None),
+        .None => {
+            let state = bfuser.examples.simple.SimpleState.new_with(args.direct_io)
+            let state = bfuser.examples.simple.SimpleState.configure_mount_features(state, args.idmap, args.posix_acl)
+            let state = bfuser.examples.simple.SimpleState.configure_suid_support(state, args.suid)
+            (state, .None)
+        },
         .Some(data_dir) => {
             let opened = bfuser.examples.simple.SimpleState.load_persistent(data_dir, args.direct_io)?
             let (state, lock) = opened
+            let state = bfuser.examples.simple.SimpleState.configure_mount_features(state, args.idmap, args.posix_acl)
+            let state = bfuser.examples.simple.SimpleState.configure_suid_support(state, args.suid)
             (state, .Some(move lock))
         },
     }
