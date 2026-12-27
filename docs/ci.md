@@ -56,8 +56,8 @@ running any test it probes and records the actual environment:
   version, and revision.
 
 It then runs the root live-tagged tests with
-`blood test --no-color --tag live --skip-tag live-unprivileged` and the nine
-verified example smoke commands:
+`blood test --no-color --show-output --tag live --skip-tag live-unprivileged`
+and the eleven verified example smoke and persistence commands:
 
 ```sh
 bash examples/hello/smoke.sh
@@ -69,7 +69,14 @@ bash examples/simple/smoke.sh
 bash examples/simple/smoke.sh --async
 bash examples/simple/smoke.sh --direct-io
 bash examples/simple/smoke.sh --auto-unmount
+bash examples/simple/persistence_smoke.sh
+bash examples/simple/persistence_smoke.sh --async
 ```
+
+`--show-output` exposes the existing live-test diagnostic line (including the
+notifier live test's `negotiated=...` ABI and raw flag values) in
+`root-live-tests.log` and `metadata.txt` without adding per-test noise or
+inferring feature status from it.
 
 `scripts/live/run-live-ci.sh` writes `metadata.txt`, `results.tsv`, per-command
 logs, and a separate `posix-suites.txt` under the runner temp directory. The
@@ -81,11 +88,12 @@ pass. The root test summary is parsed so `failed`, `refused`, or `skipped` cases
 and an empty selection fail or report `not-verified` instead of passing.
 
 The pinned `pjdfstest` and `fuse-xfstests` suites are intentionally not bound to
-this lane. The runnable `examples/simple` is an in-memory layer that rejects the
-fixture flags `--data-dir`, `--suid`, `--dev`, `--idmap`, and `--posix-acl` and
-lacks the extended callbacks those suites exercise; see
-[`examples/simple/README.md`](../examples/simple/README.md). Their status stays
-separate in `posix-suites.txt` as `not-run-fixture-incompatible`, not `pass`.
+this lane. The runnable `examples/simple` now persists a Blood-native snapshot
+across mounts for `--data-dir`, but rejects the fixture flags `--suid`, `--dev`,
+`--idmap`, and `--posix-acl` and lacks the extended callbacks those suites
+exercise; see [`examples/simple/README.md`](../examples/simple/README.md). Their
+status stays separate in `posix-suites.txt` as
+`not-run-fixture-incompatible`, not `pass`.
 
 ## Runners and prerequisites
 
@@ -161,8 +169,10 @@ smoke commands exited 0. Its per-target records are
 [L-sync-arm64-20261227-b](parity/evidence/L-sync-arm64-20261227-b.md). The
 artifacts record kernel, runner, libc, privilege, `/dev/fuse`, helper, and
 per-case outcomes, but not FUSE ABI or negotiated capability flags, which
-remain unknown. The root live command excluded `live-unprivileged`, so
-unprivileged mode remains pending. Pinned pjdfstest and fuse-xfstests were
+remain unknown for that run. The two `examples/simple/persistence_smoke.sh`
+cases and `--show-output` ABI diagnostics were added after that run and await
+the next hosted live run. The root live command excluded `live-unprivileged`,
+so unprivileged mode remains pending. Pinned pjdfstest and fuse-xfstests were
 reported separately as `not-run-fixture-incompatible` and remain pending; the
 canonical fetched consumer was not exercised. Full live async coverage,
 feature-specific live rows, and parity row outcomes remain pending. Neither

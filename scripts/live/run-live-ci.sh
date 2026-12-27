@@ -106,7 +106,7 @@ record_all_not_verified() {
         [ -n "$name" ] || continue
         record_result "$name" "$command" not-verified - "$reason; $notes"
     done <<'EOF'
-root-live-tests|blood test --no-color --tag live --skip-tag live-unprivileged|root live-tagged tests; excludes live-unprivileged
+root-live-tests|blood test --no-color --show-output --tag live --skip-tag live-unprivileged|root live-tagged tests; excludes live-unprivileged
 hello-sync|bash examples/hello/smoke.sh|direct mount; synchronous entrypoint
 hello-async|bash examples/hello/smoke.sh --async|direct mount; session-thread async
 hello-auto-unmount|bash examples/hello/smoke.sh --auto-unmount --allow-root|AutoUnmount helper; --allow-root
@@ -116,6 +116,8 @@ simple-sync|bash examples/simple/smoke.sh|direct mount; synchronous entrypoint
 simple-async|bash examples/simple/smoke.sh --async|direct mount; session-thread async
 simple-direct-io|bash examples/simple/smoke.sh --direct-io|direct mount; direct-io entrypoint
 simple-auto-unmount|bash examples/simple/smoke.sh --auto-unmount|AutoUnmount helper; simple fixture smoke
+simple-persistence-sync|bash examples/simple/persistence_smoke.sh|direct mount; --data-dir persistence and exclusive-lock smoke; synchronous entrypoint
+simple-persistence-async|bash examples/simple/persistence_smoke.sh --async|direct mount; --data-dir persistence and exclusive-lock smoke; session-thread async
 EOF
 }
 
@@ -244,7 +246,7 @@ else
 fi
 
 if [ -r "$LIVE_PROC_FILESYSTEMS" ] && grep -Eq '[[:space:]]fuse([[:space:]]|$)' "$LIVE_PROC_FILESYSTEMS"; then
-    meta fuse_filesystem "$(grep -Eq '[[:space:]]fuse([[:space:]]|$)' "$LIVE_PROC_FILESYSTEMS" && grep '[[:space:]]fuse' "$LIVE_PROC_FILESYSTEMS" | head -n 1 || true)"
+    meta fuse_filesystem "$(grep -E '[[:space:]]fuse([[:space:]]|$)' "$LIVE_PROC_FILESYSTEMS" | head -n 1 || true)"
     meta fuse_filesystem_check ok
 else
     meta fuse_filesystem missing
@@ -413,11 +415,11 @@ meta mount_mode "direct + helper (AutoUnmount smoke uses helper)"
 meta workers "1 (examples use default single worker)"
 meta descriptor_mode "shared (examples use clone_fd false)"
 meta connection_kind "owned mount through bfuser.linux.mount_and_serve"
-meta backing_mode "none for example smoke; root live suite includes privileged backing passthrough test"
-meta suite_revisions "bfuser ${repo_revision} root live tests and examples/hello, examples/null, examples/simple smoke; pinned pjdfstest and fuse-xfstests not run"
-meta filters_and_exclusions "root live tests: --tag live --skip-tag live-unprivileged; nine verified hello/null/simple smoke commands; pinned POSIX suites excluded separately"
+meta backing_mode "none for FUSE backing in examples (simple --data-dir uses persistent snapshots); root live suite includes privileged backing passthrough test"
+meta suite_revisions "bfuser ${repo_revision} root live tests and examples/hello, examples/null, examples/simple smoke and persistence smoke; pinned pjdfstest and fuse-xfstests not run"
+meta filters_and_exclusions "root live tests: --tag live --skip-tag live-unprivileged with --show-output; eleven verified hello/null/simple smoke and persistence commands; pinned POSIX suites excluded separately"
 meta posix_suites_status "not-run-fixture-incompatible"
-meta posix_suites_reason "examples/simple is in-memory and rejects --data-dir/--suid/--dev/--idmap/--posix-acl; see examples/simple/README.md"
+meta posix_suites_reason "examples/simple persists a Blood-native snapshot but rejects --suid/--dev/--idmap/--posix-acl and lacks extended callbacks; see examples/simple/README.md"
 meta command "$0 --log-dir $LOG_DIR"
 
 if [ "$PREREQ_OK" -ne 1 ]; then
@@ -433,12 +435,14 @@ OVERALL_NOT_VERIFIED=0
 
 run_root_live_tests() {
     local log="$LOG_DIR/root-live-tests.log"
-    local cmd="blood test --no-color --tag live --skip-tag live-unprivileged"
-    local rc summary picked executed passed failed skipped refused outcome notes field value
+    local cmd="blood test --no-color --show-output --tag live --skip-tag live-unprivileged"
+    local rc summary picked executed passed failed skipped refused outcome notes field value negotiated_output
     printf '=== root-live-tests: %s\n' "$cmd"
-    (cd "$REPO_ROOT" && blood test --no-color --tag live --skip-tag live-unprivileged) >"$log" 2>&1
+    (cd "$REPO_ROOT" && blood test --no-color --show-output --tag live --skip-tag live-unprivileged) >"$log" 2>&1
     rc=$?
     cat "$log" || true
+    negotiated_output=$(grep -m 1 'bfuser-live-notifier entry-invalidation: negotiated=' "$log" 2>/dev/null || true)
+    meta root_live_negotiated_output "${negotiated_output:-not-present}"
     summary=$(grep -E '^(ok )?listed=[0-9]+ picked=[0-9]+ executed=[0-9]+ passed=[0-9]+ failed=[0-9]+ skipped=[0-9]+ refused=[0-9]+$' "$log" | tail -n 1 || true)
     picked=0
     executed=0
@@ -514,6 +518,8 @@ run_smoke_case simple-sync "direct mount; synchronous entrypoint" examples/simpl
 run_smoke_case simple-async "direct mount; session-thread async" examples/simple/smoke.sh --async
 run_smoke_case simple-direct-io "direct mount; direct-io entrypoint" examples/simple/smoke.sh --direct-io
 run_smoke_case simple-auto-unmount "AutoUnmount helper; simple fixture smoke" examples/simple/smoke.sh --auto-unmount
+run_smoke_case simple-persistence-sync "direct mount; --data-dir persistence and exclusive-lock smoke; synchronous entrypoint" examples/simple/persistence_smoke.sh
+run_smoke_case simple-persistence-async "direct mount; --data-dir persistence and exclusive-lock smoke; session-thread async" examples/simple/persistence_smoke.sh --async
 
 if [ "$OVERALL_FAILED" -ne 0 ]; then
     meta outcome_reason "one or more live cases failed"

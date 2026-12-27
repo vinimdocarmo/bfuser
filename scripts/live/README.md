@@ -166,16 +166,19 @@ touch a real mount.
   [`E-arm64-20261227-a`](../../docs/parity/evidence/E-arm64-20261227-a.md).
 - The native privileged `/dev/fuse` CI lane in
   `.github/workflows/live-linux.yml` runs `run-live-ci.sh` for the root live
-  tests and the verified hello/null/simple smoke commands on hosted x86-64 and
-  arm64. It probes and records kernel, runner, FUSE helper, privilege, mount
-  permission, and per-case outcomes, fails missing prerequisites as
-  `not-verified`, and keeps pinned POSIX suites separate. Its first hosted run
+  tests and the verified hello/null/simple smoke and `simple --data-dir`
+  persistence smoke commands on hosted x86-64 and arm64. It probes and records
+  kernel, runner, FUSE helper, privilege, mount permission, and per-case
+  outcomes, fails missing prerequisites as `not-verified`, and keeps pinned
+  POSIX suites separate. Its first hosted run
   [52107453646](https://github.com/vinimdocarmo/bfuser/actions/runs/52107453646)
   passed on both targets at `04a75d4`; the records are
   [`L-sync-x64-20261227-a`](../../docs/parity/evidence/L-sync-x64-20261227-a.md)
   and
   [`L-sync-arm64-20261227-b`](../../docs/parity/evidence/L-sync-arm64-20261227-b.md).
-  The artifact does not record negotiated FUSE ABI or capability flags.
+  That artifact does not record negotiated FUSE ABI or capability flags; the
+  persistence smoke cases and `--show-output` live diagnostics await the next
+  hosted run.
 - Run real pjdfstest and xfstests suites on disposable Linux x86-64 and arm64
   environments with `/dev/fuse` and record kernel, ABI, privilege, mount mode,
   suite revisions, exclusions, and per-case outcomes in #13's matrix. Bind

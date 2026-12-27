@@ -262,6 +262,9 @@ case "${1:-}" in
         printf 'blood 0.0.23 (test)\n'
         ;;
     test)
+        if [ -n "${MOCK_BLOOD_TEST_OUTPUT:-}" ]; then
+            printf '%s\n' "$MOCK_BLOOD_TEST_OUTPUT"
+        fi
         if [ -n "${MOCK_BLOOD_TEST_SUMMARY:-}" ]; then
             printf '%s\n' "$MOCK_BLOOD_TEST_SUMMARY"
         else
@@ -799,6 +802,15 @@ exit 0
 EOF
     chmod +x "$LIVE_CI_REPO/examples/$example/smoke.sh"
 done
+cat > "$LIVE_CI_REPO/examples/simple/persistence_smoke.sh" <<'EOF'
+#!/usr/bin/env bash
+printf '%s %s\n' "$0" "$*" >> "${SMOKE_CALL_LOG:?}"
+case "$0 $*" in
+    *"${SMOKE_FAIL_MATCH:-__never__}"*) exit 7 ;;
+esac
+exit 0
+EOF
+chmod +x "$LIVE_CI_REPO/examples/simple/persistence_smoke.sh"
 
 CI_STATUS_OK="$TMP_ROOT/ci-status-ok"
 cat > "$CI_STATUS_OK" <<'EOF'
@@ -861,6 +873,7 @@ run_live_ci() {
         MOCK_MOUNTINFO="${CI_MOUNTINFO:?}" \
         SMOKE_CALL_LOG="${SMOKE_CALL_LOG:?}" \
         MOCK_BLOOD_LOG="${MOCK_BLOOD_LOG:?}" \
+        MOCK_BLOOD_TEST_OUTPUT="${MOCK_BLOOD_TEST_OUTPUT:-}" \
         MOCK_BLOOD_TEST_SUMMARY="${MOCK_BLOOD_TEST_SUMMARY:-}" \
         MOCK_BLOOD_TEST_EXIT="${MOCK_BLOOD_TEST_EXIT:-0}" \
         SMOKE_FAIL_MATCH="${SMOKE_FAIL_MATCH:-}" \
@@ -878,6 +891,7 @@ CI_DEV_FUSE=/dev/null
 CI_HELPER_PATH="$CI_HELPER"
 CI_EXPECTED_MACHINE=x86_64
 CI_EXPECTED_TARGET=linux-x64
+MOCK_BLOOD_TEST_OUTPUT="bfuser-live-notifier entry-invalidation: negotiated=7.45 offered_flags=1 reply_flags=2 negotiated_flags=3 kernel_capabilities=4"
 : > "$SMOKE_CALL_LOG"
 : > "$MOCK_BLOOD_LOG"
 : > "$MOCK_MOUNT_LOG"
@@ -894,14 +908,23 @@ assert_contains "$(cat "$ci_ok_logs/metadata.txt")" "runner_name=test-runner" "l
 assert_contains "$(cat "$ci_ok_logs/metadata.txt")" "fuse_helper_version=fusermount3 version: 3.14.0" "live CI helper metadata"
 assert_contains "$(cat "$ci_ok_logs/metadata.txt")" "privilege=uid=0 euid=0 cap_eff=000001ffffffffff" "live CI privilege metadata"
 assert_contains "$(cat "$ci_ok_logs/metadata.txt")" "mount_permission=ok" "live CI mount probe metadata"
+assert_contains "$(cat "$ci_ok_logs/metadata.txt")" "fuse_filesystem=nodev fuse" "live CI FUSE filesystem metadata"
 assert_contains "$(cat "$ci_ok_logs/metadata.txt")" "posix_suites_status=not-run-fixture-incompatible" "live CI POSIX status separate"
-assert_contains "$(cat "$ci_ok_logs/results.tsv")" $'root-live-tests\tblood test --no-color --tag live --skip-tag live-unprivileged\tpass\t0' "live CI root test row"
-assert_eq "$(awk -F '\t' 'NR > 1 && $3 == "pass" { n++ } END { print n + 0 }' "$ci_ok_logs/results.tsv")" "10" "live CI all ten cases pass"
-assert_contains "$(cat "$MOCK_BLOOD_LOG")" "test --no-color --tag live --skip-tag live-unprivileged" "live CI root test command"
-assert_eq "$(wc -l < "$SMOKE_CALL_LOG" | tr -d ' ')" "9" "live CI runs nine smoke commands"
+assert_contains "$(cat "$ci_ok_logs/metadata.txt")" "posix_suites_reason=examples/simple persists a Blood-native snapshot" "live CI POSIX reason current"
+assert_contains "$(cat "$ci_ok_logs/metadata.txt")" "root_live_negotiated_output=bfuser-live-notifier entry-invalidation: negotiated=7.45" "live CI raw negotiated output metadata"
+assert_contains "$(cat "$ci_ok_logs/root-live-tests.log")" "negotiated=7.45" "live CI root log keeps live output"
+assert_contains "$(cat "$ci_ok_logs/results.tsv")" $'root-live-tests\tblood test --no-color --show-output --tag live --skip-tag live-unprivileged\tpass\t0' "live CI root test row"
+assert_contains "$(cat "$ci_ok_logs/results.tsv")" $'simple-persistence-sync\tbash examples/simple/persistence_smoke.sh\tpass\t0' "live CI persistence sync row"
+assert_contains "$(cat "$ci_ok_logs/results.tsv")" $'simple-persistence-async\tbash examples/simple/persistence_smoke.sh --async\tpass\t0' "live CI persistence async row"
+assert_eq "$(awk -F '\t' 'NR > 1 && $3 == "pass" { n++ } END { print n + 0 }' "$ci_ok_logs/results.tsv")" "12" "live CI all twelve cases pass"
+assert_contains "$(cat "$MOCK_BLOOD_LOG")" "test --no-color --show-output --tag live --skip-tag live-unprivileged" "live CI root test command"
+assert_eq "$(wc -l < "$SMOKE_CALL_LOG" | tr -d ' ')" "11" "live CI runs eleven smoke commands"
 assert_contains "$(cat "$SMOKE_CALL_LOG")" "examples/hello/smoke.sh --async" "live CI hello async smoke"
 assert_contains "$(cat "$SMOKE_CALL_LOG")" "examples/simple/smoke.sh --auto-unmount" "live CI simple auto-unmount smoke"
-ok "live CI records metadata, root live tests, and all nine smoke outcomes"
+assert_contains "$(cat "$SMOKE_CALL_LOG")" "examples/simple/persistence_smoke.sh" "live CI persistence sync smoke"
+assert_contains "$(cat "$SMOKE_CALL_LOG")" "examples/simple/persistence_smoke.sh --async" "live CI persistence async smoke"
+MOCK_BLOOD_TEST_OUTPUT=""
+ok "live CI records metadata, root live tests, and all eleven smoke outcomes"
 
 ci_missing_logs="$TMP_ROOT/ci-missing-fuse-logs"
 ci_missing_mountinfo="$TMP_ROOT/ci-missing-fuse-mountinfo"
@@ -928,6 +951,7 @@ assert_contains "$(cat "$ci_missing_logs/metadata.txt")" "outcome=not-verified" 
 assert_contains "$(cat "$ci_missing_logs/metadata.txt")" "dev_fuse=missing" "missing /dev/fuse metadata"
 assert_contains "$(cat "$ci_missing_logs/metadata.txt")" "outcome_reason=missing prerequisite" "missing /dev/fuse reason"
 assert_eq "$(awk -F '\t' 'NR > 1 && $3 == "pass" { n++ } END { print n + 0 }' "$ci_missing_logs/results.tsv")" "0" "missing /dev/fuse cannot record a pass"
+assert_eq "$(awk -F '\t' 'NR > 1 && $3 == "not-verified" { n++ } END { print n + 0 }' "$ci_missing_logs/results.tsv")" "12" "missing /dev/fuse records all twelve cases not-verified"
 assert_not_contains "$(cat "$MOCK_BLOOD_LOG")" "test" "missing /dev/fuse does not run blood test"
 assert_eq "$(wc -l < "$SMOKE_CALL_LOG" | tr -d ' ')" "0" "missing /dev/fuse does not run smoke"
 CI_DEV_FUSE=/dev/null
@@ -1029,7 +1053,7 @@ if [ "$status" -eq 0 ]; then
     fail "live CI skipped blood test must not pass"
 fi
 assert_contains "$(cat "$ci_skip_logs/metadata.txt")" "outcome=not-verified" "skipped live test outcome"
-assert_contains "$(cat "$ci_skip_logs/results.tsv")" $'root-live-tests\tblood test --no-color --tag live --skip-tag live-unprivileged\tnot-verified' "skipped live test row is not pass"
+assert_contains "$(cat "$ci_skip_logs/results.tsv")" $'root-live-tests\tblood test --no-color --show-output --tag live --skip-tag live-unprivileged\tnot-verified' "skipped live test row is not pass"
 ok "live CI treats skipped live tests as not-verified, never pass"
 
 ci_smoke_logs="$TMP_ROOT/ci-smokefail-logs"
