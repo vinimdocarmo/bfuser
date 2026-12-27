@@ -37,8 +37,12 @@ Supported flags:
   base64 byte fields. It is not the upstream Rust `superblock`, `inodes`,
   `contents`, or MessagePack layout. Mutating callbacks persist a candidate
   tree before replacing the live tree, so an I/O failure answers `EIO` without
-  applying the mutation or leaking handles in memory. One active server must
-  own `DIR` at a time; concurrent instances are not locked and are unsupported.
+  applying the mutation or leaking handles in memory. Startup takes a
+  nonblocking exclusive OS lock on the sentinel `DIR/.simple-state.json.lock`
+  before cleanup or snapshot loading and holds it for the mounted server's
+  lifetime. A second server on the same `DIR` exits 1 with an already-locked
+  diagnostic without touching the snapshot; the sentinel is never deleted and
+  the kernel releases the lock on process exit or crash.
 - `--direct-io` sets `FOPEN_DIRECT_IO` on file and directory open replies
 - `--async` selects `SyncFilesystem.SessionThread` with `SessionInterrupt.Live`
   instead of the synchronous adapter; Tokio runtime modes are not provided
@@ -68,10 +72,11 @@ examples/simple/smoke.sh --async
 examples/simple/smoke.sh --auto-unmount
 ```
 
-[`persistence_smoke.sh`](persistence_smoke.sh) builds the example, writes a
-nested tree and metadata through `--data-dir`, unmounts, remounts and reads it
-back, modifies a file through the remount, and verifies a third mount sees the
-change:
+[`persistence_smoke.sh`](persistence_smoke.sh) builds the example, rejects a
+second concurrent server on the same store without changing the snapshot,
+writes a nested tree and metadata through `--data-dir`, unmounts, remounts and
+reads it back, modifies a file through the remount, and verifies a third mount
+sees the change:
 
 ```sh
 examples/simple/persistence_smoke.sh

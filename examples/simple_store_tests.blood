@@ -49,7 +49,10 @@ priv fn persistent_write_phase() needs {
     bfuser.errno.Errno,
     bfuser.examples.simple.SimpleStoreError,
 } {
-    let state = Shared.new_mutex(bfuser.examples.simple.SimpleState.load_persistent("/data", false)?)
+    let loaded = bfuser.examples.simple.SimpleState.load_persistent("/data", false)?
+    let (initial, lock) = loaded
+    defer std.sys.Fs.Lock.release(move lock)
+    let state = Shared.new_mutex(initial)
     defer Shared.release_mutex(move state)
     provide { bfuser.examples.simple.Filesystem.PersistentSimple(Shared.share(state), "/data") } {
         let req = owner_request()
@@ -125,7 +128,10 @@ priv fn persistent_read_phase() needs {
     bfuser.errno.Errno,
     bfuser.examples.simple.SimpleStoreError,
 } {
-    let state = Shared.new_mutex(bfuser.examples.simple.SimpleState.load_persistent("/data", false)?)
+    let loaded = bfuser.examples.simple.SimpleState.load_persistent("/data", false)?
+    let (initial, lock) = loaded
+    defer std.sys.Fs.Lock.release(move lock)
+    let state = Shared.new_mutex(initial)
     defer Shared.release_mutex(move state)
     provide { bfuser.examples.simple.Filesystem.PersistentSimple(Shared.share(state), "/data") } {
         let req = owner_request()
@@ -213,7 +219,10 @@ priv fn persistent_after_remount_phase() needs {
     bfuser.errno.Errno,
     bfuser.examples.simple.SimpleStoreError,
 } {
-    let state = Shared.new_mutex(bfuser.examples.simple.SimpleState.load_persistent("/data", true)?)
+    let loaded = bfuser.examples.simple.SimpleState.load_persistent("/data", true)?
+    let (initial, lock) = loaded
+    defer std.sys.Fs.Lock.release(move lock)
+    let state = Shared.new_mutex(initial)
     defer Shared.release_mutex(move state)
     provide { bfuser.examples.simple.Filesystem.PersistentSimple(Shared.share(state), "/data") } {
         let req = owner_request()
@@ -268,7 +277,11 @@ test "persistent simple store refuses a corrupt snapshot without overwriting it"
             .Err(bfuser.examples.simple.SimpleStoreError.Corrupt(reason)) => {
                 assert reason.starts_with("invalid JSON")
             },
-            _ => assert false,
+            .Err(_) => assert false,
+            .Ok((_state, lock)) => {
+                std.sys.Fs.Lock.release(move lock)
+                assert false
+            },
         }
         assert std.sys.Fs.read_text("/bad/simple-state.json")? == "{not json"
 
@@ -281,16 +294,21 @@ test "persistent simple store refuses a corrupt snapshot without overwriting it"
             .Err(bfuser.examples.simple.SimpleStoreError.Corrupt(reason)) => {
                 assert reason == "snapshot has no root inode"
             },
-            _ => assert false,
+            .Err(_) => assert false,
+            .Ok((_state, lock)) => {
+                std.sys.Fs.Lock.release(move lock)
+                assert false
+            },
         }
     }
 }
 
 test "persistent simple layer maps snapshot write failures to EIO without mutating memory" {
     provide { std.sys.MemFs } {
-        let state = Shared.new_mutex(
-            bfuser.examples.simple.SimpleState.load_persistent("/fail", false)?
-        )
+        let loaded = bfuser.examples.simple.SimpleState.load_persistent("/fail", false)?
+        let (initial, lock) = loaded
+        defer std.sys.Fs.Lock.release(move lock)
+        let state = Shared.new_mutex(initial)
         defer Shared.release_mutex(move state)
         provide { bfuser.examples.simple.Filesystem.PersistentSimple(Shared.share(state), "/fail") } {
             let req = owner_request()
@@ -373,6 +391,87 @@ test "persistent simple layer maps snapshot write failures to EIO without mutati
     }
 }
 
+test "persistent simple store lock rejects a second owner and reopens after release" {
+    provide { std.sys.MemFs } {
+        {
+            let loaded = bfuser.examples.simple.SimpleState.load_persistent("/locked", false)?
+            let (initial, lock) = loaded
+            defer std.sys.Fs.Lock.release(move lock)
+            let state = Shared.new_mutex(initial)
+            defer Shared.release_mutex(move state)
+            provide { bfuser.examples.simple.Filesystem.PersistentSimple(Shared.share(state), "/locked") } {
+                let req = owner_request()
+                let flags = bfuser.flags.OpenFlags { bits: 2 }
+                let created = bfuser.filesystem.Filesystem.create(
+                    req,
+                    creation(bfuser.values.INodeNo.ROOT, 0o644, 0),
+                    std.bytes.of_str("owned.txt"),
+                    flags,
+                    false,
+                )?
+                let owned_ino = created.entry.attr.ino
+                let owned_handle = created.opened.handle
+                bfuser.filesystem.Filesystem.write(
+                    req,
+                    file_at(owned_ino, owned_handle, 0),
+                    std.bytes.of_str("owned"),
+                    bfuser.flags.WriteFlags.empty(),
+                    flags,
+                    .None,
+                )?
+                bfuser.filesystem.Filesystem.release(
+                    req,
+                    owned_ino,
+                    owned_handle,
+                    bfuser.flags.OpenFlags { bits: 0 },
+                    .None,
+                    false,
+                )?
+            }
+            let first_snapshot = std.sys.Fs.read_text("/locked/simple-state.json")?
+            let second = try bfuser.examples.simple.SimpleState.load_persistent("/locked", false)
+            match move second {
+                .Ok((_state, second_lock)) => {
+                    std.sys.Fs.Lock.release(move second_lock)
+                    assert false
+                },
+                .Err(bfuser.examples.simple.SimpleStoreError.Busy(path)) => {
+                    assert path == "/locked/simple-state.json"
+                },
+                .Err(_) => assert false,
+            }
+            assert std.sys.Fs.read_text("/locked/simple-state.json")? == first_snapshot
+        }
+
+        let reopened = bfuser.examples.simple.SimpleState.load_persistent("/locked", false)?
+        let (initial, lock) = reopened
+        defer std.sys.Fs.Lock.release(move lock)
+        let state = Shared.new_mutex(initial)
+        defer Shared.release_mutex(move state)
+        provide { bfuser.examples.simple.Filesystem.PersistentSimple(Shared.share(state), "/locked") } {
+            let req = owner_request()
+            let owned = bfuser.filesystem.Filesystem.lookup(
+                req,
+                bfuser.values.INodeNo.ROOT,
+                std.bytes.of_str("owned.txt"),
+            )?
+            let empty_flags = bfuser.flags.OpenFlags { bits: 0 }
+            let opened = bfuser.filesystem.Filesystem.open(req, owned.attr.ino, empty_flags, false)?
+            let content = bfuser.examples.support.read_bytes(
+                bfuser.filesystem.Filesystem.read(
+                    req,
+                    file_at(owned.attr.ino, opened.handle, 0),
+                    100,
+                    empty_flags,
+                    .None,
+                )?,
+            )
+            assert content == std.bytes.of_str("owned")
+            bfuser.filesystem.Filesystem.release(req, owned.attr.ino, opened.handle, empty_flags, .None, false)?
+        }
+    }
+}
+
 test "persistent simple store initializes a fresh root and cleans stale temps" {
     provide { std.sys.MemFs } {
         std.sys.Fs.make_dir_all("/init")?
@@ -381,11 +480,13 @@ test "persistent simple store initializes a fresh root and cleans stale temps" {
             std.bytes.of_str("stale temporary snapshot"),
         )?
         std.sys.Fs.write("/init/unrelated.txt", std.bytes.of_str("keep"))?
-        let state = Shared.new_mutex(
-            bfuser.examples.simple.SimpleState.load_persistent("/init", false)?
-        )
+        let loaded = bfuser.examples.simple.SimpleState.load_persistent("/init", false)?
+        let (initial, lock) = loaded
+        defer std.sys.Fs.Lock.release(move lock)
+        let state = Shared.new_mutex(initial)
         defer Shared.release_mutex(move state)
         assert std.sys.Fs.exists("/init/simple-state.json")?
+        assert std.sys.Fs.exists("/init/.simple-state.json.lock")?
         assert !std.sys.Fs.exists("/init/.simple-state.json.blood-tmp-1-0")?
         assert std.sys.Fs.read_text("/init/unrelated.txt")? == "keep"
         provide { bfuser.examples.simple.Filesystem.PersistentSimple(Shared.share(state), "/init") } {

@@ -8,6 +8,7 @@ priv const SNAPSHOT_VERSION: u64 = 1
 pub enum SimpleStoreError {
     Io(std.sys.IoError),
     Corrupt(str),
+    Busy(str),
 }
 
 /// One diagnostic line for [[SimpleStoreError]].
@@ -15,6 +16,7 @@ pub fn SimpleStoreError.message(error: SimpleStoreError) -> str {
     match error {
         .Io(io_error) => "persistent simple store I/O error at ${io_error.path}: ${io_error.kind.message()}",
         .Corrupt(reason) => "persistent simple store is unreadable: ${reason}",
+        .Busy(path) => "persistent simple store is already locked: ${path}",
     }
 }
 
@@ -258,22 +260,7 @@ priv fn decode_snapshot(text: str, direct_io: bool) -> (SimpleState, bool) fails
     (state, cleaned)
 }
 
-/// Open the backing directory `data_dir` and recover the persistent tree, or initialize a fresh
-/// root when no snapshot exists. Stale atomic-write temporaries are removed, and a snapshot that
-/// cannot be parsed is refused instead of overwritten. After a crash, unlinked inodes without
-/// persisted handles are cleaned up. The directory must belong to one active server at a time;
-/// no inter-process lock is taken.
-pub fn SimpleState.load_persistent(data_dir: str, direct_io: bool) -> SimpleState needs { std.sys.Fs } fails { SimpleStoreError } {
-    if data_dir.len() == 0 {
-        fail SimpleStoreError.Corrupt("data directory path is empty")
-    }
-    let dir_created: Result<(), std.sys.IoError> = try {
-        std.sys.Fs.make_dir_all(data_dir)?
-    };
-    match move dir_created {
-        .Ok(_) => (),
-        .Err(error) => fail SimpleStoreError.Io(move error),
-    }
+priv fn load_locked(data_dir: str, direct_io: bool) -> SimpleState needs { std.sys.Fs } fails { SimpleStoreError } {
     let cleaned: Result<(), std.sys.IoError> = try {
         cleanup_stale_temps(data_dir)?
     };
@@ -321,6 +308,47 @@ pub fn SimpleState.load_persistent(data_dir: str, direct_io: bool) -> SimpleStat
         }
     }
     state
+}
+
+/// Open the backing directory `data_dir`, acquire its process-held exclusive OS lock, and recover
+/// the persistent tree, or initialize a fresh root when no snapshot exists. The lock sentinel is
+/// `<data_dir>/.simple-state.json.lock`; it is never unlinked, and the caller holds the returned
+/// guard until serving ends. Another process opening the same store fails `SimpleStoreError.Busy`
+/// before cleanup or snapshot access. Stale atomic-write temporaries are removed, and a snapshot
+/// that cannot be parsed is refused instead of overwritten. After a crash, unlinked inodes without
+/// persisted handles are cleaned up.
+pub fn SimpleState.load_persistent(data_dir: str, direct_io: bool) -> (SimpleState, std.sys.Fs.Lock) needs { std.sys.Fs } fails { SimpleStoreError } {
+    if data_dir.len() == 0 {
+        fail SimpleStoreError.Corrupt("data directory path is empty")
+    }
+    let dir_created: Result<(), std.sys.IoError> = try {
+        std.sys.Fs.make_dir_all(data_dir)?
+    };
+    match move dir_created {
+        .Ok(_) => (),
+        .Err(error) => fail SimpleStoreError.Io(move error),
+    }
+    let path = state_path(data_dir)
+    let acquired: Result<Option<std.sys.Fs.Lock>, std.sys.IoError> = try {
+        std.sys.Fs.try_lock_path(path, .Exclusive)?
+    };
+    let lock_opt = match move acquired {
+        .Ok(value) => value,
+        .Err(error) => fail SimpleStoreError.Io(move error),
+    };
+    let .Some(lock) = lock_opt else {
+        fail SimpleStoreError.Busy(path)
+    };
+    let loaded: Result<SimpleState, SimpleStoreError> = try {
+        load_locked(data_dir, direct_io)?
+    };
+    match move loaded {
+        .Ok(state) => (state, move lock),
+        .Err(error) => {
+            std.sys.Fs.Lock.release(move lock)
+            fail error
+        },
+    }
 }
 
 priv fn clone_state(state: view SimpleState) -> SimpleState {
