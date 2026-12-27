@@ -44,8 +44,10 @@ temporary directory, mounts the filesystem, and exercises the real kernel
 ioctl path:
 
 - `FIOC_GET_SIZE` initially reports zero;
-- `FIOC_SET_SIZE` grows the content to five zero bytes and `FIOC_GET_SIZE`
-  reports five;
+- `FIOC_SET_SIZE` grows author content length to five and `FIOC_GET_SIZE`
+  reports five (zero-filled content bytes are covered by
+  `examples/ioctl_tests.blood` because the fixed zero attribute size keeps
+  kernel reads at EOF);
 - the fixed upstream zero attribute size keeps a kernel read at EOF, matching
   the `fioc` fixture;
 - shrinking to two bytes updates `FIOC_GET_SIZE` to two;

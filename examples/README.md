@@ -20,9 +20,12 @@ existing callback layers with live smoke scripts. The effect packages
 [`poll_client`](poll_client/README.md),
 [`notify_inval_inode`](notify_inval_inode/README.md), and
 [`notify_inval_entry`](notify_inval_entry/README.md) serve the effect layers
-with live client/notification smokes. They share the verified Linux mount
-entrypoint; backing workflows remain pending, and the in-memory `simple`
-package is not the pinned xfstests `--data-dir` fixture.
+with live client/notification smokes. `examples/ioctl` uses the shared
+`bfuser.linux.mount_and_serve` entrypoint; the poll and notification packages
+reuse the mount, transport, session, and unmount pieces directly so they retain
+the mounted descriptor for notifier callback frames. Backing workflows remain
+pending, and the in-memory `simple` package is not the pinned xfstests
+`--data-dir` fixture.
 
 ## Verify mount-free
 

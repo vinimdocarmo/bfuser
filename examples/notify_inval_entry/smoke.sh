@@ -96,34 +96,49 @@ if [ "$mounted" -ne 1 ]; then
     exit 1
 fi
 
-first="$(ls -1 "$MNT" | head -n 1)"
+current_entry_name() {
+    local candidate
+    for _ in $(seq 1 20); do
+        if candidate="$(ls -1 "$MNT" 2>/dev/null | head -n 1)" && [ -n "$candidate" ] && [ -e "$MNT/$candidate" ]; then
+            printf '%s' "$candidate"
+            return 0
+        fi
+        sleep 0.1
+    done
+    return 1
+}
+
+if ! first="$(current_entry_name)"; then
+    echo "smoke: could not resolve a listed clock entry" >&2
+    exit 1
+fi
 case "$first" in
     Time_is_[0-9]*) ;;
     *) echo "smoke: unexpected clock entry name: $first" >&2; exit 1 ;;
 esac
-test -e "$MNT/$first"
 sleep 1.6
-second="$(ls -1 "$MNT" | head -n 1)"
+if ! second="$(current_entry_name)"; then
+    echo "smoke: could not resolve an updated clock entry" >&2
+    exit 1
+fi
 case "$second" in
     Time_is_[0-9]*) ;;
     *) echo "smoke: unexpected updated entry name: $second" >&2; exit 1 ;;
 esac
+if [ "$first" = "$second" ]; then
+    echo "smoke: clock entry name did not refresh: $first" >&2
+    exit 1
+fi
 if [ "$EXPECT_CHANGE" -eq 1 ]; then
-    if [ "$first" = "$second" ]; then
-        echo "smoke: clock entry name did not refresh: $first" >&2
-        exit 1
-    fi
     if [ -e "$MNT/$first" ]; then
         echo "smoke: old clock entry still resolved after notification: $first" >&2
         exit 1
     fi
-    test -e "$MNT/$second"
 else
     if [ ! -e "$MNT/$first" ]; then
         echo "smoke: cached entry disappeared despite --no-notify: $first" >&2
         exit 1
     fi
-    test -e "$MNT/$second"
 fi
 
 unmount_mount
@@ -137,6 +152,11 @@ fi
 SERVER_PID=""
 if is_mounted; then
     echo "smoke: mount remained after external unmount" >&2
+    exit 1
+fi
+if grep -q "notification failed" "$ERR"; then
+    echo "smoke: notifier reported a failure" >&2
+    cat "$ERR" >&2 || true
     exit 1
 fi
 if [ "$EXPECT_CHANGE" -eq 1 ]; then
