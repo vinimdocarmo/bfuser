@@ -29,8 +29,11 @@ with live client/notification smokes. `examples/ioctl` uses the shared
 run the session on `Session.with_background_context` with an owned
 `Connection.Linux(transport.state())` handle so update loops call the notifier
 connection methods while the session serves, then clean up through the mount
-owner and transport. Backing workflows remain
-pending. The `simple` package persists a Blood-native tree in `--data-dir`
+owner and transport. The
+[`passthrough`](passthrough/README.md) and
+[`passthrough_fork`](passthrough_fork/README.md) packages exercise managed and
+broker-owned backing registrations through real mounts where FUSE passthrough
+is available. The `simple` package persists a Blood-native tree in `--data-dir`
 mode but does not yet satisfy the pinned xfstests fixture contract.
 
 ## Verify mount-free
