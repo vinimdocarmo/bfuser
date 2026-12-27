@@ -1,10 +1,14 @@
 # Live POSIX suite preparation
 
 Prepared runners, checks, and the native `/dev/fuse` live CI lane for issue
-#14. No pinned pjdfstest or fuse-xfstests suite run has been executed and no
-matrix cell or pass is recorded here. The separate live CI lane runs the root
-live tests and supported hello/null/simple smoke commands only; its hosted
-execution evidence still needs to be recorded under `docs/parity/evidence/`.
+#14. No pinned pjdfstest or fuse-xfstests suite run has been executed. The
+separate hosted live CI lane ran the root live tests and supported
+hello/null/simple smoke commands; its per-target evidence is recorded in
+[`L-sync-x64-20261227-a`](../../docs/parity/evidence/L-sync-x64-20261227-a.md)
+and
+[`L-sync-arm64-20261227-b`](../../docs/parity/evidence/L-sync-arm64-20261227-b.md),
+with FUSE ABI/feature prerequisites unknown in the artifacts. Pinned POSIX
+suites remain pending.
 
 Blocked POSIX work remains until the bfuser examples and a mount fixture exist:
 bind one of the compatible fixture commands to the bfuser example filesystem,
@@ -166,7 +170,12 @@ touch a real mount.
   arm64. It probes and records kernel, runner, FUSE helper, privilege, mount
   permission, and per-case outcomes, fails missing prerequisites as
   `not-verified`, and keeps pinned POSIX suites separate. Its first hosted run
-  and evidence record remain pending.
+  [52107453646](https://github.com/vinimdocarmo/bfuser/actions/runs/52107453646)
+  passed on both targets at `04a75d4`; the records are
+  [`L-sync-x64-20261227-a`](../../docs/parity/evidence/L-sync-x64-20261227-a.md)
+  and
+  [`L-sync-arm64-20261227-b`](../../docs/parity/evidence/L-sync-arm64-20261227-b.md).
+  The artifact does not record negotiated FUSE ABI or capability flags.
 - Run real pjdfstest and xfstests suites on disposable Linux x86-64 and arm64
   environments with `/dev/fuse` and record kernel, ABI, privilege, mount mode,
   suite revisions, exclusions, and per-case outcomes in #13's matrix. Bind
