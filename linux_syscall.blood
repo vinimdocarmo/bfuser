@@ -1,8 +1,9 @@
 namespace bfuser.linux
 
 /// The Linux kernel and libc interactions the adapter needs. Adapter tests provide a
-/// scripted layer; production code uses `Kernel.Libc`.
-pub service Kernel {
+/// scripted layer; production code uses `Kernel.Libc`. These calls are stateless syscalls,
+/// so the service is shareable for `bfuser.session.Connection.Linux`.
+pub shareable service Kernel {
     /// Opens a path with Linux `open(2)` flags and returns a raw descriptor.
     fn open(path: str, flags: i32, mode: u32) -> i32 fails { std.os.Errno };
 
@@ -48,8 +49,8 @@ pub service Kernel {
 
 /// Kernel calls missing from Blood's `std.os.Libc` service. `MountSyscalls.Native`
 /// implements them with direct named FFI; adapter tests replace the whole `Kernel`
-/// service instead.
-pub service MountSyscalls {
+/// service instead. The calls are stateless, so the service is shareable with `Kernel`.
+pub shareable service MountSyscalls {
     fn getuid() -> u32;
     fn getgid() -> u32;
     fn page_size() -> u32 fails { std.os.Errno };

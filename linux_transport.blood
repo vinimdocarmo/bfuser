@@ -1,0 +1,130 @@
+namespace bfuser.linux
+
+/// Shared ownership state for one Linux device connection lent to the session through
+/// `bfuser.session.Connection`. `None` means the caller closed the descriptor.
+pub struct LinuxTransportState {
+    priv connection: Option<LinuxConnection>,
+}
+
+/// Owns one Linux FUSE device connection and adapts it to the session transport seam.
+/// The descriptor stays owned here; a session ending or disconnecting never closes it.
+/// Call `close` after the `provide` block that serves the connection finishes.
+///
+/// This pure transport adapter does not construct a `Session`. A future Linux mount/start
+/// entrypoint that constructs one must supply the effective owner UID (`geteuid`, not
+/// `getuid`) through `Session.new_with_owner` or `Session.set_owner_uid` before serving,
+/// so the default `SessionAcl.Owner` and `SessionAcl.RootAndOwner` checks do not reject
+/// callers with an absent owner UID.
+pub linear struct LinuxTransport {
+    priv state: std.sync.Shared<std.sync.Mutex<LinuxTransportState>>,
+}
+
+pub fn LinuxTransport.new(move connection: LinuxConnection) -> LinuxTransport {
+    LinuxTransport {
+        state: std.sync.Shared.new_mutex(LinuxTransportState {
+            connection: .Some(move connection),
+        }),
+    }
+}
+
+/// A shared handle for `Connection.Linux`. The layer releases its reference when its
+/// `provide` block ends.
+pub fn LinuxTransport.state(transport: LinuxTransport) -> std.sync.Shared<std.sync.Mutex<LinuxTransportState>> {
+    transport.state.share()
+}
+
+/// The raw descriptor while it is owned here, or `None` after `close`.
+pub fn LinuxTransport.raw_fd(transport: LinuxTransport) -> Option<i32> {
+    std.sync.Shared.with_mutex(transport.state, { state =>
+        if state.connection is .Some(connection) {
+            .Some(connection.raw_fd())
+        } else {
+            .None
+        }
+    })
+}
+
+/// Take the owned descriptor back without closing it. The caller becomes responsible for
+/// closing it through `LinuxConnection.close`; a later `receive` reports `.Disconnected`
+/// and a later `send` fails with `EBADF`.
+pub fn LinuxTransport.take_connection(move transport: LinuxTransport) -> Option<LinuxConnection> {
+    let LinuxTransport { state } = move transport
+    let connection: Option<LinuxConnection> = std.sync.Shared.with_mutex(state, { mut current =>
+        std.Option.take(mut current.connection)
+    })
+    std.sync.Shared.release_mutex(move state)
+    connection
+}
+
+/// Closes the owned descriptor once and releases the shared state. Calling this after
+/// the serving `provide` block drops the layer's reference is the normal path; a later
+/// `receive` reports `.Disconnected` and a later `send` fails with `EBADF`.
+pub fn LinuxTransport.close(move transport: LinuxTransport) -> () needs { Kernel } {
+    let connection: Option<LinuxConnection> = LinuxTransport.take_connection(move transport)
+    match move connection {
+        .Some(owned) => owned.close(),
+        .None => (),
+    }
+}
+
+priv fn receive_event(
+    state: view std.sync.Shared<std.sync.Mutex<LinuxTransportState>>,
+) -> ReadEvent needs { Kernel } fails { bfuser.errno.Errno } {
+    let outcome: Result<ReadEvent, bfuser.errno.Errno> = std.sync.Shared.with_mutex(state, { mut current =>
+        let taken: Option<LinuxConnection> = std.Option.take(mut current.connection)
+        match move taken {
+            .Some(connection) => {
+                let event: Result<ReadEvent, bfuser.errno.Errno> = try connection.read_request()
+                current.connection = .Some(move connection)
+                event
+            },
+            .None => .Ok(.Disconnected),
+        }
+    })
+    match outcome {
+        .Ok(event) => event,
+        .Err(error) => fail error,
+    }
+}
+
+priv fn send_frame(
+    state: view std.sync.Shared<std.sync.Mutex<LinuxTransportState>>,
+    frame: bfuser.protocol.ReplyFrame,
+) -> u64 needs { Kernel } fails { bfuser.errno.Errno } {
+    let outcome: Result<u64, bfuser.errno.Errno> = std.sync.Shared.with_mutex(state, { mut current =>
+        if current.connection is .Some(connection) {
+            try connection.write_frame(frame)
+        } else {
+            .Err(bfuser.errno.Errno.EBADF)
+        }
+    })
+    match outcome {
+        .Ok(written) => written,
+        .Err(error) => fail error,
+    }
+}
+
+/// Adapt the Linux device connection to the session's shareable `Connection` seam.
+/// Requests, end-of-stream, disconnect, and transport errors pass through unchanged;
+/// replies keep their vectored `ReplyFrame.parts` through `write_frame`.
+pub layer bfuser.session.Connection.Linux(
+    move state: std.sync.Shared<std.sync.Mutex<LinuxTransportState>>,
+): bfuser.session.Connection needs { Kernel } {
+    fn receive() -> bfuser.session.Incoming fails { bfuser.errno.Errno } {
+        let outcome: ReadEvent = receive_event(state)?
+        match move outcome {
+            .Request(frame) => .Request(move frame),
+            .EndOfStream => .EndOfStream,
+            .Disconnected => .Disconnected,
+        }
+    }
+
+    fn send(move frame: bfuser.protocol.ReplyFrame) fails { bfuser.errno.Errno } {
+        let expected = frame.total_len.to_u64()
+        let actual: u64 = send_frame(state, frame)?
+        if actual != expected {
+            fail bfuser.errno.Errno.EIO
+        }
+        ()
+    }
+}

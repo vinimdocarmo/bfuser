@@ -1,0 +1,376 @@
+namespace bfuser.linux
+
+@derive(Eq, Show)
+enum TransportReadStep {
+    Chunk(Vec<u8>),
+    Err(i32),
+    Eof,
+}
+
+@derive(Eq, Show)
+struct TransportWrite {
+    fd: i32,
+    segments: Vec<Vec<u8>>,
+    total: u64,
+}
+
+struct TransportFakeState {
+    read_script: Vec<TransportReadStep> = [],
+    read_index: u64 = 0,
+    read_fds: Vec<i32> = [],
+    write_calls: Vec<TransportWrite> = [],
+    writev_errno: i32 = 0,
+    writev_limit: u64 = 0,
+    close_calls: Vec<i32> = [],
+    mount_calls: u64 = 0,
+    umount_calls: u64 = 0,
+}
+
+priv layer Kernel.TransportFake(move state: Shared<Mutex<TransportFakeState>>): Kernel {
+    fn open(_path: str, _flags: i32, _mode: u32) -> i32 fails { std.os.Errno } {
+        fail std.os.Errno { code: bfuser.errno.Errno.ENOENT.code() }
+    }
+
+    fn close(fd: i32) -> () fails { std.os.Errno } {
+        Shared.with_mutex(state, { mut s => s.close_calls.push(fd) })
+        ()
+    }
+
+    fn read(fd: i32, mut buf: [u8]) -> u64 fails { std.os.Errno } {
+        let step: TransportReadStep = Shared.with_mutex(state, { mut s => {
+            s.read_fds.push(fd)
+            let scripted = s.read_script.get_cloned(s.read_index)
+            let next = match scripted {
+                .Some(value) => value,
+                .None => TransportReadStep.Eof,
+            }
+            s.read_index += 1
+            next
+        } })
+        match step {
+            .Err(code) => fail std.os.Errno { code },
+            .Eof => 0,
+            .Chunk(chunk) => {
+                if chunk.len() > buf.len() {
+                    fail std.os.Errno { code: std.os.EINVAL }
+                }
+                for i in 0..chunk.len() {
+                    buf[i] = chunk[i]
+                }
+                chunk.len()
+            },
+        }
+    }
+
+    fn writev(fd: i32, parts: [[u8]]) -> u64 fails { std.os.Errno } {
+        let outcome: Result<u64, i32> = Shared.with_mutex(state, { mut s => {
+            let segments: Vec<Vec<u8>> = []
+            let total: u64 = 0
+            for part in parts {
+                let segment: Vec<u8> = []
+                segment.push_bytes(part)
+                let length = segment.len()
+                segments.push(move segment)
+                total += length
+            }
+            s.write_calls.push(TransportWrite { fd, segments, total })
+            if s.writev_errno != 0 {
+                .Err(s.writev_errno)
+            } else if s.writev_limit != 0 && total > s.writev_limit {
+                .Ok(s.writev_limit)
+            } else {
+                .Ok(total)
+            }
+        } })
+        match outcome {
+            .Ok(total) => total,
+            .Err(code) => fail std.os.Errno { code },
+        }
+    }
+
+    fn fstat_mode(fd: i32) -> u32 fails { std.os.Errno } {
+        let _ = fd
+        0o40755
+    }
+
+    fn poll_events(fd: i32, timeout_ms: i32) -> i16 fails { std.os.Errno } {
+        let _ = (fd, timeout_ms)
+        0
+    }
+
+    fn ioctl_clone(target_fd: i32, source_fd: i32) -> () fails { std.os.Errno } {
+        let _ = (target_fd, source_fd)
+        ()
+    }
+
+    fn getuid() -> u32 {
+        1000
+    }
+
+    fn getgid() -> u32 {
+        2000
+    }
+
+    fn page_size() -> u32 fails { std.os.Errno } {
+        4096
+    }
+
+    fn mount(
+        _source: Option<str>,
+        _target: str,
+        _fstype: str,
+        _flags: u64,
+        _data: Option<str>,
+    ) -> () fails { std.os.Errno } {
+        Shared.with_mutex(state, { mut s => s.mount_calls += 1 })
+        ()
+    }
+
+    fn umount2(_target: str, _flags: i32) -> () fails { std.os.Errno } {
+        Shared.with_mutex(state, { mut s => s.umount_calls += 1 })
+        ()
+    }
+}
+
+priv fn transport_push_read(state: view Shared<Mutex<TransportFakeState>>, move step: TransportReadStep) {
+    Shared.with_mutex(state, { mut s => s.read_script.push(move step) })
+}
+
+priv fn transport_fuse_frame(opcode: u32, unique: u64, nodeid: u64, payload: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(40 + payload.len())
+    out.push_u32_le((40 + payload.len()).to_u32())
+    out.push_u32_le(opcode)
+    out.push_u64_le(unique)
+    out.push_u64_le(nodeid)
+    out.push_u32_le(1000)
+    out.push_u32_le(1001)
+    out.push_u32_le(42)
+    out.push_u16_le(0)
+    out.push_u16_le(0)
+    out.push_bytes(payload)
+    out.into_vec()
+}
+
+priv fn transport_request_frame(payload: [u8]) -> Vec<u8> {
+    transport_fuse_frame(1, 7, 1, payload)
+}
+
+priv fn transport_init_frame(unique: u64) -> Vec<u8> {
+    let payload = std.bytes.Bytes.with_capacity(16)
+    payload.push_u32_le(7)
+    payload.push_u32_le(47)
+    payload.push_u32_le(0x20000)
+    payload.push_u32_le(0)
+    transport_fuse_frame(26, unique, 0, payload.into_vec())
+}
+
+priv fn transport_request_id(value: u64) -> bfuser.values.RequestId {
+    bfuser.values.RequestId { value }
+}
+
+priv fn transport_init_options() -> bfuser.protocol.InitOptions {
+    bfuser.protocol.InitOptions {
+        default_permissions: false,
+        acl: .Owner,
+        page_size: 4096,
+    }
+}
+
+test "Linux transport maps read outcomes, errors, and device bytes through Connection" {
+    let state = Shared.new_mutex(TransportFakeState {})
+    defer Shared.release_mutex(move state)
+    let request = transport_request_frame([1, 2, 3])
+    transport_push_read(state, .Chunk(request.clone()))
+    transport_push_read(state, .Eof)
+    transport_push_read(state, .Err(bfuser.errno.Errno.ENODEV.code()))
+    transport_push_read(state, .Err(bfuser.errno.Errno.ECONNABORTED.code()))
+    transport_push_read(state, .Err(bfuser.errno.Errno.EACCES.code()))
+    transport_push_read(state, .Chunk([65u8, 0, 0, 0]))
+    provide { Kernel.TransportFake(Shared.share(state)) } {
+        let transport = LinuxTransport.new(LinuxConnection.from_external_fd_with_limit(41, 64))
+        let layer_state = transport.state()
+        defer LinuxTransport.close(move transport)
+        provide { bfuser.session.Connection.Linux(layer_state) } {
+            let first = bfuser.session.Connection.receive()?
+            match first {
+                .Request(bytes) => assert bytes == request,
+                _ => assert false,
+            }
+            assert bfuser.session.Connection.receive()? is .EndOfStream
+            assert bfuser.session.Connection.receive()? is .Disconnected
+            assert bfuser.session.Connection.receive()? is .Disconnected
+            let denied = try bfuser.session.Connection.receive()
+            assert denied.err() == .Some(bfuser.errno.Errno.EACCES)
+            let oversized = try bfuser.session.Connection.receive()
+            assert oversized.err() == .Some(bfuser.errno.Errno.EIO)
+        }
+    }
+    let fds = Shared.with_mutex(state, { s => s.read_fds.clone() })
+    assert fds.len() == 6
+    for fd in fds {
+        assert fd == 41
+    }
+    let closes = Shared.with_mutex(state, { s => s.close_calls.clone() })
+    assert closes == [41]
+    assert Shared.with_mutex(state, { s => s.mount_calls }) == 0
+    assert Shared.with_mutex(state, { s => s.umount_calls }) == 0
+}
+
+test "Linux transport sends vectored reply frames unchanged and maps write errors" {
+    let state = Shared.new_mutex(TransportFakeState {})
+    defer Shared.release_mutex(move state)
+    provide { Kernel.TransportFake(Shared.share(state)) } {
+        let transport = LinuxTransport.new(LinuxConnection.from_external_fd_with_limit(43, 128))
+        let layer_state = transport.state()
+        defer LinuxTransport.close(move transport)
+        let header: Vec<u8> = []
+        let first_payload: Vec<u8> = []
+        let second_payload: Vec<u8> = []
+        provide { bfuser.session.Connection.Linux(layer_state) } {
+            let segments: Vec<Vec<u8>> = [[0x68, 0x65], [0x6c, 0x6c, 0x6f]]
+            let frame = bfuser.protocol.encode_response(
+                transport_request_id(7),
+                .Data(.Vectored(segments)),
+            )?
+            assert frame.parts.len() == 3
+            header = frame.parts[0].clone()
+            first_payload = frame.parts[1].clone()
+            second_payload = frame.parts[2].clone()
+            bfuser.session.Connection.send(frame)?
+
+            Shared.with_mutex(state, { mut s => s.writev_errno = bfuser.errno.Errno.EPIPE.code() })
+            let broken = try bfuser.session.Connection.send(
+                bfuser.protocol.encode_error(transport_request_id(8), bfuser.errno.Errno.EACCES),
+            )
+            assert broken.err() == .Some(bfuser.errno.Errno.EPIPE)
+
+            Shared.with_mutex(state, { mut s => {
+                s.writev_errno = 0
+                s.writev_limit = 10
+            } })
+            let short = try bfuser.session.Connection.send(
+                bfuser.protocol.encode_empty(transport_request_id(9)),
+            )
+            assert short.err() == .Some(bfuser.errno.Errno.EIO)
+            let writes = Shared.with_mutex(state, { s => s.write_calls.clone() })
+            assert writes.len() == 3
+            assert writes[0].fd == 43
+            assert writes[0].total == 21
+            assert writes[0].segments.len() == 3
+            assert writes[0].segments[0] == header
+            assert writes[0].segments[1] == first_payload
+            assert writes[0].segments[2] == second_payload
+            assert writes[1].segments.len() == 1
+            assert writes[2].segments.len() == 1
+        }
+    }
+    let closes = Shared.with_mutex(state, { s => s.close_calls.clone() })
+    assert closes == [43]
+    assert Shared.with_mutex(state, { s => s.read_fds.clone() }).is_empty()
+    assert Shared.with_mutex(state, { s => s.mount_calls }) == 0
+    assert Shared.with_mutex(state, { s => s.umount_calls }) == 0
+}
+
+test "Linux transport closes once and a closed layer rejects reads and writes without syscalls" {
+    let state = Shared.new_mutex(TransportFakeState {})
+    defer Shared.release_mutex(move state)
+    provide { Kernel.TransportFake(Shared.share(state)) } {
+        let transport = LinuxTransport.new(LinuxConnection.from_external_fd_with_limit(44, 128))
+        let layer_state = transport.state()
+        assert LinuxTransport.raw_fd(transport) == .Some(44)
+        transport.close()
+        provide { bfuser.session.Connection.Linux(layer_state) } {
+            assert bfuser.session.Connection.receive()? is .Disconnected
+            let sent = try bfuser.session.Connection.send(
+                bfuser.protocol.encode_empty(transport_request_id(1)),
+            )
+            assert sent.err() == .Some(bfuser.errno.Errno.EBADF)
+        }
+    }
+    let closes = Shared.with_mutex(state, { s => s.close_calls.clone() })
+    assert closes == [44]
+    assert Shared.with_mutex(state, { s => s.read_fds.clone() }).is_empty()
+    assert Shared.with_mutex(state, { s => s.write_calls.clone() }).is_empty()
+}
+
+test "Linux transport take_connection preserves existing descriptor ownership" {
+    let state = Shared.new_mutex(TransportFakeState {})
+    defer Shared.release_mutex(move state)
+    provide { Kernel.TransportFake(Shared.share(state)) } {
+        let transport = LinuxTransport.new(LinuxConnection.from_external_fd_with_limit(45, 128))
+        let taken = LinuxTransport.take_connection(move transport)
+        let .Some(connection) = taken else {
+            assert false
+            return
+        };
+        assert connection.raw_fd() == 45
+        connection.close()
+    }
+    let closes = Shared.with_mutex(state, { s => s.close_calls.clone() })
+    assert closes == [45]
+    assert Shared.with_mutex(state, { s => s.read_fds.clone() }).is_empty()
+}
+
+test "Linux transport keeps the default Owner ACL init options and page size" {
+    let state = Shared.new_mutex(TransportFakeState {})
+    defer Shared.release_mutex(move state)
+    provide { Kernel.TransportFake(Shared.share(state)) } {
+        let options = init_options(Config.default())?
+        assert options.acl == .Owner
+        assert !options.default_permissions
+        assert options.page_size == 4096
+    }
+}
+
+test "session run performs sync INIT and reply through the Linux transport layer" {
+    let state = Shared.new_mutex(TransportFakeState {})
+    defer Shared.release_mutex(move state)
+    transport_push_read(state, .Chunk(transport_init_frame(400)))
+    transport_push_read(state, .Eof)
+    let session = bfuser.session.Session.new(60)
+    defer bfuser.session.Session.release(session)
+    let transport = LinuxTransport.new(LinuxConnection.from_external_fd_with_limit(46, 4096))
+    let session_result: Result<bfuser.session.SessionOutcome, bfuser.session.SessionFailure> = provide {
+        Kernel.TransportFake(Shared.share(state)),
+        bfuser.session.SyncFilesystem.Default,
+        std.sys.Stdio.Null,
+    } {
+        let result: Result<bfuser.session.SessionOutcome, bfuser.session.SessionFailure> =
+            provide { bfuser.session.Connection.Linux(transport.state()) } {
+                try bfuser.session.Session.run(session, transport_init_options())
+            }
+        transport.close()
+        result
+    }
+    let outcome = session_result?
+    assert outcome.session_id == 60
+    assert outcome.destroyed
+    let negotiated = outcome.negotiated
+    let .Some(neg) = negotiated else {
+        assert false
+        return
+    };
+    assert neg.version == bfuser.values.Version { major: 7, minor: 47 }
+    assert bfuser.session.Session.phase(session) == .Ended
+
+    let writes = Shared.with_mutex(state, { s => s.write_calls.clone() })
+    assert writes.len() == 1
+    assert writes[0].fd == 46
+    assert writes[0].segments.len() == 2
+    assert writes[0].total > 16
+    let header = writes[0].segments[0]
+    assert header.len() == 16
+    assert header[0].to_u32() == writes[0].total.to_u32()
+    assert header[4] == 0 && header[5] == 0 && header[6] == 0 && header[7] == 0
+    let unique = header[8].to_u64()
+        | (header[9].to_u64() << 8)
+        | (header[10].to_u64() << 16)
+        | (header[11].to_u64() << 24)
+        | (header[12].to_u64() << 32)
+        | (header[13].to_u64() << 40)
+        | (header[14].to_u64() << 48)
+        | (header[15].to_u64() << 56)
+    assert unique == 400
+    let closes = Shared.with_mutex(state, { s => s.close_calls.clone() })
+    assert closes == [46]
+}
