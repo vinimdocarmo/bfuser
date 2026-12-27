@@ -8,18 +8,20 @@ no exclusions using `examples/simple --data-dir --suid --dev --auto-unmount`
 ([`PJDFS-sync-arm64-20261227-b`](../../docs/parity/evidence/PJDFS-sync-arm64-20261227-b.md)
 and
 [`PJDFS-async-arm64-20261227-b`](../../docs/parity/evidence/PJDFS-async-arm64-20261227-b.md)).
-The hosted required step passes both variants on both targets at `41a3baf` and
-again at `0e97d80` with 205 files and 2,732 assertions each:
+The hosted required step passes both variants on both targets at `41a3baf`,
+`0e97d80`, and `775654b` with 205 files and 2,732 assertions each:
 [`PJDFS-sync-x64`](../../docs/parity/evidence/PJDFS-sync-x64-20261227-a.md),
 [`PJDFS-async-x64`](../../docs/parity/evidence/PJDFS-async-x64-20261227-a.md),
 [`PJDFS-sync-arm64`](../../docs/parity/evidence/PJDFS-sync-arm64-20261227-c.md),
 and
 [`PJDFS-async-arm64`](../../docs/parity/evidence/PJDFS-async-arm64-20261227-c.md);
-the `0e97d80` rerun is recorded in
-[`L-sync-x64-20261227-e`](../../docs/parity/evidence/L-sync-x64-20261227-e.md)
+the later reruns are recorded in
+[`L-sync-x64-20261227-e`](../../docs/parity/evidence/L-sync-x64-20261227-e.md),
+[`L-sync-arm64-20261227-g`](../../docs/parity/evidence/L-sync-arm64-20261227-g.md),
+[`L-sync-x64-20261227-f`](../../docs/parity/evidence/L-sync-x64-20261227-f.md),
 and
-[`L-sync-arm64-20261227-g`](../../docs/parity/evidence/L-sync-arm64-20261227-g.md).
-`fuse-xfstests` remains unbound pending full fixture compatibility. A historical
+[`L-sync-arm64-20261227-h`](../../docs/parity/evidence/L-sync-arm64-20261227-h.md).
+`fuse-xfstests` remains unbound pending x86-64 validation and full binding. A historical
 local arm64 baseline at `06551c1` recorded bounded sync and async failures
 (main-phase timeouts and rejected `--idmap`/`--posix-acl` probes); the current
 fixture now implements those flags and many extended callbacks, with bounded
@@ -43,20 +45,32 @@ see
 [`XFSTESTS-sync-arm64-20261227-c`](../../docs/parity/evidence/XFSTESTS-sync-arm64-20261227-c.md)
 and
 [`XFSTESTS-async-arm64-20261227-c`](../../docs/parity/evidence/XFSTESTS-async-arm64-20261227-c.md).
-At `e589b4d` (code fixes `8c11a5d`), fresh arm64 sync and session-thread async
-full three-phase baselines completed within the 1800 s bound (704 s sync, 694 s
-async) with no timeout, OOM, or mount-lock log lines; all previously failing
-fixture tests except `generic/696`/`697` now pass. Both remain failures, not
-parity passes: sync and async main `Ran: 723` (158 pass, 2 fail: `generic/633`
-environment-limited and `generic/697` real fixture; 563 not run, 58 expunged),
-idmapped 2 pass/5 fail/1 not run (`generic/633`/`644`/`689` environment-limited;
-`generic/696`/`697` real fixture; `generic/645` expunged), and ACL `Passed all
-15 tests` (12 executed passes, 3 not run). The fresh sync rerun superseded
-imported fix-agent logs; see
+At historical `e589b4d` (code fixes `8c11a5d`), fresh arm64 sync and
+session-thread async full three-phase baselines completed within the 1800 s
+bound (704 s sync, 694 s async) with no timeout, OOM, or mount-lock log lines;
+all previously failing fixture tests except `generic/696`/`697` passed. Both
+remained failures at that commit: sync and async main `Ran: 723` (158 pass, 2
+fail: `generic/633` environment-limited and `generic/697` fixture; 563 not run,
+58 expunged), idmapped 2 pass/5 fail/1 not run (`generic/633`/`644`/`689`
+environment-limited; `generic/696`/`697` fixture; `generic/645` expunged), and
+ACL `Passed all 15 tests` (12 executed passes, 3 not run). The fresh sync rerun
+superseded imported fix-agent logs; see
 [`XFSTESTS-sync-arm64-20261227-d`](../../docs/parity/evidence/XFSTESTS-sync-arm64-20261227-d.md)
 and
 [`XFSTESTS-async-arm64-20261227-d`](../../docs/parity/evidence/XFSTESTS-async-arm64-20261227-d.md).
-Those are not parity passes. The bounded arm64 extended-simple subset at
+At code `bd0eb9f`/integration `775654b`, final arm64 full three-phase runs fix
+those historical fixture failures:
+[`XFSTESTS-sync-arm64-20261227-e`](../../docs/parity/evidence/XFSTESTS-sync-arm64-20261227-e.md)
+and
+[`XFSTESTS-async-arm64-20261227-e`](../../docs/parity/evidence/XFSTESTS-async-arm64-20261227-e.md)
+report main `Failed 1 of 723 tests` only environment-limited `generic/633`
+(`563` not run with reasons, `58` expunged, `generic/696`/`697` pass in main),
+ACL `Passed all 15 tests` (12 executed passes, 3 not run), idmapped
+`generic/656`/`698` pass with `generic/633`/`644`/`689` environment-limited and
+`generic/696`/`697` failing only on upstream linuxkit kernel O_TMPFILE EOVERFLOW
+(`539dce114465`; `generic/699` not run); runner `exit_status` remains 1 from
+those environment/upstream-kernel limitations. The bounded arm64 extended-simple
+subset at
 `9478429` is recorded in
 [`XFSTESTS-subset-arm64-20261227-a`](../../docs/parity/evidence/XFSTESTS-subset-arm64-20261227-a.md):
 targeted main executed passes 001/004/008/013/020/037/075, ACL 9/9, idmap
@@ -65,23 +79,21 @@ assertions with `Result: PASS` in both variants; it is not the full 743-test
 matrix. The hosted live CI lane runs root live tests, the unprivileged helper
 case, the host suite, and all example smoke commands; its latest per-target
 evidence is recorded in
-[`L-sync-x64-20261227-e`](../../docs/parity/evidence/L-sync-x64-20261227-e.md)
+[`L-sync-x64-20261227-f`](../../docs/parity/evidence/L-sync-x64-20261227-f.md)
 and
-[`L-sync-arm64-20261227-g`](../../docs/parity/evidence/L-sync-arm64-20261227-g.md)
-(run 52133247220 at `0e97d80`: 46 root-lane rows plus unprivileged helper row,
+[`L-sync-arm64-20261227-h`](../../docs/parity/evidence/L-sync-arm64-20261227-h.md)
+(run 52157641694 at `775654b`: 46 root-lane rows plus unprivileged helper row,
 47 total, host-suite config-absent 4/4 and config-active 3/3, pjdfstest
 sync/async 205 files/2,732 assertions each, 0 not-applicable, passthrough probe
 supported). Notifier tests printed the scoped ABI diagnostics.
 
-Remaining `fuse-xfstests` work is a full three-phase rerun on Linux x86-64 and a
-rerun on arm64 after fixing the remaining `e589b4d` fixture failures
-(`generic/696` idmapped tmpfile and `generic/697` main/idmapped ACL/setgid
-create), with `/dev/fuse` and the required privileges/helpers. The example now
-supports the fixture flags, ACL/idmap phases, and full-suite execution without
-OOM/timeout/lock failures; linuxkit environment-limited `generic/633`/`644`/
-`689` failures, the remaining `generic/696`/`697` fixture failures, and locks,
-bmap, ioctl, poll, and full backing/sparse semantics remain gaps. Per-case
-results feed the parity matrix owned by #13.
+Remaining `fuse-xfstests` work is the full three-phase matrix on Linux x86-64
+with `/dev/fuse` and the required privileges/helpers. Arm64 fixture parity is
+recorded at `bd0eb9f`/`775654b`; linuxkit environment-limited `generic/633`/
+`644`/`689` and upstream-kernel idmapped `generic/696`/`697` EOVERFLOW
+limitations remain environment constraints, not fixture failures. Locks, bmap,
+ioctl, poll, and full backing/sparse semantics remain gaps. Per-case results
+feed the parity matrix owned by #13.
 
 ## Pinned upstream inputs
 
@@ -315,31 +327,33 @@ and `cp`, so the tests never execute real suite cases or touch a real mount.
   live kernel INIT offer and `FUSE_DEV_IOC_BACKING_OPEN`, recording absent
   optional support as `not-applicable` with probe evidence rather than failing
   a valid kernel or passing a skipped effect. Latest hosted run
-  [52133247220](https://github.com/vinimdocarmo/bfuser/actions/runs/52133247220)
-  passed on both targets at `0e97d80` with 46 root-lane rows (14/14 root-live
+  [52157641694](https://github.com/vinimdocarmo/bfuser/actions/runs/52157641694)
+  passed on both targets at `775654b` with 46 root-lane rows (14/14 root-live
   aggregate + 45 smoke commands), unprivileged helper (47 total rows),
   host-suite config-absent 4/4 and config-active 3/3, pjdfstest sync/async
   205 files/2,732 assertions each, 0 not-applicable, and probe
   `result=supported`; records are
-  [`L-sync-x64-20261227-e`](../../docs/parity/evidence/L-sync-x64-20261227-e.md)
+  [`L-sync-x64-20261227-f`](../../docs/parity/evidence/L-sync-x64-20261227-f.md)
   and
-  [`L-sync-arm64-20261227-g`](../../docs/parity/evidence/L-sync-arm64-20261227-g.md).
+  [`L-sync-arm64-20261227-h`](../../docs/parity/evidence/L-sync-arm64-20261227-h.md).
   Notifier tests printed exact ABI diagnostics scoped to those tests and hosted
   kernels; per-backing-test ABI/flags were not printed. Historical failed arm64
   run 52109430119 is kept in those records as a resolved release-race test
   result.
 - The pjdfstest prepare/run steps are bound to `.github/workflows/live-linux.yml`
   for hosted x86-64 and arm64, and their hosted runs passed both variants on
-  both targets at `41a3baf` and `0e97d80`; records are
+  both targets at `41a3baf`, `0e97d80`, and `775654b`; records are
   [`PJDFS-sync-x64`](../../docs/parity/evidence/PJDFS-sync-x64-20261227-a.md),
   [`PJDFS-async-x64`](../../docs/parity/evidence/PJDFS-async-x64-20261227-a.md),
   [`PJDFS-sync-arm64`](../../docs/parity/evidence/PJDFS-sync-arm64-20261227-c.md),
   and
   [`PJDFS-async-arm64`](../../docs/parity/evidence/PJDFS-async-arm64-20261227-c.md);
-  the `0e97d80` rerun is recorded in
-  [`L-sync-x64-20261227-e`](../../docs/parity/evidence/L-sync-x64-20261227-e.md)
+  the later reruns are recorded in
+  [`L-sync-x64-20261227-e`](../../docs/parity/evidence/L-sync-x64-20261227-e.md),
+  [`L-sync-arm64-20261227-g`](../../docs/parity/evidence/L-sync-arm64-20261227-g.md),
+  [`L-sync-x64-20261227-f`](../../docs/parity/evidence/L-sync-x64-20261227-f.md),
   and
-  [`L-sync-arm64-20261227-g`](../../docs/parity/evidence/L-sync-arm64-20261227-g.md).
+  [`L-sync-arm64-20261227-h`](../../docs/parity/evidence/L-sync-arm64-20261227-h.md).
   The bounded arm64 xfstests baselines at `b461302` made heavy tests fast but
   still timed out in the main phase with `persistent simple store is already
   locked` remount races, `generic/125`/`126` permission mismatches, and repeated
@@ -353,19 +367,24 @@ and `cp`, so the tests never execute real suite cases or touch a real mount.
   [`XFSTESTS-sync-arm64-20261227-c`](../../docs/parity/evidence/XFSTESTS-sync-arm64-20261227-c.md)
   and
   [`XFSTESTS-async-arm64-20261227-c`](../../docs/parity/evidence/XFSTESTS-async-arm64-20261227-c.md).
-  At `e589b4d` fresh sync and async full three-phase baselines completed within
-  1800 s with no timeout/OOM/lock lines and still failed on environment-limited
-  `generic/633`/`644`/`689` and remaining fixture failures `generic/696`/`697`
-  (sync and async main 158 pass/2 fail, idmapped 2 pass/5 fail, ACL 12 pass/0
-  fail); see
+  At historical `e589b4d` fresh sync and async full three-phase baselines
+  completed within 1800 s with no timeout/OOM/lock lines and still failed on
+  environment-limited `generic/633`/`644`/`689` and then-current fixture
+  failures `generic/696`/`697` (sync and async main 158 pass/2 fail, idmapped 2
+  pass/5 fail, ACL 12 pass/0 fail); those historical fixture failures were fixed
+  by `bd0eb9f`, see
   [`XFSTESTS-sync-arm64-20261227-d`](../../docs/parity/evidence/XFSTESTS-sync-arm64-20261227-d.md)
   and
   [`XFSTESTS-async-arm64-20261227-d`](../../docs/parity/evidence/XFSTESTS-async-arm64-20261227-d.md).
-  The later bounded extended-simple subset at `9478429` is recorded
-  in
-  [`XFSTESTS-subset-arm64-20261227-a`](../../docs/parity/evidence/XFSTESTS-subset-arm64-20261227-a.md)
-  (targeted main executed passes, ACL 9/9, idmap 696/697/698 with 644/689
-  environment-limited, pjdfstest 205 files/2,732 assertions; not the full
-  743-test matrix). Run the full matrix on disposable Linux x86-64 and arm64
-  environments after remaining fixture fixes; bind it only after its contract
-  is met. It is not part of this lane today.
+  Final arm64 sync and async full three-phase runs at `bd0eb9f`/`775654b` are
+  recorded in
+  [`XFSTESTS-sync-arm64-20261227-e`](../../docs/parity/evidence/XFSTESTS-sync-arm64-20261227-e.md)
+  and
+  [`XFSTESTS-async-arm64-20261227-e`](../../docs/parity/evidence/XFSTESTS-async-arm64-20261227-e.md)
+  (main only env-limited `generic/633`, 563 not run with reasons, 58 expunged,
+  `696`/`697` pass in main; ACL `Passed all 15 tests`; idmapped `656`/`698` pass,
+  `633`/`644`/`689` env-limited, `696`/`697` upstream-kernel EOVERFLOW, `699`
+  not run). The bounded extended-simple subset at `9478429` is recorded in
+  [`XFSTESTS-subset-arm64-20261227-a`](../../docs/parity/evidence/XFSTESTS-subset-arm64-20261227-a.md).
+  Run the full matrix on disposable Linux x86-64 environments; bind it only
+  after its contract is met. It is not part of this lane today.

@@ -185,8 +185,8 @@ and an empty or missing native selection fail or report `not-verified` instead
 of passing.
 
 The pinned `pjdfstest` suite is bound to this lane in its separate required
-step; `fuse-xfstests` remains intentionally unbound pending its fixture
-compatibility. The runnable `examples/simple` persists a Blood-native snapshot
+step; `fuse-xfstests` remains intentionally unbound pending x86-64 matrix
+validation and binding. The runnable `examples/simple` persists a Blood-native snapshot
 across mounts for `--data-dir`, maps `--suid` and `--dev` to mount options,
 supports session-thread `--async` plus shared/cloned workers, and now handles
 the `--idmap`/`--posix-acl` fixture flags plus extended callbacks mknod,
@@ -204,14 +204,21 @@ and the bound hosted step now passes both variants on both targets
 ([sync x64](parity/evidence/PJDFS-sync-x64-20261227-a.md),
 [async x64](parity/evidence/PJDFS-async-x64-20261227-a.md),
 [sync arm64](parity/evidence/PJDFS-sync-arm64-20261227-c.md),
-[async arm64](parity/evidence/PJDFS-async-arm64-20261227-c.md));
-fuse-xfstests remains pending and unbound; the bounded arm64 extended-simple
-subset at `9478429` is recorded in
-[XFSTESTS-subset-arm64-20261227-a](parity/evidence/XFSTESTS-subset-arm64-20261227-a.md)
-(targeted main executed passes, ACL 9/9, idmap `696`/`697`/`698` pass with
-`644`/`689` environment-limited failures, and pjdfstest 205 files/2,732
-assertions still passing), while the full 743-test matrix remains to be rerun
-after fixture fixes.
+[async arm64](parity/evidence/PJDFS-async-arm64-20261227-c.md)).
+`fuse-xfstests` remains unbound; the bounded arm64 extended-simple subset at
+`9478429` is recorded in
+[XFSTESTS-subset-arm64-20261227-a](parity/evidence/XFSTESTS-subset-arm64-20261227-a.md).
+Final arm64 sync and async full three-phase runs at code `bd0eb9f`/integration
+`775654b` are recorded in
+[XFSTESTS-sync-arm64-20261227-e](parity/evidence/XFSTESTS-sync-arm64-20261227-e.md)
+and
+[XFSTESTS-async-arm64-20261227-e](parity/evidence/XFSTESTS-async-arm64-20261227-e.md):
+main reports only environment-limited `generic/633` (`563` not run, `58`
+expunged, `generic/696`/`697` pass), ACL reports `Passed all 15 tests`, and
+idmapped passes `generic/656`/`698` with `633`/`644`/`689` environment-limited
+and `696`/`697` failing only on upstream linuxkit kernel O_TMPFILE EOVERFLOW
+(`539dce114465`); `generic/699` not run. The full matrix on x86-64 remains
+pending.
 
 ## Runners and prerequisites
 
@@ -270,18 +277,18 @@ pins `actions/upload-artifact` to the `v4.6.2` commit SHA.
 
 `blood test` discovers `*_tests.blood` files, so executable protocol and session
 tests run in the mount-free workflow. Latest hosted mount-free run
-[52133247284](https://github.com/vinimdocarmo/bfuser/actions/runs/52133247284)
-passed on both native targets at revision `0e97d80`: `blood check` was ok,
+[52157641756](https://github.com/vinimdocarmo/bfuser/actions/runs/52157641756)
+passed on both native targets at revision `775654b`: `blood check` was ok,
 `blood lint` completed with two advice messages (`bool_param_flag` on
 `configure_mount_features` and `unmarked_copy` on `Notifier`, advice only), and
-369 mount-free tests passed per target (`skipped=0`). That run does not map
-individual rows in the parity matrix; one local Linux arm64 mount-free run is
-recorded in [D-arm64-20261227-a](parity/evidence/D-arm64-20261227-a.md) for
-deterministic protocol cells only.
+377 mount-free tests passed per target (`skipped=0`). That run does not map
+individual rows in the parity matrix and is recorded in
+[D-x64-20261227-a](parity/evidence/D-x64-20261227-a.md) and
+[D-arm64-20261227-b](parity/evidence/D-arm64-20261227-b.md).
 
 Latest hosted [Live Linux CI run
-52133247220](https://github.com/vinimdocarmo/bfuser/actions/runs/52133247220)
-passed on both hosted `linux-x64` and `linux-arm64` at `0e97d80`:
+52157641694](https://github.com/vinimdocarmo/bfuser/actions/runs/52157641694)
+passed on both hosted `linux-x64` and `linux-arm64` at `775654b`:
 `results.tsv` has 46 root-lane rows (root-live-tests aggregate picked/executed/passed
 14/14 plus 45 example smoke commands), the separate unprivileged helper row
 passed (47 total rows), host-suite config-absent passed 4/4 rows and
@@ -290,8 +297,8 @@ both sync and async variants with 205 files and 2,732 assertions each, all
 `pass` with exit status 0. `optional_not_applicable_cases=0`, and the passthrough
 probe on both targets reported `result=supported` (init offer 7.45,
 `FUSE_PASSTHROUGH` offered, `backing_open id=1`, close ok). Its per-target
-records are [L-sync-x64-20261227-e](parity/evidence/L-sync-x64-20261227-e.md)
-and [L-sync-arm64-20261227-g](parity/evidence/L-sync-arm64-20261227-g.md)
+records are [L-sync-x64-20261227-f](parity/evidence/L-sync-x64-20261227-f.md)
+and [L-sync-arm64-20261227-h](parity/evidence/L-sync-arm64-20261227-h.md)
 (with separate hosted pjdfstest results recorded there). Notifier tests printed
 exact observed ABI diagnostics (entry invalidation, delete, inc_epoch, prune,
 resend): negotiated 7.45, offered flags `0x5ff73fffffb`, reply flags
@@ -301,11 +308,13 @@ kernels, not all-kernel assumptions. Historical failed arm64 run
 [52109430119](https://github.com/vinimdocarmo/bfuser/actions/runs/52109430119)
 remains preserved as a resolved test-race result. The dedicated pjdfstest
 prepare/run steps passed on both hosted targets; fuse-xfstests remains pending
-and unbound, with the bounded arm64 subset recorded in
-[XFSTESTS-subset-arm64-20261227-a](parity/evidence/XFSTESTS-subset-arm64-20261227-a.md)
-and not a full 743-test matrix pass. The canonical fetched consumer was not
-exercised. Full live async coverage, feature-specific live rows, and parity row
-outcomes remain pending. Neither workflow marks a parity row as passing.
+and unbound, with final arm64 fixture evidence in
+[XFSTESTS-sync-arm64-20261227-e](parity/evidence/XFSTESTS-sync-arm64-20261227-e.md)
+and [XFSTESTS-async-arm64-20261227-e](parity/evidence/XFSTESTS-async-arm64-20261227-e.md),
+the historical `e589b4d` record marked fixed, and x86-64 full matrix still
+pending. The canonical fetched consumer was not exercised. Full live async
+coverage, feature-specific live rows, and parity row outcomes remain pending.
+Neither workflow marks a parity row as passing.
 
 The live workflow's run metadata and per-case results are attached to each run
 as artifacts. A hosted live run becomes evidence only after its run record is

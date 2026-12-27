@@ -15,18 +15,21 @@ It holds one row for each in-scope public capability from the
 | Targets | GNU/Linux x86-64 (`linux-x64`) and GNU/Linux arm64 (`linux-arm64`) |
 | Planned FUSE ABI ceiling | 7.47 |
 | Backends in scope | Linux `/dev/fuse` through direct mount, `fusermount3`, and legacy `fusermount` |
-| Harness and CI | Latest hosted mount-free run [52133247284](https://github.com/vinimdocarmo/bfuser/actions/runs/52133247284) passed on native x86-64 and arm64 at `0e97d80`: `blood check` ok, `blood lint` completed with two advice messages (`bool_param_flag` on `configure_mount_features` and `unmarked_copy` on `Notifier`, advice only), and 369 mount-free tests passed per target (`skipped=0`). Latest hosted Live Linux CI run [52133247220](https://github.com/vinimdocarmo/bfuser/actions/runs/52133247220) passed on both targets at `0e97d80` with 46 root-lane rows (14/14 root-live aggregate + 45 smoke commands), the separate unprivileged helper pass (47 total rows), host-suite config-absent 4/4 and config-active 3/3 rows, and the separate required pinned pjdfstest sync and async variants passing 205 files and 2,732 assertions each, all `pass`/0, `not-applicable` count 0, and passthrough probe `result=supported`; notifier-test ABI diagnostics are scoped to those tests and hosted kernels. Historical failed arm64 run [52109430119](https://github.com/vinimdocarmo/bfuser/actions/runs/52109430119) remains a resolved backing release-race result. The [standalone fetched-consumer fixture](../../fixtures/fetched-consumer/README.md) includes lock and smoke scripts; canonical anonymous `F-x64`/`F-arm64` evidence remains pending because the canonical repository is private and has no release tag and no hosted run exercised it. |
-| Matrix state | All row outcomes remain pending. Local host smoke and backing records, hosted x86-64 and arm64 records, the pjdfstest baseline and local/hosted pass records, the bounded fuse-xfstests baseline failures, and the bounded arm64 extended-simple subset record are listed in [Environments and evidence](environments.md). They record only their scoped results; remaining required cells stay pending. |
+| Harness and CI | Latest hosted mount-free run [52157641756](https://github.com/vinimdocarmo/bfuser/actions/runs/52157641756) passed on native x86-64 and arm64 at `775654b`: `blood check` ok, `blood lint` completed with two advice messages (`bool_param_flag` on `configure_mount_features` and `unmarked_copy` on `Notifier`, advice only), and 377 mount-free tests passed per target (`skipped=0`). Latest hosted Live Linux CI run [52157641694](https://github.com/vinimdocarmo/bfuser/actions/runs/52157641694) passed on both targets at `775654b` with 46 root-lane rows (14/14 root-live aggregate + 45 smoke commands), the separate unprivileged helper pass (47 total rows), host-suite config-absent 4/4 and config-active 3/3 rows, and the separate required pinned pjdfstest sync and async variants passing 205 files and 2,732 assertions each, all `pass`/0, `not-applicable` count 0, and passthrough probe `result=supported`; notifier-test ABI diagnostics are scoped to those tests and hosted kernels. Historical failed arm64 run [52109430119](https://github.com/vinimdocarmo/bfuser/actions/runs/52109430119) remains a resolved backing release-race result. The [standalone fetched-consumer fixture](../../fixtures/fetched-consumer/README.md) includes lock and smoke scripts; canonical anonymous `F-x64`/`F-arm64` evidence remains pending because the canonical repository is private and has no release tag and no hosted run exercised it. |
+| Matrix state | All row outcomes remain pending. Local host smoke and backing records, hosted x86-64 and arm64 records, the pjdfstest baseline and local/hosted pass records, the bounded fuse-xfstests baseline failures, the bounded arm64 extended-simple subset record, and the final arm64 three-phase xfstests evidence at `bd0eb9f`/`775654b` are listed in [Environments and evidence](environments.md). They record only their scoped results; remaining required cells stay pending. |
 | Blood API reference | Foundation public names follow [PR #16][pr-16] at the time of writing; the foundation is not merged on this branch. Names for later session, mount, notifier, async, and backing entry points are planned names owned by their issues. |
 
 Environment metadata for the recorded and future runs is defined in [Environments and evidence](environments.md).
 The ledger includes local pass records, hosted target pass records, the two
 pjdfstest baseline failures, the local arm64 and hosted x86-64/arm64 pjdfstest
-sync and session-thread async pass records that resolved those failures, and
-eight bounded fuse-xfstests baseline failures (two at `06551c1`, two at
-`b461302`, two at `bb59a18`, two at `e589b4d`), and the bounded arm64
-extended-simple subset at `9478429` that is not a full 743-test xfstests pass. Historical failed arm64 run `52109430119` is
-kept as a resolved test-race result, not a pass record.
+sync and session-thread async pass records that resolved those failures, eight
+bounded fuse-xfstests baseline failures (two at `06551c1`, two at `b461302`, two
+at `bb59a18`, two at `e589b4d`), the bounded arm64 extended-simple subset at
+`9478429` that is not a full 743-test xfstests pass, and the final arm64
+three-phase xfstests records at `bd0eb9f`/`775654b` where the historical `e589b4d`
+fixture failures are fixed and only linuxkit environment/upstream-kernel
+limitations remain. Historical failed arm64 run `52109430119` is kept as a
+resolved test-race result, not a pass record.
 
 ## How to read the matrix
 
@@ -134,14 +137,16 @@ evaluated. The pinned pjdfstest baseline failures at revision `1658f60` were
 resolved by the hard-link and permission fixes: local arm64 sync and
 session-thread async pass all 2,732 assertions across 205 files with no
 exclusions, and the hosted required step passes both variants on both x86-64
-and arm64 at `41a3baf` and `0e97d80` with the same 205 files and 2,732
-assertions
+and arm64 at `41a3baf`, `0e97d80`, and `775654b` with the same 205 files and
+2,732 assertions
 ([sync x64](evidence/PJDFS-sync-x64-20261227-a.md),
 [async x64](evidence/PJDFS-async-x64-20261227-a.md),
 [sync arm64](evidence/PJDFS-sync-arm64-20261227-c.md),
-[async arm64](evidence/PJDFS-async-arm64-20261227-c.md)); the `0e97d80` rerun is
-recorded in [L-sync-x64-20261227-e](evidence/L-sync-x64-20261227-e.md) and
-[L-sync-arm64-20261227-g](evidence/L-sync-arm64-20261227-g.md). The bounded
+[async arm64](evidence/PJDFS-async-arm64-20261227-c.md)); the later reruns are
+recorded in [L-sync-x64-20261227-e](evidence/L-sync-x64-20261227-e.md),
+[L-sync-arm64-20261227-g](evidence/L-sync-arm64-20261227-g.md),
+[L-sync-x64-20261227-f](evidence/L-sync-x64-20261227-f.md), and
+[L-sync-arm64-20261227-h](evidence/L-sync-arm64-20261227-h.md). The bounded
 `fuse-xfstests` arm64 baselines at revision `06551c1`
 ([sync](evidence/XFSTESTS-sync-arm64-20261227-a.md),
 [async](evidence/XFSTESTS-async-arm64-20261227-a.md)) timed out in the main
@@ -170,27 +175,37 @@ failures), permission/ownership mismatches (9 main plus ACL `generic/318`), and
 functional mismatches (`generic/285` SEEK_HOLE, `generic/528` btime,
 `generic/633` fscaps, `generic/697` POSIX ACL/setgid) plus idmapped failures
 (`generic/633`, `644`, `689`, `696`, `697`, `698`). The observed phase selection
-is 723 main + 8 idmapped + 15 ACL = 746 tests. At `e589b4d` (code fixes
+is 723 main + 8 idmapped + 15 ACL = 746 tests. At historical `e589b4d` (code fixes
 `8c11a5d`), fresh arm64 sync and session-thread async full three-phase baselines
 ([sync d](evidence/XFSTESTS-sync-arm64-20261227-d.md),
 [async d](evidence/XFSTESTS-async-arm64-20261227-d.md)) completed within the
 1800 s bound (704 s sync, 694 s async) with no timeout, termination metadata,
 OOM, or mount-lock log lines; all previously failing fixture tests except
-`generic/696`/`697` now pass. Both remain failures, not passes: sync and async
+`generic/696`/`697` passed. Both remained failures at that commit: sync and async
 main `Ran: 723` (158 passed, 2 failed: `generic/633`/`697`; 563 not run, 58
 expunged; `Failed 2 of 723 tests`), idmapped `Failed 5 of 8` (`generic/633`,
 `644`, `689`, `696`, `697`; `generic/656`/`698` pass, `generic/699` not run,
 `generic/645` expunged), and ACL `Passed all 15 tests` (12 executed passes, 3
-not run). Environment-limited failures are `generic/633` (main/idmapped) and
+not run). Environment-limited failures were `generic/633` (main/idmapped) and
 `generic/644` (idmapped) from linuxkit FUSE `security.capability` getxattr
 `EINVAL`, and `generic/689` (idmapped) from linuxkit tmpfs/userns ACL
-`EOPNOTSUPP`. Remaining real fixture failures at this commit are `generic/697`
-(main/idmapped ACL/setgid create; passes in ACL phase with `--posix-acl`) and
-`generic/696` (idmapped `O_TMPFILE` `EOVERFLOW`; passes in main). Fresh sync
-rerun superseded imported fix-agent sync logs, which showed `generic/696`/`697`
-passing and lacked the full result tree and revision metadata. The observed
-phase selection remains 746 tests; this is not all-746 pass or x86-64 xfstests
-evidence. The bounded extended-simple arm64 subset at `9478429`
+`EOPNOTSUPP`. Historical fixture failures at `e589b4d` were `generic/697`
+(main/idmapped ACL/setgid create; fixed by `bd0eb9f`) and `generic/696`
+(idmapped `O_TMPFILE`; later root-caused to upstream kernel EOVERFLOW
+limitation). Fresh sync rerun superseded imported fix-agent sync logs, which
+showed `generic/696`/`697` passing and lacked the full result tree and revision
+metadata. The observed phase selection remains 746 tests; this is not all-746
+pass or x86-64 xfstests evidence. At code `bd0eb9f`/integration `775654b`, final
+arm64 full three-phase runs
+([sync e](evidence/XFSTESTS-sync-arm64-20261227-e.md),
+[async e](evidence/XFSTESTS-async-arm64-20261227-e.md)) fix those fixture
+failures: main summary reports only environment-limited `generic/633` (563 not
+run, 58 expunged, `generic/696`/`697` pass), ACL reports `Passed all 15 tests`,
+and idmapped passes `generic/656`/`698` with `633`/`644`/`689` environment-limited
+and `696`/`697` failing only on upstream linuxkit kernel O_TMPFILE EOVERFLOW
+(`539dce114465`); `generic/699` not run. Runner exit remains 1 from those
+environment/upstream-kernel limitations; no x86-64 xfstests or full parity
+claim is made. The bounded extended-simple arm64 subset at `9478429`
 ([XFSTESTS-subset-arm64-20261227-a](evidence/XFSTESTS-subset-arm64-20261227-a.md))
 passes the seven executed targeted main tests in sync/async (`001`/`004`/`008`/
 `013`/`020`/`037`/`075`; sync also records `012`/`032` `Not run`), ACL 9/9 in
@@ -207,10 +222,10 @@ records live poll and notification effects through the owned
 `52109430119` as a resolved backing release-race test result. The local arm64 and
 hosted x86-64/arm64 pjdfstest pass records mark live sync and session-thread
 async cells for the simple-supported metadata and namespace operations exercised
-by that suite. The bounded extended-simple arm64 subset record additionally
-marks only scoped live cells for tmpfile, fallocate zero range, and xattr/ACL
-paths it exercised; it does not mark a full 743-test xfstests pass, the full
-matrix, or any full row outcome.
+by that suite. The bounded extended-simple arm64 subset and final arm64
+three-phase xfstests records additionally mark only scoped live cells for
+tmpfile, fallocate zero range, xattr/ACL, and setattr paths exercised; they do
+not mark a full 743-test matrix, x86-64 xfstests, or any full row outcome.
 
 The protocol count contains 62 request, error, INIT, interrupt, async,
 notification, backing, and serialization rows plus 11 public value and flag rows.

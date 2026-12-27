@@ -225,8 +225,8 @@ by issue #14:
 The durable `--data-dir` slice, symlink callbacks, hard-link callbacks, and
 permission rules have mount-free tests and hosted Linux x64/arm64 live smoke
 evidence in
-[`L-sync-x64-20261227-e`](../../docs/parity/evidence/L-sync-x64-20261227-e.md)
-and [`L-sync-arm64-20261227-g`](../../docs/parity/evidence/L-sync-arm64-20261227-g.md).
+[`L-sync-x64-20261227-f`](../../docs/parity/evidence/L-sync-x64-20261227-f.md)
+and [`L-sync-arm64-20261227-h`](../../docs/parity/evidence/L-sync-arm64-20261227-h.md).
 Local arm64 and hosted x64/arm64 pinned pjdfstest sync and session-thread async
 runs pass all 2,732 assertions without upstream exclusions; see the local arm64
 [`PJDFS-sync`](../../docs/parity/evidence/PJDFS-sync-arm64-20261227-b.md) and
@@ -242,5 +242,15 @@ records. Bounded arm64 xfstests subsets at `9478429` are recorded in
 targeted main executed passes 001/004/008/013/020/037/075 (sync also `Not run`
 012/032 for fiemap), ACL 9/9, idmap 696/697/698 pass with 644/689
 environment-limited, and pjdfstest sync/async still passes 205 files/2,732
-assertions each. That is not the full 743-test matrix; full xfstests and
-canonical consumer evidence remain in #14.
+assertions each. Final arm64 full three-phase runs at code `bd0eb9f`/integration
+`775654b` are recorded in
+[`XFSTESTS-sync-arm64-20261227-e`](../../docs/parity/evidence/XFSTESTS-sync-arm64-20261227-e.md)
+and
+[`XFSTESTS-async-arm64-20261227-e`](../../docs/parity/evidence/XFSTESTS-async-arm64-20261227-e.md):
+main reports only environment-limited `generic/633` (`563` not run with reasons,
+`58` expunged; `generic/696`/`697` pass), ACL reports `Passed all 15 tests`,
+and idmapped passes `generic/656`/`698` with `633`/`644`/`689` environment-limited
+and `696`/`697` failing only on upstream linuxkit kernel O_TMPFILE EOVERFLOW
+(`539dce114465`); `generic/699` not run. Runner exit remains 1 from those
+environment/upstream-kernel limitations; x86-64 full xfstests and canonical
+consumer evidence remain in #14.

@@ -5,6 +5,7 @@
 - Scope: Pinned `fuse-xfstests` session-thread async variant through the disk-backed `examples/simple --async --data-dir --auto-unmount` fixture at integration commit `e589b4d` (code fixes `8c11a5d`), using the documented three-phase `run-xfstests.sh` contract in a fresh disposable privileged Linux arm64 container with no host mounts and all dependencies inside the container. Actual full baseline, not a parity pass: environment-limited linuxkit failures remain (`generic/633`, `644`, `689`) and real fixture failures remain at this commit (`generic/697` main/idmapped, `generic/696` idmapped); all other executed tests pass. Not an all-746 pass and not Linux x86-64 xfstests evidence.
 - Outcome: fail (environment-limited `generic/633`/`644`/`689` plus remaining fixture failures `generic/696`/`697`; not a parity pass)
 - Started at (UTC): 2026-12-27T18:00:51Z
+- Historical status: superseded by code commit `bd0eb9f` (integration `775654b`). The `generic/696`/`697` fixture failures recorded below for `e589b4d` were fixed/root-caused; see [XFSTESTS-async-arm64-20261227-e](XFSTESTS-async-arm64-20261227-e.md). This historical record is preserved unchanged apart from this note; linuxkit environment limitations `generic/633`/`644`/`689` remain.
 
 ## Metadata
 
