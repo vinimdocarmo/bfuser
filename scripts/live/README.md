@@ -22,6 +22,13 @@ both main phases timed out, `--idmap`/`--posix-acl` probes are rejected by
 [`XFSTESTS-sync-arm64-20261227-a`](../../docs/parity/evidence/XFSTESTS-sync-arm64-20261227-a.md)
 and
 [`XFSTESTS-async-arm64-20261227-a`](../../docs/parity/evidence/XFSTESTS-async-arm64-20261227-a.md).
+After the bounded write log and signal-preserving runner at `b461302`, sync and
+async baselines again hit bounded main-phase timeouts with store-lock remount
+races, permission mismatches, and OOM-kill cascades, while preserving partial
+result trees and termination metadata; see
+[`XFSTESTS-sync-arm64-20261227-b`](../../docs/parity/evidence/XFSTESTS-sync-arm64-20261227-b.md)
+and
+[`XFSTESTS-async-arm64-20261227-b`](../../docs/parity/evidence/XFSTESTS-async-arm64-20261227-b.md).
 Those are not parity passes. The hosted live CI lane runs root live tests, the
 unprivileged helper case, the host suite, and all example smoke commands; its
 latest per-target evidence is recorded in
@@ -278,9 +285,11 @@ and `cp`, so the tests never execute real suite cases or touch a real mount.
   [`PJDFS-sync-arm64`](../../docs/parity/evidence/PJDFS-sync-arm64-20261227-c.md),
   and
   [`PJDFS-async-arm64`](../../docs/parity/evidence/PJDFS-async-arm64-20261227-c.md).
-  The bounded arm64 xfstests baselines timed out in the slow full-snapshot
-  persistence main phase, logged an OOM kill around `generic/013` (sync
-  `generic/013` failed exit 137/output mismatch), and cannot honor `--idmap` or
-  `--posix-acl`. Run xfstests on disposable Linux x86-64 and arm64 environments
-  after fixture fixes; bind it only after its contract is met. It is not part of
-  this lane today.
+  The bounded arm64 xfstests baselines at `b461302` made heavy tests fast but
+  still timed out in the main phase: `persistent simple store is already locked`
+  remount races, `generic/125`/`126` permission mismatches, and repeated fuser
+  OOM-kill/`_check_dmesg` cascades remain; `--idmap`/`--posix-acl` are still
+  rejected, and the runner preserved partial results and terminated metadata on
+  signal. Run xfstests on disposable Linux x86-64 and arm64 environments after
+  fixture fixes; bind it only after its contract is met. It is not part of this
+  lane today.
