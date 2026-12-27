@@ -1,0 +1,256 @@
+#!/usr/bin/env bash
+# Verification harness for bfuser.
+# Read-only doctor plus evidence-capturing command wrapper.
+set -u
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
+REPO_ROOT="$(cd "$SCRIPT_DIR/../../../.." && pwd -P)"
+
+usage() {
+    cat <<'EOF'
+Usage:
+  control-bfuser doctor
+  control-bfuser capture --feature ID --label NAME -- COMMAND [ARGS...]
+  control-bfuser -h | --help
+
+doctor is read-only. It checks the checkout, pinned Blood toolchain, host
+mode, and GNU/Linux live prerequisites.
+
+capture runs COMMAND, records its stdout/stderr/exit code plus metadata under
+  $BFUSER_VERIFY_EVIDENCE/$BFUSER_VERIFY_RUN_ID/<feature>/
+and returns COMMAND's exit status. For pipelines or shell redirections use:
+  control-bfuser capture --feature ID --label NAME -- bash -c '...'
+EOF
+}
+
+do_doctor() {
+    local fail=0 here expected blood_bin version host_os uid helper candidate allow_other
+    local mode="mount-free" live="unavailable" reason="" live_ok=1 rev dirty
+
+    here="$(pwd -P)"
+    printf 'repo=%s\n' "$REPO_ROOT"
+    if [ "$here" != "$REPO_ROOT" ]; then
+        printf 'doctor: run from repository root %s (current %s)\n' "$REPO_ROOT" "$here" >&2
+        fail=1
+    fi
+    if [ ! -f "$REPO_ROOT/package.blood" ] || [ ! -f "$REPO_ROOT/workspace.blood" ]; then
+        printf 'doctor: package.blood and workspace.blood are required in %s\n' "$REPO_ROOT" >&2
+        fail=1
+    fi
+
+    expected="$(sed -n 's/.*toolchain: "\([^"]*\)".*/\1/p' "$REPO_ROOT/workspace.blood" 2>/dev/null | head -n 1)"
+    [ -n "$expected" ] || expected="0.0.25"
+    printf 'toolchain=%s\n' "$expected"
+
+    blood_bin="$(command -v blood 2>/dev/null || true)"
+    if [ -z "$blood_bin" ]; then
+        printf 'doctor: blood is not on PATH\n' >&2
+        fail=1
+    else
+        version="$("$blood_bin" --version 2>&1 | head -n 1)"
+        printf 'blood=%s\n' "$blood_bin"
+        printf 'blood_version=%s\n' "$version"
+        case "$version" in
+            "blood $expected "*) ;;
+            *)
+                printf 'doctor: expected Blood %s, got: %s\n' "$expected" "$version" >&2
+                fail=1
+                ;;
+        esac
+    fi
+
+    host_os="$(uname -s 2>/dev/null || printf unknown)"
+    printf 'host_os=%s\n' "$host_os"
+    printf 'host_arch=%s\n' "$(uname -m 2>/dev/null || printf unknown)"
+
+    rev="$(git -C "$REPO_ROOT" rev-parse --short=12 HEAD 2>/dev/null || printf unknown)"
+    printf 'git_revision=%s\n' "$rev"
+    dirty="no"
+    if [ "$rev" != "unknown" ] && [ -n "$(git -C "$REPO_ROOT" status --porcelain 2>/dev/null)" ]; then
+        dirty="yes"
+    fi
+    printf 'git_dirty=%s\n' "$dirty"
+
+    if [ "$host_os" = "Linux" ]; then
+        uid="$(id -u 2>/dev/null || printf unknown)"
+        printf 'uid=%s\n' "$uid"
+        if [ -e /dev/fuse ]; then
+            printf 'dev_fuse=present\n'
+        else
+            printf 'dev_fuse=missing\n'
+            live_ok=0
+            reason="${reason} /dev/fuse missing;"
+        fi
+        if [ -r /proc/filesystems ] && grep -Eq '(^|[[:space:]])fuse$' /proc/filesystems; then
+            printf 'fuse_filesystem=yes\n'
+        else
+            printf 'fuse_filesystem=no\n'
+            live_ok=0
+            reason="${reason} fuse not in /proc/filesystems;"
+        fi
+
+        helper=""
+        if [ -n "${FUSERMOUNT_PATH:-}" ]; then
+            if [ -x "$FUSERMOUNT_PATH" ]; then
+                helper="$FUSERMOUNT_PATH"
+            fi
+        else
+            for candidate in fusermount3 fusermount mount_fusefs; do
+                if command -v "$candidate" >/dev/null 2>&1; then
+                    helper="$(command -v "$candidate")"
+                    break
+                fi
+            done
+            if [ -z "$helper" ]; then
+                for candidate in /sbin/fusermount3 /bin/fusermount3 /sbin/fusermount /bin/fusermount; do
+                    if [ -x "$candidate" ]; then
+                        helper="$candidate"
+                        break
+                    fi
+                done
+            fi
+        fi
+        printf 'helper=%s\n' "${helper:-none}"
+        if [ "$uid" != "0" ] && [ -z "$helper" ]; then
+            live_ok=0
+            reason="${reason} non-root without fusermount helper;"
+        fi
+
+        allow_other="no"
+        if [ -r /etc/fuse.conf ] && grep -Eq '^[[:space:]]*user_allow_other([[:space:]]|$)' /etc/fuse.conf; then
+            allow_other="yes"
+        fi
+        printf 'user_allow_other=%s\n' "$allow_other"
+        if [ "$allow_other" = "no" ]; then
+            printf 'note=non-root --auto-unmount/--allow-root helper mounts need user_allow_other\n'
+        fi
+
+        if [ "$live_ok" -eq 1 ]; then
+            live="linux"
+            mode="live-linux"
+        else
+            live="blocked"
+        fi
+    fi
+
+    printf 'live=%s\n' "$live"
+    if [ -n "$reason" ]; then
+        printf 'live_blocked_reason=%s\n' "$(printf '%s' "$reason" | sed 's/^ *//; s/; *$//')"
+    fi
+    printf 'mode=%s\n' "$mode"
+
+    if [ "$fail" -ne 0 ]; then
+        printf 'doctor: failed\n' >&2
+        return 1
+    fi
+    printf 'doctor: ok (mode=%s, live=%s)\n' "$mode" "$live"
+    return 0
+}
+
+do_capture() {
+    local feature="" label="" evidence_root run_id dir prefix started cmdline part rev rc
+
+    while [ $# -gt 0 ]; do
+        case "$1" in
+            --feature)
+                [ $# -ge 2 ] || { printf 'control-bfuser: --feature requires an ID\n' >&2; return 2; }
+                feature=$2
+                shift 2
+                ;;
+            --label)
+                [ $# -ge 2 ] || { printf 'control-bfuser: --label requires a name\n' >&2; return 2; }
+                label=$2
+                shift 2
+                ;;
+            --)
+                shift
+                break
+                ;;
+            -h|--help)
+                usage
+                return 0
+                ;;
+            *)
+                printf 'control-bfuser: unknown capture option: %s\n' "$1" >&2
+                return 2
+                ;;
+        esac
+    done
+
+    [ -n "$feature" ] || { printf 'control-bfuser: capture requires --feature\n' >&2; return 2; }
+    [ -n "$label" ] || { printf 'control-bfuser: capture requires --label\n' >&2; return 2; }
+    [ $# -gt 0 ] || { printf 'control-bfuser: capture requires a command after --\n' >&2; return 2; }
+
+    if ! printf '%s' "$feature" | grep -Eq '^[A-Za-z0-9._-]+$'; then
+        printf 'control-bfuser: invalid feature ID: %s\n' "$feature" >&2
+        return 2
+    fi
+    if ! printf '%s' "$label" | grep -Eq '^[A-Za-z0-9._-]+$'; then
+        printf 'control-bfuser: invalid label: %s\n' "$label" >&2
+        return 2
+    fi
+
+    evidence_root="${BFUSER_VERIFY_EVIDENCE:-${TMPDIR:-/tmp}/bfuser-verify-evidence}"
+    run_id="${BFUSER_VERIFY_RUN_ID:-$(date -u +%Y%m%dT%H%M%SZ)-$$}"
+    dir="$evidence_root/$run_id/$feature"
+    mkdir -p "$dir" || return 1
+    prefix="$dir/$label"
+    started="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+
+    cmdline=""
+    for part in "$@"; do
+        cmdline="${cmdline}$(printf '%q ' "$part")"
+    done
+    cmdline="${cmdline% }"
+
+    rev="$(git -C "$REPO_ROOT" rev-parse HEAD 2>/dev/null || printf unknown)"
+    {
+        printf 'feature=%s\n' "$feature"
+        printf 'label=%s\n' "$label"
+        printf 'started_at=%s\n' "$started"
+        printf 'cwd=%s\n' "$(pwd -P)"
+        printf 'host_os=%s\n' "$(uname -s 2>/dev/null || printf unknown)"
+        printf 'host_arch=%s\n' "$(uname -m 2>/dev/null || printf unknown)"
+        printf 'git_revision=%s\n' "$rev"
+        printf 'command=%s\n' "$cmdline"
+    } > "$prefix.meta"
+
+    "$@" >"$prefix.stdout" 2>"$prefix.stderr"
+    rc=$?
+
+    cat "$prefix.stdout"
+    if [ -s "$prefix.stderr" ]; then
+        cat "$prefix.stderr" >&2
+    fi
+    printf '%s\n' "$rc" > "$prefix.exit"
+    {
+        printf 'finished_at=%s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+        printf 'exit_status=%s\n' "$rc"
+        printf 'evidence_prefix=%s\n' "$prefix"
+    } >> "$prefix.meta"
+    printf 'control-bfuser: evidence=%s exit=%s\n' "$prefix" "$rc" >&2
+    return "$rc"
+}
+
+command_name="${1:-}"
+if [ $# -gt 0 ]; then
+    shift
+fi
+case "$command_name" in
+    doctor)
+        do_doctor
+        exit $?
+        ;;
+    capture)
+        do_capture "$@"
+        exit $?
+        ;;
+    -h|--help)
+        usage
+        exit 0
+        ;;
+    *)
+        usage >&2
+        exit 2
+        ;;
+esac

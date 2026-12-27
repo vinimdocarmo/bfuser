@@ -1,0 +1,53 @@
+# Kernel effects
+
+A user can mount the effect examples on GNU/Linux and observe real kernel-visible behavior: restricted `ioctl` growth/shrink of `fioc`, `poll(2)` readiness woken by producer notifications, a clock file refreshing through inode invalidation/store, and a timestamp filename refreshing or expiring through entry invalidation/expiry, including `--no-notify` modes.
+
+## Sub-features
+
+- `fx-ioctl` validates restricted `FIOC_GET_SIZE`/`FIOC_SET_SIZE` on `fioc`, fixed zero attribute size EOF behavior, unknown command `EINVAL`, and non-file `EINVAL`.
+- `fx-poll` exposes sixteen `0`-`F` files, wakes stored poll handles through the producer, and drives the Linux `poll(2)` client for sixteen iterations.
+- `fx-poll-client` runs the nonblocking `poll_client` runner over sixteen regular files with no mount.
+- `fx-inval-inode` refreshes `current_time` through invalidation or `--notify-store`; `--no-notify` keeps content readable without notification.
+- `fx-inval-entry` refreshes `Time_is_<timestamp>` through invalidation or `--only-expire`; `--no-notify` keeps the cached entry visible.
+- `fx-live-tests` runs the live-tagged notifier/backing/transport tests through the native Blood test engine.
+
+## How to get to it (user POV)
+
+- Run `bash examples/ioctl/smoke.sh` or `bash examples/ioctl/smoke.sh --auto-unmount`.
+- Run `bash examples/poll_client/smoke.sh` (regular files, Linux `poll(2)`).
+- Run `bash examples/poll/smoke.sh` or `bash examples/poll/smoke.sh --auto-unmount`.
+- Run `bash examples/notify_inval_inode/smoke.sh` with `--notify-store`, `--no-notify`, or `--auto-unmount --notify-store`.
+- Run `bash examples/notify_inval_entry/smoke.sh` with `--only-expire`, `--no-notify`, or `--auto-unmount --only-expire`.
+- Run live tests as root: `blood test --no-color --show-output --engine native --tag live --skip-tag live-unprivileged`; unprivileged helper case: `blood test --no-color --show-output --engine native --tag live-unprivileged`.
+- Run the full root live lane: `scripts/live/run-live-ci.sh --log-dir <abs-dir>`.
+
+## Driving it with control-bfuser
+
+Preconditions:
+
+- `control-bfuser doctor` reports `mode=live-linux`; GNU/Linux with `/dev/fuse` and direct mount privilege or a working fusermount helper.
+- `clang` or `cc` is available (the ioctl smoke builds a disposable C client; the poll client/probe build C helpers).
+- Non-root `--auto-unmount` mounts need active `user_allow_other` in `/etc/fuse.conf`.
+- Use a fresh disposable scratch root; on non-Linux hosts stop and report these live entry points blocked.
+
+- **Restricted ioctl smoke.** Run `.agents/skills/verify-bfuser/scripts/control-bfuser capture --feature kernel-effects --label ioctl -- bash examples/ioctl/smoke.sh`. Exit code `0`; output ends with `ioctl smoke passed: GET_SIZE, SET_SIZE grow/shrink, fixed zero attr size, unknown command EINVAL, non-file EINVAL, external unmount`. Capture `--auto-unmount` as a second label.
+- **Poll client smoke.** Run `control-bfuser capture --feature kernel-effects --label poll-client -- bash examples/poll_client/smoke.sh`. Exit code `0`; output ends with `poll_client smoke passed: 16 regular-file slots polled and read in nonblocking mode`.
+- **Poll mount smoke.** Run `control-bfuser capture --feature kernel-effects --label poll -- bash examples/poll/smoke.sh`. Exit code `0`; output ends with `poll smoke passed: 16 files, producer poll notifications, Linux poll_client 16 iterations, external unmount`. Capture `--auto-unmount` as a second label.
+- **Inode invalidation smoke.** Run `control-bfuser capture --feature kernel-effects --label notify-inode -- bash examples/notify_inval_inode/smoke.sh`. Exit code `0`; output ends with `notify_inval_inode smoke passed: clock refresh, lookup-gated notification, external unmount`. The harness checks the clock content changes after the update interval and no `notification failed` line appears in server stderr.
+- **Inode store mode.** Run `control-bfuser capture --feature kernel-effects --label notify-inode-store -- bash examples/notify_inval_inode/smoke.sh --notify-store`. Exit code `0`; same `clock refresh, lookup-gated notification` pass line, using the store notification.
+- **Inode no-notify mode.** Run `control-bfuser capture --feature kernel-effects --label notify-inode-no-notify -- bash examples/notify_inval_inode/smoke.sh --no-notify`. Exit code `0`; output ends with `notify_inval_inode smoke passed: no-notify content readable, external unmount`.
+- **Entry invalidation smoke.** Run `control-bfuser capture --feature kernel-effects --label notify-entry -- bash examples/notify_inval_entry/smoke.sh`. Exit code `0`; output ends with `notify_inval_entry smoke passed: entry refresh, lookup-gated notification, external unmount`. The harness resolves a timestamp entry, waits, observes the new name, and checks the old cached entry no longer resolves.
+- **Entry expire mode.** Run `control-bfuser capture --feature kernel-effects --label notify-entry-expire -- bash examples/notify_inval_entry/smoke.sh --only-expire`. Exit code `0`; same `entry refresh, lookup-gated notification` pass line. Kernel offer `FUSE_HAS_EXPIRE_ONLY` is required; without it expiry propagates `ENOTSUP`.
+- **Entry no-notify mode.** Run `control-bfuser capture --feature kernel-effects --label notify-entry-no-notify -- bash examples/notify_inval_entry/smoke.sh --no-notify`. Exit code `0`; output ends with `notify_inval_entry smoke passed: no-notify cached entry, external unmount`; the harness checks the old cached entry remains.
+- **Root live tests.** As root, run `control-bfuser capture --feature kernel-effects --label live-tests -- blood test --no-color --show-output --engine native --tag live --skip-tag live-unprivileged`. Exit code `0`; summary has `failed=0`, `skipped=0`, and a nonzero passed count. Capture `--show-output` notifier ABI diagnostics in the transcript.
+- **Full lane (optional).** As root run `scripts/live/run-live-ci.sh --log-dir "$BFUSER_VERIFY_EVIDENCE/$BFUSER_VERIFY_RUN_ID/kernel-effects/live-ci"`; keep `results.tsv`, `metadata.txt`, and per-command logs as evidence. Use `scripts/live/run-live-ci-unprivileged.sh` only as a real non-root user with a helper.
+- **Proof.** Capture the smoke `passed:` line, live test summary, mount table evidence from the harness assertions, server exit/no-remnant status, and any notifier diagnostics. Mount-free notifier tests only prove frame encoding/gating; they are not proof of live wakeup/refresh.
+
+## Gotchas
+
+- Live effects need a real kernel mount; mount-free notifier/poll/ioctl tests do not demonstrate kernel-visible wakeup, invalidation, or ioctl delivery. Never report them as live proof.
+- `notify_inval_inode --no-notify` still refreshes content over time; the check is behavior/readability without the notification path. `notify_inval_entry --no-notify` expects the old cached entry to remain, the opposite of the notified modes.
+- `--only-expire` requires kernel `FUSE_HAS_EXPIRE_ONLY`; otherwise expiry returns `ENOTSUP` instead of acting as a no-op.
+- `poll_client/smoke.sh` needs Linux and a C compiler and creates its own temporary regular files; it does not mount a filesystem. The real mount poll integration is `examples/poll/smoke.sh`.
+- Smoke scripts self-clean temp roots; capture proof before cleanup. Never kill servers by name or unmount paths this run did not create.
+- On macOS these scripts exit `requires Linux` and live tests skip with target OS mismatch; report blocked, never passed.
