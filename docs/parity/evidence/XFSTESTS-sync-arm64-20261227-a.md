@@ -2,7 +2,7 @@
 
 - Run ID: XFSTESTS-sync-arm64-20261227-a
 - Lane: XFSTESTS-sync (pinned fuse-xfstests baseline)
-- Scope: Pinned `fuse-xfstests` synchronous variant through the current writable `examples/simple --data-dir --auto-unmount` fixture using the documented `run-xfstests.sh` three-phase contract. Actual baseline, including timeout, OOM failure, and fixture incompatibility; pending compatibility and not a parity pass. No matrix cell marked pass.
+- Scope: Pinned `fuse-xfstests` synchronous variant through the current writable `examples/simple --data-dir --auto-unmount` fixture using the documented `run-xfstests.sh` three-phase contract. Actual baseline, including timeout, a failed test with separate OOM evidence, and fixture incompatibility; pending compatibility and not a parity pass. No matrix cell marked pass.
 - Outcome: fail (incomplete within bounded timeout)
 - Started at (UTC): 2026-12-27T13:41:49Z
 
@@ -34,7 +34,7 @@
 ## Preparation and prerequisite investigation
 
 - Prior `prepare-suites.sh` failure reproduced with minimal dependencies: `libtoolize` was initially missing; after installing libtool, autoconf 2.71 reported `possibly undefined macro: AC_DEFINE` / `AC_DEFINE_UNQUOTED`. The unexpanded construct was `PKG_CHECK_MODULES` in `m4/package_liburing.m4`: `pkg-config`/`pkg.m4` was absent, so `configure.ac` left the `AC_DEFINE` arguments literal. A stale `configure` from that failed autoconf run also had to be regenerated with `make realclean`.
-- Build dependencies were installed inside the disposable container only (no host filesystem writes or host mounts). Required Ubuntu 24.04 packages included `build-essential autoconf automake bc libtool libtool-bin pkg-config xfslibs-dev uuid-dev libacl1-dev libaio-dev libgdbm-dev liburing-dev xfsprogs e2fsprogs quota attr dbench fio gawk keyutils libbtrfsutil-dev libbtrfs-dev` (full installed list and versions in `logs/packages.txt`). `fsgqa` and `fsgqa2` users were created inside the container for xfstests.
+- Build dependencies were installed inside the disposable container only (no host filesystem writes or host mounts). Required Ubuntu 24.04 packages included `build-essential autoconf automake bc libtool libtool-bin pkg-config xfslibs-dev uuid-dev libacl1-dev libaio-dev libgdbm-dev liburing-dev xfsprogs e2fsprogs quota attr dbench fio gawk keyutils libbtrfsutil-dev libbtrfs-dev` (selected package versions in `logs/packages.txt`; full install transcripts in `logs/apt-*.log`). `fsgqa` and `fsgqa2` users were created inside the container for xfstests.
 - Local prepare fix in `scripts/live/prepare-suites.sh`: checks required autotools, libtool/libtoolize, and `pkg-config` plus `pkg.m4` before building fuse-xfstests, and runs `make realclean && make` so a stale incomplete configure tree is regenerated. Verified in the container: after `make realclean` with all dependencies installed, the updated script exited 0 (`prepare_updated2_status=0`).
 - `blood build bfuser_example_simple.main -o /tmp/bfuser-example-simple` exited 0. Smoke checks passed for `--suid --dev` and `--async --suid --dev`.
 - The large `libbtrfsutil-dev`-enabled xfstests build also requires `libbtrfs-dev` (`/usr/include/btrfs/ioctl.h`) for its generated btrfs test; this was diagnosed after installing the optional btrfs util headers.
@@ -46,14 +46,14 @@ Documented phase selection is 743 generic tests: 723 main (`781 auto - 58 pinned
 | Phase | Outcome | Observed result | Notes |
 | --- | --- | --- | --- |
 | main | fail (timeout) | 66 included tests reached: 11 passed, 1 failed, 53 `[not run]`, 1 terminated (`generic/075`); 8 `[expunged]` pinned exclusions logged; 657 included tests not reached | Runner timeout after 1800 s in `generic/075` (`fsx`); no phase results tree or `.notrun` files were copied because the main phase did not finish and cleanup removed the run tree. Inline not-run reasons remain in `xfstests.log` |
-| idmapped | fail (fixture incompatible) | Runner phase not reached. Supplemental direct fixture-contract phase probe exited 1 in 0 s before any test: initial test mount failed twice | Mount log shows `examples/simple` exit 2 with `--idmap is not supported: the simple layer does not negotiate idmapped mounts`; 7 idmapped tests not executed; empty phase results directory |
-| acl | fail (fixture incompatible) | Runner phase not reached. Supplemental direct fixture-contract phase probe exited 1 in 0 s before any test: initial test mount failed twice | Mount log shows `examples/simple` exit 2 with `--posix-acl is not supported: the simple layer does not implement POSIX ACLs`; 13 acl tests not executed; empty phase results directory |
+| idmapped | fail (fixture incompatible) | Runner phase not reached. Supplemental direct fixture-contract phase probe exited 1 in 0 s before any test: initial test mount failed twice | Mount log shows `examples/simple` error `--idmap is not supported: the simple layer does not negotiate idmapped mounts`; direct probe records exit 2; 7 idmapped tests not executed; empty phase results directory |
+| acl | fail (fixture incompatible) | Runner phase not reached. Supplemental direct fixture-contract phase probe exited 1 in 0 s before any test: initial test mount failed twice | Mount log shows `examples/simple` error `--posix-acl is not supported: the simple layer does not implement POSIX ACLs`; direct probe records exit 2; 13 acl tests not executed; empty phase results directory |
 | direct fixture probes | fail (fixture incompatible) | `--idmap` and `--posix-acl` invocations both exited 2 without mounting | `logs/probe-idmap.out`, `logs/probe-posix-acl.out`, `logs/probe-async-idmap.out` |
 
 Sync main-phase observed test outcomes:
 
 - Passed (11): `generic/001` (317 s), `generic/002` (0 s), `generic/005` (1 s), `generic/010` (14 s), `generic/023` (120 s), `generic/024` (100 s), `generic/028` (5 s), `generic/029` (1 s), `generic/030` (50 s), `generic/035` (4 s), `generic/036` (20 s).
-- Failed (1): `generic/013` with exit status 137 and output mismatch (`fsstress.3` section missing). Container dmesg records a global OOM kill of the `fuser` process (PID 27447, `task_memcg` for this container, total-vm 17,431,516 kB, anon-rss 528,256 kB) on the 16 GB host; this is an environment-limited baseline failure, not a pass.
+- Failed (1): `generic/013` with exit status 137 and output mismatch (`fsstress.3` section missing), logged at 13:53:49 UTC. Separately, container dmesg records a global OOM kill of the `fuser` process (PID 27447, `task_memcg` for this container, total-vm 17,431,516 kB, anon-rss 528,256 kB) at dmesg timestamp 550699, about 3 s before the `generic/018` marker at 13:54:08 UTC. The saved excerpts do not establish that this OOM kill caused `generic/013`'s failure; both are recorded as environment-limited baseline events, not passes.
 - Terminated by timeout (1): `generic/075` (`fsx`) started at 13:59:55 UTC and did not finish before 14:11:49 UTC; the suite had reached its bounded timeout while inside this test.
 - Expunged by pinned upstream exclusions (8 logged before timeout): `generic/003`, `generic/006`, `generic/007`, `generic/011`, `generic/062`, `generic/069`, `generic/070`, `generic/074`.
 - Not run inline (53): no per-phase `.notrun` files were retained because the timed-out run tree was cleaned; the partial log records these reasons and tests:
@@ -77,12 +77,12 @@ Sync main-phase observed test outcomes:
 | 1 | `kernel doesn't support renameat2 syscall` | `generic/025` |
 | 1 | `xfs_io falloc -k failed (old kernel/wrong fs?)` | `generic/071` |
 
-Summary of documented-phase outcomes in this bounded run: 11 passed, 1 failed (OOM), 1 terminated by timeout, 53 inline not-run with reasons, and 677 not reached/not executed (657 main after timeout, 7 idmapped, 13 acl). Not-run/unexecuted cases are not passes.
+Summary of documented-phase outcomes in this bounded run: 11 passed, 1 failed (`generic/013` exit 137/output mismatch, with a separate later OOM kill logged), 1 terminated by timeout, 53 inline not-run with reasons, and 677 not reached/not executed (657 main after timeout, 7 idmapped, 13 acl). Not-run/unexecuted cases are not passes.
 
 ## Remaining blocker
 
 - The current `examples/simple --data-dir` fixture persists a full JSON snapshot per mutation, causing extreme slowness on heavier generic tests (`generic/001` 317 s, `generic/075` > 11 min without completing). The 30-minute bounded main run reached only 66 of 723 included tests; no phase completed and no `.notrun`/`.out.bad` result tree was preserved by the timed-out runner.
-- `generic/013` additionally hit a global OOM kill of the fixture process in the 16 GB Docker host, a baseline environment failure.
+- `generic/013` failed with exit status 137 and output mismatch; container dmesg additionally records a global OOM kill of the `fuser` process around 13:54:05 UTC (after the `generic/013` failure line and before the `generic/018` marker). Whether that OOM caused the test failure is not established by the saved excerpts; both are baseline environment events.
 - `--idmap` and `--posix-acl` are explicitly rejected by `examples/simple` (exit 2), so the documented idmapped and ACL phases cannot mount or execute (7 and 13 tests respectively).
 - Many main tests report fixture-side gaps (no shutdown/freeze, no block-disk tests, missing xfs_io falloc/fpunch/fcollapse/fiemap/fzero commands, no attr namespace, no ACLs, no sparse/tmpfile/renameat2 support). A full sync baseline and the async variant remain pending fixture compatibility and runtime fixes; neither is a parity pass.
 

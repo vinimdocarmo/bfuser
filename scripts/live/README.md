@@ -222,8 +222,10 @@ touch a real mount.
 - Re-run pjdfstest and xfstests after the fixture compatibility fixes on
   disposable Linux x86-64 and arm64 environments with `/dev/fuse`. The bounded
   arm64 xfstests baselines timed out in the slow full-snapshot persistence main
-  phase, hit an OOM kill in `generic/013`, and cannot honor `--idmap` or
-  `--posix-acl`; record kernel, ABI, privilege, mount mode, suite revisions,
+  phase, logged a separate global OOM kill of the fixture process around
+  `generic/013` (sync `generic/013` itself failed exit 137/output mismatch), and
+  cannot honor `--idmap` or `--posix-acl`; record kernel, ABI, privilege, mount
+  mode, suite revisions,
   exclusions, and per-case outcomes in #13's matrix after those blockers are
   resolved. Bind those suites into CI only after the fixture contract is met;
   they are not part of `run-live-ci.sh` today.

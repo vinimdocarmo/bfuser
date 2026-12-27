@@ -33,7 +33,7 @@
 
 ## Preparation and prerequisite investigation
 
-- The same disposable container preparation fixed the prior autoconf `AC_DEFINE`/`AC_DEFINE_UNQUOTED` failure: `pkg-config`/`pkg.m4` was missing, leaving `PKG_CHECK_MODULES` unexpanded in `m4/package_liburing.m4`; the stale configure tree from the failed autoconf run was cleaned with `make realclean`. Dependencies were installed only inside the container (no host mounts or host writes); `logs/packages.txt` lists versions.
+- The same disposable container preparation fixed the prior autoconf `AC_DEFINE`/`AC_DEFINE_UNQUOTED` failure: `pkg-config`/`pkg.m4` was missing, leaving `PKG_CHECK_MODULES` unexpanded in `m4/package_liburing.m4`; the stale configure tree from the failed autoconf run was cleaned with `make realclean`. Dependencies were installed only inside the container (no host mounts or host writes); `logs/packages.txt` lists selected package versions and `logs/apt-*.log` holds the install transcripts.
 - Local prepare fix in `scripts/live/prepare-suites.sh` checks autotools, libtool/libtoolize, and `pkg-config`/`pkg.m4` before building fuse-xfstests and runs `make realclean && make`. Verified in the container after `make realclean`: the updated script exited 0.
 - `blood build bfuser_example_simple.main -o /tmp/bfuser-example-simple` exited 0; `--suid --dev` and `--async --suid --dev` smoke checks passed.
 - `fsgqa` and `fsgqa2` users were created inside the disposable container; `xfs_io`, `mkfs.ext4`, `dbench`, `fio`, `gawk`, `xfslibs-dev`, `liburing-dev`, and the other xfstests build dependencies were installed inside the container.
@@ -68,7 +68,7 @@ Summary of documented-phase outcomes in this bounded run: 4 passed, 0 failed, 1 
 ## Remaining blocker
 
 - The current `examples/simple --data-dir` full-snapshot-per-mutation persistence makes the sync/async main phase too slow for a 15-minute bounded async run: `generic/001` took 244 s and `generic/013` did not finish before timeout; only 9 of 723 included main tests were reached. No phase completed and no `.notrun`/`.out.bad` result tree was preserved.
-- The sync baseline in the companion record also encountered a global OOM kill of the fixture process during `generic/013`, and spent more than 11 minutes in `generic/075` (`fsx`) before its 30-minute timeout.
+- The sync baseline in the companion record failed `generic/013` with exit status 137/output mismatch, logged a separate global OOM kill of the `fuser` process around 13:54:05 UTC (after the failure line and before the `generic/018` marker; causality not established by the excerpts), and spent more than 11 minutes in `generic/075` (`fsx`) before its 30-minute timeout.
 - `--idmap` and `--posix-acl` are rejected by the current fixture (exit 2), so the documented idmapped and ACL phases cannot mount or execute (7 and 13 tests respectively).
 - Remaining fixture gaps (missing extended callbacks and permission/shutdown/freeze/sparse/tmpfile/attr/ACL behavior) keep many main tests in `[not run]`. A complete sync/async xfstests baseline remains pending fixture fixes; neither variant is a parity pass.
 
@@ -91,3 +91,4 @@ Summary of documented-phase outcomes in this bounded run: 4 passed, 0 failed, 1 
 - /private/var/folders/cj/df4ptzn97d7254n_hqkhqwm80000gn/T/opencode/bfuser-xfstests-evidence/logs/xfstests_mount-acl-probe.log
 - /private/var/folders/cj/df4ptzn97d7254n_hqkhqwm80000gn/T/opencode/bfuser-xfstests-evidence/logs/probe-idmap.out
 - /private/var/folders/cj/df4ptzn97d7254n_hqkhqwm80000gn/T/opencode/bfuser-xfstests-evidence/logs/probe-posix-acl.out
+- /private/var/folders/cj/df4ptzn97d7254n_hqkhqwm80000gn/T/opencode/bfuser-xfstests-evidence/logs/probe-async-idmap.out
