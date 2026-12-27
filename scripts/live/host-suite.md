@@ -1,9 +1,11 @@
 # Host-suite parity runner
 
 `run-host-suite.sh` adapts the pinned upstream Linux host/mount/simple cases
-that are not already covered by the existing live tests. It is a separate
-runner so the existing live CI workflow and scripts stay untouched. It never
-edits `/etc/fuse.conf` and never updates the parity matrix.
+that are not already covered by the existing live tests. The privileged live
+workflow binds it in two root phases: config-absent on the unmodified runner,
+and config-active after backing up `/etc/fuse.conf`, appending
+`user_allow_other`, and restoring the backup with an `EXIT` trap. The script
+itself never edits `/etc/fuse.conf` and never updates the parity matrix.
 
 Reference inputs: `cberner/fuser`
 `b5b0f1d681914755582087bfe8b86bf754ff6509`,

@@ -154,6 +154,113 @@ jobs:
             ImageVersion="${ImageVersion:-unknown}" \
             bash scripts/live/run-live-ci.sh --log-dir "$LIVE_LOG_DIR"
 
+      - name: Create ephemeral host-suite users
+        id: host_users
+        if: ${{ !cancelled() }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo -n bash -euo pipefail -c '
+            for user in fusertest1 fusertest2 fusertestnoallow; do
+              if ! id "$user" >/dev/null 2>&1; then
+                useradd -m "$user"
+              fi
+            done
+            for user in fusertest1 fusertest2 fusertestnoallow; do
+              id "$user"
+            done
+          '
+
+      - name: Run privileged host suite config-absent phase
+        id: host_absent
+        if: ${{ !cancelled() }}
+        shell: bash
+        env:
+          LIVE_LOG_DIR: ${{ runner.temp }}/bfuser-live-ci
+        run: |
+          set -euo pipefail
+          sudo -n env \
+            PATH="$PATH" \
+            HOME="$HOME" \
+            GITHUB_RUN_ID="${GITHUB_RUN_ID:-local}" \
+            GITHUB_RUN_ATTEMPT="${GITHUB_RUN_ATTEMPT:-0}" \
+            GITHUB_WORKFLOW="${GITHUB_WORKFLOW:-local}" \
+            GITHUB_JOB="${GITHUB_JOB:-local}" \
+            GITHUB_SHA="${GITHUB_SHA:-}" \
+            RUNNER_NAME="${RUNNER_NAME:-unknown}" \
+            RUNNER_OS="${RUNNER_OS:-unknown}" \
+            RUNNER_ARCH="${RUNNER_ARCH:-unknown}" \
+            RUNNER_ENVIRONMENT="${RUNNER_ENVIRONMENT:-unknown}" \
+            ImageOS="${ImageOS:-unknown}" \
+            ImageVersion="${ImageVersion:-unknown}" \
+            bash -euo pipefail -c '
+              log_dir=$1
+              conf=/etc/fuse.conf
+              if [ -r "$conf" ] && grep -Eq "^[[:space:]]*user_allow_other" "$conf"; then
+                echo "host suite config-absent requires no active user_allow_other in $conf" >&2
+                exit 1
+              fi
+              bash scripts/live/run-host-suite.sh --log-dir "$log_dir" \
+                --case direct-no-helper \
+                --case helper-auto-exit \
+                --case no-user-allow-other-sync \
+                --case no-user-allow-other-async
+            ' bash "${LIVE_LOG_DIR}/host-absent"
+
+      - name: Run privileged host suite config-active phase
+        id: host_active
+        if: ${{ !cancelled() }}
+        shell: bash
+        env:
+          LIVE_LOG_DIR: ${{ runner.temp }}/bfuser-live-ci
+        run: |
+          set -euo pipefail
+          sudo -n env \
+            PATH="$PATH" \
+            HOME="$HOME" \
+            GITHUB_RUN_ID="${GITHUB_RUN_ID:-local}" \
+            GITHUB_RUN_ATTEMPT="${GITHUB_RUN_ATTEMPT:-0}" \
+            GITHUB_WORKFLOW="${GITHUB_WORKFLOW:-local}" \
+            GITHUB_JOB="${GITHUB_JOB:-local}" \
+            GITHUB_SHA="${GITHUB_SHA:-}" \
+            RUNNER_NAME="${RUNNER_NAME:-unknown}" \
+            RUNNER_OS="${RUNNER_OS:-unknown}" \
+            RUNNER_ARCH="${RUNNER_ARCH:-unknown}" \
+            RUNNER_ENVIRONMENT="${RUNNER_ENVIRONMENT:-unknown}" \
+            ImageOS="${ImageOS:-unknown}" \
+            ImageVersion="${ImageVersion:-unknown}" \
+            bash -euo pipefail -c '
+              set -euo pipefail
+              log_dir=$1
+              conf=/etc/fuse.conf
+              backup=$(mktemp /tmp/bfuser-fuse-conf.XXXXXX)
+              created_file=0
+              if [ -e "$conf" ]; then
+                cp -a "$conf" "$backup"
+              else
+                created_file=1
+              fi
+              restore() {
+                status=$?
+                trap - EXIT
+                if [ "$created_file" -eq 1 ]; then
+                  rm -f "$conf"
+                else
+                  cp -a "$backup" "$conf"
+                fi
+                rm -f "$backup"
+                exit "$status"
+              }
+              trap restore EXIT
+              if ! grep -Eq "^[[:space:]]*user_allow_other" "$conf" 2>/dev/null; then
+                printf "user_allow_other\n" >> "$conf"
+              fi
+              bash scripts/live/run-host-suite.sh --log-dir "$log_dir" \
+                --case allow-root-sync \
+                --case allow-root-async \
+                --case acl-all-helper
+            ' bash "${LIVE_LOG_DIR}/host-active"
+
       - name: Publish live CI metadata
         if: always()
         shell: bash
@@ -162,18 +269,29 @@ jobs:
         run: |
           set -euo pipefail
           {
-            printf '## Unprivileged helper metadata\n\n```text\n'
+            printf "## Unprivileged helper metadata\\n\\n\`\`\`text\\n"
             cat "$LIVE_LOG_DIR/unprivileged-metadata.txt" 2>/dev/null || printf 'unprivileged metadata unavailable\n'
-            printf '```\n\n## Unprivileged helper results\n\n```text\n'
+            printf "\`\`\`\\n\\n## Unprivileged helper results\\n\\n\`\`\`text\\n"
             cat "$LIVE_LOG_DIR/unprivileged-results.tsv" 2>/dev/null || printf 'unprivileged results unavailable\n'
-            printf '```\n'
-            printf '## Privileged root live CI metadata\n\n```text\n'
+            printf "\`\`\`\\n"
+            printf "## Privileged root live CI metadata\\n\\n\`\`\`text\\n"
             cat "$LIVE_LOG_DIR/metadata.txt" 2>/dev/null || printf 'metadata unavailable\n'
-            printf '```\n\n## Privileged root live CI results\n\n```text\n'
+            printf "\`\`\`\\n\\n## Privileged root live CI results\\n\\n\`\`\`text\\n"
             cat "$LIVE_LOG_DIR/results.tsv" 2>/dev/null || printf 'results unavailable\n'
-            printf '```\n\n## Pinned POSIX suites (separate status)\n\n```text\n'
+            printf "\`\`\`\\n"
+            printf "## Host suite config-absent metadata\\n\\n\`\`\`text\\n"
+            cat "$LIVE_LOG_DIR/host-absent/host-metadata.txt" 2>/dev/null || printf 'host config-absent metadata unavailable\n'
+            printf "\`\`\`\\n\\n## Host suite config-absent results\\n\\n\`\`\`text\\n"
+            cat "$LIVE_LOG_DIR/host-absent/host-results.tsv" 2>/dev/null || printf 'host config-absent results unavailable\n'
+            printf "\`\`\`\\n"
+            printf "## Host suite config-active metadata\\n\\n\`\`\`text\\n"
+            cat "$LIVE_LOG_DIR/host-active/host-metadata.txt" 2>/dev/null || printf 'host config-active metadata unavailable\n'
+            printf "\`\`\`\\n\\n## Host suite config-active results\\n\\n\`\`\`text\\n"
+            cat "$LIVE_LOG_DIR/host-active/host-results.tsv" 2>/dev/null || printf 'host config-active results unavailable\n'
+            printf "\`\`\`\\n"
+            printf "\\n## Pinned POSIX suites (separate status)\\n\\n\`\`\`text\\n"
             cat "$LIVE_LOG_DIR/posix-suites.txt" 2>/dev/null || printf 'status unavailable\n'
-            printf '```\n'
+            printf "\`\`\`\\n"
           } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Upload live CI logs and metadata
@@ -184,15 +302,37 @@ jobs:
           path: ${{ runner.temp }}/bfuser-live-ci
           if-no-files-found: warn
 
+      - name: Upload host suite config-absent metadata and results
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: host-suite-absent-${{ matrix.target }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/bfuser-live-ci/host-absent
+          if-no-files-found: warn
+
+      - name: Upload host suite config-active metadata and results
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: host-suite-active-${{ matrix.target }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/bfuser-live-ci/host-active
+          if-no-files-found: warn
+
       - name: Enforce live lane outcomes
         if: always()
         shell: bash
         env:
           UNPRIVILEGED_OUTCOME: ${{ steps.unprivileged.outcome }}
           ROOT_OUTCOME: ${{ steps.root.outcome }}
+          HOST_USERS_OUTCOME: ${{ steps.host_users.outcome }}
+          HOST_ABSENT_OUTCOME: ${{ steps.host_absent.outcome }}
+          HOST_ACTIVE_OUTCOME: ${{ steps.host_active.outcome }}
         run: |
           set -euo pipefail
-          printf 'unprivileged=%s root=%s\n' "$UNPRIVILEGED_OUTCOME" "$ROOT_OUTCOME"
-          if [ "$UNPRIVILEGED_OUTCOME" != "success" ] || [ "$ROOT_OUTCOME" != "success" ]; then
+          printf 'unprivileged=%s root=%s host_users=%s host_absent=%s host_active=%s\n' \
+            "$UNPRIVILEGED_OUTCOME" "$ROOT_OUTCOME" "$HOST_USERS_OUTCOME" "$HOST_ABSENT_OUTCOME" "$HOST_ACTIVE_OUTCOME"
+          if [ "$UNPRIVILEGED_OUTCOME" != "success" ] || [ "$ROOT_OUTCOME" != "success" ] || \
+             [ "$HOST_USERS_OUTCOME" != "success" ] || [ "$HOST_ABSENT_OUTCOME" != "success" ] || \
+             [ "$HOST_ACTIVE_OUTCOME" != "success" ]; then
             exit 1
           fi

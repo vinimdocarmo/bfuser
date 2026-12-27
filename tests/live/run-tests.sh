@@ -1493,13 +1493,59 @@ root_line=$(grep -n 'sudo -n env' "$WORKFLOW" | head -n 1 | cut -d: -f1)
 if [ -z "$unpriv_line" ] || [ -z "$root_line" ] || [ "$unpriv_line" -ge "$root_line" ]; then
     fail "unprivileged case must run before the privileged root lane"
 fi
-ok "live workflow is dispatch/integration-branch scoped, pinned, secret-free, and preserves both lanes"
+assert_contains "$(cat "$WORKFLOW")" "Create ephemeral host-suite users" "live workflow creates host-suite users"
+assert_contains "$(cat "$WORKFLOW")" "useradd -m" "live workflow creates ephemeral users with useradd"
+assert_contains "$(cat "$WORKFLOW")" "fusertest1 fusertest2 fusertestnoallow" "live workflow creates all host-suite users"
+assert_contains "$(cat "$WORKFLOW")" "Run privileged host suite config-absent phase" "live workflow has config-absent phase"
+assert_contains "$(cat "$WORKFLOW")" "Run privileged host suite config-active phase" "live workflow has config-active phase"
+assert_contains "$(cat "$WORKFLOW")" "run-host-suite.sh" "live workflow binds host suite script"
+assert_contains "$(cat "$WORKFLOW")" "host-absent" "live workflow hosts config-absent logs"
+assert_contains "$(cat "$WORKFLOW")" "host-active" "live workflow hosts config-active logs"
+assert_contains "$(cat "$WORKFLOW")" "host-suite-absent-" "live workflow publishes separate absent artifact"
+assert_contains "$(cat "$WORKFLOW")" "host-suite-active-" "live workflow publishes separate active artifact"
+assert_contains "$(cat "$WORKFLOW")" "Host suite config-absent metadata" "live workflow publishes absent metadata"
+assert_contains "$(cat "$WORKFLOW")" "Host suite config-absent results" "live workflow publishes absent results"
+assert_contains "$(cat "$WORKFLOW")" "Host suite config-active metadata" "live workflow publishes active metadata"
+assert_contains "$(cat "$WORKFLOW")" "Host suite config-active results" "live workflow publishes active results"
+assert_contains "$(cat "$WORKFLOW")" "HOST_ABSENT_OUTCOME" "live workflow enforces absent outcome"
+assert_contains "$(cat "$WORKFLOW")" "HOST_ACTIVE_OUTCOME" "live workflow enforces active outcome"
+assert_contains "$(cat "$WORKFLOW")" "HOST_USERS_OUTCOME" "live workflow enforces user setup outcome"
+
+host_absent_block=$(awk '/name: Run privileged host suite config-absent phase/{flag=1} flag{print} /name: Run privileged host suite config-active phase/{if(flag) exit}' "$WORKFLOW")
+host_active_block=$(awk '/name: Run privileged host suite config-active phase/{flag=1} flag{print} /name: Publish live CI metadata/{if(flag) exit}' "$WORKFLOW")
+for case_name in direct-no-helper helper-auto-exit no-user-allow-other-sync no-user-allow-other-async; do
+    assert_contains "$host_absent_block" "--case $case_name" "config-absent phase selects $case_name"
+done
+for case_name in allow-root-sync allow-root-async acl-all-helper; do
+    assert_contains "$host_active_block" "--case $case_name" "config-active phase selects $case_name"
+done
+assert_contains "$host_absent_block" "user_allow_other" "config-absent phase checks user_allow_other absence"
+assert_not_contains "$host_absent_block" ">> \"\$conf\"" "config-absent phase does not edit fuse.conf"
+assert_contains "$host_active_block" "cp -a \"\$conf\" \"\$backup\"" "config-active phase backs up fuse.conf"
+assert_contains "$host_active_block" "cp -a \"\$backup\" \"\$conf\"" "config-active phase restores fuse.conf"
+assert_contains "$host_active_block" "trap restore EXIT" "config-active phase restores with trap cleanup"
+assert_contains "$host_active_block" "user_allow_other" "config-active phase enables user_allow_other"
+users_line=$(grep -n 'Create ephemeral host-suite users' "$WORKFLOW" | head -n 1 | cut -d: -f1)
+host_absent_line=$(grep -n 'Run privileged host suite config-absent phase' "$WORKFLOW" | head -n 1 | cut -d: -f1)
+host_active_line=$(grep -n 'Run privileged host suite config-active phase' "$WORKFLOW" | head -n 1 | cut -d: -f1)
+if [ -z "$users_line" ] || [ -z "$host_absent_line" ] || [ -z "$host_active_line" ] || \
+   [ "$users_line" -ge "$host_absent_line" ] || [ "$host_absent_line" -ge "$host_active_line" ]; then
+    fail "host suite users and config-absent/config-active phases must run in order"
+fi
+ok "live workflow is dispatch/integration-branch scoped, pinned, secret-free, and preserves both lanes plus host-suite phases"
 
 # --- help and preparation script checks ------------------------------------
 
-for script in "$LIVE_DIR/prepare-suites.sh" "$LIVE_DIR/run-pjdfstest.sh" "$LIVE_DIR/run-xfstests.sh" "$LIVE_DIR/run-live-ci.sh" "$LIVE_DIR/probe-fuse-passthrough.sh"; do
+for script in "$LIVE_DIR/prepare-suites.sh" "$LIVE_DIR/run-pjdfstest.sh" "$LIVE_DIR/run-xfstests.sh" "$LIVE_DIR/run-live-ci.sh" "$LIVE_DIR/probe-fuse-passthrough.sh" "$LIVE_DIR/run-host-suite.sh"; do
     "$script" --help >/dev/null || fail "--help failed for $script"
 done
-ok "runners expose help text"
+host_case_list=$("$LIVE_DIR/run-host-suite.sh" --list)
+for case_name in direct-no-helper helper-auto-exit allow-root-sync allow-root-async acl-all-helper no-user-allow-other-sync no-user-allow-other-async; do
+    assert_contains "$host_case_list" "$case_name" "host suite lists $case_name"
+done
+if "$LIVE_DIR/run-host-suite.sh" --case bogus >/dev/null 2>&1; then
+    fail "host suite should reject an unknown case"
+fi
+ok "runners expose help text and host-suite case listing"
 
 printf 'all %d checks passed\n' "$TEST_COUNT"
