@@ -59,12 +59,27 @@ fetch_pinned() {
     mv "$tmp" "$dir" || die "could not move $label checkout into $dir"
 }
 
+require_autotools() {
+    require_command autoreconf
+    require_command aclocal
+    require_command autoheader
+    require_command autoconf
+    require_command automake
+}
+
+require_pkg_config_macro() {
+    local acdir
+    require_command pkg-config
+    acdir=$(aclocal --print-ac-dir 2>/dev/null) || die "could not locate the aclocal macro directory"
+    [ -f "$acdir/pkg.m4" ] || die "pkg-config autoconf macro pkg.m4 is missing from $acdir; install pkg-config before building fuse-xfstests"
+}
+
 PJDFSTEST_DIR="$CACHE_DIR/pjdfstest"
 XFSTESTS_DIR="$CACHE_DIR/fuse-xfstests"
 
 fetch_pinned "$PJDFSTEST_DIR" "$PJDFSTEST_REPO" "$PJDFSTEST_REVISION" pjdfstest
 if [ ! -x "$PJDFSTEST_DIR/pjdfstest" ]; then
-    require_command autoreconf
+    require_autotools
     (
         cd "$PJDFSTEST_DIR" || exit 1
         autoreconf -ifs && ./configure && make pjdfstest
@@ -74,9 +89,13 @@ verify_pjdfstest_suite "$PJDFSTEST_DIR"
 
 fetch_pinned "$XFSTESTS_DIR" "$XFSTESTS_REPO" "$XFSTESTS_REVISION" fuse-xfstests
 if [ ! -x "$XFSTESTS_DIR/check" ] || [ ! -f "$XFSTESTS_DIR/include/builddefs" ] || [ ! -f "$XFSTESTS_DIR/tests/generic/group.list" ]; then
+    require_autotools
+    require_command libtool
+    require_command libtoolize
+    require_pkg_config_macro
     (
         cd "$XFSTESTS_DIR" || exit 1
-        make
+        make realclean && make
     ) || die "failed to build fuse-xfstests at $XFSTESTS_DIR"
 fi
 verify_xfstests_suite "$XFSTESTS_DIR"
