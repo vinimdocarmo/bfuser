@@ -54,6 +54,9 @@ blood test examples/ioctl_cli_tests.blood
 blood test examples/poll_cli_tests.blood
 blood test examples/notify_inval_inode_cli_tests.blood
 blood test examples/notify_inval_entry_cli_tests.blood
+blood test examples/passthrough_tests.blood
+blood test examples/passthrough_cli_tests.blood
+blood test examples/passthrough_fork_tests.blood
 ```
 
 ## Upstream coverage
@@ -68,6 +71,8 @@ blood test examples/notify_inval_entry_cli_tests.blood
 | `poll_client.rs` | `examples/poll_client.blood` `selector` and `format_line`; runnable package `examples/poll_client` | Upstream file selectors and per-iteration ready/idle output formatting, including minimum two-digit read widths; Linux runner opens the sixteen names, sets `O_NONBLOCK`, calls `poll(2)`, reads ready descriptors over sixteen iterations, and formats real mounted `fsel` results | x86-64 live CI evidence (#14). |
 | `notify_inval_inode.rs` | `examples/notify_inval_inode.blood` `Filesystem.InodeClock` with `InodeClockState`, `update_clock`, and `update_clock_connection`; runnable package `examples/notify_inval_inode` | Deterministic clock content, `lookup`/`forget` lookup tracking, `getattr`, `open` with `FOPEN_KEEP_CACHE`, `read`, `readdir`, max TTL, callback-seam and connection-bound updates that send encoded `InvalidateInode` or `Store` frames only after a lookup; `Disabled` mirrors `--no-notify`; runnable background clock loop, `--update-interval`/`--no-notify`/`--notify-store` flags, `ReadOnly`/`FsName("clock")` mount config, and live smoke for invalidate, store, no-notify, and `--auto-unmount` | Live async/CI parity, x86-64, and notifier epoch/prune/resend/delete effects (#14). |
 | `notify_inval_entry.rs` | `examples/notify_inval_entry.blood` `Filesystem.EntryClock` with `EntryClockState`, `update_name`, and `update_name_connection`; runnable package `examples/notify_inval_entry` | Deterministic timestamp filename, timeout TTL, `lookup`/`forget` lookup tracking, `getattr`, `readdir`, callback-seam and connection-bound updates that send encoded `InvalidateEntry` or `ExpireEntry`; expiry propagates `ENOTSUP` unless the notifier has `FUSE_HAS_EXPIRE_ONLY` instead of acting as a no-op; runnable background clock loop, `--timeout`/`--update-interval`/`--no-notify`/`--only-expire` flags, `ReadOnly`/`FsName("clock")` mount config, and live smoke for invalidate, expire, no-notify, and `--auto-unmount` | Live async/CI parity, x86-64, and notifier delete/epoch/prune/resend effects (#14). |
+| `passthrough.rs` | [`examples/passthrough`](passthrough/README.md), `Filesystem.Passthrough` | One backing file exposed as `passthrough`, INIT `FUSE_PASSTHROUGH` plus stack depth 2, managed backing-ID reuse across concurrent opens and release-driven close, fallback reads from the held backing descriptor, CLI/tests, and arm64 live smoke covering bytes and reopen. | x86-64 and hosted CI evidence, plus general session reply wiring (#8, #14). |
+| `passthrough_fork.rs` | [`examples/passthrough_fork`](passthrough_fork/README.md), `Filesystem.PassthroughFork` | Real separate broker process holding raw backing registrations, inheriting the FUSE device descriptor by safe process actions, raw-ID wrap/reuse/close through the server connection channel, constrained to the configured backing file, and arm64 live smoke covering broker process separation and bytes. | The mechanism uses descriptor inheritance rather than `SCM_RIGHTS` for device-fd transfer, pending a safe sender API; x86-64 CI evidence pending (#8, #14). |
 
 ### `simple` option scope
 
@@ -108,13 +113,9 @@ follows. Unsupported options are not converted into no-ops.
 
 ## Pending, not stubbed
 
-The following upstream workflows are not runnable yet. They need live session,
-notifier, mount, or backing seams, and no silent no-op effects are provided.
-
-| Upstream workflow | Blocker |
-| --- | --- |
-| `async_hello` | No separate package: `examples/hello --async` selects the session-thread async adapter; Tokio-owned runtimes remain excluded. |
-| `passthrough`, `passthrough_fork` | Runnable example entry points and workspace program members (#12); backing registration and live passthrough are exercised by `linux_backing_live_tests.blood` in [P-arm64-20261227-a](../docs/parity/evidence/P-arm64-20261227-a.md). |
+The dedicated `async_hello` package is not added yet: `examples/hello --async`
+selects the session-thread async adapter; Tokio-owned runtimes remain excluded.
+No upstream workflow is represented by a fake or no-op effect.
 
 Runnable programs use their own workspace example package member because
 examples are programs rather than library modules. The pinned #14
