@@ -5,12 +5,29 @@ set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd -P)"
 TMP_ROOT="$(mktemp -d "${TMPDIR:-/tmp}/bfuser-hello-smoke.XXXXXX")"
+TMP_ROOT="$(cd "$TMP_ROOT" && pwd -P)"
 BIN="$TMP_ROOT/bfuser-example-hello"
 MNT="$TMP_ROOT/mnt"
 OUT="$TMP_ROOT/server.out"
 ERR="$TMP_ROOT/server.err"
 mkdir "$MNT"
+MNT="$(cd "$MNT" && pwd -P)"
 SERVER_PID=""
+
+mountinfo_escape() {
+    local value=$1
+    value=${value//\\/\\134}
+    value=${value//$'\t'/\\011}
+    value=${value//$'\n'/\\012}
+    value=${value// /\\040}
+    printf '%s' "$value"
+}
+
+is_mounted() {
+    local escaped
+    escaped="$(mountinfo_escape "$MNT")"
+    grep -Fq " $escaped " /proc/self/mounts 2>/dev/null
+}
 
 unmount_mount() {
     if command -v fusermount3 >/dev/null 2>&1; then
@@ -26,12 +43,14 @@ unmount_mount() {
 
 cleanup() {
     rc=$?
+    unmount_mount 2>/dev/null || true
     if [ -n "$SERVER_PID" ] && kill -0 "$SERVER_PID" 2>/dev/null; then
-        unmount_mount 2>/dev/null || true
         kill "$SERVER_PID" 2>/dev/null || true
         wait "$SERVER_PID" 2>/dev/null || true
     fi
-    rm -rf "$TMP_ROOT"
+    if ! is_mounted; then
+        rm -rf "$TMP_ROOT"
+    fi
     return "$rc"
 }
 trap cleanup EXIT
@@ -51,7 +70,7 @@ SERVER_PID=$!
 
 mounted=0
 for _ in $(seq 1 100); do
-    if grep -Fq " $MNT " /proc/self/mounts; then
+    if is_mounted; then
         mounted=1
         break
     fi
@@ -93,7 +112,7 @@ if ! wait "$SERVER_PID"; then
     exit 1
 fi
 SERVER_PID=""
-if grep -Fq " $MNT " /proc/self/mounts; then
+if is_mounted; then
     echo "smoke: mount remained after external unmount" >&2
     exit 1
 fi
