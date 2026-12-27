@@ -27,37 +27,37 @@ private credentials.
 
 ## Blood v0.0.23 pin selector
 
-Blood v0.0.23 accepts only 40-character lowercase hex Git commit IDs for Git
-dependencies. The canonical repository uses SHA-1. Start from the canonical
-URL and fill the marked gates before running the consumer:
+Blood v0.0.23 accepts Git tags or 40-character lowercase hex Git commit IDs for
+Git dependencies. The canonical repository uses SHA-1. The persistent
+standalone consumer fixture lives in
+[`fixtures/fetched-consumer/`](../fixtures/fetched-consumer/README.md). Its
+`package.blood.template` uses the canonical URL at the repository root and no
+hardcoded tag:
 
 ```blood
 Dep {
     name: "bfuser"
     source: .Git {
         url: "https://github.com/vinimdocarmo/bfuser.git"
-        tag: "v0.1.0"
-        path: "<gate: package path if not the repository root>"
+        // exactly one of: tag: "vX.Y.Z" or rev: "<40-lower-hex>"
     }
-    caps: [] // <gate: replace with the capabilities bfuser declares>
+    caps: [.Env, .Fs, .Process, .Stdio]
     allow_ffi: true
 }
 ```
 
-For a commit pin, replace `tag` with the full 40-character lowercase SHA-1:
-
-```blood
-        rev: "<gate: 40-character lowercase commit SHA-1>"
-```
-
-Omit `path` when the package is at the repository root. Keep `tag` and `rev`
-separate. Blood accepts the exact tag name written in `tag`. This project uses
-semver tags named `vX.Y.Z`, so `tag` must be `vX.Y.Z`. A lookup for another
-spelling such as `0.1.0` fails when only `v0.1.0` exists. Blood does not accept
-semver ranges or a short commit SHA. The CLI form is
-`blood pkg add github:vinimdocarmo/bfuser@v0.1.0` or
-`blood pkg add github:vinimdocarmo/bfuser@<40-hex>`, with `--path`, `--caps`,
-and `--allow-ffi` matching the gates above.
+`fixtures/fetched-consumer/materialize.sh --tag vX.Y.Z --dest DIR` or
+`fixtures/fetched-consumer/materialize.sh --rev <40-lower-hex> --dest DIR`
+validates the selector and writes a standalone consumer outside every `bfuser`
+checkout. It never uses `.Path`, a sibling checkout, or a local fixture
+repository. Omit `path` because the package is at the repository root. Keep
+`tag` and `rev` separate. Blood accepts the exact tag name written in `tag`.
+This project uses semver tags named `vX.Y.Z`, so `tag` must be `vX.Y.Z`. A
+lookup for another spelling such as `0.1.0` fails when only `v0.1.0` exists.
+Blood does not accept semver ranges or a short commit SHA. The CLI form is
+`blood pkg add github:vinimdocarmo/bfuser@vX.Y.Z` or
+`blood pkg add github:vinimdocarmo/bfuser@<40-hex>`, with `--caps` and
+`--allow-ffi` matching the fixture.
 
 ## Lock verification
 
@@ -74,10 +74,16 @@ Check `package.lock` after locking or fetching a consumer. It must contain:
 | `version` | The `version` in the bfuser package manifest |
 | `commit` | 40-character lowercase SHA-1 that matches the tag or pinned commit |
 | `hash` | `blake3:` followed by a 64-character lowercase hex digest |
+| `caps` | `[.Env, .Fs, .Process, .Stdio]`, the only capabilities this consumer call path reaches |
 | `allow_ffi` | `true` for the FFI dependency |
 | `path` | The package subdirectory when the package is not at the repository root |
 
-Verify a clean checkout with a fresh package cache:
+A materialized consumer generates its lock once with `./lock.sh` (copied from
+`fixtures/fetched-consumer/lock.sh`; runs `blood pkg lock` with a fresh cache).
+That is the lock-generation step and refuses to overwrite an existing lock.
+Verify a locked consumer with a fresh package cache using
+`./verify-lock.sh --tag vX.Y.Z` or `./verify-lock.sh --rev <40-hex>`, which
+runs the equivalent of:
 
 ```sh
 cache="$(mktemp -d)"
@@ -87,12 +93,16 @@ blood --frozen pkg lock
 blood pkg info bfuser
 ```
 
-Keep `BLOOD_PKG_CACHE` set for `blood check`, `blood test`, and `blood build`.
+Keep `BLOOD_PKG_CACHE` set for `blood check`, `blood test`, and `blood build`;
+`smoke.sh` runs `blood pkg fetch`, `blood check`, and the consumer build itself.
 `blood pkg fetch` rejects a lock whose commit does not match its tag and
 rejects a content hash mismatch. `blood --frozen pkg lock` refuses to fetch or
 update and requires the provenance receipt written by the preceding fetch in
 the same cache. Do not use plain `blood pkg lock` as a verification step. It
-rewrites a tampered lock with fresh resolved values.
+rewrites a tampered lock with fresh resolved values. The verifier also confirms
+`--frozen pkg lock` leaves `package.lock` byte-identical, resolves tag pins
+with `git ls-remote`, and matches `pkg info` against the locked version, commit,
+and hash.
 
 Compare `commit` with the canonical repository before publishing evidence:
 
@@ -102,60 +112,59 @@ git rev-parse vX.Y.Z^{commit}
 
 ## FFI authority
 
-The dependency package declares the C surface in its manifest. The probe on
-`task/linux-ffi-probe` used this shape:
+The dependency package declares the C surface in its `package.blood`. It lists
+the native symbols (`close`, `fcntl`, `read`, `getuid`, `getgid`, `geteuid`,
+`sysconf`, `mount`, `umount2`, `bfuser_mount_helper_*`, `bfuser_slice_ref`,
+`bfuser_writev`), builds `native/mount_helper.c` and `native/linux_writev.c`
+with `-std=c11 -D_GNU_SOURCE -Wall -Wextra -pthread`, and does not link libfuse.
+Blood builds those `c_sources` from the fetched package during the normal
+consumer build. Raw pointers and `std.Unsafe` stay out of the fetched package.
 
-```blood
-ffi: Ffi {
-    symbols: ["<gate: exact or trailing-wildcard C symbols>"]
-    linux: Link {
-        c_sources: ["<gate: C sources inside the package>"]
-        c_flags: ["<gate: required C flags>"]
-    }
-}
-```
-
-The consumer grants authority in its `Dep` and provides exported services at
-the root:
+The standalone fixture grants authority in its `Dep` and provides the exported
+services at the root:
 
 - Set `allow_ffi: true` on the bfuser `Dep`. Blood requires this for external
   FFI dependencies, including indirect ones. With `allow_ffi`, a `main` or test
   can `provide` a direct dependency's service without holding `ffi`.
-- Grant only the capabilities that the landed bfuser manifest declares. Do not
-  copy the probe's `caps: []` before checking that manifest.
-- Root-provide each exported `extern service` that bfuser requires. The Linux
-  package exports `bfuser.linux.NativeMountSyscalls`,
-  `bfuser.linux.NativeWritevSys`, and `bfuser.mount_helper.Native`;
-  production wiring also provides
-  `bfuser.linux.MountSyscalls.Native`, `bfuser.linux.Kernel.Libc`,
-  `bfuser.linux.MountHelperHost.Live`, `std.os.Libc`, and `std.sys.Host`.
-- `bfuser.linux.mount` and `MountHelperHost.Live` need `.Fs`, `.Env`, and
-  `.Process`; grant those on the bfuser `Dep` or through `Grant` rules. A
-  consumer that root-provides `std.os.Libc` also needs `ffi: Ffi {}` in its
+- Grant only the capabilities the fixture's call path reaches. The landed
+  bfuser manifest has no `caps` restriction, and its `MountHelperHost.Live`
+  and session/entrypoint path need `.Env`, `.Fs`, `.Process`, and `.Stdio`.
+  The fixture's `Dep` therefore uses `caps: [.Env, .Fs, .Process, .Stdio]`
+  and no others; `blood check` rejects the package if any listed capability is
+  removed.
+- Root-provide the exported `extern service` tokens and production layers:
+  `std.sys.Host`, `std.os.Libc`, `bfuser.linux.NativeMountSyscalls`,
+  `bfuser.linux.NativeWritevSys`, `bfuser.linux.NativeProcessIdentity`,
+  `bfuser.mount_helper.Native`, `bfuser.linux.MountSyscalls.Native`,
+  `bfuser.linux.Kernel.Libc`, `bfuser.linux.MountHelperHost.Live`,
+  `bfuser.linux.ProcessIdentity.Native`, `bfuser.session.SyncFilesystem.Adapter`,
+  and the consumer's own `Filesystem.Consumer` layer.
+- A consumer that root-provides `std.os.Libc` also needs `ffi: Ffi {}` in its
   own manifest; `allow_ffi: true` on the bfuser `Dep` grants its C services.
-- Keep raw pointers and `std.Unsafe` out of the fetched package. The probe
-  needed a C wrapper for child-only mount-helper socket inheritance and for
-  receiving `/dev/fuse` through `SCM_RIGHTS`. Blood builds `c_sources` from the
-  fetched package during the normal build. The package currently declares the
-  helper symbols under `bfuser_mount_helper_*`, builds
-  `native/mount_helper.c` and `native/linux_writev.c`, and does not link libfuse.
+- The fixture's protocol check uses the public `bfuser.protocol` API
+  (`parse_request`, `start_init`, `encode_init_reply`, `encode_response`). Its
+  real-mount check uses the public `bfuser.linux.mount_and_serve` entrypoint
+  from `linux_entrypoint.blood` and a read-only consumer filesystem layer.
 
-The final bfuser package path, version, capability list in the package
-manifest, and frozen consumer entry points remain gates until the package
-foundation and Linux backend branches land on the canonical repository.
+The package path, FFI surface, exported services, public entrypoints, and
+capability list are now fixed by the landed sources and fixture. The remaining
+release gates are the package manifest `version`, an actual canonical tag, and
+canonical anonymous lock/evidence.
 
 ## Fresh consumer procedure
 
-1. Create the consumer outside any bfuser checkout. Use only the canonical
-   `.Git` URL. Do not use `.Path`, a sibling checkout, a local fixture
-   repository, `BLOOD_PKG_ALLOW_LOCAL=1`, or private credentials in the fixture.
-2. Fill every gate from the landed branches. If a gate is open, record the
-   check as blocked instead of guessing a package path, service name, or
-   capability.
-3. Resolve and commit the consumer manifest and `package.lock`. Use a fresh
-   `BLOOD_PKG_CACHE`, then run the lock verification commands above. While the
-   canonical repository is private, anonymous fetch fails and the check stays
-   blocked.
+1. Create the consumer outside any bfuser checkout with
+   `fixtures/fetched-consumer/materialize.sh --tag vX.Y.Z --dest DIR` or
+   `--rev <40-hex> --dest DIR`. Use only the canonical `.Git` URL. Do not use
+   `.Path`, a sibling checkout, a local fixture repository,
+   `BLOOD_PKG_ALLOW_LOCAL=1`, or private credentials in the fixture.
+2. Record an open gate as blocked instead of guessing a package path, service
+   name, capability, tag, or commit. The current template already fills the
+   landed package path, FFI surface, exported services, and public entrypoints.
+3. Resolve and commit the consumer manifest and `package.lock` with `./lock.sh`
+   in the materialized consumer, then verify it with `./verify-lock.sh` using a
+   fresh `BLOOD_PKG_CACHE`. While the canonical repository is private, anonymous
+   fetch fails and the check stays blocked. Do not fabricate a lock.
 4. Run `blood check`, `blood test`, `blood build <entry>`, and the protocol and
    real-mount checks through the consumer's normal build on GNU/Linux x86-64 and
    arm64. Let Blood build any C wrapper from the fetched package. Record the
@@ -207,22 +216,42 @@ foundation and Linux backend branches land on the canonical repository.
 - [ ] Update the parity matrix with the shipped version, environments, and
       evidence links. Keep skipped and unavailable cases out of the pass claim.
 
-## Open gates for the future consumer fixture
+## Fixture status and remaining gates
 
-The separate consumer fixture still needs these inputs before it can be
-committed and exercised:
+The standalone fixture is committed under `fixtures/fetched-consumer/`:
 
-- The final `package.blood` path, manifest `version`, and capability list from
-  the package foundation and Linux backend branches.
-- The FFI `symbols`, Linux `c_sources`, `c_flags`, exported service names for
-  root `provide`, and public entry points for protocol and real-mount checks.
-- The parity matrix and evidence paths from issue #13 and live environment
-  records from issue #14.
-- Anonymous access to the canonical repository and at least one canonical
-  release tag. The repository is currently private with no tags.
-- The fixture itself: a separate Blood v0.0.23 project for each pin selector,
-  checked-in `package.lock` files, normal build and run commands, and
-  `F-x64` and `F-arm64` evidence records.
+- `package.blood.template` and `materialize.sh` create a separate Blood
+  v0.0.23 project outside every bfuser checkout for either an exact `vX.Y.Z`
+  tag or a full 40-character lowercase SHA-1 revision. No tag is hardcoded and
+  no private credential or local fixture repository is used by the normal
+  workflow.
+- `main.blood.template` (materialized as `main.blood`) implements the consumer
+  protocol check over `bfuser.protocol` and the real-mount check over
+  `bfuser.linux.mount_and_serve` with a consumer-owned read-only filesystem
+  layer.
+- `lock.sh`, `verify-lock.sh`, and `smoke.sh` provide lock generation, fresh-cache
+  lock/commit/hash verification, and the normal-build protocol plus real-mount
+  smoke.
+
+Still pending before canonical release evidence can be recorded:
+
+- Checked-in resolved `package.lock` files for tag and commit pins. The
+  canonical repository is currently private and has no release tag; anonymous
+  fetch fails, so no canonical lock is fabricated.
+- Anonymous canonical `F-x64` and `F-arm64` evidence records and parity matrix
+  updates. Skipped and unavailable checks do not count as passes.
+- The release semver `version` in `package.blood` and the actual canonical
+  tag. Creating the tag, changing visibility, and publishing remain outside
+  this fixture change.
+- The live environment metadata required by issue #14 for the real-mount
+  cells.
+
+A disposable local `file://` Git fixture containing the `cde5a47` tree and a
+local annotated tag validated the equivalent mechanics on Linux arm64 without
+claiming canonical evidence. Both tag and commit pin consumers passed
+`lock.sh`, `verify-lock.sh`, and `smoke.sh` (protocol plus real mount) in a
+privileged arm64 Docker container with `/dev/fuse`. That result is local
+non-release evidence only.
 
 [evidence-decision]: https://github.com/vinimdocarmo/bfuser-sha256-archive/issues/7
 [publishing-decision]: https://github.com/vinimdocarmo/bfuser-sha256-archive/issues/10

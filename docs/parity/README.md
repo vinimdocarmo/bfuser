@@ -16,7 +16,7 @@ It holds one row for each in-scope public capability from the
 | Planned FUSE ABI ceiling | 7.47 |
 | Backends in scope | Linux `/dev/fuse` through direct mount, `fusermount3`, and legacy `fusermount` |
 | Matrix state | Every row outcome is still pending. One mount-free Linux arm64 deterministic run, [D-arm64-20261227-a](evidence/D-arm64-20261227-a.md), records evidence for deterministic protocol cells; all other cells stay pending. |
-| Harness and CI | The package includes mount-free protocol/session tests and a mount-free workflow. The recorded local Linux arm64 Docker run covers deterministic protocol cells only; x86-64, hosted CI execution, live sync, live async, and full parity remain pending on [#13][issue-13]. |
+| Harness and CI | The package includes mount-free protocol/session tests and a mount-free workflow. The recorded local Linux arm64 Docker run covers deterministic protocol cells only; x86-64, hosted CI execution, live sync, live async, and full parity remain pending on [#13][issue-13]. A standalone fetched-consumer fixture and lock/smoke scripts are added under `fixtures/fetched-consumer/`; canonical anonymous `F-x64`/`F-arm64` evidence remains pending because the canonical repository is private with no release tag. |
 | Blood API reference | Foundation public names follow [PR #16][pr-16] at the time of writing; the foundation is not merged on this branch. Names for later session, mount, notifier, async, and backing entry points are planned names owned by their issues. |
 
 Environment metadata for the recorded and future runs is defined in [Environments and evidence](environments.md).
