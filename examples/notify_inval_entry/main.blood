@@ -55,10 +55,12 @@ priv fn run_updates(
         match move updated {
             .Ok(_) => (),
             .Err(error) => {
-                std.sys.Stdio.eprintln(
-                    "bfuser-example-notify-inval-entry: notification failed with errno ${error.errno().code()}",
-                )
-                code = 1
+                if bfuser.session.SessionControl.is_ready(control) {
+                    std.sys.Stdio.eprintln(
+                        "bfuser-example-notify-inval-entry: notification failed with errno ${error.errno().code()}",
+                    )
+                    code = 1
+                }
             },
         }
         if !bfuser.examples.live_effects.wait_while_serving(control, interval_ns) {
