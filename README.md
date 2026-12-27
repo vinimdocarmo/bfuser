@@ -10,5 +10,8 @@ negotiation records without OS calls. Mounting and serving requests are tracked 
 Run `blood check` and `blood test` from the package root. The tests do not need a FUSE
 device or mount privileges.
 
-See the [API inventory map](docs/api.md) for callback defaults, backend availability,
-and the native encoding contract.
+## Documentation
+
+- [API inventory map](docs/api.md) covers callback defaults, backend availability, and the native encoding contract.
+- [Parity matrix](docs/parity/README.md) records the evidence required for full GNU/Linux parity.
+- [Glossary](GLOSSARY.md) defines the project terms.
