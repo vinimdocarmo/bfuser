@@ -382,6 +382,13 @@ if [ "${MOCK_LEFTOVER_MOUNT:-0}" = "1" ]; then
     printf '1000 1 0:100 / %s/nested-bind rw - fuse.fuser fuser rw\n' "$run_root" >> "${BFUSER_LIVE_MOUNTINFO:?}"
 fi
 printf 'mock check %s\n' "$tag"
+if [ "${MOCK_CHECK_PAUSE_TAG:-}" = "$tag" ]; then
+    trap 'printf "terminated %s\n" "$tag" > "${MOCK_CHECK_TERMINATED_FILE:?}"; exit 143' TERM
+    printf 'before-pause %s\n' "$tag"
+    printf 'partial phase %s\n' "$tag" > "$results_base/generic/${tag}.partial"
+    printf 'paused %s\n' "$tag" > "${MOCK_CHECK_READY_FILE:?}"
+    while :; do sleep 1; done
+fi
 case "$tag" in
     main) exit "${MOCK_CHECK_EXIT_MAIN:-0}" ;;
     idmapped) exit "${MOCK_CHECK_EXIT_IDMAP:-0}" ;;
@@ -567,6 +574,19 @@ make_fixture() {
         printf 'MOUNT_COMMAND=%s\n' "$command"
         [ -z "$extra" ] || printf '%s\n' "$extra"
     } > "$file"
+}
+
+wait_for_file() {
+    local file=$1 pid=$2 i=0
+    while [ "$i" -lt 200 ]; do
+        [ -f "$file" ] && return 0
+        if [ -n "$pid" ] && ! kill -0 "$pid" 2>/dev/null; then
+            return 1
+        fi
+        sleep 0.05
+        i=$((i + 1))
+    done
+    return 1
 }
 
 FIXTURE_ROOT="$TMP_ROOT/fixture-root"
@@ -774,6 +794,135 @@ assert_eq "$(grep -c '^tag=' "$CHECK_LOG")" "3" "xfstests still runs all phases 
 assert_empty_dir "$FIXTURE_ROOT"
 ok "xfstests combines phase failures in upstream order and cleans up"
 
+# Signal during the main phase must copy the partial phase results/logs,
+# record the terminated phase honestly, avoid stale suite results, and exit
+# nonzero even when TERM is delivered more than once.
+signal_fixture_root="$TMP_ROOT/signal-fixture-root"
+mkdir "$signal_fixture_root"
+make_fixture "$TMP_ROOT/signal-fixture.conf" "$signal_fixture_root" "$FAKE_MOUNT" "MOUNT_MODE=direct"
+signal_results="$TMP_ROOT/xfs-signal-results"
+signal_check_log="$TMP_ROOT/signal-check.log"
+signal_ready="$TMP_ROOT/signal-main.ready"
+signal_terminated="$TMP_ROOT/signal-main.terminated"
+set +u
+env $MOCK_ENV BFUSER_LIVE_MOUNTINFO="$MOUNTINFO" MOCK_CHECK_LOG="$signal_check_log" \
+    MOCK_CHECK_PAUSE_TAG=main MOCK_CHECK_READY_FILE="$signal_ready" \
+    MOCK_CHECK_TERMINATED_FILE="$signal_terminated" \
+    "$LIVE_DIR/run-xfstests.sh" --fixture "$TMP_ROOT/signal-fixture.conf" --suite-dir "$XFS_SUITE" \
+    --results-dir "$signal_results" --variant sync >"$TMP_ROOT/signal-main.out" 2>&1 &
+signal_pid=$!
+set -u
+if ! wait_for_file "$signal_ready" "$signal_pid"; then
+    kill -KILL "$signal_pid" 2>/dev/null || true
+    wait "$signal_pid" 2>/dev/null || true
+    cat "$TMP_ROOT/signal-main.out" >&2 || true
+    fail "signal test mock phase never became ready"
+fi
+kill -TERM "$signal_pid" 2>/dev/null || true
+kill -TERM "$signal_pid" 2>/dev/null || true
+set +u
+wait "$signal_pid"
+status=$?
+set -u
+assert_eq "$status" "143" "xfstests signal exit status"
+assert_file "$signal_results/metadata.txt"
+assert_file "$signal_results/terminated.txt"
+assert_file "$signal_results/exit_status"
+assert_eq "$(cat "$signal_results/exit_status")" "143" "xfstests signal status file"
+terminated_text=$(cat "$signal_results/terminated.txt")
+assert_contains "$terminated_text" "phase=main" "signal terminated phase"
+assert_contains "$terminated_text" "signal=TERM" "signal terminated signal"
+assert_contains "$terminated_text" "exit_status=143" "signal terminated status"
+assert_contains "$terminated_text" "phase_completed=no" "signal terminated completion"
+assert_contains "$terminated_text" "phase_status=terminated" "signal terminated status label"
+assert_contains "$terminated_text" "phase_results_copied=yes" "signal partial results copied"
+assert_contains "$terminated_text" "mount_log_copied=yes" "signal mount log copied"
+assert_contains "$(cat "$signal_terminated")" "terminated main" "mock check received termination"
+metadata_text=$(cat "$signal_results/metadata.txt")
+assert_contains "$metadata_text" "terminated=yes" "signal metadata terminated"
+assert_contains "$metadata_text" "terminated_phase=main" "signal metadata phase"
+assert_contains "$metadata_text" "terminated_signal=TERM" "signal metadata signal"
+assert_contains "$metadata_text" "terminated_exit_status=143" "signal metadata status"
+assert_file "$signal_results/xfstests.log"
+assert_file "$signal_results/xfstests_mount.log"
+assert_contains "$(cat "$signal_results/xfstests.log")" "before-pause main" "signal partial phase log"
+assert_file "$signal_results/results-main/generic/main.result"
+assert_file "$signal_results/results-main/generic/main.notrun"
+assert_file "$signal_results/results-main/generic/main.partial"
+assert_eq "$(cat "$signal_results/results-main/generic/main.result")" "phase main" "signal partial result content"
+assert_eq "$(grep -c '^tag=' "$signal_check_log")" "1" "signal stops before later phases"
+assert_no_file "$signal_results/results-idmapped/generic/idmapped.result"
+assert_no_file "$signal_results/results-acl/generic/acl.result"
+assert_no_file "$signal_results/xfstests_idmap.log"
+assert_no_file "$signal_results/xfstests_acl.log"
+assert_no_file "$signal_results/results-main/generic/stale.result"
+assert_empty_dir "$signal_fixture_root"
+ok "xfstests signal copies partial current phase results and records termination"
+
+# The terminated results directory is non-empty and must remain isolated from
+# stale reruns, preserving the copied partial evidence.
+signal_terminated_before=$(cat "$signal_results/terminated.txt")
+signal_partial_before=$(cat "$signal_results/results-main/generic/main.partial")
+if output=$(env $MOCK_ENV BFUSER_LIVE_MOUNTINFO="$MOUNTINFO" MOCK_CHECK_LOG="$signal_check_log" \
+    "$LIVE_DIR/run-xfstests.sh" --fixture "$TMP_ROOT/signal-fixture.conf" --suite-dir "$XFS_SUITE" \
+    --results-dir "$signal_results" --variant sync 2>&1); then
+    fail "reusing signaled results directory should fail"
+else
+    assert_contains "$output" "results directory is not empty" "signal fresh results refusal"
+fi
+assert_eq "$(grep -c '^tag=' "$signal_check_log")" "1" "signal stale reuse must not run suite"
+assert_eq "$(cat "$signal_results/terminated.txt")" "$signal_terminated_before" "signal terminated record preserved"
+assert_eq "$(cat "$signal_results/results-main/generic/main.partial")" "$signal_partial_before" "signal partial result preserved"
+assert_empty_dir "$signal_fixture_root"
+ok "xfstests signal partial results remain isolated from stale reruns"
+
+# Signal during the second phase must keep already-completed main results and
+# copy the partial idmapped phase into its own results directory.
+second_fixture_root="$TMP_ROOT/signal-second-fixture-root"
+mkdir "$second_fixture_root"
+make_fixture "$TMP_ROOT/signal-second-fixture.conf" "$second_fixture_root" "$FAKE_MOUNT" "MOUNT_MODE=direct"
+second_results="$TMP_ROOT/xfs-signal-second-results"
+second_check_log="$TMP_ROOT/signal-second-check.log"
+second_ready="$TMP_ROOT/signal-idmapped.ready"
+second_terminated="$TMP_ROOT/signal-idmapped.terminated"
+set +u
+env $MOCK_ENV BFUSER_LIVE_MOUNTINFO="$MOUNTINFO" MOCK_CHECK_LOG="$second_check_log" \
+    MOCK_CHECK_PAUSE_TAG=idmapped MOCK_CHECK_READY_FILE="$second_ready" \
+    MOCK_CHECK_TERMINATED_FILE="$second_terminated" \
+    "$LIVE_DIR/run-xfstests.sh" --fixture "$TMP_ROOT/signal-second-fixture.conf" --suite-dir "$XFS_SUITE" \
+    --results-dir "$second_results" --variant sync >"$TMP_ROOT/signal-second.out" 2>&1 &
+second_pid=$!
+set -u
+if ! wait_for_file "$second_ready" "$second_pid"; then
+    kill -KILL "$second_pid" 2>/dev/null || true
+    wait "$second_pid" 2>/dev/null || true
+    cat "$TMP_ROOT/signal-second.out" >&2 || true
+    fail "signal second-phase mock never became ready"
+fi
+kill -TERM "$second_pid" 2>/dev/null || true
+set +u
+wait "$second_pid"
+status=$?
+set -u
+assert_eq "$status" "143" "signal second-phase exit status"
+assert_eq "$(cat "$second_results/exit_status")" "143" "signal second-phase status file"
+assert_file "$second_results/results-main/generic/main.result"
+assert_file "$second_results/results-main/generic/main.notrun"
+assert_eq "$(cat "$second_results/results-main/generic/main.result")" "phase main" "completed main result preserved"
+assert_file "$second_results/results-idmapped/generic/idmapped.result"
+assert_file "$second_results/results-idmapped/generic/idmapped.notrun"
+assert_file "$second_results/results-idmapped/generic/idmapped.partial"
+assert_file "$second_results/xfstests.log"
+assert_file "$second_results/xfstests_idmap.log"
+assert_contains "$(cat "$second_results/terminated.txt")" "phase=idmapped" "second-phase terminated phase"
+assert_contains "$(cat "$second_results/metadata.txt")" "terminated_phase=idmapped" "second-phase metadata phase"
+assert_no_file "$second_results/results-acl/generic/acl.result"
+assert_no_file "$second_results/xfstests_acl.log"
+assert_no_file "$second_results/results-idmapped/generic/stale.result"
+assert_eq "$(grep -c '^tag=' "$second_check_log")" "2" "signal during second phase runs main then idmapped only"
+assert_empty_dir "$second_fixture_root"
+ok "xfstests signal during later phase preserves completed phase results"
+
 # Results inside disposable root are refused before creating run state.
 mkdir -p "$TMP_ROOT/empty-fixture-root2"
 make_fixture "$TMP_ROOT/fixture2.conf" "$TMP_ROOT/empty-fixture-root2" "$FAKE_MOUNT"
@@ -827,7 +976,48 @@ assert_contains "$output" "could not inspect mountinfo" "inspection failure warn
 remaining=$(find "$inspect_fixture_root" -mindepth 1 -maxdepth 1 -type d -name 'run.*' -print -quit)
 [ -n "$remaining" ] || fail "cleanup deleted run tree after mountinfo inspection failure"
 rm -rf "$inspect_fixture_root"
-ok "xfstests cleanup fails closed on nested/bind mounts and mountinfo errors"
+
+signal_nested_root="$TMP_ROOT/signal-nested-fixture-root"
+mkdir "$signal_nested_root"
+make_fixture "$TMP_ROOT/signal-nested-fixture.conf" "$signal_nested_root" "$FAKE_MOUNT"
+signal_nested_mountinfo="$TMP_ROOT/signal-nested-run-mountinfo"
+cp "$MOUNTINFO" "$signal_nested_mountinfo"
+signal_nested_results="$TMP_ROOT/xfs-signal-nested-results"
+signal_nested_log="$TMP_ROOT/signal-nested-check.log"
+signal_nested_ready="$TMP_ROOT/signal-nested.ready"
+signal_nested_terminated="$TMP_ROOT/signal-nested.terminated"
+set +u
+env $MOCK_ENV BFUSER_LIVE_MOUNTINFO="$signal_nested_mountinfo" \
+    MOCK_CHECK_LOG="$signal_nested_log" MOCK_LEFTOVER_MOUNT=1 \
+    MOCK_CHECK_PAUSE_TAG=main MOCK_CHECK_READY_FILE="$signal_nested_ready" \
+    MOCK_CHECK_TERMINATED_FILE="$signal_nested_terminated" \
+    "$LIVE_DIR/run-xfstests.sh" --fixture "$TMP_ROOT/signal-nested-fixture.conf" --suite-dir "$XFS_SUITE" \
+    --results-dir "$signal_nested_results" --variant sync >"$TMP_ROOT/signal-nested.out" 2>&1 &
+signal_nested_pid=$!
+set -u
+if ! wait_for_file "$signal_nested_ready" "$signal_nested_pid"; then
+    kill -KILL "$signal_nested_pid" 2>/dev/null || true
+    wait "$signal_nested_pid" 2>/dev/null || true
+    cat "$TMP_ROOT/signal-nested.out" >&2 || true
+    fail "signal nested-mount mock never became ready"
+fi
+kill -TERM "$signal_nested_pid" 2>/dev/null || true
+set +u
+wait "$signal_nested_pid"
+status=$?
+set -u
+assert_eq "$status" "143" "signal nested-mount exit status"
+assert_eq "$(cat "$signal_nested_results/exit_status")" "143" "signal nested-mount status file"
+assert_contains "$(cat "$TMP_ROOT/signal-nested.out")" "mounts remain under the run tree" "signal nested mount cleanup warning"
+assert_contains "$(cat "$TMP_ROOT/signal-nested.out")" "nested-bind" "signal bind mount detected under run tree"
+assert_file "$signal_nested_results/results-main/generic/main.result"
+assert_file "$signal_nested_results/results-main/generic/main.notrun"
+assert_file "$signal_nested_results/results-main/generic/main.partial"
+assert_file "$signal_nested_results/terminated.txt"
+remaining=$(find "$signal_nested_root" -mindepth 1 -maxdepth 1 -type d -name 'run.*' -print -quit)
+[ -n "$remaining" ] || fail "signal cleanup deleted run tree despite nested/bind mount"
+rm -rf "$signal_nested_root"
+ok "xfstests signal cleanup preserves nested/bind mounts and retains partial results"
 
 # --- live CI lane and workflow guards --------------------------------------
 

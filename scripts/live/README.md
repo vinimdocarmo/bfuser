@@ -198,15 +198,27 @@ Requirements and guards:
   including bind mounts. If any mount remains, or if mountinfo cannot be
   inspected or parsed, the run tree is left in place with a warning and no
   recursive delete occurs.
+- Signal and timeout handling: on `TERM`, `INT`, or `HUP`, the runner stops
+  only the active phase process group, copies the current phase's partial
+  `RESULT_BASE` tree (including its `.notrun`/result files) and mount log into
+  `RESULTS_DIR`, keeps already completed phase result directories, writes
+  `terminated.txt` (`phase`, `signal`, `exit_status`, `phase_completed=no`,
+  `phase_status=terminated`, copy flags, and partial phase log path), appends
+  `terminated=yes` and matching fields to `metadata.txt`, writes a nonzero
+  `exit_status`, and exits with `128+signal`. Repeated signals during
+  finalization are ignored; cleanup still refuses to delete any tree with a
+  remaining mount or failed mountinfo inspection. Planners can wrap the runner
+  in GNU `timeout`; the runner does not depend on a second `TERM` to trigger
+  finalization, and a timed-out or signaled run is never reported as a pass.
 
 ## Verification without live execution
 
 `tests/live/run-tests.sh` runs syntax checks, pure guard tests, exclusion
 provenance checks, mock-command orchestration tests, fresh-results isolation
-regressions, tee/copy failure regressions, and cleanup mountinfo regressions.
-Mock commands replace `prove`, `check`, `git`, `uname`, `id`, `mountpoint`,
-`umount`, `tee`, and `cp`, so the tests never execute real suite cases or
-touch a real mount.
+regressions, tee/copy failure regressions, signal/timeout partial-result
+preservation regressions, and cleanup mountinfo regressions. Mock commands
+replace `prove`, `check`, `git`, `uname`, `id`, `mountpoint`, `umount`, `tee`,
+and `cp`, so the tests never execute real suite cases or touch a real mount.
 
 ## Remaining work
 
