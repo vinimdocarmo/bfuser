@@ -1,7 +1,7 @@
 namespace bfuser.linux
 
 @derive(Eq, Show)
-enum FakeReadStep {
+priv enum FakeReadStep {
     Chunk(Vec<u8>),
     Err(i32),
     Eof,
@@ -14,7 +14,7 @@ enum FakePollStep {
 }
 
 @derive(Eq, Show)
-enum FakeCall {
+priv enum FakeCall {
     Open { path: str, flags: i32, mode: u32 },
     Close { fd: i32 },
     Read { fd: i32, max: u64 },
@@ -262,13 +262,13 @@ priv layer Kernel.Fake(move state: Shared<Mutex<FakeState>>): Kernel {
     }
 }
 
-fn copied_bytes(bytes: [u8]) -> Vec<u8> {
+priv fn copied_bytes(bytes: [u8]) -> Vec<u8> {
     let out: Vec<u8> = []
     out.push_bytes(bytes)
     out
 }
 
-fn fake_request_frame(body: Vec<u8>) -> Vec<u8> {
+priv fn fake_request_frame(body: Vec<u8>) -> Vec<u8> {
     let frame: Vec<u8> = []
     let total = (FUSE_IN_HEADER_BYTES + body.len()).to_u32()
     frame.push_u32_le(total)
@@ -284,31 +284,31 @@ fn fake_request_frame(body: Vec<u8>) -> Vec<u8> {
     frame
 }
 
-fn push_read(state: view Shared<Mutex<FakeState>>, step: FakeReadStep) -> () {
+priv fn push_read(state: view Shared<Mutex<FakeState>>, step: FakeReadStep) -> () {
     Shared.with_mutex(state, { mut s => s.read_script.push(step.clone()) })
 }
 
-fn push_poll(state: view Shared<Mutex<FakeState>>, step: FakePollStep) -> () {
+priv fn push_poll(state: view Shared<Mutex<FakeState>>, step: FakePollStep) -> () {
     Shared.with_mutex(state, { mut s => s.poll_script.push(step) })
 }
 
-fn push_open(state: view Shared<Mutex<FakeState>>, code: i32) -> () {
+priv fn push_open(state: view Shared<Mutex<FakeState>>, code: i32) -> () {
     Shared.with_mutex(state, { mut s => s.open_script.push(code) })
 }
 
-fn push_umount2(state: view Shared<Mutex<FakeState>>, code: i32) -> () {
+priv fn push_umount2(state: view Shared<Mutex<FakeState>>, code: i32) -> () {
     Shared.with_mutex(state, { mut s => s.umount2_script.push(code) })
 }
 
-fn fake_calls(state: view Shared<Mutex<FakeState>>) -> Vec<FakeCall> {
+priv fn fake_calls(state: view Shared<Mutex<FakeState>>) -> Vec<FakeCall> {
     Shared.with_mutex(state, { s => s.calls.clone() })
 }
 
-fn fake_writes(state: view Shared<Mutex<FakeState>>) -> Vec<FakeWritev> {
+priv fn fake_writes(state: view Shared<Mutex<FakeState>>) -> Vec<FakeWritev> {
     Shared.with_mutex(state, { s => s.write_calls.clone() })
 }
 
-fn fake_config(move options: Vec<MountOption>, acl: SessionAcl) -> Config {
+priv fn fake_config(move options: Vec<MountOption>, acl: SessionAcl) -> Config {
     Config {
         mount_options: options,
         acl,
@@ -482,12 +482,13 @@ test "connection liveness retries EINTR and distinguishes POLLERR from a live de
     push_poll(state, .Err(std.os.EBADF))
     provide { Kernel.Fake(Shared.share(state)) } {
         let connection = LinuxConnection.from_external_fd_with_limit(11, 128)
-        assert connection.is_alive()
-        assert !connection.is_alive()
-        assert !connection.is_alive()
-        assert connection.is_alive()
-        assert connection.is_alive()
-        assert !connection.is_alive()
+        assert connection.is_alive()?
+        assert !connection.is_alive()?
+        assert !connection.is_alive()?
+        assert connection.is_alive()?
+        assert connection.is_alive()?
+        let failed = try connection.is_alive()
+        assert failed.err() == .Some(bfuser.errno.Errno.EBADF)
         connection.close()
     }
     let calls = fake_calls(state)
@@ -544,7 +545,7 @@ test "external fd connection owns its descriptor and never unmounts" {
         }
         let header: [u8] = [1]
         let _ = connection.write_reply([header])?
-        assert connection.is_alive()
+        assert connection.is_alive()?
         connection.close()
     }
     let calls = fake_calls(state)
@@ -589,7 +590,7 @@ test "direct mount builds kernel options flags source and ACL" {
                 assert !owner.is_attached()
                 let again = owner.try_unmount(connection)?
                 assert again == .AlreadyDetached
-                assert connection.is_alive()
+                assert connection.is_alive()?
                 connection.close()
             },
             .Fallback(_) => assert false,
@@ -936,4 +937,36 @@ test "init options use the real kernel page size and mount configuration" {
         let failed = try init_options(config)
         assert failed.err() == .Some(bfuser.errno.Errno.EIO)
     }
+}
+
+
+test "unmount keeps the mount attached when liveness poll fails" {
+    let state = Shared.new_mutex(FakeState {})
+    defer Shared.release_mutex(move state)
+    push_poll(state, .Err(bfuser.errno.Errno.EBADF.code()))
+    push_poll(state, .Events(0))
+    provide { Kernel.Fake(Shared.share(state)) } {
+        let result = mount_direct("/mnt/poll-retry", fake_config([], .Owner))?
+        match result {
+            .Mounted { connection, owner } => {
+                let first = try owner.try_unmount(connection)
+                let .Some(os_error) = first.err() else {
+                    assert false
+                    return
+                };
+                assert os_error == bfuser.errno.Errno.EBADF
+                assert owner.is_attached()
+                let second = owner.try_unmount(connection)?
+                assert second == .Detached
+                connection.close()
+            },
+            .Fallback(_) => assert false,
+        }
+    }
+    let calls = fake_calls(state)
+    assert calls.len() == 9
+    assert calls[5] == FakeCall.Poll { fd: 11, timeout_ms: 0 }
+    assert calls[6] == FakeCall.Poll { fd: 11, timeout_ms: 0 }
+    assert calls[7] == FakeCall.Umount2 { target: "/mnt/poll-retry", flags: MNT_DETACH }
+    assert calls[8] == FakeCall.Close { fd: 11 }
 }

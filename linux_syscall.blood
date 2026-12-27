@@ -127,7 +127,7 @@ pub layer Kernel.Libc: Kernel needs { std.os.Libc, MountSyscalls, NativeWritevSy
     fn ioctl_clone(target_fd: i32, source_fd: i32) -> () fails { std.os.Errno } {
         let value = std.os.SockValue { bytes: [0; 128] }
         value.put_u32_le(0, source_fd.to_u32())
-        let rc = std.os.Libc.ioctl(target_fd, 0x8004e500, mut value)?
+        let rc = std.os.Libc.ioctl(target_fd, FUSE_DEV_IOC_CLONE, mut value)?
         let _ = rc
         ()
     }

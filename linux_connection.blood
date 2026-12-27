@@ -5,6 +5,11 @@ pub const FUSE_DEVICE_PATH: str = "/dev/fuse"
 pub const O_RDONLY: i32 = 0
 pub const O_RDWR: i32 = 2
 pub const O_CLOEXEC: i32 = 0o2000000
+pub const O_WRONLY: i32 = 1
+pub const O_CREAT: i32 = 64
+pub const O_TRUNC: i32 = 512
+/// Linux `FUSE_DEV_IOC_CLONE = _IOR(229, 0, u32)`: `0x8004e500`.
+pub const FUSE_DEV_IOC_CLONE: u64 = 0x8004e500
 
 /// A `fuse_in_header` is 40 bytes: length, opcode, request id, node id, uid, gid, pid,
 /// extension length, and padding.
@@ -20,17 +25,6 @@ pub enum ReadEvent {
     EndOfStream,
     /// The kernel reported `ENODEV` or `ECONNABORTED`: the connection has ended.
     Disconnected,
-}
-
-fn u32_le(bytes: [u8], offset: u64) -> u32 {
-    bytes[offset].to_u32()
-        | (bytes[offset + 1].to_u32() << 8)
-        | (bytes[offset + 2].to_u32() << 16)
-        | (bytes[offset + 3].to_u32() << 24)
-}
-
-fn frame_length(bytes: [u8]) -> u32 {
-    u32_le(bytes, 0)
 }
 
 /// An owned Linux FUSE device connection. External callers construct it from their own
@@ -100,7 +94,7 @@ pub fn LinuxConnection.close(move connection: LinuxConnection) -> () needs { Ker
 
 /// True while the kernel connection is alive. A lazily detached mount can still have a
 /// live connection; only `POLLERR` means the connection is dead.
-pub fn LinuxConnection.is_alive(connection: LinuxConnection) -> bool needs { Kernel } {
+pub fn LinuxConnection.is_alive(connection: LinuxConnection) -> bool needs { Kernel } fails { bfuser.errno.Errno } {
     loop {
         let events: Option<i16> = try {
             .Some(Kernel.poll_events(connection.fd, 0)?)
@@ -109,7 +103,7 @@ pub fn LinuxConnection.is_alive(connection: LinuxConnection) -> bool needs { Ker
                 if code == std.os.EINTR {
                     .None
                 } else {
-                    return false
+                    fail bfuser.errno.Errno.from_i32(code)
                 }
             }
         };
@@ -126,7 +120,7 @@ pub fn LinuxConnection.read_request(mut connection: LinuxConnection) -> ReadEven
     loop {
         if connection.pending.len() >= 4 {
             let view = connection.pending.view_of()
-            let length = frame_length(view).to_u64()
+            let length = std.bytes.load_u32_le(view, 0).to_u64()
             if length < FUSE_IN_HEADER_BYTES || length > connection.max_request_bytes {
                 fail bfuser.errno.Errno.EIO
             }

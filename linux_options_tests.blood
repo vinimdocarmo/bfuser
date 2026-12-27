@@ -1,6 +1,6 @@
 namespace bfuser.linux
 
-fn config_with(move options: Vec<MountOption>) -> Config {
+priv fn config_with(move options: Vec<MountOption>) -> Config {
     Config {
         mount_options: options,
         acl: .Owner,
@@ -9,7 +9,7 @@ fn config_with(move options: Vec<MountOption>) -> Config {
     }
 }
 
-fn conflict_rejected(move first: MountOption, move second: MountOption) -> bool {
+priv fn conflict_rejected(move first: MountOption, move second: MountOption) -> bool {
     let options: Vec<MountOption> = []
     options.push(first)
     options.push(second)
@@ -17,7 +17,7 @@ fn conflict_rejected(move first: MountOption, move second: MountOption) -> bool 
     result.err() == .Some(bfuser.errno.Errno.EINVAL)
 }
 
-fn value_rejected(move option: MountOption) -> bool {
+priv fn value_rejected(move option: MountOption) -> bool {
     let options: Vec<MountOption> = []
     options.push(option)
     let result = try check_option_values(options)

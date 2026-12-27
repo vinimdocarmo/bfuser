@@ -24,16 +24,18 @@ struct bfuser_slice_ref bfuser_slice_ref(const uint8_t *data, size_t len) {
     return ref;
 }
 
+#define BFUSER_MAX_IOVECS 1024
+
 ssize_t bfuser_writev(int fd, const struct bfuser_slice_ref *parts, size_t count) {
     if (parts == NULL && count != 0) {
         errno = EINVAL;
         return -1;
     }
-    if (count > 1024) {
+    if (count > BFUSER_MAX_IOVECS) {
         errno = EINVAL;
         return -1;
     }
-    struct iovec iov[1024];
+    struct iovec iov[BFUSER_MAX_IOVECS];
     size_t kept = 0;
     for (size_t i = 0; i < count; i++) {
         if (parts[i].len == 0) {
