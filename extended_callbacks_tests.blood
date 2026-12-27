@@ -801,6 +801,35 @@ test "xattr names encode as a nul separated list under the size contract" {
         return
     }
     assert empty_len == 0
+    let empty_names_buffer: Vec<Vec<u8>> = []
+    let empty_data = bfuser.filesystem.XattrReply.from_names(empty_names_buffer, 4)?
+    let .Data(empty_bytes) = empty_data else {
+        assert false
+        return
+    }
+    assert empty_bytes.len() == 0
+}
+
+test "ioctl reply encodes negative results, empty data, and oversized data verbatim" {
+    let failed = bfuser.protocol.encode_response(ext_id(1), .Ioctl(bfuser.filesystem.IoctlReply {
+        result: -22,
+        data: [],
+    }))?
+    assert failed.total_len == 32
+    assert failed.parts.len() == 3
+    assert failed.parts[2].len() == 0
+    let failed_bytes = failed.to_bytes()
+    assert std.bytes.load_i32_le(failed_bytes, 16) == -22
+    let long_data: Vec<u8> = [1, 2, 3, 4, 5, 6, 7, 8, 9]
+    let oversized = bfuser.protocol.encode_response(ext_id(2), .Ioctl(bfuser.filesystem.IoctlReply {
+        result: 5,
+        data: long_data,
+    }))?
+    assert oversized.total_len == 41
+    assert oversized.parts[2].len() == 9
+    let oversized_bytes = oversized.to_bytes()
+    assert std.bytes.load_i32_le(oversized_bytes, 16) == 5
+    assert oversized_bytes[32..41] == [1, 2, 3, 4, 5, 6, 7, 8, 9]
 }
 
 test "protocol bounds reject malformed xattr lock and extended requests" {
@@ -1371,6 +1400,19 @@ test "extended negotiation keeps locks acl setxattr and syncfs opt-in" {
     assert without_syncfs.requested.contains(bfuser.flags.InitFlags.FUSE_POSIX_LOCKS)
     assert !without_syncfs.requested.contains(bfuser.flags.InitFlags.FUSE_FLOCK_LOCKS)
 
+    let acl_only = bfuser.filesystem.KernelConfig.from_init(
+        bfuser.values.Version { major: 7, minor: 47 },
+        bfuser.flags.InitFlags.FUSE_POSIX_ACL,
+        0x20000,
+        false,
+        .Owner,
+        4096,
+    )
+    assert !acl_only.negotiated().contains(bfuser.flags.InitFlags.FUSE_POSIX_ACL)
+    assert (try acl_only.add_capabilities(bfuser.flags.InitFlags.FUSE_POSIX_ACL)).ok() == .Some(())
+    assert acl_only.negotiated().contains(bfuser.flags.InitFlags.FUSE_POSIX_ACL)
+    assert !acl_only.negotiated().contains(bfuser.flags.InitFlags.FUSE_SETXATTR_EXT)
+
     let withheld = bfuser.filesystem.KernelConfig.from_init(
         bfuser.values.Version { major: 7, minor: 47 },
         base,
@@ -1554,5 +1596,212 @@ test "session-thread adapter forwards lock bmap ioctl poll and syncfs callbacks"
     let .Empty = messages[6].outcome else {
         assert false
         return
+    }
+}
+
+test "session-thread flock falls back through the foundation default" {
+    let outbox = ReplyOutbox.new()
+    defer outbox.release()
+    let control = SessionInterrupt.new_state()
+    defer SessionInterrupt.release_state(move control)
+    provide {
+        ExtFoundationSetLkOnly,
+        SessionInterrupt.Live(control.share()),
+        SyncFilesystem.SessionThread,
+    } {
+        let reply: Reply<()> = outbox.reply(ext_id(21))
+        SyncFilesystem.flock(
+            ext_req(21),
+            bfuser.values.INodeNo.ROOT,
+            bfuser.values.FileHandle { value: 5 },
+            bfuser.values.LockOwner { value: 6 },
+            .Read,
+            77,
+            true,
+            move reply,
+        )
+        assert !SessionInterrupt.is_cancelled()
+    }
+    let messages = outbox.take()
+    assert messages.len() == 1
+    let .Empty = messages[0].outcome else {
+        assert false
+        return
+    }
+}
+
+priv layer ExtSeparateLockFs: SyncFilesystem {
+    fn setlk(
+        _req: bfuser.filesystem.RequestContext,
+        ino: bfuser.values.INodeNo,
+        handle: bfuser.values.FileHandle,
+        lock: bfuser.filesystem.SetLock,
+        move reply: Reply<()>,
+    ) -> () {
+        assert ino.value == 12
+        assert handle.value == 3
+        assert lock.owner.value == 4
+        assert lock.range.start == 1
+        assert lock.range.end == 50
+        assert lock.lock_type == .Write
+        assert lock.pid == 88
+        assert lock.wait
+        let _ = reply.complete(())
+    }
+
+    fn flock(
+        _req: bfuser.filesystem.RequestContext,
+        ino: bfuser.values.INodeNo,
+        handle: bfuser.values.FileHandle,
+        owner: bfuser.values.LockOwner,
+        lock_type: bfuser.flags.LockType,
+        pid: u32,
+        wait: bool,
+        move reply: Reply<()>,
+    ) -> () {
+        let _ = (ino, handle, owner, lock_type, pid, wait)
+        let _ = reply.error(bfuser.errno.Errno.EINVAL)
+    }
+}
+
+test "dispatch routes POSIX SETLKW through setlk with wait preserved" {
+    let outbox = ReplyOutbox.new()
+    defer outbox.release()
+    let payload = ext_lock_payload(3, 4, 1, 50, 1, 88, 0)
+    provide { ExtSeparateLockFs } {
+        let request = bfuser.protocol.parse_request(
+            ext_frame(33, 1, 12, payload),
+            bfuser.flags.InitFlags.FUSE_POSIX_LOCKS,
+        )?
+        dispatch_operation(request.header, request.context, move request.operation, outbox, 4096)
+    }
+    let messages = outbox.take()
+    assert messages.len() == 1
+    let .Empty = messages[0].outcome else {
+        assert false
+        return
+    }
+}
+
+priv layer ExtAsyncErrorFs: bfuser.filesystem.Filesystem needs { SessionInterrupt } {
+    fn setxattr(
+        req: bfuser.filesystem.RequestContext,
+        _ino: bfuser.values.INodeNo,
+        _name: [u8],
+        _value: [u8],
+        _flags: bfuser.flags.XattrFlags,
+        _kill_sgid: bool,
+    ) -> () fails { bfuser.errno.Errno } {
+        let _ = SessionInterrupt.cancel(req.id)
+        SessionInterrupt.check()?
+        ()
+    }
+
+    fn getxattr(
+        _req: bfuser.filesystem.RequestContext,
+        _ino: bfuser.values.INodeNo,
+        _name: [u8],
+        _size: u32,
+    ) -> bfuser.filesystem.XattrReply fails { bfuser.errno.Errno } {
+        fail bfuser.errno.Errno.NO_XATTR
+    }
+
+    fn listxattr(
+        _req: bfuser.filesystem.RequestContext,
+        _ino: bfuser.values.INodeNo,
+        _size: u32,
+    ) -> bfuser.filesystem.XattrReply fails { bfuser.errno.Errno } {
+        fail bfuser.errno.Errno.ERANGE
+    }
+
+    fn ioctl(
+        _req: bfuser.filesystem.RequestContext,
+        _ino: bfuser.values.INodeNo,
+        _handle: bfuser.values.FileHandle,
+        _flags: bfuser.flags.IoctlFlags,
+        _cmd: u32,
+        _input: [u8],
+        _out_size: u32,
+    ) -> bfuser.filesystem.IoctlReply fails { bfuser.errno.Errno } {
+        fail bfuser.errno.Errno.ENOTTY
+    }
+
+    fn poll(
+        _req: bfuser.filesystem.RequestContext,
+        _ino: bfuser.values.INodeNo,
+        _handle: bfuser.values.FileHandle,
+        _events: bfuser.flags.PollEvents,
+        _wake_handle: Option<bfuser.filesystem.PollHandle>,
+    ) -> bfuser.flags.PollEvents fails { bfuser.errno.Errno } {
+        fail bfuser.errno.Errno.ENOSYS
+    }
+
+    fn syncfs(
+        _req: bfuser.filesystem.RequestContext,
+        _ino: bfuser.values.INodeNo,
+    ) -> () fails { bfuser.errno.Errno } {
+        fail bfuser.errno.Errno.EIO
+    }
+}
+
+test "session-thread adapter forwards extended callback errors and cancellation" {
+    let outbox = ReplyOutbox.new()
+    defer outbox.release()
+    let control = SessionInterrupt.new_state()
+    defer SessionInterrupt.release_state(move control)
+    let root = bfuser.values.INodeNo.ROOT
+    let handle = bfuser.values.FileHandle { value: 4 }
+    provide {
+        ExtAsyncErrorFs,
+        SessionInterrupt.Live(control.share()),
+        SyncFilesystem.SessionThread,
+    } {
+        let set: Reply<()> = outbox.reply(ext_id(1))
+        SyncFilesystem.setxattr(
+            ext_req(1),
+            root,
+            [117],
+            [1],
+            bfuser.flags.XattrFlags.empty(),
+            false,
+            move set,
+        )
+        let get: Reply<bfuser.filesystem.XattrReply> = outbox.reply(ext_id(2))
+        SyncFilesystem.getxattr(ext_req(2), root, [117], 0, move get)
+        let list: Reply<bfuser.filesystem.XattrReply> = outbox.reply(ext_id(3))
+        SyncFilesystem.listxattr(ext_req(3), root, 0, move list)
+        let ioctl: Reply<bfuser.filesystem.IoctlReply> = outbox.reply(ext_id(4))
+        SyncFilesystem.ioctl(
+            ext_req(4),
+            root,
+            handle,
+            bfuser.flags.IoctlFlags.empty(),
+            9,
+            [1],
+            8,
+            move ioctl,
+        )
+        let poll: Reply<bfuser.flags.PollEvents> = outbox.reply(ext_id(5))
+        SyncFilesystem.poll(ext_req(5), root, handle, bfuser.flags.PollEvents.POLLIN, .None, move poll)
+        let syncfs: Reply<()> = outbox.reply(ext_id(6))
+        SyncFilesystem.syncfs(ext_req(6), root, move syncfs)
+        assert !SessionInterrupt.is_cancelled()
+    }
+    let messages = outbox.take()
+    assert messages.len() == 6
+    let expected: Vec<bfuser.errno.Errno> = [
+        bfuser.errno.Errno.EINTR,
+        bfuser.errno.Errno.NO_XATTR,
+        bfuser.errno.Errno.ERANGE,
+        bfuser.errno.Errno.ENOTTY,
+        bfuser.errno.Errno.ENOSYS,
+        bfuser.errno.Errno.EIO,
+    ]
+    for i in 0..6 {
+        let .Error(error) = messages[i].outcome else {
+            assert false
+            return
+        }
+        assert error == expected[i]
     }
 }
