@@ -2,8 +2,8 @@
 
 Targets, environment metadata, coverage axes, the upstream test basis, and the
 pending test lanes for the parity matrix. The ledger below records local arm64
-runs, hosted native Linux CI runs, pjdfstest baseline failures, and the arm64
-pjdfstest sync and session-thread async passes that resolved those failures. The
+runs, hosted native Linux CI runs, the pjdfstest baseline failures and their
+resolved arm64 passes, and the bounded fuse-xfstests baseline failures. The
 latest hosted mount-free run `52118219616` at revision `6ceefa1` passed on both
 targets (348 tests each); the latest hosted live run `52118219591` passed all 46
 root-lane rows and the separate unprivileged helper row (47 total, no
@@ -109,36 +109,42 @@ Those failures were pending fixture compatibility, not parity passes. The
 recorded failures included the then-missing hard links plus path-search,
 sticky-directory, ownership, and timestamp permission checks.
 
-After the preceding hard-link changes and the directory search,
-sticky-directory, chown, and timestamp permission fixes in `c9cb216`, the pinned
-pjdfstest [sync](evidence/PJDFS-sync-arm64-20261227-b.md) and
+After the hard-link changes and the directory search, sticky-directory, chown,
+and timestamp permission fixes in `c9cb216`, the pinned pjdfstest
+[sync](evidence/PJDFS-sync-arm64-20261227-b.md) and
 [session-thread async](evidence/PJDFS-async-arm64-20261227-b.md) arm64 runs pass
 all 2,732 assertions across 205 files with no exclusions, skipped, or not-run
-cases. Together those changes resolve the recorded arm64 baseline failures.
-It is local arm64 evidence through `examples/simple` only, not x86-64 or hosted
-CI evidence. The runnable launcher adds `--suid`/`--dev` mount options, positive
-`--n-threads N`, and `--clone-fd`; simple adds hard links and those permission
-rules. It still rejects `--idmap`/`--posix-acl` and lacks mknod, tmpfile,
-xattr/ACL operations, locks, bmap, ioctl, poll, fallocate, lseek,
-copy_file_range, syncfs, readdirplus, statx, setuid privilege negotiation, and
-complete durable/backing semantics. Pinned pjdfstest still needs x86-64
-evidence, and pinned `fuse-xfstests` remains pending. The hosted live lane
-reports both suites as `not-run-fixture-incompatible` in
-`posix-suites.txt`; see [`examples/simple/README.md`](../../examples/simple/README.md)
-and the hosted live records below.
+cases. That is local arm64 evidence through `examples/simple` only, not x86-64
+or hosted CI evidence. The launcher supports `--suid`, `--dev`, positive
+`--n-threads N`, and `--clone-fd`, but still rejects `--idmap`/`--posix-acl` and
+lacks extended POSIX callbacks and complete durable/backing semantics. Hosted
+x86-64 pjdfstest awaits the bound CI step.
+
+Local Linux arm64 fuse-xfstests baselines at revision `06551c1` used the
+documented three-phase runner and a `fusermount3`-mode `examples/simple
+--data-dir --auto-unmount` fixture. Both hit their bounded timeouts in the main
+auto phase and are recorded honestly as failures pending fixture compatibility,
+not parity passes: the 30-minute sync run
+([XFSTESTS-sync-arm64-20261227-a](evidence/XFSTESTS-sync-arm64-20261227-a.md))
+reached 66 of 723 included main tests (11 passed, `generic/013` failed with exit
+137/output mismatch and a separate OOM kill was logged, 53 not run with inline
+reasons, and `generic/075` terminated at timeout); the 15-minute async run
+([XFSTESTS-async-arm64-20261227-a](evidence/XFSTESTS-async-arm64-20261227-a.md))
+reached 9 of 723 (4 passed, 4 not run, `generic/013` terminated). Both runs
+recorded `--idmap`/`--posix-acl` rejected with exit 2, so the 7 idmapped and 13
+ACL tests cannot mount or execute. Preparation root cause was missing
+`pkg-config`/`pkg.m4` plus stale configure state; `prepare-suites.sh` now checks
+prerequisites and cleans stale configure state. No exclusions or tests were
+edited or weakened, and no phase or matrix cell is marked pass.
 
 Hosted live run `52118219591` at `6ceefa1` adds five named notifier-test ABI
-diagnostics (entry invalidation, delete, inc_epoch, prune, resend): each printed
-negotiated 7.45, offered flags `0x5ff73fffffb`, reply flags `0x60408021`,
-negotiated flags `0x20408021` (where printed), and kernel capabilities
-`0x5ff33fffffb` on both hosted kernels `7.0.0-1020-azure`. Those are the
-notifier tests' observations on those kernels, not a kernel ABI ceiling and not
-generalized to all kernels or tests; the passthrough probe separately observed
-INIT offer major=7 minor=45 with flags=0x73fffffb flags2=0x000005ff and
-backing_open id=1/close ok (`result=supported`). No case in this run was
-`not-applicable` (`optional_not_applicable_cases=0`), and no unsupported feature
-is inferred from logs. The separate unprivileged helper fallback case is
-recorded on both hosted targets; broader unprivileged coverage remains pending.
+diagnostics on both hosted kernels `7.0.0-1020-azure`: negotiated 7.45, offered
+`0x5ff73fffffb`, reply `0x60408021`, negotiated `0x20408021` where printed, and
+kernel capabilities `0x5ff33fffffb`. These are scoped to those tests and kernels.
+The passthrough probe observed INIT offer 7.45 and `backing_open`/`close` ok
+(`result=supported`). No case was not-applicable. The separate unprivileged
+helper pass is recorded on both targets; broader unprivileged coverage remains
+pending.
 
 Linux live prerequisites include a FUSE kernel, accessible `/dev/fuse`, and
 either permission to mount directly or a usable helper. Permission cases need
@@ -205,6 +211,8 @@ run and link it from the changed matrix cells.
 | L-sync-arm64-20261227-d | L-sync-arm64 | linux-arm64 | Ubuntu 20.04.6, glibc 2.31, Linux 7.0.14-linuxkit privileged Docker container, Blood 0.0.23, direct `/dev/fuse`, FUSE ABI 7.45 | PR-45/47/48/49 live synchronous delete, epoch, prune, and resend effects through `Session.with_background_context` and owned connection | pass | [L-sync-arm64-20261227-d](evidence/L-sync-arm64-20261227-d.md) |
 | L-sync-x64-20261227-c | L-sync-x64 (also E-x64) | linux-x64 | Ubuntu 24.04.5 hosted runner, glibc 2.39, Linux 7.0.0-1020-azure x86_64, Blood 0.0.23, root + unprivileged uid 1001, `/dev/fuse`, fusermount3 3.14.0, notifier diagnostics negotiated 7.45, probe supported | Hosted Live Linux CI run 52118219591: 46 root-lane rows (14/14 live aggregate incl notifier rest + backing create, 45 smoke commands) + unprivileged pass = 47 rows, 0 not-applicable | pass | [L-sync-x64-20261227-c](evidence/L-sync-x64-20261227-c.md) |
 | L-sync-arm64-20261227-e | L-sync-arm64 (also E-arm64) | linux-arm64 | Ubuntu 24.04.5 hosted runner, glibc 2.39, Linux 7.0.0-1020-azure aarch64, Blood 0.0.23, root + unprivileged uid 1001, `/dev/fuse`, fusermount3 3.14.0, notifier diagnostics negotiated 7.45, probe supported | Hosted Live Linux CI run 52118219591: 46 root-lane rows (14/14 live aggregate incl notifier rest + backing create, 45 smoke commands) + unprivileged pass = 47 rows, 0 not-applicable | pass | [L-sync-arm64-20261227-e](evidence/L-sync-arm64-20261227-e.md) |
+| XFSTESTS-sync-arm64-20261227-a | XFSTESTS-sync (fuse-xfstests baseline) | linux-arm64 | Ubuntu 24.04.5, glibc 2.39, Linux 7.0.14-linuxkit privileged Docker container without host mounts, Blood 0.0.23, root `/dev/fuse`, fusermount3 3.14.0, `examples/simple --data-dir --auto-unmount` | Pinned fuse-xfstests `2fde5ed` synchronous documented runner under 1800 s timeout: main phase reached 66/723 included tests (11 pass, generic/013 failure exit 137/output mismatch with separate OOM kill logged, 53 not run, generic/075 terminated); idmapped/ACL phases not reached; `--idmap`/`--posix-acl` mount probes fail exit 2 | fail (baseline incomplete pending compatibility; not a parity pass) | [XFSTESTS-sync-arm64-20261227-a](evidence/XFSTESTS-sync-arm64-20261227-a.md) |
+| XFSTESTS-async-arm64-20261227-a | XFSTESTS-async (fuse-xfstests baseline) | linux-arm64 | Ubuntu 24.04.5, glibc 2.39, Linux 7.0.14-linuxkit privileged Docker container without host mounts, Blood 0.0.23, root `/dev/fuse`, fusermount3 3.14.0, `examples/simple --async --data-dir --auto-unmount` | Pinned fuse-xfstests `2fde5ed` session-thread async documented runner under 900 s timeout: main phase reached 9/723 included tests (4 pass, 4 not run, generic/013 terminated); idmapped/ACL phases not reached; `--idmap`/`--posix-acl` mount probes fail exit 2 | fail (baseline incomplete pending compatibility; not a parity pass) | [XFSTESTS-async-arm64-20261227-a](evidence/XFSTESTS-async-arm64-20261227-a.md) |
 
 [reference]: https://github.com/cberner/fuser/tree/b5b0f1d681914755582087bfe8b86bf754ff6509
 [issue-12]: https://github.com/vinimdocarmo/bfuser/issues/12

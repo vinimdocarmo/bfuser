@@ -8,10 +8,17 @@ no exclusions using `examples/simple --data-dir --suid --dev --auto-unmount`
 ([`PJDFS-sync-arm64-20261227-b`](../../docs/parity/evidence/PJDFS-sync-arm64-20261227-b.md)
 and
 [`PJDFS-async-arm64-20261227-b`](../../docs/parity/evidence/PJDFS-async-arm64-20261227-b.md)).
-A hosted pjdfstest run and evidence record are still pending.
-`fuse-xfstests` remains unbound pending fixture compatibility. The hosted live CI
-lane runs root live tests, the unprivileged helper case, the host suite, and all
-example smoke commands; its latest per-target evidence is recorded in
+A hosted pjdfstest run and evidence record are still pending. `fuse-xfstests`
+remains unbound pending fixture compatibility. A local arm64 fuse-xfstests
+baseline at `06551c1` recorded bounded sync and async failures: both main phases
+timed out, `--idmap`/`--posix-acl` probes are rejected by `examples/simple`, and
+the runner did not reach the idmapped/ACL phases; see
+[`XFSTESTS-sync-arm64-20261227-a`](../../docs/parity/evidence/XFSTESTS-sync-arm64-20261227-a.md)
+and
+[`XFSTESTS-async-arm64-20261227-a`](../../docs/parity/evidence/XFSTESTS-async-arm64-20261227-a.md).
+Those are not parity passes. The hosted live CI lane runs root live tests, the
+unprivileged helper case, the host suite, and all example smoke commands; its
+latest per-target evidence is recorded in
 [`L-sync-x64-20261227-c`](../../docs/parity/evidence/L-sync-x64-20261227-c.md)
 and
 [`L-sync-arm64-20261227-e`](../../docs/parity/evidence/L-sync-arm64-20261227-e.md)
@@ -35,8 +42,24 @@ matrix owned by #13.
 
 `prepare-suites.sh` fetches those exact commits and builds them in an explicit
 cache directory. `--suite pjdfstest` builds only the pinned pjdfstest checkout
-and never clones or builds `fuse-xfstests`; the default `--suite all` keeps the
-combined preparation path. It does not run suite cases.
+and never clones or builds `fuse-xfstests`; `--suite xfstests` builds only that
+suite, and the default `--suite all` keeps the combined path. It does not run
+suite cases. Build prerequisites must already be installed in the environment
+(the script does not install packages): `git`, `make`, `gcc`/`cc`, `autoconf`,
+`automake`, `libtool`, `libtool-bin`, `pkg-config` with `pkg.m4`, `xfslibs-dev`,
+`uuid-dev`, `libattr1-dev`, `libacl1-dev`, `libaio-dev`, `libgdbm-dev`,
+`liburing-dev`, `xfsprogs`, `e2fsprogs`, `quota`, `attr`, `uuid-runtime`,
+`sqlite3`, `fio`, `dbench`, and `gawk` for the pinned fuse-xfstests build and
+test environment. On Ubuntu 24.04 arm64 the disposable preparation container
+installed `build-essential autoconf automake bc libtool libtool-bin pkg-config
+acl attr e2fsprogs fio gawk gettext indent libacl1-dev libaio-dev libattr1-dev
+libcap-dev libgdbm-compat-dev libgdbm-dev liburing-dev libuuid1 lvm2 psmisc
+python3 quota sed sqlite3 uuid-dev uuid-runtime xfslibs-dev xfsprogs
+libtirpc-dev dbench keyutils libbtrfsutil-dev libbtrfs-dev`, plus
+`fsgqa`/`fsgqa2` test users. Missing `pkg.m4` leaves `PKG_CHECK_MODULES`
+unexpanded and surfaces as autoconf `AC_DEFINE`/`AC_DEFINE_UNQUOTED` errors; the
+script fails with a direct missing-prerequisite message and cleans a stale
+incomplete fuse-xfstests configure tree before building.
 
 The upstream scripts and their Linux assumptions:
 
@@ -230,8 +253,9 @@ touch a real mount.
   result.
 - The pjdfstest prepare/run steps are bound to `.github/workflows/live-linux.yml`
   for hosted x86-64 and arm64, but the first hosted pjdfstest run and evidence
-  record are still pending. Record kernel, ABI, privilege, mount mode, suite
-  revisions, exclusions, and per-case outcomes in #13's matrix. Run pinned
-  xfstests on disposable Linux x86-64 and arm64 environments with `/dev/fuse`
-  and bind it into CI only after its fixture contract is met; it is not part of
-  this lane today.
+  record are still pending. The bounded arm64 xfstests baselines timed out in
+  the slow full-snapshot persistence main phase, logged an OOM kill around
+  `generic/013` (sync `generic/013` failed exit 137/output mismatch), and cannot
+  honor `--idmap` or `--posix-acl`. Run xfstests on disposable Linux x86-64 and
+  arm64 environments after fixture fixes; bind it only after its contract is
+  met. It is not part of this lane today.

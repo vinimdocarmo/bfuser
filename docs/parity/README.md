@@ -16,14 +16,15 @@ It holds one row for each in-scope public capability from the
 | Planned FUSE ABI ceiling | 7.47 |
 | Backends in scope | Linux `/dev/fuse` through direct mount, `fusermount3`, and legacy `fusermount` |
 | Harness and CI | Latest hosted mount-free run [52118219616](https://github.com/vinimdocarmo/bfuser/actions/runs/52118219616) passed on native x86-64 and arm64 at `6ceefa1`: `blood check` ok, `blood lint` completed with one `advice lint[unmarked_copy]` message (advice only), and 348 mount-free tests passed per target (`skipped=0`). Latest hosted Live Linux CI run [52118219591](https://github.com/vinimdocarmo/bfuser/actions/runs/52118219591) passed on both targets with 46 root-lane rows (14/14 root-live aggregate + 45 smoke commands) plus the separate unprivileged helper pass, 47 total rows, all `pass`/0, `not-applicable` count 0, and passthrough probe `result=supported`; notifier-test ABI diagnostics are scoped to those tests and hosted kernels. Historical failed arm64 run [52109430119](https://github.com/vinimdocarmo/bfuser/actions/runs/52109430119) remains a resolved backing release-race result. The [standalone fetched-consumer fixture](../../fixtures/fetched-consumer/README.md) includes lock and smoke scripts; canonical anonymous `F-x64`/`F-arm64` evidence remains pending because the canonical repository is private and has no release tag and no hosted run exercised it. |
-| Matrix state | All row outcomes remain pending. Local host smoke and backing records, hosted x86-64 and arm64 records (including [L-sync-x64-20261227-c](evidence/L-sync-x64-20261227-c.md) and [L-sync-arm64-20261227-e](evidence/L-sync-arm64-20261227-e.md)), the pjdfstest baseline failures, and the arm64 pjdfstest sync/async pass records are listed in [Environments and evidence](environments.md). They record only their scoped results; remaining required cells stay pending. |
+| Matrix state | All row outcomes remain pending. Local host smoke and backing records, hosted x86-64 and arm64 records, the pjdfstest baseline and local arm64 pass records, and the bounded fuse-xfstests baseline failures are listed in [Environments and evidence](environments.md). They record only their scoped results; remaining required cells stay pending. |
 | Blood API reference | Foundation public names follow [PR #16][pr-16] at the time of writing; the foundation is not merged on this branch. Names for later session, mount, notifier, async, and backing entry points are planned names owned by their issues. |
 
 Environment metadata for the recorded and future runs is defined in [Environments and evidence](environments.md).
 The ledger includes local pass records, hosted target pass records, the two
-pjdfstest baseline failures, and the arm64 pjdfstest sync and session-thread
-async pass records that resolved those failures. Historical failed arm64 run
-`52109430119` is kept as a resolved test-race result, not a pass record.
+pjdfstest baseline failures, the arm64 pjdfstest sync and session-thread async
+pass records that resolved those failures, and the two bounded fuse-xfstests
+baseline failures. Historical failed arm64 run `52109430119` is kept as a
+resolved test-race result, not a pass record.
 
 ## How to read the matrix
 
@@ -121,27 +122,20 @@ sync cells `pass` in protocol rows PR-53 and PR-54 and qualifies PR-51 live sync
 sync and session-thread async cells `pass` for the supported hello/null/simple smoke paths, including PR-40, SM-04, SM-22, SM-26 (root helper mount), and the basic
 callback paths listed in that record. L-sync-arm64-20261227-a records the
 cached-entry refresh scenario only. L-sync-arm64-20261227-d marks PR-45, PR-47,
-PR-48, and PR-49 live sync `pass` for the observed delete link-count and entry
-invalidation, epoch refresh, unused-inode prune forget, and single-request resend
-high-bit requeue scenarios only. The latest hosted records
-L-sync-x64-20261227-c and L-sync-arm64-20261227-e confirm 46 root-lane rows
-(14/14 root-live including notifier rest and backing create, plus 45 smoke
-commands) and the separate unprivileged helper pass on both targets, with 0
-not-applicable cases and `passthrough` probe `result=supported`; named ABI
-diagnostics are scoped to their source notifier tests and hosted kernels.
+PR-48, and PR-49 live sync `pass` for the observed delete, epoch, prune, and
+single-request resend scenarios. The latest hosted records confirm 46 root-lane
+rows on both targets, with 0 not-applicable cases and `passthrough` probe
+supported; named ABI diagnostics are scoped to their source tests and kernels.
 Row outcomes remain pending until every required cell is evaluated. The pinned
-pjdfstest baseline ran all 205 files at revision `1658f60` and failed 268
-assertions in each variant; that run preceded the later example fixes and is not
-a parity pass. After the preceding hard-link changes and the simple permission fixes in
-`c9cb216`, the local arm64 pinned pjdfstest
-sync ([PJDFS-sync-arm64-20261227-b](evidence/PJDFS-sync-arm64-20261227-b.md)) and
-session-thread async
-([PJDFS-async-arm64-20261227-b](evidence/PJDFS-async-arm64-20261227-b.md))
-records pass all 2,732 assertions across 205 files with no exclusions, resolving
-the recorded arm64 baseline failures. They are local arm64 evidence only, not
-x86-64 or hosted CI evidence; x86-64 pjdfstest, pinned xfstests, and the
-canonical fetched consumer remain pending. See
-[Environments and evidence](environments.md).
+pjdfstest baseline failures at revision `1658f60` were resolved by the hard-link
+and permission fixes: local arm64 sync and session-thread async now pass all
+2,732 assertions across 205 files with no exclusions. Those are local arm64
+evidence only; x86-64 pjdfstest awaits hosted CI. The bounded `fuse-xfstests`
+arm64 baselines at revision `06551c1` ([sync](evidence/XFSTESTS-sync-arm64-20261227-a.md),
+[async](evidence/XFSTESTS-async-arm64-20261227-a.md)) timed out in the main
+auto phase, recorded a sync `generic/013` failure/OOM, and could not mount the
+rejected `--idmap`/`--posix-acl` phases; they are baseline failures pending
+compatibility, not passes. See [Environments and evidence](environments.md).
 
 [E-arm64-20261227-b](evidence/E-arm64-20261227-b.md) adds arm64 live example
 evidence for restricted ioctl, poll wakeup, inode invalidation/store, and entry
