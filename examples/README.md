@@ -9,12 +9,12 @@ or mount privileges.
 The effect workflows also include author-side state updates and poll-client
 formatting. Notification updates call the existing `bfuser.notifier` operations,
 which encode through `bfuser.protocol.encode_notification` and hand frames to a
-caller-supplied transport callback. No mount or session API is invented and no
-transport is duplicated.
+caller-supplied transport callback.
 
-No live mount has been run for these examples. Runnable mount entry points,
-session serving, async selection, and live observation remain pending on the
-session and Linux issues below.
+The runnable `hello` package at [`examples/hello`](hello/README.md) serves the
+existing `Filesystem.Hello` layer through the synchronous Linux entrypoint and
+includes a live smoke script exercised on Linux arm64. Other runnable entry
+points, async selection, and broader live verification remain pending.
 
 ## Verify mount-free
 
@@ -24,7 +24,7 @@ with the normal package commands:
 ```sh
 blood check
 blood lint
-blood test
+blood test --skip-tag live
 blood test examples/null_tests.blood
 blood test examples/hello_tests.blood
 blood test examples/simple_tests.blood
@@ -39,7 +39,7 @@ blood test examples/notify_inval_entry_tests.blood
 
 | Upstream example | Blood workflow | Verified mount-free | Pending |
 | --- | --- | --- | --- |
-| `hello.rs` | `examples/hello.blood` `Filesystem.Hello` with `HelloState` | `lookup`, `getattr`, `open`, `read`, and `readdir` observable replies; `hello.txt` and `stats-per-thread`; zero-padded per-worker counts; resume cookies; untouched callbacks keep defaults | Runnable `mount` entry point, `FsName("hello")`, `ReadOnly`, and session-thread async wait on the session/mount work (#4, #5). Live mount evidence waits on #14. |
+| `hello.rs` | `examples/hello.blood` `Filesystem.Hello` with `HelloState`; runnable package `examples/hello` | `lookup`, `getattr`, `open`, `read`, and `readdir` observable replies; `hello.txt` and `stats-per-thread`; zero-padded per-worker counts; resume cookies; untouched callbacks keep defaults; synchronous mount entry point with `FsName("hello")`, `ReadOnly`, effective-UID session ownership, and independent unmount cleanup (live smoke script) | Session-thread async selection (#4, #5) and full x64/arm64 live CI evidence (#14). |
 | `null.rs` | `examples/null.blood` `Filesystem.Null` | Default `ENOSYS`, `EPERM`, stateless open/opendir, release/forget, and `statfs` outcomes | Runnable mount entry point and async selection wait on #4 and #5. Live mount evidence waits on #14. |
 | `simple.rs` | `examples/simple.blood` `Filesystem.Simple` with `SimpleState` | In-memory basic workflows: `lookup`, `getattr`, `setattr` for mode/owner/size/times, `access`, `create`, `mkdir`, `open`, `opendir`, `read`, `write`, `release`, `releasedir`, `readdir` with cookies, `statfs`, `unlink`, `rmdir`, and ordinary/`RENAME_NOREPLACE` `rename`; `SimpleState.new_with(true)` exercises the `--direct-io` open/opendir reply flag; unsupported callbacks stay explicit defaults | Backing `data_dir` persistence, symlink/link/mknod/tmpfile extended workflows (#9, #10, #11), xattr/locks/extended callbacks (#11), `--auto-unmount` (#6), mount-option wiring and `--n-threads`/async selection (#4, #5), and live mounting (#14). |
 | `ioctl.rs` | `examples/ioctl.blood` `Filesystem.Fioc` with `FiocState` and `FIOC_GET_SIZE`/`FIOC_SET_SIZE` | `lookup`, `getattr`, `read`, `readdir`, and restricted `ioctl` replies: get size returns the 8-byte little-endian content length, set size replaces content with zeros, undersized `out_size`, short input, unknown commands, and non-file inodes return `EINVAL`; fixed `blocks = 1` and zero attr size match upstream | Runnable mount entry, FUSE 7.11+ (the 7.47 targets satisfy it), restricted-only session delivery and mount options wait on #4 and #5. Live mount evidence waits on #14. |
@@ -92,5 +92,5 @@ notifier, mount, or backing seams, and no silent no-op effects are provided.
 | Runnable entry points for `ioctl`, `poll` + `poll_client`, `notify_inval_inode`, `notify_inval_entry` | Public mount startup and foreground session/notifier handles (#4, #5). `poll_client` also needs Linux fd open, `O_NONBLOCK`, `poll(2)`, and read client calls behind the formatting logic. Live observation waits on #14. |
 | `passthrough`, `passthrough_fork` | Backing-ID registration and Linux backing operations (#8), plus session/mount lifecycle (#4, #5). |
 
-When runnable programs are added, they will need their own workspace example
-package member because examples are programs rather than library modules.
+Runnable programs use their own workspace example package member because
+examples are programs rather than library modules.

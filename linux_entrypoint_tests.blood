@@ -1,0 +1,571 @@
+namespace bfuser.linux
+
+@derive(Eq, Show)
+priv enum EntryReadStep {
+    Chunk(Vec<u8>),
+    Err(i32),
+    Eof,
+}
+
+struct EntryKernelState {
+    events: Vec<u8> = [],
+    read_script: Vec<EntryReadStep> = [],
+    read_index: u64 = 0,
+    writes: Vec<Vec<u8>> = [],
+    close_calls: Vec<i32> = [],
+    mount_calls: u64 = 0,
+    mount_target: str = "",
+    mount_source: Option<str> = .None,
+    mount_fstype: str = "",
+    mount_data: str = "",
+    umount_calls: u64 = 0,
+    umount_target: str = "",
+    uid: u32 = 1000,
+    gid: u32 = 2000,
+    page_size_errno: i32 = 0,
+    mount_errno: i32 = 0,
+    umount_errno: i32 = 0,
+}
+
+priv layer Kernel.EntryFake(move state: Shared<Mutex<EntryKernelState>>): Kernel {
+    fn open(path: str, _flags: i32, _mode: u32) -> i32 fails { std.os.Errno } {
+        if path == FUSE_DEVICE_PATH {
+            return 41
+        }
+        42
+    }
+
+    fn close(fd: i32) -> () fails { std.os.Errno } {
+        Shared.with_mutex(state, { mut s => {
+            s.close_calls.push(fd)
+            if fd == 41 {
+                s.events.push(3)
+            }
+        } })
+        ()
+    }
+
+    fn read(fd: i32, mut buf: [u8]) -> u64 fails { std.os.Errno } {
+        let _ = fd
+        let step: EntryReadStep = Shared.with_mutex(state, { mut s => {
+            let scripted = s.read_script.get_cloned(s.read_index)
+            s.read_index += 1
+            match scripted {
+                .Some(value) => value,
+                .None => EntryReadStep.Eof,
+            }
+        } })
+        match step {
+            .Err(code) => fail std.os.Errno { code },
+            .Eof => 0,
+            .Chunk(chunk) => {
+                if chunk.len() > buf.len() {
+                    fail std.os.Errno { code: std.os.EINVAL }
+                }
+                for i in 0..chunk.len() {
+                    buf[i] = chunk[i]
+                }
+                chunk.len()
+            },
+        }
+    }
+
+    fn writev(fd: i32, parts: [[u8]]) -> u64 fails { std.os.Errno } {
+        let _ = fd
+        let total: u64 = Shared.with_mutex(state, { mut s => {
+            let flat: Vec<u8> = []
+            for part in parts {
+                flat.push_bytes(part)
+            }
+            let total = flat.len()
+            s.writes.push(move flat)
+            total
+        } })
+        total
+    }
+
+    fn fstat_mode(fd: i32) -> u32 fails { std.os.Errno } {
+        let _ = fd
+        0o40755
+    }
+
+    fn poll_events(fd: i32, timeout_ms: i32) -> i16 fails { std.os.Errno } {
+        let _ = (fd, timeout_ms)
+        0
+    }
+
+    fn ioctl_clone(target_fd: i32, source_fd: i32) -> () fails { std.os.Errno } {
+        let _ = (target_fd, source_fd)
+        fail std.os.Errno { code: std.os.ENOSYS }
+    }
+
+    fn ioctl_backing_open(
+        device_fd: i32,
+        backing_fd: i32,
+        flags: u32,
+        padding: u64,
+    ) -> u32 fails { std.os.Errno } {
+        let _ = (device_fd, backing_fd, flags, padding)
+        fail std.os.Errno { code: std.os.ENOSYS }
+    }
+
+    fn ioctl_backing_close(device_fd: i32, backing_id: u32) -> () fails { std.os.Errno } {
+        let _ = (device_fd, backing_id)
+        fail std.os.Errno { code: std.os.ENOSYS }
+    }
+
+    fn getuid() -> u32 {
+        Shared.with_mutex(state, { s => s.uid })
+    }
+
+    fn getgid() -> u32 {
+        Shared.with_mutex(state, { s => s.gid })
+    }
+
+    fn page_size() -> u32 fails { std.os.Errno } {
+        let code = Shared.with_mutex(state, { s => s.page_size_errno })
+        if code != 0 {
+            fail std.os.Errno { code }
+        }
+        4096
+    }
+
+    fn mount(
+        source: Option<str>,
+        target: str,
+        fstype: str,
+        flags: u64,
+        data: Option<str>,
+    ) -> () fails { std.os.Errno } {
+        let _ = flags
+        let code = Shared.with_mutex(state, { mut s => {
+            s.mount_calls += 1
+            s.events.push(1)
+            s.mount_target = target.clone()
+            s.mount_source = source.clone()
+            s.mount_fstype = fstype.clone()
+            s.mount_data = match data {
+                .Some(value) => value.clone(),
+                .None => "",
+            }
+            s.mount_errno
+        } })
+        if code != 0 {
+            fail std.os.Errno { code }
+        }
+        ()
+    }
+
+    fn umount2(target: str, flags: i32) -> () fails { std.os.Errno } {
+        let _ = flags
+        let code = Shared.with_mutex(state, { mut s => {
+            s.umount_calls += 1
+            s.events.push(2)
+            s.umount_target = target.clone()
+            s.umount_errno
+        } })
+        if code != 0 {
+            fail std.os.Errno { code }
+        }
+        ()
+    }
+}
+
+priv layer MountHelperHost.EntryFake(move state: Shared<Mutex<u64>>): MountHelperHost {
+    fn var(_name: str) -> Option<str> {
+        .None
+    }
+
+    fn resolve(path: str) -> str fails { bfuser.errno.Errno } {
+        path.clone()
+    }
+
+    fn run(_program: str, _args: [str]) -> HelperRun {
+        HelperRun {
+            started: false,
+            errno: bfuser.errno.Errno.ENOENT.code(),
+            status: -1,
+            stdout: "",
+            stderr: "",
+        }
+    }
+
+    fn start(
+        _helper: str,
+        _options: str,
+        _mountpoint: str,
+    ) -> bfuser.mount_helper.CapturedHelper fails { bfuser.errno.Errno } {
+        fail bfuser.errno.Errno.ENOENT
+    }
+
+    fn receive_fd(_sock: i32) -> i32 fails { bfuser.errno.Errno } {
+        fail bfuser.errno.Errno.ENOENT
+    }
+
+    fn wait_captured(
+        _pid: i32,
+        _stdout_fd: i32,
+        _stderr_fd: i32,
+    ) -> bfuser.mount_helper.HelperOutput fails { bfuser.errno.Errno } {
+        fail bfuser.errno.Errno.ENOENT
+    }
+
+    fn drain(_fd: i32) -> Vec<u8> {
+        let _ = state
+        []
+    }
+
+    fn reap_async(_pid: i32) -> () {
+        let _ = state
+        ()
+    }
+
+    fn close(_fd: i32) -> () {
+        let _ = state
+        ()
+    }
+}
+
+priv layer ProcessIdentity.EntryFake(uid: u32): ProcessIdentity {
+    fn effective_uid() -> u32 {
+        uid
+    }
+}
+
+priv fn entry_frame(
+    opcode: u32,
+    unique: u64,
+    nodeid: u64,
+    uid: u32,
+    payload: [u8],
+) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(40 + payload.len())
+    out.push_u32_le((40 + payload.len()).to_u32())
+    out.push_u32_le(opcode)
+    out.push_u64_le(unique)
+    out.push_u64_le(nodeid)
+    out.push_u32_le(uid)
+    out.push_u32_le(1001)
+    out.push_u32_le(42)
+    out.push_u16_le(0)
+    out.push_u16_le(0)
+    out.push_bytes(payload)
+    out.into_vec()
+}
+
+priv fn entry_init_frame(unique: u64, uid: u32) -> Vec<u8> {
+    let payload = std.bytes.Bytes.with_capacity(16)
+    payload.push_u32_le(7)
+    payload.push_u32_le(47)
+    payload.push_u32_le(0x20000)
+    payload.push_u32_le(bfuser.filesystem.DEFAULT_INIT_FLAGS.bits.to_u32())
+    entry_frame(26, unique, 0, uid, payload.into_vec())
+}
+
+priv fn entry_lookup_frame(unique: u64, uid: u32, name: str) -> Vec<u8> {
+    let payload = std.bytes.Bytes.new()
+    payload.push_bytes(name)
+    payload.push_byte(0)
+    entry_frame(1, unique, 1, uid, payload.into_vec())
+}
+
+priv fn entry_config() -> Config {
+    let options: Vec<MountOption> = []
+    options.push(.FsName("hello"))
+    options.push(.ReadOnly)
+    Config {
+        mount_options: options,
+        acl: .Owner,
+        n_threads: .None,
+        clone_fd: false,
+    }
+}
+
+priv fn entry_push_read(state: Shared<Mutex<EntryKernelState>>, step: EntryReadStep) {
+    Shared.with_mutex(state, { mut s => s.read_script.push(step.clone()) })
+}
+
+priv fn entry_write_error(frame: Vec<u8>) -> i32 {
+    std.bytes.load_u32_le(frame.view_of(), 4).to_i32()
+}
+
+priv fn entry_write_unique(frame: Vec<u8>) -> u64 {
+    std.bytes.load_u64_le(frame.view_of(), 8)
+}
+
+priv fn entry_writes(state: Shared<Mutex<EntryKernelState>>) -> Vec<Vec<u8>> {
+    Shared.with_mutex(state, { s => s.writes.clone() })
+}
+
+priv fn entry_events(state: Shared<Mutex<EntryKernelState>>) -> Vec<u8> {
+    Shared.with_mutex(state, { s => s.events.clone() })
+}
+
+priv fn entry_close_count(state: Shared<Mutex<EntryKernelState>>, fd: i32) -> u64 {
+    Shared.with_mutex(state, { s => {
+        let count = 0u64
+        for closed in s.close_calls {
+            if closed == fd {
+                count += 1
+            }
+        }
+        count
+    } })
+}
+
+priv fn entry_mount_count(state: Shared<Mutex<EntryKernelState>>) -> u64 {
+    Shared.with_mutex(state, { s => s.mount_calls })
+}
+
+priv fn entry_umount_count(state: Shared<Mutex<EntryKernelState>>) -> u64 {
+    Shared.with_mutex(state, { s => s.umount_calls })
+}
+
+test "Linux entrypoint mounts, uses effective UID, serves through LinuxTransport, and unmounts" {
+    let kernel = Shared.new_mutex(EntryKernelState {})
+    defer Shared.release_mutex(move kernel)
+    let helper = Shared.new_mutex(0u64)
+    defer Shared.release_mutex(move helper)
+    let hello = Shared.new_mutex(bfuser.examples.hello.HelloState.new(1))
+    defer Shared.release_mutex(move hello)
+    entry_push_read(kernel, .Chunk(entry_init_frame(100, 0)))
+    entry_push_read(kernel, .Chunk(entry_lookup_frame(101, 4242, "hello.txt")))
+    entry_push_read(kernel, .Chunk(entry_lookup_frame(102, 1000, "hello.txt")))
+    entry_push_read(kernel, .Eof)
+    let config = entry_config()
+    let outcome = provide {
+        Kernel.EntryFake(Shared.share(kernel)),
+        MountHelperHost.EntryFake(Shared.share(helper)),
+        ProcessIdentity.EntryFake(4242),
+        bfuser.examples.hello.Filesystem.Hello(Shared.share(hello)),
+        bfuser.session.SyncFilesystem.Adapter,
+        std.sys.Stdio.Null,
+    } {
+        mount_and_serve("/mnt/hello", config, 7)?
+    }
+    assert outcome.session.session_id == 7
+    assert outcome.session.destroyed
+    assert outcome.unmount == .Detached
+    assert entry_mount_count(kernel) == 1
+    assert entry_umount_count(kernel) == 1
+    assert entry_events(kernel) == [1, 2, 3]
+    assert entry_close_count(kernel, 41) == 1
+    let writes = entry_writes(kernel)
+    assert writes.len() == 3
+    assert entry_write_unique(writes[0]) == 100 && entry_write_error(writes[0]) == 0
+    assert entry_write_unique(writes[1]) == 101 && entry_write_error(writes[1]) == 0
+    assert entry_write_unique(writes[2]) == 102 && entry_write_error(writes[2]) == -13
+    assert Shared.with_mutex(kernel, { s => s.mount_target.clone() }) == "/mnt/hello"
+    assert Shared.with_mutex(kernel, { s => s.mount_source.clone() }) == .Some("hello")
+    assert Shared.with_mutex(kernel, { s => s.mount_fstype.clone() }) == "fuse"
+    assert Shared.with_mutex(kernel, { s => s.mount_data.clone() }).contains("fd=41")
+    assert Shared.with_mutex(kernel, { s => s.umount_target.clone() }) == "/mnt/hello"
+}
+
+test "Linux entrypoint unmounts and closes when init options fail" {
+    let kernel = Shared.new_mutex(EntryKernelState { page_size_errno: std.os.EINVAL })
+    defer Shared.release_mutex(move kernel)
+    let helper = Shared.new_mutex(0u64)
+    defer Shared.release_mutex(move helper)
+    let config = entry_config()
+    let result: Result<ServeOutcome, ServeError> = provide {
+        Kernel.EntryFake(Shared.share(kernel)),
+        MountHelperHost.EntryFake(Shared.share(helper)),
+        ProcessIdentity.EntryFake(4242),
+        bfuser.session.SyncFilesystem.Default,
+        std.sys.Stdio.Null,
+    } {
+        try { mount_and_serve("/mnt/hello", config, 8)? }
+    }
+    let .Err(error) = move result else {
+        assert false
+        return
+    };
+    match error {
+        .InitOptions(errno) => assert errno == bfuser.errno.Errno.EINVAL,
+        _ => assert false,
+    }
+    assert entry_events(kernel) == [1, 2, 3]
+    assert entry_close_count(kernel, 41) == 1
+}
+
+test "Linux entrypoint unmounts and closes when session fails" {
+    let kernel = Shared.new_mutex(EntryKernelState {})
+    defer Shared.release_mutex(move kernel)
+    let helper = Shared.new_mutex(0u64)
+    defer Shared.release_mutex(move helper)
+    entry_push_read(kernel, .Err(bfuser.errno.Errno.EACCES.code()))
+    let config = entry_config()
+    let result: Result<ServeOutcome, ServeError> = provide {
+        Kernel.EntryFake(Shared.share(kernel)),
+        MountHelperHost.EntryFake(Shared.share(helper)),
+        ProcessIdentity.EntryFake(4242),
+        bfuser.session.SyncFilesystem.Default,
+        std.sys.Stdio.Null,
+    } {
+        try { mount_and_serve("/mnt/hello", config, 9)? }
+    }
+    let .Err(error) = move result else {
+        assert false
+        return
+    };
+    match error {
+        .Session(failure) => match failure {
+            .Connection(errno) => assert errno == bfuser.errno.Errno.EACCES,
+            _ => assert false,
+        },
+        _ => assert false,
+    }
+    assert entry_events(kernel) == [1, 2, 3]
+    assert entry_close_count(kernel, 41) == 1
+}
+
+test "Linux entrypoint closes the connection when unmount fails" {
+    let kernel = Shared.new_mutex(EntryKernelState { umount_errno: bfuser.errno.Errno.EIO.code() })
+    defer Shared.release_mutex(move kernel)
+    let helper = Shared.new_mutex(0u64)
+    defer Shared.release_mutex(move helper)
+    entry_push_read(kernel, .Chunk(entry_init_frame(200, 0)))
+    entry_push_read(kernel, .Eof)
+    let config = entry_config()
+    let result: Result<ServeOutcome, ServeError> = provide {
+        Kernel.EntryFake(Shared.share(kernel)),
+        MountHelperHost.EntryFake(Shared.share(helper)),
+        ProcessIdentity.EntryFake(4242),
+        bfuser.session.SyncFilesystem.Default,
+        std.sys.Stdio.Null,
+    } {
+        try { mount_and_serve("/mnt/hello", config, 10)? }
+    }
+    let .Err(error) = move result else {
+        assert false
+        return
+    };
+    match error {
+        .Unmount(errno) => assert errno == bfuser.errno.Errno.EIO,
+        _ => assert false,
+    }
+    assert entry_events(kernel) == [1, 2, 3]
+    assert entry_close_count(kernel, 41) == 1
+}
+
+test "Linux entrypoint rejects multi-worker configs before mounting" {
+    let kernel = Shared.new_mutex(EntryKernelState {})
+    defer Shared.release_mutex(move kernel)
+    let helper = Shared.new_mutex(0u64)
+    defer Shared.release_mutex(move helper)
+    let config = Config {
+        mount_options: [],
+        acl: .Owner,
+        n_threads: .Some(2),
+        clone_fd: true,
+    }
+    let result: Result<ServeOutcome, ServeError> = provide {
+        Kernel.EntryFake(Shared.share(kernel)),
+        MountHelperHost.EntryFake(Shared.share(helper)),
+        ProcessIdentity.EntryFake(4242),
+        bfuser.session.SyncFilesystem.Default,
+        std.sys.Stdio.Null,
+    } {
+        try { mount_and_serve("/mnt/hello", config, 14)? }
+    }
+    let .Err(error) = move result else {
+        assert false
+        return
+    };
+    match error {
+        .UnsupportedConfig(errno) => assert errno == bfuser.errno.Errno.ENOTSUP,
+        _ => assert false,
+    }
+    assert entry_mount_count(kernel) == 0
+    assert entry_umount_count(kernel) == 0
+    assert entry_close_count(kernel, 41) == 0
+}
+
+test "Linux entrypoint reports mount failure without leaving a descriptor open" {
+    let kernel = Shared.new_mutex(EntryKernelState {
+        mount_errno: bfuser.errno.Errno.EACCES.code(),
+    })
+    defer Shared.release_mutex(move kernel)
+    let helper = Shared.new_mutex(0u64)
+    defer Shared.release_mutex(move helper)
+    let config = entry_config()
+    let result: Result<ServeOutcome, ServeError> = provide {
+        Kernel.EntryFake(Shared.share(kernel)),
+        MountHelperHost.EntryFake(Shared.share(helper)),
+        ProcessIdentity.EntryFake(4242),
+        bfuser.session.SyncFilesystem.Default,
+        std.sys.Stdio.Null,
+    } {
+        try { mount_and_serve("/mnt/hello", config, 11)? }
+    }
+    let .Err(error) = move result else {
+        assert false
+        return
+    };
+    match error {
+        .Mount(errno) => assert errno == bfuser.errno.Errno.EACCES,
+        _ => assert false,
+    }
+    assert entry_mount_count(kernel) == 1
+    assert entry_umount_count(kernel) == 0
+    assert entry_close_count(kernel, 41) == 1
+    assert entry_writes(kernel).len() == 0
+}
+
+test "Linux entrypoint serves an external device descriptor and closes it" {
+    let kernel = Shared.new_mutex(EntryKernelState {})
+    defer Shared.release_mutex(move kernel)
+    let hello = Shared.new_mutex(bfuser.examples.hello.HelloState.new(1))
+    defer Shared.release_mutex(move hello)
+    entry_push_read(kernel, .Chunk(entry_init_frame(300, 0)))
+    entry_push_read(kernel, .Chunk(entry_lookup_frame(301, 4242, "hello.txt")))
+    entry_push_read(kernel, .Eof)
+    let config = entry_config()
+    let outcome = provide {
+        Kernel.EntryFake(Shared.share(kernel)),
+        ProcessIdentity.EntryFake(4242),
+        bfuser.examples.hello.Filesystem.Hello(Shared.share(hello)),
+        bfuser.session.SyncFilesystem.Adapter,
+        std.sys.Stdio.Null,
+    } {
+        serve_device_fd(55, config, 12)?
+    }
+    assert outcome.session_id == 12
+    assert outcome.destroyed
+    assert entry_mount_count(kernel) == 0
+    assert entry_umount_count(kernel) == 0
+    assert entry_close_count(kernel, 55) == 1
+    let writes = entry_writes(kernel)
+    assert writes.len() == 2
+    assert entry_write_unique(writes[0]) == 300 && entry_write_error(writes[0]) == 0
+    assert entry_write_unique(writes[1]) == 301 && entry_write_error(writes[1]) == 0
+}
+
+test "Linux entrypoint closes an external device descriptor when session fails" {
+    let kernel = Shared.new_mutex(EntryKernelState {})
+    defer Shared.release_mutex(move kernel)
+    entry_push_read(kernel, .Err(bfuser.errno.Errno.EIO.code()))
+    let config = entry_config()
+    let result: Result<bfuser.session.SessionOutcome, ServeError> = provide {
+        Kernel.EntryFake(Shared.share(kernel)),
+        ProcessIdentity.EntryFake(4242),
+        bfuser.session.SyncFilesystem.Default,
+        std.sys.Stdio.Null,
+    } {
+        try { serve_device_fd(56, config, 13)? }
+    }
+    let .Err(error) = move result else {
+        assert false
+        return
+    };
+    match error {
+        .Session(failure) => match failure {
+            .Connection(errno) => assert errno == bfuser.errno.Errno.EIO,
+            _ => assert false,
+        },
+        _ => assert false,
+    }
+    assert entry_close_count(kernel, 56) == 1
+    assert entry_umount_count(kernel) == 0
+}

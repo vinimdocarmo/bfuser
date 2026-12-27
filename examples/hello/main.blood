@@ -1,0 +1,74 @@
+namespace bfuser_example_hello
+
+priv const SESSION_ID: u64 = 1
+priv const USAGE: str = "usage: bfuser-example-hello [--mount-point DIR | DIR]"
+
+priv fn parse_mountpoint(args: [str]) -> Option<str> {
+    if args.len() == 1 {
+        return .Some(args[0].clone())
+    }
+    if args.len() == 2 && args[0] == "--mount-point" {
+        return .Some(args[1].clone())
+    }
+    .None
+}
+
+pub fn main() -> u8 {
+    let state = std.sync.Shared.new_mutex(bfuser.examples.hello.HelloState.new(1))
+    defer std.sync.Shared.release_mutex(move state)
+    provide {
+        std.sys.Host,
+        std.os.Libc,
+        bfuser.linux.NativeMountSyscalls,
+        bfuser.linux.NativeWritevSys,
+        bfuser.linux.NativeProcessIdentity,
+        bfuser.mount_helper.Native,
+        bfuser.linux.MountSyscalls.Native,
+        bfuser.linux.Kernel.Libc,
+        bfuser.linux.MountHelperHost.Live,
+        bfuser.linux.ProcessIdentity.Native,
+        bfuser.examples.hello.Filesystem.Hello(std.sync.Shared.share(state)),
+        bfuser.session.SyncFilesystem.Adapter,
+    } {
+        let args = std.os.args()
+        let mountpoint = parse_mountpoint(args.view_of())
+        let .Some(mountpoint) = mountpoint else {
+            std.sys.Stdio.eprintln(USAGE)
+            return 2
+        };
+        let mount_options: Vec<bfuser.linux.MountOption> = []
+        mount_options.push(.FsName("hello"))
+        mount_options.push(.ReadOnly)
+        let config = bfuser.linux.Config {
+            mount_options,
+            acl: .Owner,
+            n_threads: .None,
+            clone_fd: false,
+        }
+        let outcome: Result<bfuser.linux.ServeOutcome, bfuser.linux.ServeError> =
+            try { bfuser.linux.mount_and_serve(mountpoint, config, SESSION_ID)? }
+        match move outcome {
+            .Ok(_) => 0,
+            .Err(error) => {
+                match error {
+                    .Mount(errno) => std.sys.Stdio.eprintln(
+                        "bfuser-example-hello: mount failed with errno ${errno.code()}",
+                    ),
+                    .UnsupportedConfig(errno) => std.sys.Stdio.eprintln(
+                        "bfuser-example-hello: unsupported config errno ${errno.code()}",
+                    ),
+                    .InitOptions(errno) => std.sys.Stdio.eprintln(
+                        "bfuser-example-hello: init options failed with errno ${errno.code()}",
+                    ),
+                    .Session(_) => std.sys.Stdio.eprintln(
+                        "bfuser-example-hello: session failed",
+                    ),
+                    .Unmount(errno) => std.sys.Stdio.eprintln(
+                        "bfuser-example-hello: unmount failed with errno ${errno.code()}",
+                    ),
+                }
+                1
+            },
+        }
+    }
+}
