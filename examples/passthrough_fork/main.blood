@@ -1,0 +1,196 @@
+namespace bfuser_example_passthrough_fork
+
+priv const SESSION_ID: u64 = 1
+priv const PROGRAM: str = "bfuser-example-passthrough-fork"
+priv const USAGE: str = "usage: bfuser-example-passthrough-fork [--mount-point DIR | DIR] --backing-file PATH [--async] [--auto-unmount] [--allow-root] [--n-threads 1] [-o OPTION]"
+
+priv fn config_from(args: view bfuser.examples.passthrough_cli.PassthroughArgs) -> bfuser.linux.Config {
+    let mount_options: Vec<bfuser.linux.MountOption> = []
+    mount_options.push(.FsName("passthrough"))
+    if args.auto_unmount {
+        mount_options.push(.AutoUnmount)
+    }
+    for option in args.options {
+        mount_options.push(.Custom(option.clone()))
+    }
+    let acl: bfuser.linux.SessionAcl = if args.allow_root { .RootAndOwner } else { .Owner }
+    if args.auto_unmount && !args.allow_root {
+        acl = .All
+    }
+    bfuser.linux.Config {
+        mount_options,
+        acl,
+        n_threads: .None,
+        clone_fd: false,
+    }
+}
+
+priv fn report_outcome(
+    outcome: Result<bfuser.linux.ServeOutcome, bfuser.linux.ServeError>,
+) -> u8 needs { std.sys.Stdio } {
+    match outcome {
+        .Ok(_) => 0,
+        .Err(error) => bfuser.examples.launcher.serve_error(PROGRAM, error),
+    }
+}
+
+priv fn run_serving(
+    state: view Shared<Mutex<bfuser.examples.passthrough_fork.PassthroughForkState>>,
+    move mounted: bfuser.linux.Mounted,
+    config: view bfuser.linux.Config,
+    async_mode: bool,
+) -> Result<bfuser.linux.ServeOutcome, bfuser.linux.ServeError> needs {
+    bfuser.linux.Kernel,
+    bfuser.linux.MountHelperHost,
+    bfuser.linux.ProcessIdentity,
+    std.sys.Fs,
+    std.sys.Stdio,
+    std.os.Libc,
+} {
+    if async_mode {
+        let control = bfuser.session.SessionInterrupt.new_state()
+        defer bfuser.session.SessionInterrupt.release_state(move control)
+        provide {
+            bfuser.examples.passthrough_fork.Filesystem.ForkPassthrough(state),
+            bfuser.session.SessionInterrupt.Live(std.sync.Shared.share(control)),
+            bfuser.session.SyncFilesystem.SessionThread,
+        } {
+            let result: Result<bfuser.linux.ServeOutcome, bfuser.linux.ServeError> = try {
+                bfuser.linux.serve_mounted(move mounted, config, SESSION_ID)?
+            };
+            result
+        }
+    } else {
+        provide {
+            bfuser.examples.passthrough_fork.Filesystem.ForkPassthrough(state),
+            bfuser.session.SyncFilesystem.Adapter,
+        } {
+            let result: Result<bfuser.linux.ServeOutcome, bfuser.linux.ServeError> = try {
+                bfuser.linux.serve_mounted(move mounted, config, SESSION_ID)?
+            };
+            result
+        }
+    }
+}
+
+priv fn cleanup_failed_mount(
+    mut owner: bfuser.linux.MountOwner,
+    move connection: bfuser.linux.LinuxConnection,
+) needs {
+    bfuser.linux.Kernel,
+    bfuser.linux.MountHelperHost,
+    std.sys.Stdio,
+} {
+    let unmount: Result<bfuser.linux.UnmountOutcome, bfuser.errno.Errno> = try {
+        owner.unmount(connection)?
+    };
+    match move unmount {
+        .Ok(_) => (),
+        .Err(error) => std.sys.Stdio.eprintln(
+            "${PROGRAM}: unmount cleanup failed with errno ${error.code()}",
+        ),
+    }
+    bfuser.linux.LinuxConnection.close(move connection)
+}
+
+priv fn serve(move args: bfuser.examples.passthrough_cli.PassthroughArgs) -> u8 needs {
+    bfuser.linux.Kernel,
+    bfuser.linux.MountHelperHost,
+    bfuser.linux.ProcessIdentity,
+    std.sys.Fs,
+    std.sys.Stdio,
+    std.os.Libc,
+    std.sys.ProcSys,
+    std.sys.Process,
+} {
+    let mountpoint = args.mountpoint.clone()
+    let backing_file = args.backing_file.clone()
+    let async_mode = args.async_mode
+    let config = config_from(args)
+    let mounted_result: Result<bfuser.linux.Mounted, bfuser.errno.Errno> = try {
+        bfuser.linux.mount(mountpoint, config)?
+    };
+    let mounted = match move mounted_result {
+        .Ok(mounted) => mounted,
+        .Err(error) => return bfuser.examples.launcher.serve_error(
+            PROGRAM,
+            bfuser.linux.ServeError.Mount(error),
+        ),
+    };
+    let bfuser.linux.Mounted { connection, owner } = move mounted
+    let device_fd = bfuser.linux.LinuxConnection.raw_fd(connection)
+    let spawned = bfuser.examples.passthrough_fork.spawn_broker(device_fd, backing_file)
+    let broker = match move spawned {
+        .Ok(value) => value,
+        .Err(error) => {
+            cleanup_failed_mount(mut owner, move connection)
+            std.sys.Stdio.eprintln(
+                "${PROGRAM}: broker spawn failed with errno ${error.code()}",
+            )
+            return 1
+        },
+    };
+    let (socket_fd, broker_pid) = broker
+    let channel = connection.backing_channel()
+    let uid = bfuser.linux.Kernel.getuid()
+    let gid = bfuser.linux.Kernel.getgid()
+    let state = Shared.new_mutex(
+        bfuser.examples.passthrough_fork.PassthroughForkState.new(
+            move channel,
+            move backing_file,
+            socket_fd,
+            uid,
+            gid,
+        ),
+    )
+    std.sys.Stdio.eprintln("[PARENT] pid=${std.sys.Process.pid()} spawned broker pid=${broker_pid}")
+    let outcome = run_serving(
+        state,
+        move bfuser.linux.Mounted { connection, owner },
+        config,
+        async_mode,
+    );
+    bfuser.examples.passthrough_fork.PassthroughForkState.close(move state)
+    let waited = bfuser.examples.passthrough_fork.wait_broker(broker_pid)
+    match move waited {
+        .Ok(_) => (),
+        .Err(error) => std.sys.Stdio.eprintln(
+            "${PROGRAM}: broker wait failed with errno ${error.code()}",
+        ),
+    }
+    report_outcome(outcome)
+}
+
+pub fn main() -> u8 {
+    provide {
+        std.sys.Host,
+        std.os.Libc,
+        bfuser.linux.NativeMountSyscalls,
+        bfuser.linux.NativeWritevSys,
+        bfuser.linux.NativeProcessIdentity,
+        bfuser.mount_helper.Native,
+        bfuser.linux.MountSyscalls.Native,
+        bfuser.linux.Kernel.Libc,
+        bfuser.linux.MountHelperHost.Live,
+        bfuser.linux.ProcessIdentity.Native,
+        std.sys.ProcSys,
+    } {
+        let raw_args = std.os.args()
+        if raw_args.len() > 0 && raw_args[0] == "--broker" {
+            return bfuser.examples.passthrough_fork.run_broker(raw_args.view_of())
+        }
+        let cli = bfuser.examples.passthrough_cli.parse(raw_args.view_of())
+        match move cli {
+            .Help => {
+                bfuser.examples.launcher.print_stdout(USAGE)
+                0
+            },
+            .Error(message) => bfuser.examples.launcher.usage_error(
+                PROGRAM,
+                message,
+                USAGE,
+            ),
+            .Serve(args) => serve(move args),
+        }
+    }
+}

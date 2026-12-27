@@ -24,18 +24,6 @@ priv fn config_from(args: view bfuser.examples.passthrough_cli.PassthroughArgs) 
     }
 }
 
-priv fn new_state(
-    connection: view bfuser.linux.LinuxConnection,
-    move backing_file: str,
-) -> Shared<Mutex<bfuser.examples.passthrough.PassthroughState>> needs { bfuser.linux.Kernel } {
-    let channel = connection.backing_channel()
-    let uid = bfuser.linux.Kernel.getuid()
-    let gid = bfuser.linux.Kernel.getgid()
-    Shared.new_mutex(
-        bfuser.examples.passthrough.PassthroughState.new(move channel, move backing_file, uid, gid),
-    )
-}
-
 priv fn report_outcome(
     outcome: Result<bfuser.linux.ServeOutcome, bfuser.linux.ServeError>,
 ) -> u8 needs { std.sys.Stdio } {
@@ -45,46 +33,45 @@ priv fn report_outcome(
     }
 }
 
-priv fn serve_sync(move args: bfuser.examples.passthrough_cli.PassthroughArgs) -> u8 needs {
+priv fn run_serving(
+    state: view Shared<Mutex<bfuser.examples.passthrough.PassthroughState>>,
+    move mounted: bfuser.linux.Mounted,
+    config: view bfuser.linux.Config,
+    async_mode: bool,
+) -> Result<bfuser.linux.ServeOutcome, bfuser.linux.ServeError> needs {
     bfuser.linux.Kernel,
     bfuser.linux.MountHelperHost,
     bfuser.linux.ProcessIdentity,
     std.sys.Fs,
     std.sys.Stdio,
 } {
-    let mountpoint = args.mountpoint.clone()
-    let backing_file = args.backing_file.clone()
-    let config = config_from(args)
-    let mounted_result: Result<bfuser.linux.Mounted, bfuser.errno.Errno> = try {
-        bfuser.linux.mount(mountpoint, config)?
-    };
-    let mounted = match move mounted_result {
-        .Ok(mounted) => mounted,
-        .Err(error) => return bfuser.examples.launcher.serve_error(
-            PROGRAM,
-            bfuser.linux.ServeError.Mount(error),
-        ),
-    };
-    let bfuser.linux.Mounted { connection, owner } = move mounted
-    let state = new_state(connection, move backing_file)
-    defer bfuser.examples.passthrough.PassthroughState.close(move state)
-    let outcome = provide {
-        bfuser.examples.passthrough.Filesystem.Passthrough(state),
-        bfuser.session.SyncFilesystem.Adapter,
-    } {
-        let result: Result<bfuser.linux.ServeOutcome, bfuser.linux.ServeError> = try {
-            bfuser.linux.serve_mounted(
-                move bfuser.linux.Mounted { connection, owner },
-                config,
-                SESSION_ID,
-            )?
-        };
-        result
-    };
-    report_outcome(outcome)
+    if async_mode {
+        let control = bfuser.session.SessionInterrupt.new_state()
+        defer bfuser.session.SessionInterrupt.release_state(move control)
+        provide {
+            bfuser.examples.passthrough.Filesystem.Passthrough(state),
+            bfuser.session.SessionInterrupt.Live(std.sync.Shared.share(control)),
+            bfuser.session.SyncFilesystem.SessionThread,
+        } {
+            let result: Result<bfuser.linux.ServeOutcome, bfuser.linux.ServeError> = try {
+                bfuser.linux.serve_mounted(move mounted, config, SESSION_ID)?
+            };
+            result
+        }
+    } else {
+        provide {
+            bfuser.examples.passthrough.Filesystem.Passthrough(state),
+            bfuser.session.SyncFilesystem.Adapter,
+        } {
+            let result: Result<bfuser.linux.ServeOutcome, bfuser.linux.ServeError> = try {
+                bfuser.linux.serve_mounted(move mounted, config, SESSION_ID)?
+            };
+            result
+        }
+    }
 }
 
-priv fn serve_async(move args: bfuser.examples.passthrough_cli.PassthroughArgs) -> u8 needs {
+priv fn serve(move args: bfuser.examples.passthrough_cli.PassthroughArgs) -> u8 needs {
     bfuser.linux.Kernel,
     bfuser.linux.MountHelperHost,
     bfuser.linux.ProcessIdentity,
@@ -93,6 +80,7 @@ priv fn serve_async(move args: bfuser.examples.passthrough_cli.PassthroughArgs) 
 } {
     let mountpoint = args.mountpoint.clone()
     let backing_file = args.backing_file.clone()
+    let async_mode = args.async_mode
     let config = config_from(args)
     let mounted_result: Result<bfuser.linux.Mounted, bfuser.errno.Errno> = try {
         bfuser.linux.mount(mountpoint, config)?
@@ -105,24 +93,24 @@ priv fn serve_async(move args: bfuser.examples.passthrough_cli.PassthroughArgs) 
         ),
     };
     let bfuser.linux.Mounted { connection, owner } = move mounted
-    let state = new_state(connection, move backing_file)
-    defer bfuser.examples.passthrough.PassthroughState.close(move state)
-    let control = bfuser.session.SessionInterrupt.new_state()
-    defer bfuser.session.SessionInterrupt.release_state(move control)
-    let outcome = provide {
-        bfuser.examples.passthrough.Filesystem.Passthrough(state),
-        bfuser.session.SessionInterrupt.Live(std.sync.Shared.share(control)),
-        bfuser.session.SyncFilesystem.SessionThread,
-    } {
-        let result: Result<bfuser.linux.ServeOutcome, bfuser.linux.ServeError> = try {
-            bfuser.linux.serve_mounted(
-                move bfuser.linux.Mounted { connection, owner },
-                config,
-                SESSION_ID,
-            )?
-        };
-        result
-    };
+    let channel = connection.backing_channel()
+    let uid = bfuser.linux.Kernel.getuid()
+    let gid = bfuser.linux.Kernel.getgid()
+    let state = Shared.new_mutex(
+        bfuser.examples.passthrough.PassthroughState.new(
+            move channel,
+            move backing_file,
+            uid,
+            gid,
+        ),
+    )
+    let outcome = run_serving(
+        state,
+        move bfuser.linux.Mounted { connection, owner },
+        config,
+        async_mode,
+    );
+    bfuser.examples.passthrough.PassthroughState.close(move state)
     report_outcome(outcome)
 }
 
@@ -151,11 +139,7 @@ pub fn main() -> u8 {
                 message,
                 bfuser.examples.passthrough_cli.USAGE,
             ),
-            .Serve(args) => if args.async_mode {
-                serve_async(move args)
-            } else {
-                serve_sync(move args)
-            },
+            .Serve(args) => serve(move args),
         }
     }
 }

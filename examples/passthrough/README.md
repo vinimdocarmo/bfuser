@@ -110,13 +110,21 @@ backing file:
   passed (5 tests).
 - `examples/passthrough/smoke.sh` passed through a real direct mount,
   confirming both concurrent handles read the actual backing bytes, one `MISS`
-  plus one `HIT` reuse, release-close followed by a fresh `MISS` on reopen,
-  and clean external unmount.
+  plus one `HIT` reuse, a fresh `MISS` registration after release, and clean
+  external unmount. The smoke observes reuse and close timing through the
+  author-layer log lines; the mount-free test additionally observes the
+  `FUSE_DEV_IOC_BACKING_CLOSE` call on the last release and the existing
+  `linux_backing_live_tests.blood` cycle covers the kernel close effect.
 - The same smoke passed with `--async` (session-thread adapter) and with
   `--auto-unmount --allow-root` (helper mount plus `allow_other`).
 
-## Pending `passthrough_fork`
+This records example-level arm64 live smoke verification only. Parity matrix
+status: pending (example-level evidence is recorded here; repository matrix
+and full live-suite rows remain to be recorded separately under #14). x86-64
+build/live execution is not yet verified.
 
-`passthrough_fork` is explicitly pending rather than an in-process imitation.
-See [`examples/passthrough_fork/README.md`](../passthrough_fork/README.md) for
-the exact Blood 0.0.23 descriptor-transfer limitation.
+## Fork variant
+
+The runnable forked variant is [`examples/passthrough_fork`](../passthrough_fork/README.md).
+It uses a real separate broker process and documents the Blood 0.0.23-safe
+descriptor inheritance used in place of a new native `SCM_RIGHTS` sender.

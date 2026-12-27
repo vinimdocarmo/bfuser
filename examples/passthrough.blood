@@ -56,9 +56,9 @@ pub fn PassthroughState.close(move state: Shared<Mutex<PassthroughState>>) needs
     bfuser.linux.Kernel,
     std.sys.Fs,
 } {
-    Shared.release_mutex_with(move state, |move current| {
+    Shared.release_mutex_with(move state, { move current =>
         let PassthroughState { channel, backing, backing_fd, .. } = move current
-        backing.drain_with(|move id| bfuser.linux.BackingId.close(move id))
+        backing.drain_with({ move id => bfuser.linux.BackingId.close(move id) })
         close_backing_fd_quiet(backing_fd)
         bfuser.linux.BackingChannel.close(move channel)
     })
@@ -77,7 +77,6 @@ priv fn bytes_eq_text(data: [u8], text: str) -> bool {
 }
 
 priv fn attr(
-    state: view PassthroughState,
     ino: u64,
     size: u64,
     blocks: u64,
@@ -107,11 +106,11 @@ priv fn attr(
 }
 
 priv fn root_attr(state: view PassthroughState) -> bfuser.values.FileAttr {
-    attr(state, ROOT_INO, 0, 0, .Directory, 0o755, 2, state.uid, state.gid)
+    attr(ROOT_INO, 0, 0, .Directory, 0o755, 2, state.uid, state.gid)
 }
 
-priv fn file_attr(state: view PassthroughState) -> bfuser.values.FileAttr {
-    attr(state, FILE_INO, FILE_SIZE, FILE_BLOCKS, .RegularFile, 0o644, 1, 333, 333)
+priv fn file_attr() -> bfuser.values.FileAttr {
+    attr(FILE_INO, FILE_SIZE, FILE_BLOCKS, .RegularFile, 0o644, 1, 333, 333)
 }
 
 priv fn entry_reply(attr: bfuser.values.FileAttr) -> bfuser.filesystem.EntryReply {
@@ -128,14 +127,13 @@ priv fn attr_reply(attr: bfuser.values.FileAttr) -> bfuser.filesystem.AttrReply 
 }
 
 priv fn lookup(
-    state: view PassthroughState,
     parent: bfuser.values.INodeNo,
     name: [u8],
 ) -> bfuser.filesystem.EntryReply fails { bfuser.errno.Errno } {
     if parent.value != ROOT_INO || !bytes_eq_text(name, FILE_NAME) {
         fail bfuser.errno.Errno.ENOENT
     }
-    entry_reply(file_attr(state))
+    entry_reply(file_attr())
 }
 
 priv fn getattr(
@@ -146,7 +144,7 @@ priv fn getattr(
         return attr_reply(root_attr(state))
     }
     if ino.value == FILE_INO {
-        return attr_reply(file_attr(state))
+        return attr_reply(file_attr())
     }
     fail bfuser.errno.Errno.ENOENT
 }
@@ -263,7 +261,7 @@ priv fn handle_release(
     std.sys.Stdio.eprintln("Put fh ${fh}")
     if !remove_handle(mut state.open_handles, fh) {
         std.sys.Stdio.eprintln("ERROR: Put fh ${fh} but it wasn't found in cache!!")
-        return ()
+        return
     }
     if !state.open_handles.is_empty() {
         let managed = state.backing.view_linear()[0]
@@ -271,7 +269,7 @@ priv fn handle_release(
         std.sys.Stdio.eprintln(
             "Put fh ${fh}, was backing id ${raw}; ${state.open_handles.len()} handle(s) still open",
         )
-        return ()
+        return
     }
     let removed: Result<bfuser.linux.BackingId, std.NotFound> = try {
         state.backing.pop_linear()?
@@ -282,7 +280,7 @@ priv fn handle_release(
             std.sys.Stdio.eprintln("Put fh ${fh}, was backing id ${raw}")
             bfuser.linux.BackingId.close(move id)
         },
-        .Err(_) => (),
+        .Err(std.NotFound { .. }) => (),
     }
     let fd = state.backing_fd
     state.backing_fd = -1
@@ -361,7 +359,7 @@ pub layer Filesystem.Passthrough(
         parent: bfuser.values.INodeNo,
         name: [u8],
     ) -> bfuser.filesystem.EntryReply fails { bfuser.errno.Errno } {
-        Shared.with_mutex(state, { s => lookup(s, parent, name)? })
+        lookup(parent, name)?
     }
 
     fn getattr(
