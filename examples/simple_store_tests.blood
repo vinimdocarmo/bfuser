@@ -1142,7 +1142,7 @@ test "persistent simple hard links share data across remounts and survive rename
     }
 }
 
-test "persistent simple store reads v1 snapshots and migrates them to v2 on write" {
+test "persistent simple store reads v1 snapshots and migrates them to v2" {
     provide { std.sys.MemFs } {
         std.sys.Fs.make_dir_all("/legacy")?
         std.sys.Fs.write(
@@ -1243,6 +1243,266 @@ test "persistent simple store reads v1 snapshots and migrates them to v2 on writ
                 let observed = std.sys.Fs.read_text("/legacy/simple-state.json")?
                 assert observed == snapshot_text
             }
+        }
+    }
+}
+
+test "persistent simple store replays bounded log records across remounts" {
+    provide { std.sys.MemFs } {
+        {
+            let loaded = bfuser.examples.simple.SimpleState.load_persistent("/log-data", false)?
+            let (initial, lock) = move loaded
+            defer std.sys.Fs.Lock.release(move lock)
+            let state = Shared.new_mutex(initial)
+            defer Shared.release_mutex(move state)
+            provide { bfuser.examples.simple.Filesystem.PersistentSimple(Shared.share(state), "/log-data") } {
+                let req = owner_request()
+                let root = bfuser.values.INodeNo.ROOT
+                let flags = bfuser.flags.OpenFlags { bits: 2 }
+                let empty_flags = bfuser.flags.OpenFlags { bits: 0 }
+                let write_flags = bfuser.flags.WriteFlags.empty()
+                let big = bfuser.filesystem.Filesystem.create(req, creation(root, 0o644, 0), std.bytes.of_str("big"), flags, false)?
+                let big_ino = big.entry.attr.ino
+                let handle = big.opened.handle
+                let large: Vec<u8> = Vec.filled(5000, 0x62)
+                bfuser.filesystem.Filesystem.write(req, file_at(big_ino, handle, 0), large.view_of(), write_flags, flags, .None)?
+                bfuser.filesystem.Filesystem.link(req, big_ino, root, std.bytes.of_str("hard"))?
+                let labels: Vec<bfuser.filesystem.SecurityContext> = []
+                let sym = bfuser.filesystem.Filesystem.symlink(req, root, std.bytes.of_str("sym"), std.bytes.of_str("big-target"), owner(), labels)?
+                assert sym.attr.kind == .Symlink
+                bfuser.filesystem.Filesystem.rename(req, root, std.bytes.of_str("hard"), root, std.bytes.of_str("moved"), bfuser.flags.RenameFlags.empty(), .None)?
+                bfuser.filesystem.Filesystem.setattr(req, big_ino, .Some(handle), bfuser.values.SetAttr { mode: .Some(bfuser.flags.Mode.permissions_of(0o600)) }, false)?
+                bfuser.filesystem.Filesystem.release(req, big_ino, handle, empty_flags, .None, false)?
+
+                let log_text = std.sys.Fs.read_text("/log-data/simple-state.log")?
+                assert log_text.len() > 0
+                assert log_text.contains("\"Write\"")
+                assert log_text.contains("\"Link\"")
+                assert log_text.contains("\"NewNode\"")
+                assert log_text.contains("\"Rename\"")
+                assert log_text.contains("\"Setattr\"")
+            }
+        }
+
+        let reopened = bfuser.examples.simple.SimpleState.load_persistent("/log-data", false)?
+        let (initial, lock) = move reopened
+        defer std.sys.Fs.Lock.release(move lock)
+        let state = Shared.new_mutex(initial)
+        defer Shared.release_mutex(move state)
+        provide { bfuser.examples.simple.Filesystem.PersistentSimple(Shared.share(state), "/log-data") } {
+            let req = owner_request()
+            let root = bfuser.values.INodeNo.ROOT
+            let big = bfuser.filesystem.Filesystem.lookup(req, root, std.bytes.of_str("big"))?
+            assert big.attr.size == 5000
+            assert big.attr.perm.bits == 0o600
+            let moved = bfuser.filesystem.Filesystem.lookup(req, root, std.bytes.of_str("moved"))?
+            assert moved.attr.ino == big.attr.ino
+            assert moved.attr.nlink == 2
+            let sym = bfuser.filesystem.Filesystem.lookup(req, root, std.bytes.of_str("sym"))?
+            assert sym.attr.kind == .Symlink
+            assert bfuser.examples.support.read_bytes(
+                bfuser.filesystem.Filesystem.readlink(req, sym.attr.ino)?,
+            ) == std.bytes.of_str("big-target")
+            let handle = bfuser.filesystem.Filesystem.open(req, big.attr.ino, bfuser.flags.OpenFlags { bits: 0 }, false)?
+            let bytes = bfuser.examples.support.read_bytes(
+                bfuser.filesystem.Filesystem.read(
+                    req,
+                    file_at(big.attr.ino, handle.handle, 0),
+                    6000,
+                    bfuser.flags.OpenFlags { bits: 0 },
+                    .None,
+                )?,
+            )
+            assert bytes.len() == 5000
+            assert bytes[0] == 0x62
+            assert bytes[4999] == 0x62
+            bfuser.filesystem.Filesystem.release(req, big.attr.ino, handle.handle, bfuser.flags.OpenFlags { bits: 0 }, .None, false)?
+        }
+    }
+}
+
+test "persistent simple store ignores partial log tails and recovers failed appends" {
+    provide { std.sys.MemFs } {
+        {
+            let loaded = bfuser.examples.simple.SimpleState.load_persistent("/log-recover", false)?
+            let (initial, lock) = move loaded
+            defer std.sys.Fs.Lock.release(move lock)
+            let state = Shared.new_mutex(initial)
+            defer Shared.release_mutex(move state)
+            provide { bfuser.examples.simple.Filesystem.PersistentSimple(Shared.share(state), "/log-recover") } {
+                let req = owner_request()
+                let flags = bfuser.flags.OpenFlags { bits: 2 }
+                let empty_flags = bfuser.flags.OpenFlags { bits: 0 }
+                let big = bfuser.filesystem.Filesystem.create(
+                    req,
+                    creation(bfuser.values.INodeNo.ROOT, 0o644, 0),
+                    std.bytes.of_str("big"),
+                    flags,
+                    false,
+                )?
+                let big_ino = big.entry.attr.ino
+                let handle = big.opened.handle
+                let large: Vec<u8> = Vec.filled(5000, 0x63)
+                bfuser.filesystem.Filesystem.write(
+                    req,
+                    file_at(big_ino, handle, 0),
+                    large.view_of(),
+                    bfuser.flags.WriteFlags.empty(),
+                    flags,
+                    .None,
+                )?
+                bfuser.filesystem.Filesystem.release(req, big_ino, handle, empty_flags, .None, false)?
+            }
+        }
+        let fd = std.sys.Fs.open("/log-recover/simple-state.log", .Append)?
+        let appended: Result<(), std.sys.IoError> = try {
+            std.sys.Fs.write_all(fd, std.bytes.of_str("{\"seq\":99,\"record\":").view_of())?
+        };
+        std.sys.Fs.close_quiet(fd)
+        appended?
+
+        {
+            let loaded = bfuser.examples.simple.SimpleState.load_persistent("/log-recover", false)?
+            let (initial, lock) = move loaded
+            defer std.sys.Fs.Lock.release(move lock)
+            let state = Shared.new_mutex(initial)
+            defer Shared.release_mutex(move state)
+            provide { bfuser.examples.simple.Filesystem.PersistentSimple(Shared.share(state), "/log-recover") } {
+                let req = owner_request()
+                let root = bfuser.values.INodeNo.ROOT
+                let big = bfuser.filesystem.Filesystem.lookup(req, root, std.bytes.of_str("big"))?
+                assert big.attr.size == 5000
+                let flags = bfuser.flags.OpenFlags { bits: 2 }
+                bfuser.filesystem.Filesystem.create(req, creation(root, 0o644, 0), std.bytes.of_str("after"), flags, false)?
+            }
+        }
+        let reopened = bfuser.examples.simple.SimpleState.load_persistent("/log-recover", false)?
+        let (initial, lock) = move reopened
+        defer std.sys.Fs.Lock.release(move lock)
+        let state = Shared.new_mutex(initial)
+        defer Shared.release_mutex(move state)
+        provide { bfuser.examples.simple.Filesystem.PersistentSimple(Shared.share(state), "/log-recover") } {
+            let req = owner_request()
+            let root = bfuser.values.INodeNo.ROOT
+            assert (bfuser.filesystem.Filesystem.lookup(req, root, std.bytes.of_str("big"))?).attr.size == 5000
+            assert (bfuser.filesystem.Filesystem.lookup(req, root, std.bytes.of_str("after"))?).attr.kind == .RegularFile
+        }
+    }
+}
+
+test "persistent simple layer maps log append failures to EIO without corrupting durable state" {
+    provide { std.sys.MemFs } {
+        {
+            let loaded = bfuser.examples.simple.SimpleState.load_persistent("/log-fail", false)?
+            let (initial, lock) = move loaded
+            defer std.sys.Fs.Lock.release(move lock)
+            let state = Shared.new_mutex(initial)
+            defer Shared.release_mutex(move state)
+            provide { bfuser.examples.simple.Filesystem.PersistentSimple(Shared.share(state), "/log-fail") } {
+                let req = owner_request()
+                let root = bfuser.values.INodeNo.ROOT
+                let flags = bfuser.flags.OpenFlags { bits: 2 }
+                let write_flags = bfuser.flags.WriteFlags.empty()
+                let big = bfuser.filesystem.Filesystem.create(
+                    req,
+                    creation(root, 0o644, 0),
+                    std.bytes.of_str("big"),
+                    flags,
+                    false,
+                )?
+                let ino = big.entry.attr.ino
+                let handle = big.opened.handle
+                let large: Vec<u8> = Vec.filled(5000, 0x64)
+                bfuser.filesystem.Filesystem.write(req, file_at(ino, handle, 0), large.view_of(), write_flags, flags, .None)?
+
+                std.sys.Fs.rename("/log-fail/simple-state.log", "/log-fail/log.keep")?
+                std.sys.Fs.create_dir("/log-fail/simple-state.log")?
+                let failed = try bfuser.filesystem.Filesystem.write(
+                    req,
+                    file_at(ino, handle, 0),
+                    std.bytes.of_str("failed"),
+                    write_flags,
+                    flags,
+                    .None,
+                )
+                assert failed.err() == .Some(bfuser.errno.Errno.EIO)
+                assert (bfuser.filesystem.Filesystem.getattr(req, ino, .None)?).attr.size == 5000
+                let head = bfuser.examples.support.read_bytes(
+                    bfuser.filesystem.Filesystem.read(
+                        req,
+                        file_at(ino, handle, 0),
+                        6,
+                        bfuser.flags.OpenFlags { bits: 0 },
+                        .None,
+                    )?,
+                )
+                let expected: Vec<u8> = Vec.filled(6, 0x64)
+                assert head == expected
+                std.sys.Fs.remove_tree("/log-fail/simple-state.log")?
+                std.sys.Fs.rename("/log-fail/log.keep", "/log-fail/simple-state.log")?
+                bfuser.filesystem.Filesystem.write(
+                    req,
+                    file_at(ino, handle, 5000),
+                    std.bytes.of_str("tail"),
+                    write_flags,
+                    flags,
+                    .None,
+                )?
+                bfuser.filesystem.Filesystem.release(req, ino, handle, bfuser.flags.OpenFlags { bits: 0 }, .None, false)?
+            }
+        }
+        let reopened = bfuser.examples.simple.SimpleState.load_persistent("/log-fail", false)?
+        let (initial, lock) = move reopened
+        defer std.sys.Fs.Lock.release(move lock)
+        let state = Shared.new_mutex(initial)
+        defer Shared.release_mutex(move state)
+        provide { bfuser.examples.simple.Filesystem.PersistentSimple(Shared.share(state), "/log-fail") } {
+            let req = owner_request()
+            let root = bfuser.values.INodeNo.ROOT
+            let big = bfuser.filesystem.Filesystem.lookup(req, root, std.bytes.of_str("big"))?
+            assert big.attr.size == 5004
+            let handle = bfuser.filesystem.Filesystem.open(req, big.attr.ino, bfuser.flags.OpenFlags { bits: 0 }, false)?
+            let tail = bfuser.examples.support.read_bytes(
+                bfuser.filesystem.Filesystem.read(
+                    req,
+                    file_at(big.attr.ino, handle.handle, 5000),
+                    10,
+                    bfuser.flags.OpenFlags { bits: 0 },
+                    .None,
+                )?,
+            )
+            assert tail == std.bytes.of_str("tail")
+            bfuser.filesystem.Filesystem.release(req, big.attr.ino, handle.handle, bfuser.flags.OpenFlags { bits: 0 }, .None, false)?
+        }
+    }
+}
+
+test "persistent simple destroy compacts the bounded log into the base snapshot" {
+    provide { std.sys.MemFs } {
+        let loaded = bfuser.examples.simple.SimpleState.load_persistent("/log-destroy", false)?
+        let (initial, lock) = move loaded
+        defer std.sys.Fs.Lock.release(move lock)
+        let state = Shared.new_mutex(initial)
+        defer Shared.release_mutex(move state)
+        provide { bfuser.examples.simple.Filesystem.PersistentSimple(Shared.share(state), "/log-destroy") } {
+            let req = owner_request()
+            let flags = bfuser.flags.OpenFlags { bits: 2 }
+            let big = bfuser.filesystem.Filesystem.create(
+                req,
+                creation(bfuser.values.INodeNo.ROOT, 0o644, 0),
+                std.bytes.of_str("big"),
+                flags,
+                false,
+            )?
+            let ino = big.entry.attr.ino
+            let handle = big.opened.handle
+            let large: Vec<u8> = Vec.filled(5000, 0x65)
+            bfuser.filesystem.Filesystem.write(req, file_at(ino, handle, 0), large.view_of(), bfuser.flags.WriteFlags.empty(), flags, .None)?
+            bfuser.filesystem.Filesystem.release(req, ino, handle, bfuser.flags.OpenFlags { bits: 0 }, .None, false)?
+            assert std.sys.Fs.read_text("/log-destroy/simple-state.log")?.len() > 0
+            bfuser.filesystem.Filesystem.destroy()
+            assert std.sys.Fs.read_text("/log-destroy/simple-state.log")?.len() == 0
+            assert std.sys.Fs.read_text("/log-destroy/simple-state.json")?.contains("\"log_seq\":")
         }
     }
 }
