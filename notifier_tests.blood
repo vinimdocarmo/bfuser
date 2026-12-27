@@ -1,0 +1,277 @@
+namespace bfuser.notifier
+
+priv fn version(major: u32, minor: u32) -> bfuser.values.Version {
+    bfuser.values.Version { major, minor }
+}
+
+priv fn expire_resend_offer() -> bfuser.flags.InitFlags {
+    bfuser.flags.InitFlags.FUSE_HAS_EXPIRE_ONLY.union(bfuser.flags.InitFlags.FUSE_HAS_RESEND)
+}
+
+priv fn send_ok(_bytes: [u8]) -> Result<(), std.sys.IoError> {
+    .Ok(())
+}
+
+priv fn enoent_transport(_bytes: [u8]) -> Result<(), std.sys.IoError> {
+    .Err(std.sys.io_of(bfuser.errno.Errno.ENOENT.code(), "transport"))
+}
+
+priv fn not_found_transport(_bytes: [u8]) -> Result<(), std.sys.IoError> {
+    .Err(std.sys.io(.NotFound, "transport"))
+}
+
+priv fn eio_transport(_bytes: [u8]) -> Result<(), std.sys.IoError> {
+    .Err(std.sys.io_of(bfuser.errno.Errno.EIO.code(), "transport"))
+}
+
+test "notifier sends every notification record through the transport callback" {
+    let notifier = Notifier.new(expire_resend_offer(), .Some(version(7, 47)))
+    let handle = bfuser.filesystem.PollHandle { value: 0x4321 }
+    let parent = bfuser.values.INodeNo { value: 0x42 }
+    let child = bfuser.values.INodeNo { value: 0x43 }
+    let name: Vec<u8> = [0x61, 0x62, 0x63]
+    let data: Vec<u8> = [0xde, 0xad, 0xbe, 0xef]
+    let inos: Vec<bfuser.values.INodeNo> = [parent, child]
+
+    let sent: Vec<Vec<u8>> = []
+    Notifier.poll(notifier, handle, { bytes => { sent.push(bytes.to_vec()); .Ok(()) } })?
+    Notifier.inval_entry(notifier, parent, name, { bytes => { sent.push(bytes.to_vec()); .Ok(()) } })?
+    Notifier.inval_inode(notifier, parent, 100, 200, { bytes => { sent.push(bytes.to_vec()); .Ok(()) } })?
+    Notifier.store(notifier, parent, 50, data, { bytes => { sent.push(bytes.to_vec()); .Ok(()) } })?
+    Notifier.delete(notifier, parent, child, name, { bytes => { sent.push(bytes.to_vec()); .Ok(()) } })?
+    Notifier.expire_entry(notifier, parent, name, { bytes => { sent.push(bytes.to_vec()); .Ok(()) } })?
+    Notifier.inc_epoch(notifier, { bytes => { sent.push(bytes.to_vec()); .Ok(()) } })?
+    Notifier.prune(notifier, inos, { bytes => { sent.push(bytes.to_vec()); .Ok(()) } })?
+    Notifier.resend(notifier, { bytes => { sent.push(bytes.to_vec()); .Ok(()) } })?
+
+    let expected: Vec<Vec<u8>> = []
+    expected.push(bfuser.protocol.encode_notification(.Poll(handle))?.to_bytes())
+    expected.push(bfuser.protocol.encode_notification(.InvalidateEntry { parent, name: name.clone() })?.to_bytes())
+    expected.push(bfuser.protocol.encode_notification(.InvalidateInode { ino: parent, offset: 100, length: 200 })?.to_bytes())
+    expected.push(bfuser.protocol.encode_notification(.Store { ino: parent, offset: 50, data: data.clone() })?.to_bytes())
+    expected.push(bfuser.protocol.encode_notification(.Delete { parent, child, name: name.clone() })?.to_bytes())
+    expected.push(bfuser.protocol.encode_notification(.ExpireEntry { parent, name: name.clone() })?.to_bytes())
+    expected.push(bfuser.protocol.encode_notification(.IncEpoch)?.to_bytes())
+    expected.push(bfuser.protocol.encode_notification(.Prune(move inos))?.to_bytes())
+    expected.push(bfuser.protocol.encode_notification(.Resend)?.to_bytes())
+
+    assert sent.len() == 9
+    assert sent.len() == expected.len()
+    for i in 0..sent.len() {
+        assert sent[i] == expected[i]
+    }
+}
+
+test "unconditional notifications need no capability or ABI offer" {
+    let notifier = Notifier.new(bfuser.flags.InitFlags.empty(), .None)
+    let parent = bfuser.values.INodeNo { value: 0x42 }
+    let child = bfuser.values.INodeNo { value: 0x43 }
+    let name: Vec<u8> = [0x61]
+    let data: Vec<u8> = [0xde]
+    let sent: Vec<Vec<u8>> = []
+    Notifier.poll(notifier, bfuser.filesystem.PollHandle { value: 1 }, { bytes => { sent.push(bytes.to_vec()); .Ok(()) } })?
+    Notifier.inval_entry(notifier, parent, name, { bytes => { sent.push(bytes.to_vec()); .Ok(()) } })?
+    Notifier.inval_inode(notifier, parent, 0, -1, { bytes => { sent.push(bytes.to_vec()); .Ok(()) } })?
+    Notifier.store(notifier, parent, 0, data, { bytes => { sent.push(bytes.to_vec()); .Ok(()) } })?
+    Notifier.delete(notifier, parent, child, name, { bytes => { sent.push(bytes.to_vec()); .Ok(()) } })?
+    assert sent.len() == 5
+    assert sent[0][4] == 1
+    assert sent[1][4] == 3
+    assert sent[2][4] == 2
+    assert sent[3][4] == 4
+    assert sent[4][4] == 6
+}
+
+test "expire_entry and resend gate on kernel capability bits" {
+    let parent = bfuser.values.INodeNo { value: 0x42 }
+    let name: Vec<u8> = [0x78]
+    let refused = Notifier.new(bfuser.flags.InitFlags.empty(), .Some(version(7, 47)))
+    let sent: Vec<Vec<u8>> = []
+    let expire_result = try Notifier.expire_entry(refused, parent, name, { bytes => { sent.push(bytes.to_vec()); .Ok(()) } })
+    let .Err(expire_error) = expire_result else { assert false; return }
+    assert expire_error == NotifierError.Unsupported
+    assert expire_error.errno() == bfuser.errno.Errno.ENOTSUP
+    let resend_result = try Notifier.resend(refused, { bytes => { sent.push(bytes.to_vec()); .Ok(()) } })
+    let .Err(resend_error) = resend_result else { assert false; return }
+    assert resend_error == NotifierError.Unsupported
+    assert resend_error.errno() == bfuser.errno.Errno.ENOTSUP
+    assert sent.is_empty()
+
+    let allowed = Notifier.new(expire_resend_offer(), .None)
+    Notifier.expire_entry(allowed, parent, name, { bytes => { sent.push(bytes.to_vec()); .Ok(()) } })?
+    Notifier.resend(allowed, { bytes => { sent.push(bytes.to_vec()); .Ok(()) } })?
+    assert sent.len() == 2
+    assert sent[0] == bfuser.protocol.encode_notification(.ExpireEntry { parent, name: name.clone() })?.to_bytes()
+    assert sent[1] == bfuser.protocol.encode_notification(.Resend)?.to_bytes()
+}
+
+test "inc_epoch requires an ABI of at least 7.44 from the capped offer" {
+    let refused_abis: [Option<bfuser.values.Version>; 5] = [
+        .None,
+        .Some(version(7, 43)),
+        .Some(version(7, 6)),
+        .Some(version(8, 0)),
+        .Some(version(6, 47)),
+    ]
+    for abi in refused_abis {
+        let notifier = Notifier.new(bfuser.flags.InitFlags.empty(), abi)
+        let sent: Vec<Vec<u8>> = []
+        let result = try Notifier.inc_epoch(notifier, { bytes => { sent.push(bytes.to_vec()); .Ok(()) } })
+        let .Err(error) = result else { assert false; return }
+        assert error == NotifierError.Unsupported
+        assert error.errno() == bfuser.errno.Errno.ENOTSUP
+        assert sent.is_empty()
+    }
+    let allowed_abis: [bfuser.values.Version; 4] = [
+        version(7, 44),
+        version(7, 45),
+        version(7, 47),
+        version(7, 99),
+    ]
+    let expected = bfuser.protocol.encode_notification(.IncEpoch)?.to_bytes()
+    for abi in allowed_abis {
+        let notifier = Notifier.new(bfuser.flags.InitFlags.empty(), .Some(abi))
+        let sent: Vec<Vec<u8>> = []
+        Notifier.inc_epoch(notifier, { bytes => { sent.push(bytes.to_vec()); .Ok(()) } })?
+        assert sent.len() == 1
+        assert sent[0] == expected
+    }
+}
+
+test "prune requires an ABI of at least 7.45 from the capped offer" {
+    let refused_abis: [Option<bfuser.values.Version>; 4] = [
+        .None,
+        .Some(version(7, 44)),
+        .Some(version(7, 6)),
+        .Some(version(8, 0)),
+    ]
+    for abi in refused_abis {
+        let notifier = Notifier.new(bfuser.flags.InitFlags.empty(), abi)
+        let sent: Vec<Vec<u8>> = []
+        let nodes: Vec<bfuser.values.INodeNo> = [bfuser.values.INodeNo { value: 2 }]
+        let result = try Notifier.prune(notifier, nodes, { bytes => { sent.push(bytes.to_vec()); .Ok(()) } })
+        let .Err(error) = result else { assert false; return }
+        assert error == NotifierError.Unsupported
+        assert error.errno() == bfuser.errno.Errno.ENOTSUP
+        assert sent.is_empty()
+    }
+    let allowed_abis: [bfuser.values.Version; 3] = [version(7, 45), version(7, 47), version(7, 99)]
+    for abi in allowed_abis {
+        let notifier = Notifier.new(bfuser.flags.InitFlags.empty(), .Some(abi))
+        let sent: Vec<Vec<u8>> = []
+        let nodes: Vec<bfuser.values.INodeNo> = [bfuser.values.INodeNo { value: 2 }]
+        Notifier.prune(notifier, nodes, { bytes => { sent.push(bytes.to_vec()); .Ok(()) } })?
+        assert sent.len() == 1
+        assert sent[0] == bfuser.protocol.encode_notification(.Prune(move nodes.clone()))?.to_bytes()
+    }
+}
+
+test "cache invalidations ignore kernel ENOENT and preserve other transport errors" {
+    let notifier = Notifier.new(expire_resend_offer(), .Some(version(7, 47)))
+    let parent = bfuser.values.INodeNo { value: 0x42 }
+    let child = bfuser.values.INodeNo { value: 0x43 }
+    let name: Vec<u8> = [0x61]
+    let data: Vec<u8> = [0xde, 0xad]
+    Notifier.inval_entry(notifier, parent, name, enoent_transport)?
+    Notifier.inval_entry(notifier, parent, name, not_found_transport)?
+    Notifier.inval_inode(notifier, parent, 0, -1, enoent_transport)?
+    Notifier.store(notifier, parent, 0, data, enoent_transport)?
+    Notifier.delete(notifier, parent, child, name, enoent_transport)?
+    Notifier.expire_entry(notifier, parent, name, enoent_transport)?
+    Notifier.expire_entry(notifier, parent, name, not_found_transport)?
+
+    let result = try Notifier.inval_entry(notifier, parent, name, eio_transport)
+    let .Err(error) = result else { assert false; return }
+    assert error == NotifierError.Transport(std.sys.io_of(bfuser.errno.Errno.EIO.code(), "transport"))
+    assert error.errno() == bfuser.errno.Errno.EIO
+
+    let handle = bfuser.filesystem.PollHandle { value: 7 }
+    let poll_result = try Notifier.poll(notifier, handle, enoent_transport)
+    let .Err(poll_error) = poll_result else { assert false; return }
+    assert poll_error == NotifierError.Transport(std.sys.io_of(bfuser.errno.Errno.ENOENT.code(), "transport"))
+    assert poll_error.errno() == bfuser.errno.Errno.ENOENT
+    let epoch_result = try Notifier.inc_epoch(notifier, enoent_transport)
+    let .Err(epoch_error) = epoch_result else { assert false; return }
+    assert epoch_error.errno() == bfuser.errno.Errno.ENOENT
+    let nodes: Vec<bfuser.values.INodeNo> = [bfuser.values.INodeNo { value: 2 }]
+    let prune_result = try Notifier.prune(notifier, nodes, enoent_transport)
+    let .Err(prune_error) = prune_result else { assert false; return }
+    assert prune_error.errno() == bfuser.errno.Errno.ENOENT
+    let resend_result = try Notifier.resend(notifier, enoent_transport)
+    let .Err(resend_error) = resend_result else { assert false; return }
+    assert resend_error.errno() == bfuser.errno.Errno.ENOENT
+
+    let eio_poll = try Notifier.poll(notifier, handle, eio_transport)
+    let .Err(eio_error) = eio_poll else { assert false; return }
+    assert eio_error == NotifierError.Transport(std.sys.io_of(bfuser.errno.Errno.EIO.code(), "transport"))
+}
+
+test "notifier preserves encoding failures and sends complete frames" {
+    let sent: Vec<Vec<u8>> = []
+    let failed = try deliver(.Err(bfuser.protocol.EncodeError.NameTooLong), true, { bytes => { sent.push(bytes.to_vec()); .Ok(()) } })
+    let .Err(error) = failed else { assert false; return }
+    assert error == NotifierError.Encode(.NameTooLong)
+    assert error.errno() == bfuser.errno.Errno.EIO
+    assert sent.is_empty()
+    let message = try deliver(.Err(bfuser.protocol.EncodeError.MessageTooLarge), false, send_ok)
+    let .Err(message_error) = message else { assert false; return }
+    assert message_error == NotifierError.Encode(.MessageTooLarge)
+    let entries = try deliver(.Err(bfuser.protocol.EncodeError.TooManyEntries), false, send_ok)
+    let .Err(entries_error) = entries else { assert false; return }
+    assert entries_error == NotifierError.Encode(.TooManyEntries)
+
+    let expected = bfuser.protocol.encode_notification(.Resend)?.to_bytes()
+    deliver(try bfuser.protocol.encode_notification(.Resend), false, { bytes => { sent.push(bytes.to_vec()); .Ok(()) } })?
+    assert sent.len() == 1
+    assert sent[0] == expected
+    assert NotifierError.Transport(std.sys.io(.NotFound, "transport")).errno() == bfuser.errno.Errno.ENOENT
+}
+
+test "notifier from KernelConfig uses the kernel offer and offered ABI" {
+    let offered = expire_resend_offer().union(bfuser.flags.InitFlags.FUSE_INIT_EXT)
+    let config = bfuser.filesystem.KernelConfig.from_init(version(7, 44), offered, 0x10000, false, .Owner, 4096)
+    assert !config.requested.contains(bfuser.flags.InitFlags.FUSE_HAS_EXPIRE_ONLY)
+    assert !config.requested.contains(bfuser.flags.InitFlags.FUSE_HAS_RESEND)
+    let notifier = Notifier.from_config(config)
+    let parent = bfuser.values.INodeNo.ROOT
+    let name: Vec<u8> = [0x78]
+    let sent: Vec<Vec<u8>> = []
+    Notifier.expire_entry(notifier, parent, name, { bytes => { sent.push(bytes.to_vec()); .Ok(()) } })?
+    Notifier.resend(notifier, { bytes => { sent.push(bytes.to_vec()); .Ok(()) } })?
+    Notifier.inc_epoch(notifier, { bytes => { sent.push(bytes.to_vec()); .Ok(()) } })?
+    assert sent.len() == 3
+
+    let nodes: Vec<bfuser.values.INodeNo> = [bfuser.values.INodeNo { value: 2 }]
+    let prune_result = try Notifier.prune(notifier, nodes, send_ok)
+    let .Err(error) = prune_result else { assert false; return }
+    assert error == NotifierError.Unsupported
+    assert error.errno() == bfuser.errno.Errno.ENOTSUP
+}
+
+test "notifier clones keep gates and PollNotifier retains handle, clones, and consumes on notify" {
+    let original = Notifier.new(bfuser.flags.InitFlags.FUSE_HAS_RESEND, .Some(version(7, 44)))
+    let retained = original.clone()
+    let handle = bfuser.filesystem.PollHandle { value: 0x99 }
+    let poll = PollNotifier.new(handle, retained)
+    assert poll.handle() == handle
+    let copy = poll.clone()
+    assert copy.handle() == handle
+    let sent: Vec<Vec<u8>> = []
+    poll.notify({ bytes => { sent.push(bytes.to_vec()); .Ok(()) } })?
+    copy.notify({ bytes => { sent.push(bytes.to_vec()); .Ok(()) } })?
+    assert sent.len() == 2
+    let expected = bfuser.protocol.encode_notification(.Poll(handle))?.to_bytes()
+    assert sent[0] == expected
+    assert sent[1] == expected
+
+    Notifier.resend(original.clone(), { bytes => { sent.push(bytes.to_vec()); .Ok(()) } })?
+    Notifier.inc_epoch(retained, { bytes => { sent.push(bytes.to_vec()); .Ok(()) } })?
+    assert sent.len() == 4
+    assert sent[2] == bfuser.protocol.encode_notification(.Resend)?.to_bytes()
+    assert sent[3] == bfuser.protocol.encode_notification(.IncEpoch)?.to_bytes()
+    let nodes: Vec<bfuser.values.INodeNo> = [bfuser.values.INodeNo { value: 2 }]
+    let prune_result = try Notifier.prune(retained, nodes, send_ok)
+    let .Err(error) = prune_result else { assert false; return }
+    assert error == NotifierError.Unsupported
+    assert error.errno() == bfuser.errno.Errno.ENOTSUP
+}
