@@ -1,0 +1,731 @@
+namespace bfuser.examples.passthrough_fork
+
+priv const ROOT_INO: u64 = 1
+priv const FILE_INO: u64 = 2
+priv const FILE_NAME: str = "passthrough"
+priv const BLOCK_SIZE: u32 = 512
+priv const FILE_SIZE: u64 = 123_456
+priv const FILE_BLOCKS: u64 = 1
+priv const TTL: bfuser.filesystem.CacheTime = bfuser.filesystem.CacheTime { seconds: 1 }
+priv const EPOCH: bfuser.values.Timestamp = bfuser.values.Timestamp.EPOCH
+priv const MAX_REQUEST_PATH: u64 = 4096
+
+priv fn close_raw_quiet(raw: i32) needs { std.os.Libc } {
+    if raw < 0 {
+        return
+    }
+    let closed: Result<(), std.os.Errno> = try {
+        std.os.close(std.os.from_raw(raw))?
+    };
+    match closed {
+        .Ok(_) => (),
+        .Err(_) => (),
+    }
+}
+
+priv fn send_all_raw(raw: i32, bytes: [u8]) -> Result<(), std.os.Errno> needs { std.os.Libc } {
+    if raw < 0 {
+        return .Err(std.os.Errno { code: bfuser.errno.Errno.EBADF.code() })
+    }
+    let sock = std.os.from_raw(raw)
+    let outcome: Result<(), std.os.Errno> = try {
+        std.os.send_all(sock, bytes)?
+        .Ok(())
+    } catch {
+        error => .Err(move error),
+    };
+    let _ = std.os.into_raw(move sock)
+    outcome
+}
+
+priv fn recv_exact_opt(
+    raw: i32,
+    length: u64,
+    allow_eof: bool,
+) -> Result<Option<Vec<u8>>, std.os.Errno> needs { std.os.Libc } {
+    if raw < 0 {
+        return .Err(std.os.Errno { code: bfuser.errno.Errno.EBADF.code() })
+    }
+    let sock = std.os.from_raw(raw)
+    let outcome: Result<Option<Vec<u8>>, std.os.Errno> = try {
+        let out: Vec<u8> = []
+        let eof = false
+        while out.len() < length {
+            let chunk = std.Vec.zeroed_u8(length - out.len())
+            let count = std.os.recv(sock, mut chunk)?
+            if count == 0 {
+                if out.is_empty() && allow_eof {
+                    eof = true
+                    break
+                }
+                fail std.os.Errno { code: bfuser.errno.Errno.ECONNRESET.code() }
+            }
+            out.push_bytes(chunk.view_range(0, count))
+        }
+        if eof { .Ok(.None) } else { .Ok(.Some(move out)) }
+    } catch {
+        error => .Err(move error),
+    };
+    let _ = std.os.into_raw(move sock)
+    outcome
+}
+
+priv fn bytes_eq_text(data: [u8], text: str) -> bool {
+    if data.len() != text.len() {
+        return false
+    }
+    for i in 0..data.len() {
+        if data[i] != text.byte(i) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn parse_fd(text: str) -> Option<i32> {
+    let parsed: u64 = try {
+        std.num.parse_u64(text)?
+    } catch {
+        std.Malformed { .. } | std.Overflow { .. } => return .None,
+    };
+    if parsed > std.i32.MAX.to_u64() {
+        return .None
+    }
+    .Some(parsed.to_i32())
+}
+
+/// Ask the broker process for a raw backing ID over the Unix socket. The request is a
+/// little-endian length prefix plus the constrained backing path; the reply is a raw
+/// little-endian `u32` backing ID for `BackingId.wrap_raw`.
+priv fn request_backing_id(socket_fd: i32, backing_path: str) -> Result<u32, bfuser.errno.Errno> needs { std.os.Libc } {
+    let path_len = backing_path.len()
+    if path_len > MAX_REQUEST_PATH {
+        return .Err(bfuser.errno.Errno.ENAMETOOLONG)
+    }
+    let request = std.bytes.Bytes.with_capacity(4 + path_len)
+    request.push_u32_le(path_len.to_u32())
+    request.push_str(backing_path)
+    let sent = send_all_raw(socket_fd, request.view_of())
+    match sent {
+        .Ok(_) => (),
+        .Err(error) => return .Err(bfuser.errno.Errno.from_i32(error.code)),
+    }
+    let reply = recv_exact_opt(socket_fd, 4, false)
+    let bytes = match move reply {
+        .Ok(.Some(bytes)) => bytes,
+        .Ok(.None) => return .Err(bfuser.errno.Errno.EIO),
+        .Err(error) => return .Err(bfuser.errno.Errno.from_i32(error.code)),
+    };
+    let raw = std.bytes.load_u32_le(bytes.view_of(), 0)
+    if raw == 0 {
+        return .Err(bfuser.errno.Errno.EIO)
+    }
+    .Ok(raw)
+}
+
+/// Broker process entrypoint. It owns no mount; it receives the inherited FUSE device
+/// descriptor and only registers the single `backing_path` it was started with.
+pub fn run_broker(args: [str]) -> u8 needs {
+    bfuser.linux.Kernel,
+    std.sys.Fs,
+    std.sys.Stdio,
+    std.sys.Process,
+    std.os.Libc,
+} {
+    if args.len() != 4 || args[0] != "--broker" {
+        std.sys.Stdio.eprintln("bfuser-example-passthrough-fork: invalid broker invocation")
+        return 2
+    }
+    let socket_opt = parse_fd(args[1])
+    let device_opt = parse_fd(args[2])
+    let .Some(socket_fd) = socket_opt else {
+        std.sys.Stdio.eprintln("bfuser-example-passthrough-fork: invalid broker socket descriptor")
+        return 2
+    };
+    let .Some(device_fd) = device_opt else {
+        std.sys.Stdio.eprintln("bfuser-example-passthrough-fork: invalid broker device descriptor")
+        return 2
+    };
+    if socket_fd < 0 || device_fd < 0 {
+        std.sys.Stdio.eprintln("bfuser-example-passthrough-fork: negative broker descriptor")
+        return 2
+    }
+    let backing_path = args[3].clone()
+    std.sys.Stdio.eprintln(
+        "[BROKER] pid=${std.sys.Process.pid()} waiting for backing registrations on ${backing_path}",
+    )
+    loop {
+        let prefix = recv_exact_opt(socket_fd, 4, true)
+        let bytes = match move prefix {
+            .Ok(.Some(bytes)) => bytes,
+            .Ok(.None) => {
+                std.sys.Stdio.eprintln("[BROKER] socket closed; exiting")
+                return 0
+            },
+            .Err(error) => {
+                std.sys.Stdio.eprintln("[BROKER] socket read failed with errno ${error.code}")
+                return 1
+            },
+        };
+        let length = std.bytes.load_u32_le(bytes.view_of(), 0).to_u64()
+        if length == 0 || length > MAX_REQUEST_PATH {
+            std.sys.Stdio.eprintln("[BROKER] invalid backing request length ${length}")
+            return 1
+        }
+        let requested = recv_exact_opt(socket_fd, length, false)
+        let requested_bytes = match move requested {
+            .Ok(.Some(bytes)) => bytes,
+            .Ok(.None) => return 1,
+            .Err(error) => {
+                std.sys.Stdio.eprintln("[BROKER] path read failed with errno ${error.code}")
+                return 1
+            },
+        };
+        if !bytes_eq_text(requested_bytes.view_of(), backing_path) {
+            std.sys.Stdio.eprintln("[BROKER] rejected a backing path outside the configured file")
+            return 1
+        }
+        let opened_result: Result<std.os.Fd, bfuser.errno.Errno> = try {
+            .Ok(std.sys.Fs.open(backing_path, .Read)?)
+        } catch {
+            error => .Err(bfuser.errno.Errno.from_io_error(error)),
+        };
+        let opened = match move opened_result {
+            .Ok(fd) => fd,
+            .Err(error) => {
+                std.sys.Stdio.eprintln(
+                    "[BROKER] backing open failed with errno ${error.code()}",
+                )
+                return 1
+            },
+        };
+        let backing_fd = std.os.BorrowedFd.raw_fd(opened.borrow())
+        let created: Result<u32, bfuser.errno.Errno> = try {
+            .Ok(bfuser.linux.BackingId.create_raw(device_fd, backing_fd)?)
+        } catch {
+            error => .Err(error),
+        };
+        std.sys.Fs.close_quiet(move opened)
+        let raw_id = match created {
+            .Ok(id) => id,
+            .Err(error) => {
+                std.sys.Stdio.eprintln(
+                    "[BROKER] backing registration failed with errno ${error.code()}",
+                )
+                return 1
+            },
+        };
+        std.sys.Stdio.eprintln("[BROKER] registered backing id ${raw_id}")
+        let reply = std.bytes.Bytes.with_capacity(4)
+        reply.push_u32_le(raw_id)
+        let sent = send_all_raw(socket_fd, reply.view_of())
+        match sent {
+            .Ok(_) => (),
+            .Err(error) => {
+                std.sys.Stdio.eprintln("[BROKER] reply send failed with errno ${error.code}")
+                return 1
+            },
+        }
+    }
+}
+
+/// Spawn the broker as a separate process with the FUSE device descriptor and one end of
+/// a Unix socket pair inherited through safe `posix_spawn` file actions. Returns the raw
+/// parent socket descriptor and the broker pid.
+pub fn spawn_broker(
+    device_fd: i32,
+    backing_file: str,
+) -> Result<(i32, i32), bfuser.errno.Errno> needs {
+    std.sys.ProcSys,
+    std.sys.Process,
+    std.os.Libc,
+} {
+    if device_fd < 0 {
+        return .Err(bfuser.errno.Errno.EBADF)
+    }
+    let pair_result: Result<(std.os.Fd, std.os.Fd), bfuser.errno.Errno> = try {
+        .Ok(std.os.unix_pair()?)
+    } catch {
+        error => .Err(bfuser.errno.Errno.from_i32(error.code)),
+    };
+    let pair = match move pair_result {
+        .Ok(pair) => pair,
+        .Err(error) => return .Err(error),
+    };
+    let (client_fd, broker_fd) = pair
+    let client_raw = std.os.into_raw(move client_fd)
+    let broker_raw = std.os.into_raw(move broker_fd)
+    let program_result: Result<str, bfuser.errno.Errno> = try {
+        .Ok(std.sys.Process.self_path()?)
+    } catch {
+        error => .Err(bfuser.errno.Errno.from_io_error(error)),
+    };
+    let program = match move program_result {
+        .Ok(path) => path,
+        .Err(error) => {
+            close_raw_quiet(client_raw)
+            close_raw_quiet(broker_raw)
+            return .Err(error)
+        },
+    };
+    let actions: std.sys.SpawnActions = std.sys.SpawnActions { words: [0; 12] }
+    let init_rc = std.sys.ProcSys.actions_init(mut actions)
+    if init_rc != 0 {
+        close_raw_quiet(client_raw)
+        close_raw_quiet(broker_raw)
+        return .Err(bfuser.errno.Errno.from_i32(init_rc))
+    }
+    let base = 100
+    while base == broker_raw || base == device_fd || base + 1 == broker_raw || base + 1 == device_fd {
+        base += 10
+    }
+    let socket_target = base
+    let device_target = base + 1
+    let socket_dup = std.sys.ProcSys.actions_dup(mut actions, broker_raw, socket_target)
+    let device_dup = std.sys.ProcSys.actions_dup(mut actions, device_fd, device_target)
+    if socket_dup != 0 || device_dup != 0 {
+        std.sys.ProcSys.actions_destroy(mut actions)
+        close_raw_quiet(client_raw)
+        close_raw_quiet(broker_raw)
+        let code = if socket_dup != 0 { socket_dup } else { device_dup }
+        return .Err(bfuser.errno.Errno.from_i32(code))
+    }
+    let pid: std.sys.SpawnPid = std.sys.SpawnPid { value: 0 }
+    let argv: Vec<str> = []
+    argv.push(program.clone())
+    argv.push("--broker")
+    argv.push("${socket_target}")
+    argv.push("${device_target}")
+    argv.push(backing_file.clone())
+    let envp = std.sys.inherited_env()
+    let spawn_result: Result<i32, std.os.Errno> = try {
+        let code = std.sys.ProcSys.spawn_attrs(
+            mut pid,
+            program,
+            .Some(actions),
+            .None,
+            argv,
+            envp,
+        )?
+        .Ok(code)
+    } catch {
+        error => .Err(move error),
+    };
+    std.sys.ProcSys.actions_destroy(mut actions)
+    match move spawn_result {
+        .Ok(0) => {
+            if pid.value <= 0 {
+                close_raw_quiet(client_raw)
+                close_raw_quiet(broker_raw)
+                return .Err(bfuser.errno.Errno.EIO)
+            }
+            close_raw_quiet(broker_raw)
+            .Ok((client_raw, pid.value))
+        },
+        .Ok(code) => {
+            close_raw_quiet(client_raw)
+            close_raw_quiet(broker_raw)
+            .Err(bfuser.errno.Errno.from_i32(code))
+        },
+        .Err(error) => {
+            close_raw_quiet(client_raw)
+            close_raw_quiet(broker_raw)
+            .Err(bfuser.errno.Errno.from_i32(error.code))
+        },
+    }
+}
+
+/// Wait for the broker process spawned by [[spawn_broker]] to exit.
+pub fn wait_broker(pid: i32) -> Result<i32, bfuser.errno.Errno> needs { std.sys.ProcSys } {
+    let status: std.sys.SpawnStatus = std.sys.SpawnStatus { value: 0 }
+    let waited: Result<i32, std.os.Errno> = try {
+        let rc = std.sys.ProcSys.wait(pid, mut status, 0)?
+        .Ok(rc)
+    } catch {
+        error => .Err(move error),
+    };
+    match move waited {
+        .Ok(rc) => .Ok(rc),
+        .Err(error) => .Err(bfuser.errno.Errno.from_i32(error.code)),
+    }
+}
+
+/// Backing cache and broker socket state for the forked passthrough example. Open asks the
+/// broker for a raw ID and wraps it with `BackingId.wrap_raw`; release closes the managed ID
+/// through this connection's channel. Fallback reads open the same constrained backing file
+/// in this process.
+pub struct PassthroughForkState {
+    priv channel: bfuser.linux.BackingChannel,
+    priv backing_path: str,
+    priv socket_fd: i32,
+    priv uid: u32,
+    priv gid: u32,
+    priv backing: Vec<bfuser.linux.BackingId>,
+    priv open_handles: Vec<u64>,
+    priv next_fh: u64 = 0,
+}
+
+pub fn PassthroughForkState.new(
+    move channel: bfuser.linux.BackingChannel,
+    move backing_path: str,
+    socket_fd: i32,
+    uid: u32,
+    gid: u32,
+) -> PassthroughForkState {
+    let backing: Vec<bfuser.linux.BackingId> = Vec.new_linear<bfuser.linux.BackingId>()
+    PassthroughForkState {
+        channel,
+        backing_path,
+        socket_fd,
+        uid,
+        gid,
+        backing,
+        open_handles: [],
+        next_fh: 0,
+    }
+}
+
+priv fn close_socket_locked(mut state: PassthroughForkState) needs { std.os.Libc } {
+    if state.socket_fd >= 0 {
+        let fd = state.socket_fd
+        state.socket_fd = -1
+        close_raw_quiet(fd)
+    }
+}
+
+/// Consume the state: close remaining managed registrations while the channel is alive,
+/// close the broker socket, then release the channel share.
+pub fn PassthroughForkState.close(move state: Shared<Mutex<PassthroughForkState>>) needs {
+    bfuser.linux.Kernel,
+    std.os.Libc,
+} {
+    Shared.release_mutex_with(move state, { move current =>
+        let PassthroughForkState { channel, backing, socket_fd, .. } = move current
+        backing.drain_with({ move id => bfuser.linux.BackingId.close(move id) })
+        close_raw_quiet(socket_fd)
+        bfuser.linux.BackingChannel.close(move channel)
+    })
+}
+
+priv fn attr(
+    ino: u64,
+    size: u64,
+    blocks: u64,
+    kind: bfuser.values.FileType,
+    perm: u32,
+    nlink: u32,
+    uid: u32,
+    gid: u32,
+) -> bfuser.values.FileAttr {
+    bfuser.values.FileAttr {
+        ino: bfuser.values.INodeNo { value: ino },
+        size,
+        blocks,
+        atime: EPOCH,
+        mtime: EPOCH,
+        ctime: EPOCH,
+        crtime: EPOCH,
+        kind,
+        perm: bfuser.flags.Mode.permissions_of(perm),
+        nlink,
+        uid,
+        gid,
+        rdev: 0,
+        blksize: BLOCK_SIZE,
+        flags: 0,
+    }
+}
+
+priv fn root_attr(state: view PassthroughForkState) -> bfuser.values.FileAttr {
+    attr(ROOT_INO, 0, 0, .Directory, 0o755, 2, state.uid, state.gid)
+}
+
+priv fn file_attr() -> bfuser.values.FileAttr {
+    attr(FILE_INO, FILE_SIZE, FILE_BLOCKS, .RegularFile, 0o644, 1, 333, 333)
+}
+
+priv fn entry_reply(attr: bfuser.values.FileAttr) -> bfuser.filesystem.EntryReply {
+    bfuser.filesystem.EntryReply {
+        attr: attr.clone(),
+        generation: bfuser.values.Generation { value: 0 },
+        entry_ttl: TTL,
+        attr_ttl: TTL,
+    }
+}
+
+priv fn attr_reply(attr: bfuser.values.FileAttr) -> bfuser.filesystem.AttrReply {
+    bfuser.filesystem.AttrReply { attr: attr.clone(), ttl: TTL }
+}
+
+priv fn lookup(
+    parent: bfuser.values.INodeNo,
+    name: [u8],
+) -> bfuser.filesystem.EntryReply fails { bfuser.errno.Errno } {
+    if parent.value != ROOT_INO || !bytes_eq_text(name, FILE_NAME) {
+        fail bfuser.errno.Errno.ENOENT
+    }
+    entry_reply(file_attr())
+}
+
+priv fn getattr(
+    state: view PassthroughForkState,
+    ino: bfuser.values.INodeNo,
+) -> bfuser.filesystem.AttrReply fails { bfuser.errno.Errno } {
+    if ino.value == ROOT_INO {
+        return attr_reply(root_attr(state))
+    }
+    if ino.value == FILE_INO {
+        return attr_reply(file_attr())
+    }
+    fail bfuser.errno.Errno.ENOENT
+}
+
+priv fn push_entry(
+    mut entries: Vec<bfuser.filesystem.DirectoryEntry>,
+    ino: u64,
+    kind: bfuser.values.FileType,
+    name: str,
+    cookie: u64,
+) {
+    entries.push(bfuser.filesystem.DirectoryEntry {
+        ino: bfuser.values.INodeNo { value: ino },
+        kind,
+        name: std.bytes.of_str(name),
+        next_cookie: bfuser.filesystem.DirectoryCookie { value: cookie },
+    })
+}
+
+priv fn readdir(
+    dir: bfuser.filesystem.DirectoryPosition,
+) -> bfuser.filesystem.DirectoryReply fails { bfuser.errno.Errno } {
+    if dir.ino.value != ROOT_INO {
+        fail bfuser.errno.Errno.ENOENT
+    }
+    let entries: Vec<bfuser.filesystem.DirectoryEntry> = []
+    let cookie = dir.cookie.value
+    if cookie < 1 {
+        push_entry(mut entries, ROOT_INO, .Directory, ".", 1)
+    }
+    if cookie < 2 {
+        push_entry(mut entries, ROOT_INO, .Directory, "..", 2)
+    }
+    if cookie < 3 {
+        push_entry(mut entries, FILE_INO, .RegularFile, FILE_NAME, 3)
+    }
+    bfuser.filesystem.DirectoryReply { entries }
+}
+
+priv fn handle_open(
+    mut state: PassthroughForkState,
+    ino: bfuser.values.INodeNo,
+) -> bfuser.filesystem.OpenReply needs {
+    std.os.Libc,
+    std.sys.Stdio,
+} fails { bfuser.errno.Errno } {
+    if ino.value != FILE_INO {
+        fail bfuser.errno.Errno.ENOENT
+    }
+    state.next_fh += 1
+    let fh = state.next_fh
+    if !state.backing.is_empty() {
+        let managed = state.backing.view_linear()[0]
+        let raw = bfuser.linux.BackingId.raw(managed)
+        std.sys.Stdio.eprintln("HIT! reusing backing id ${raw}")
+    } else {
+        let raw_id = request_backing_id(state.socket_fd, state.backing_path)?
+        let managed = bfuser.linux.BackingId.wrap_raw(state.channel, raw_id)
+        std.sys.Stdio.eprintln("MISS! new backing id ${raw_id}")
+        state.backing.push_linear(move managed)
+    }
+    state.open_handles.push(fh)
+    let managed = state.backing.view_linear()[0]
+    let handle = bfuser.values.FileHandle { value: fh }
+    let raw = bfuser.linux.BackingId.raw(managed)
+    std.sys.Stdio.eprintln("  -> opened_passthrough(${fh}, 0, backing id ${raw})")
+    bfuser.linux.BackingId.open_reply(
+        managed,
+        handle,
+        bfuser.flags.FopenFlags.empty(),
+    )
+}
+
+priv fn remove_handle(mut handles: Vec<u64>, fh: u64) -> bool {
+    let index: u64 = 0
+    let found = false
+    while index < handles.len() {
+        if handles[index] == fh {
+            let _ = handles.remove_copy(index) catch {
+                std.NotFound { .. } => 0,
+            };
+            found = true
+            break
+        }
+        index += 1
+    }
+    found
+}
+
+priv fn handle_release(
+    mut state: PassthroughForkState,
+    handle: bfuser.values.FileHandle,
+) needs {
+    bfuser.linux.Kernel,
+    std.sys.Stdio,
+} {
+    let fh = handle.value
+    std.sys.Stdio.eprintln("Put fh ${fh}")
+    if !remove_handle(mut state.open_handles, fh) {
+        std.sys.Stdio.eprintln("ERROR: Put fh ${fh} but it wasn't found in cache!!")
+        return
+    }
+    if !state.open_handles.is_empty() {
+        let managed = state.backing.view_linear()[0]
+        let raw = bfuser.linux.BackingId.raw(managed)
+        std.sys.Stdio.eprintln(
+            "Put fh ${fh}, was backing id ${raw}; ${state.open_handles.len()} handle(s) still open",
+        )
+        return
+    }
+    let removed: Result<bfuser.linux.BackingId, std.NotFound> = try {
+        state.backing.pop_linear()?
+    };
+    match removed {
+        .Ok(id) => {
+            let raw = bfuser.linux.BackingId.raw(id)
+            std.sys.Stdio.eprintln("Put fh ${fh}, was backing id ${raw}")
+            bfuser.linux.BackingId.close(move id)
+        },
+        .Err(std.NotFound { .. }) => (),
+    }
+}
+
+priv fn read_fallback(
+    state: view PassthroughForkState,
+    file: bfuser.filesystem.FilePosition,
+    size: u32,
+) -> bfuser.filesystem.DataReply needs { std.sys.Stdio, std.sys.Fs } fails { bfuser.errno.Errno } {
+    if file.ino.value != FILE_INO {
+        fail bfuser.errno.Errno.ENOENT
+    }
+    if !state.open_handles.contains(file.handle.value) {
+        fail bfuser.errno.Errno.EBADF
+    }
+    std.sys.Stdio.eprintln(
+        "read() fallback: fh ${file.handle.value}, offset ${file.offset}, size ${size}",
+    )
+    let opened: std.os.Fd = std.sys.Fs.open(state.backing_path, .Read) catch {
+        error => fail bfuser.errno.Errno.from_io_error(error),
+    };
+    let out = std.bytes.Bytes.with_capacity(size.to_u64())
+    let read: Result<u64, bfuser.errno.Errno> = try {
+        let count = std.sys.Fs.read_at(opened, file.offset, size.to_u64(), mut out)?
+        .Ok(count)
+    } catch {
+        error => .Err(bfuser.errno.Errno.from_io_error(error)),
+    };
+    std.sys.Fs.close_quiet(move opened)
+    match move read {
+        .Ok(count) => if count == 0 { .Bytes([]) } else { .Bytes(out.into_vec()) },
+        .Err(error) => fail error,
+    }
+}
+
+/// The upstream forked passthrough filesystem. The broker is a separate process; this
+/// layer wraps returned raw IDs and closes them through its connection channel.
+pub layer Filesystem.ForkPassthrough(
+    state: view Shared<Mutex<PassthroughForkState>>,
+): bfuser.filesystem.Filesystem needs {
+    bfuser.linux.Kernel,
+    std.sys.Fs,
+    std.sys.Stdio,
+    std.os.Libc,
+} {
+    fn init(
+        _req: bfuser.filesystem.RequestContext,
+        mut config: bfuser.filesystem.KernelConfig,
+    ) -> () fails { bfuser.filesystem.InitError } {
+        let passthrough = bfuser.flags.InitFlags.FUSE_PASSTHROUGH
+        let added: Result<(), bfuser.filesystem.CapabilitiesError> = try {
+            config.add_capabilities(passthrough)?
+        };
+        match added {
+            .Ok(()) => (),
+            .Err(_) => fail bfuser.filesystem.InitError {
+                error: std.sys.IoError {
+                    path: "passthrough init",
+                    kind: .Other { code: bfuser.errno.Errno.EOPNOTSUPP.code() },
+                },
+                native_errno: .Some(bfuser.errno.Errno.EOPNOTSUPP),
+            },
+        }
+        let depth = config.set_max_stack_depth(2)
+        match depth {
+            .Ok(_) => (),
+            .Err(_) => fail bfuser.filesystem.InitError {
+                error: std.sys.IoError {
+                    path: "passthrough init",
+                    kind: .Other { code: bfuser.errno.Errno.EINVAL.code() },
+                },
+                native_errno: .Some(bfuser.errno.Errno.EINVAL),
+            },
+        }
+    }
+
+    fn destroy() {
+        Shared.with_mutex(state, { mut s => close_socket_locked(mut s) })
+    }
+
+    fn lookup(
+        _req: bfuser.filesystem.RequestContext,
+        parent: bfuser.values.INodeNo,
+        name: [u8],
+    ) -> bfuser.filesystem.EntryReply fails { bfuser.errno.Errno } {
+        lookup(parent, name)?
+    }
+
+    fn getattr(
+        _req: bfuser.filesystem.RequestContext,
+        ino: bfuser.values.INodeNo,
+        _handle: Option<bfuser.values.FileHandle>,
+    ) -> bfuser.filesystem.AttrReply fails { bfuser.errno.Errno } {
+        Shared.with_mutex(state, { s => getattr(s, ino)? })
+    }
+
+    fn open(
+        _req: bfuser.filesystem.RequestContext,
+        ino: bfuser.values.INodeNo,
+        _flags: bfuser.flags.OpenFlags,
+        _kill_suid_gid: bool,
+    ) -> bfuser.filesystem.OpenReply fails { bfuser.errno.Errno } {
+        Shared.with_mutex(state, { mut s => handle_open(mut s, ino)? })
+    }
+
+    fn read(
+        _req: bfuser.filesystem.RequestContext,
+        file: bfuser.filesystem.FilePosition,
+        size: u32,
+        _flags: bfuser.flags.OpenFlags,
+        _lock_owner: Option<bfuser.values.LockOwner>,
+    ) -> bfuser.filesystem.DataReply fails { bfuser.errno.Errno } {
+        Shared.with_mutex(state, { s => read_fallback(s, file, size)? })
+    }
+
+    fn release(
+        _req: bfuser.filesystem.RequestContext,
+        _ino: bfuser.values.INodeNo,
+        handle: bfuser.values.FileHandle,
+        _flags: bfuser.flags.OpenFlags,
+        _lock_owner: Option<bfuser.values.LockOwner>,
+        _flush: bool,
+    ) -> () fails { bfuser.errno.Errno } {
+        Shared.with_mutex(state, { mut s => handle_release(mut s, handle) })
+    }
+
+    fn readdir(
+        _req: bfuser.filesystem.RequestContext,
+        dir: bfuser.filesystem.DirectoryPosition,
+        _size: u32,
+    ) -> bfuser.filesystem.DirectoryReply fails { bfuser.errno.Errno } {
+        readdir(dir)?
+    }
+}

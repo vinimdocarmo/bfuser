@@ -1,0 +1,410 @@
+namespace bfuser.examples.passthrough
+
+priv const ROOT_INO: u64 = 1
+priv const FILE_INO: u64 = 2
+priv const FILE_NAME: str = "passthrough"
+priv const BLOCK_SIZE: u32 = 512
+priv const FILE_SIZE: u64 = 123_456
+priv const FILE_BLOCKS: u64 = 1
+priv const TTL: bfuser.filesystem.CacheTime = bfuser.filesystem.CacheTime { seconds: 1 }
+priv const EPOCH: bfuser.values.Timestamp = bfuser.values.Timestamp.EPOCH
+
+/// Backing-file registration cache for the upstream passthrough example. One managed
+/// `BackingId` lives while at least one open handle references it; every open gets a fresh,
+/// never-recycled file handle. Releasing the last handle closes the registration and the held
+/// backing descriptor, so a later open registers a fresh kernel backing ID.
+pub struct PassthroughState {
+    priv channel: bfuser.linux.BackingChannel,
+    priv backing_path: str,
+    priv uid: u32,
+    priv gid: u32,
+    priv backing: Vec<bfuser.linux.BackingId>,
+    priv backing_fd: i32 = -1,
+    priv open_handles: Vec<u64>,
+    priv next_fh: u64 = 0,
+}
+
+pub fn PassthroughState.new(
+    move channel: bfuser.linux.BackingChannel,
+    move backing_path: str,
+    uid: u32,
+    gid: u32,
+) -> PassthroughState {
+    let backing: Vec<bfuser.linux.BackingId> = Vec.new_linear<bfuser.linux.BackingId>()
+    PassthroughState {
+        channel,
+        backing_path,
+        uid,
+        gid,
+        backing,
+        backing_fd: -1,
+        open_handles: [],
+        next_fh: 0,
+    }
+}
+
+priv fn close_backing_fd_quiet(fd: i32) needs { std.sys.Fs } {
+    if fd >= 0 {
+        std.sys.Fs.close_quiet(std.os.from_raw(fd))
+    }
+    ()
+}
+
+/// Consume the cache: close every managed backing registration while the connection share is
+/// still alive, close the held backing descriptor, then release the connection share.
+pub fn PassthroughState.close(move state: Shared<Mutex<PassthroughState>>) needs {
+    bfuser.linux.Kernel,
+    std.sys.Fs,
+} {
+    Shared.release_mutex_with(move state, { move current =>
+        let PassthroughState { channel, backing, backing_fd, .. } = move current
+        backing.drain_with({ move id => bfuser.linux.BackingId.close(move id) })
+        close_backing_fd_quiet(backing_fd)
+        bfuser.linux.BackingChannel.close(move channel)
+    })
+}
+
+priv fn bytes_eq_text(data: [u8], text: str) -> bool {
+    if data.len() != text.len() {
+        return false
+    }
+    for i in 0..data.len() {
+        if data[i] != text.byte(i) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn attr(
+    ino: u64,
+    size: u64,
+    blocks: u64,
+    kind: bfuser.values.FileType,
+    perm: u32,
+    nlink: u32,
+    uid: u32,
+    gid: u32,
+) -> bfuser.values.FileAttr {
+    bfuser.values.FileAttr {
+        ino: bfuser.values.INodeNo { value: ino },
+        size,
+        blocks,
+        atime: EPOCH,
+        mtime: EPOCH,
+        ctime: EPOCH,
+        crtime: EPOCH,
+        kind,
+        perm: bfuser.flags.Mode.permissions_of(perm),
+        nlink,
+        uid,
+        gid,
+        rdev: 0,
+        blksize: BLOCK_SIZE,
+        flags: 0,
+    }
+}
+
+priv fn root_attr(state: view PassthroughState) -> bfuser.values.FileAttr {
+    attr(ROOT_INO, 0, 0, .Directory, 0o755, 2, state.uid, state.gid)
+}
+
+priv fn file_attr() -> bfuser.values.FileAttr {
+    attr(FILE_INO, FILE_SIZE, FILE_BLOCKS, .RegularFile, 0o644, 1, 333, 333)
+}
+
+priv fn entry_reply(attr: bfuser.values.FileAttr) -> bfuser.filesystem.EntryReply {
+    bfuser.filesystem.EntryReply {
+        attr: attr.clone(),
+        generation: bfuser.values.Generation { value: 0 },
+        entry_ttl: TTL,
+        attr_ttl: TTL,
+    }
+}
+
+priv fn attr_reply(attr: bfuser.values.FileAttr) -> bfuser.filesystem.AttrReply {
+    bfuser.filesystem.AttrReply { attr: attr.clone(), ttl: TTL }
+}
+
+priv fn lookup(
+    parent: bfuser.values.INodeNo,
+    name: [u8],
+) -> bfuser.filesystem.EntryReply fails { bfuser.errno.Errno } {
+    if parent.value != ROOT_INO || !bytes_eq_text(name, FILE_NAME) {
+        fail bfuser.errno.Errno.ENOENT
+    }
+    entry_reply(file_attr())
+}
+
+priv fn getattr(
+    state: view PassthroughState,
+    ino: bfuser.values.INodeNo,
+) -> bfuser.filesystem.AttrReply fails { bfuser.errno.Errno } {
+    if ino.value == ROOT_INO {
+        return attr_reply(root_attr(state))
+    }
+    if ino.value == FILE_INO {
+        return attr_reply(file_attr())
+    }
+    fail bfuser.errno.Errno.ENOENT
+}
+
+priv fn push_entry(
+    mut entries: Vec<bfuser.filesystem.DirectoryEntry>,
+    ino: u64,
+    kind: bfuser.values.FileType,
+    name: str,
+    cookie: u64,
+) {
+    entries.push(bfuser.filesystem.DirectoryEntry {
+        ino: bfuser.values.INodeNo { value: ino },
+        kind,
+        name: std.bytes.of_str(name),
+        next_cookie: bfuser.filesystem.DirectoryCookie { value: cookie },
+    })
+}
+
+priv fn readdir(
+    dir: bfuser.filesystem.DirectoryPosition,
+) -> bfuser.filesystem.DirectoryReply fails { bfuser.errno.Errno } {
+    if dir.ino.value != ROOT_INO {
+        fail bfuser.errno.Errno.ENOENT
+    }
+    let entries: Vec<bfuser.filesystem.DirectoryEntry> = []
+    let cookie = dir.cookie.value
+    if cookie < 1 {
+        push_entry(mut entries, ROOT_INO, .Directory, ".", 1)
+    }
+    if cookie < 2 {
+        push_entry(mut entries, ROOT_INO, .Directory, "..", 2)
+    }
+    if cookie < 3 {
+        push_entry(mut entries, FILE_INO, .RegularFile, FILE_NAME, 3)
+    }
+    bfuser.filesystem.DirectoryReply { entries }
+}
+
+priv fn handle_open(
+    mut state: PassthroughState,
+    ino: bfuser.values.INodeNo,
+) -> bfuser.filesystem.OpenReply needs {
+    bfuser.linux.Kernel,
+    std.sys.Fs,
+    std.sys.Stdio,
+} fails { bfuser.errno.Errno } {
+    if ino.value != FILE_INO {
+        fail bfuser.errno.Errno.ENOENT
+    }
+    state.next_fh += 1
+    let fh = state.next_fh
+    if !state.backing.is_empty() {
+        let managed = state.backing.view_linear()[0]
+        let raw = bfuser.linux.BackingId.raw(managed)
+        std.sys.Stdio.eprintln("HIT! reusing backing id ${raw}")
+    } else {
+        let opened: std.os.Fd = std.sys.Fs.open(state.backing_path, .Read) catch {
+            error => fail bfuser.errno.Errno.from_io_error(error),
+        };
+        let raw_fd = std.os.BorrowedFd.raw_fd(opened.borrow())
+        let created: Result<bfuser.linux.BackingId, bfuser.errno.Errno> = try {
+            bfuser.linux.BackingId.create(state.channel, raw_fd)?
+        };
+        let id = match move created {
+            .Ok(id) => id,
+            .Err(error) => {
+                std.sys.Fs.close_quiet(move opened)
+                fail error
+            },
+        };
+        let raw = bfuser.linux.BackingId.raw(id)
+        std.sys.Stdio.eprintln("MISS! new backing id ${raw}")
+        state.backing_fd = std.os.into_raw(move opened)
+        state.backing.push_linear(move id)
+    }
+    state.open_handles.push(fh)
+    let managed = state.backing.view_linear()[0]
+    let handle = bfuser.values.FileHandle { value: fh }
+    let raw = bfuser.linux.BackingId.raw(managed)
+    std.sys.Stdio.eprintln("  -> opened_passthrough(${fh}, 0, backing id ${raw})")
+    bfuser.linux.BackingId.open_reply(
+        managed,
+        handle,
+        bfuser.flags.FopenFlags.empty(),
+    )
+}
+
+priv fn remove_handle(mut handles: Vec<u64>, fh: u64) -> bool {
+    let index: u64 = 0
+    let found = false
+    while index < handles.len() {
+        if handles[index] == fh {
+            let _ = handles.remove_copy(index) catch {
+                std.NotFound { .. } => 0,
+            };
+            found = true
+            break
+        }
+        index += 1
+    }
+    found
+}
+
+priv fn handle_release(
+    mut state: PassthroughState,
+    handle: bfuser.values.FileHandle,
+) needs {
+    bfuser.linux.Kernel,
+    std.sys.Fs,
+    std.sys.Stdio,
+} {
+    let fh = handle.value
+    std.sys.Stdio.eprintln("Put fh ${fh}")
+    if !remove_handle(mut state.open_handles, fh) {
+        std.sys.Stdio.eprintln("ERROR: Put fh ${fh} but it wasn't found in cache!!")
+        return
+    }
+    if !state.open_handles.is_empty() {
+        let managed = state.backing.view_linear()[0]
+        let raw = bfuser.linux.BackingId.raw(managed)
+        std.sys.Stdio.eprintln(
+            "Put fh ${fh}, was backing id ${raw}; ${state.open_handles.len()} handle(s) still open",
+        )
+        return
+    }
+    let removed: Result<bfuser.linux.BackingId, std.NotFound> = try {
+        state.backing.pop_linear()?
+    };
+    match removed {
+        .Ok(id) => {
+            let raw = bfuser.linux.BackingId.raw(id)
+            std.sys.Stdio.eprintln("Put fh ${fh}, was backing id ${raw}")
+            bfuser.linux.BackingId.close(move id)
+        },
+        .Err(std.NotFound { .. }) => (),
+    }
+    let fd = state.backing_fd
+    state.backing_fd = -1
+    close_backing_fd_quiet(fd)
+}
+
+priv fn read_fallback(
+    state: view PassthroughState,
+    file: bfuser.filesystem.FilePosition,
+    size: u32,
+) -> bfuser.filesystem.DataReply needs { std.sys.Stdio, std.sys.Fs } fails { bfuser.errno.Errno } {
+    if !state.open_handles.contains(file.handle.value) || state.backing_fd < 0 {
+        fail bfuser.errno.Errno.EBADF
+    }
+    std.sys.Stdio.eprintln(
+        "read() fallback: fh ${file.handle.value}, offset ${file.offset}, size ${size}",
+    )
+    let out = std.bytes.Bytes.with_capacity(size.to_u64())
+    let fd = std.os.from_raw(state.backing_fd)
+    let read: Result<u64, bfuser.errno.Errno> = try {
+        let count = std.sys.Fs.read_at(fd, file.offset, size.to_u64(), mut out)?
+        .Ok(count)
+    } catch {
+        error => .Err(bfuser.errno.Errno.from_io_error(error)),
+    };
+    let _ = std.os.into_raw(move fd)
+    let reply: bfuser.filesystem.DataReply = match move read {
+        .Ok(count) => if count == 0 { .Bytes([]) } else { .Bytes(out.into_vec()) },
+        .Err(error) => fail error,
+    };
+    reply
+}
+
+/// The upstream passthrough filesystem over a connection's backing channel and a
+/// caller-supplied disposable backing file.
+pub layer Filesystem.Passthrough(
+    state: view Shared<Mutex<PassthroughState>>,
+): bfuser.filesystem.Filesystem needs {
+    bfuser.linux.Kernel,
+    std.sys.Fs,
+    std.sys.Stdio,
+} {
+    fn init(
+        _req: bfuser.filesystem.RequestContext,
+        mut config: bfuser.filesystem.KernelConfig,
+    ) -> () fails { bfuser.filesystem.InitError } {
+        let passthrough = bfuser.flags.InitFlags.FUSE_PASSTHROUGH
+        let added: Result<(), bfuser.filesystem.CapabilitiesError> = try {
+            config.add_capabilities(passthrough)?
+        };
+        match added {
+            .Ok(()) => (),
+            .Err(_) => fail bfuser.filesystem.InitError {
+                error: std.sys.IoError {
+                    path: "passthrough init",
+                    kind: .Other { code: bfuser.errno.Errno.EOPNOTSUPP.code() },
+                },
+                native_errno: .Some(bfuser.errno.Errno.EOPNOTSUPP),
+            },
+        }
+        let depth = config.set_max_stack_depth(2)
+        match depth {
+            .Ok(_) => (),
+            .Err(_) => fail bfuser.filesystem.InitError {
+                error: std.sys.IoError {
+                    path: "passthrough init",
+                    kind: .Other { code: bfuser.errno.Errno.EINVAL.code() },
+                },
+                native_errno: .Some(bfuser.errno.Errno.EINVAL),
+            },
+        }
+    }
+
+    fn lookup(
+        _req: bfuser.filesystem.RequestContext,
+        parent: bfuser.values.INodeNo,
+        name: [u8],
+    ) -> bfuser.filesystem.EntryReply fails { bfuser.errno.Errno } {
+        lookup(parent, name)?
+    }
+
+    fn getattr(
+        _req: bfuser.filesystem.RequestContext,
+        ino: bfuser.values.INodeNo,
+        _handle: Option<bfuser.values.FileHandle>,
+    ) -> bfuser.filesystem.AttrReply fails { bfuser.errno.Errno } {
+        Shared.with_mutex(state, { s => getattr(s, ino)? })
+    }
+
+    fn open(
+        _req: bfuser.filesystem.RequestContext,
+        ino: bfuser.values.INodeNo,
+        _flags: bfuser.flags.OpenFlags,
+        _kill_suid_gid: bool,
+    ) -> bfuser.filesystem.OpenReply fails { bfuser.errno.Errno } {
+        Shared.with_mutex(state, { mut s => handle_open(mut s, ino)? })
+    }
+
+    fn read(
+        _req: bfuser.filesystem.RequestContext,
+        file: bfuser.filesystem.FilePosition,
+        size: u32,
+        _flags: bfuser.flags.OpenFlags,
+        _lock_owner: Option<bfuser.values.LockOwner>,
+    ) -> bfuser.filesystem.DataReply fails { bfuser.errno.Errno } {
+        Shared.with_mutex(state, { s => read_fallback(s, file, size)? })
+    }
+
+    fn release(
+        _req: bfuser.filesystem.RequestContext,
+        _ino: bfuser.values.INodeNo,
+        handle: bfuser.values.FileHandle,
+        _flags: bfuser.flags.OpenFlags,
+        _lock_owner: Option<bfuser.values.LockOwner>,
+        _flush: bool,
+    ) -> () fails { bfuser.errno.Errno } {
+        Shared.with_mutex(state, { mut s => handle_release(mut s, handle) })
+    }
+
+    fn readdir(
+        _req: bfuser.filesystem.RequestContext,
+        dir: bfuser.filesystem.DirectoryPosition,
+        _size: u32,
+    ) -> bfuser.filesystem.DirectoryReply fails { bfuser.errno.Errno } {
+        readdir(dir)?
+    }
+}
