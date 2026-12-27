@@ -49,8 +49,11 @@ examples/notify_inval_inode/smoke.sh
 examples/notify_inval_inode/smoke.sh --notify-store
 ```
 
-With `--no-notify` the script instead verifies the cached content does not
-change, matching upstream's disabled-notification mode. The smoke needs Linux,
+With `--no-notify` the script exercises the disabled-notification clock loop
+across an update interval and checks readable content, clean unmount, and no
+notifier warning. Mount-free tests assert that `Disabled` sends no frames; the
+live check does not require stale kernel cache because the kernel may revalidate
+the opened file independently of FUSE notifications. The smoke needs Linux,
 `/dev/fuse`, and either direct mount permission or a working
 `fusermount3`/`fusermount` helper. It is not part of the mount-free CI job.
 
