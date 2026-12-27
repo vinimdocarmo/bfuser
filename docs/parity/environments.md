@@ -149,7 +149,7 @@ remain unknown. See [`docs/ci.md`](../ci.md).
 
 ## Evidence ledger
 
-Seven evidence records exist at this baseline. Future records live under
+Eight evidence records exist at this baseline. Future records live under
 `docs/parity/evidence/` and use the template in
 [the evidence guide](evidence/README.md). Add one ledger row for each recorded
 run and link it from the changed matrix cells.
