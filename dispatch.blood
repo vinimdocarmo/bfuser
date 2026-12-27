@@ -199,9 +199,7 @@ pub fn dispatch_operation(
             SyncFilesystem.lseek(context, file, whence, move reply)
         },
         .CopyFileRange { source, destination, length, flags, wide } => {
-            let page = if page_size == 0u32 { 4096u32 } else { page_size }
-            let max_len = std.u32.MAX.to_u64() & ~(page.to_u64() - 1u64)
-            let effective_len = if wide { length } else { std.num.min(length, max_len) }
+            let effective_len = bfuser.filesystem.effective_copy_len(length, wide, page_size)
             let reply: Reply<bfuser.filesystem.CopyReply> =
                 outbox.reply_with_meta(context.id, ReplyMeta { copy_wide: wide })
             SyncFilesystem.copy_file_range(context, source, destination, effective_len, flags, move reply)
