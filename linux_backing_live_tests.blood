@@ -8,6 +8,7 @@ priv const LIVE_UPDATED: str = "backing-updated!"
 priv const LIVE_TAIL: str = "TAIL"
 priv const LIVE_REPORTED_SIZE: u64 = 16
 priv const LIVE_TTL: bfuser.filesystem.CacheTime = bfuser.filesystem.CacheTime { seconds: 0 }
+priv const LIVE_RELEASE_WAIT_NS: u64 = 5_000_000_000
 
 priv struct LiveAuthorState {
     priv channel: BackingChannel,
@@ -37,6 +38,8 @@ priv struct LiveClientOutcome {
     priv tail_count: u64 = 0,
     priv stat_before: u64 = 0,
     priv stat_after: u64 = 0,
+    priv releases_seen: u64 = 0,
+    priv release_wait_ok: bool = false,
 }
 
 priv fn live_close_quiet(fd: i32) needs { Kernel } {
@@ -184,6 +187,7 @@ priv fn live_open_author(
 
 priv layer Filesystem.LiveBacking(
     state: view Shared<Mutex<LiveAuthorState>>,
+    release_signal: view std.sync.WaitFlag,
 ): bfuser.filesystem.Filesystem needs { Kernel } {
     fn init(
         _req: bfuser.filesystem.RequestContext,
@@ -287,7 +291,13 @@ priv layer Filesystem.LiveBacking(
         _lock_owner: Option<bfuser.values.LockOwner>,
         _flush: bool,
     ) -> () fails { bfuser.errno.Errno } {
-        Shared.with_mutex(state, { mut s => s.releases += 1 })
+        let done = Shared.with_mutex(state, { mut s => {
+            s.releases += 1
+            s.releases >= 2
+        } })
+        if done {
+            std.sync.WaitFlag.notify_all(release_signal)
+        }
         ()
     }
 }
@@ -360,6 +370,27 @@ priv fn live_client_ops(
     ()
 }
 
+priv fn live_wait_for_releases(
+    author_state: view Shared<Mutex<LiveAuthorState>>,
+    obs: Shared<Mutex<LiveClientOutcome>>,
+    release_signal: view std.sync.WaitFlag,
+) -> bool {
+    let deadline = std.perf.now_ns() + LIVE_RELEASE_WAIT_NS
+    loop {
+        let released = Shared.with_mutex(author_state, { s => s.releases })
+        Shared.with_mutex(obs, { mut o => o.releases_seen = released })
+        if released >= 2 {
+            return true
+        }
+        let now = std.perf.now_ns()
+        if now >= deadline {
+            return false
+        }
+        let remaining = deadline - now
+        let _ = std.sync.WaitFlag.wait_timeout(release_signal, remaining)
+    }
+}
+
 priv fn live_unmount(mountpoint: str) needs { Kernel } {
     let _ = try {
         Kernel.umount2(mountpoint, MNT_DETACH)?
@@ -376,6 +407,8 @@ priv fn live_client_worker(
     mountpoint: str,
     backing_path: str,
     obs: Shared<Mutex<LiveClientOutcome>>,
+    author_state: view Shared<Mutex<LiveAuthorState>>,
+    release_signal: view std.sync.WaitFlag,
 ) -> u64 needs { std.sys.Fs, Kernel } {
     let code: u64 = try {
         live_client_ops(mountpoint, backing_path, obs)?
@@ -383,8 +416,17 @@ priv fn live_client_worker(
     } catch {
         std.sys.IoError { kind, .. } => live_io_code(kind),
     };
+    let final_code = if code != 0 {
+        code
+    } else if live_wait_for_releases(author_state, obs, release_signal) {
+        Shared.with_mutex(obs, { mut o => o.release_wait_ok = true })
+        0u64
+    } else {
+        Shared.with_mutex(obs, { mut o => o.release_wait_ok = false })
+        8u64
+    };
     live_unmount(mountpoint)
-    code
+    final_code
 }
 
 @tag("live")
@@ -449,6 +491,8 @@ test "live Linux passthrough holds one owned backing through release and serves 
         })
         let client_obs = Shared.new_mutex(LiveClientOutcome {})
         defer Shared.release_mutex(move client_obs)
+        let release_signal = std.sync.WaitFlag.new()
+        defer std.sync.WaitFlag.close(move release_signal)
         let transport = LinuxTransport.new(connection)
         let owner_uid = std.os.current_euid() ?? Kernel.getuid()
         let session = bfuser.session.Session.new_with_owner(71, owner_uid)
@@ -456,11 +500,11 @@ test "live Linux passthrough holds one owned backing through release and serves 
         let outcome_result: Result<bfuser.session.SessionOutcome, bfuser.session.SessionFailure> =
             scope {
                 let client = fork {
-                    live_client_worker(mountpoint, backing_path, client_obs)
+                    live_client_worker(mountpoint, backing_path, client_obs, author_state, release_signal)
                 }
                 let run_session = provide {
                     bfuser.session.Connection.Linux(transport.state()),
-                    Filesystem.LiveBacking(author_state),
+                    Filesystem.LiveBacking(author_state, release_signal),
                     bfuser.session.SyncFilesystem.Adapter,
                     std.sys.Stdio.Null,
                 } {
@@ -532,6 +576,8 @@ test "live Linux passthrough holds one owned backing through release and serves 
         assert client.backing_after_write_ok
         assert client.stat_before == LIVE_REPORTED_SIZE
         assert client.stat_after == LIVE_REPORTED_SIZE
+        assert client.releases_seen == 2
+        assert client.release_wait_ok
         assert author.0 >= 40
         assert author.1
         assert author.2 == 2
