@@ -1,0 +1,441 @@
+namespace bfuser.linux
+
+priv const NOTIFIER_ROOT: bfuser.values.INodeNo = bfuser.values.INodeNo.ROOT
+priv const NOTIFIER_TARGET: bfuser.values.INodeNo = bfuser.values.INodeNo { value: 2 }
+priv const NOTIFIER_NOOP: bfuser.values.INodeNo = bfuser.values.INodeNo { value: 3 }
+priv const NOTIFIER_NOTIFY: bfuser.values.INodeNo = bfuser.values.INodeNo { value: 4 }
+priv const NOTIFIER_TARGET_NAME: str = "target"
+priv const NOTIFIER_NOOP_NAME: str = "noop"
+priv const NOTIFIER_NOTIFY_NAME: str = "notify"
+priv const NOTIFIER_TTL: bfuser.filesystem.CacheTime = bfuser.filesystem.CacheTime { seconds: 3600 }
+
+priv struct NotifierLiveState {
+    notifier: bfuser.notifier.Notifier,
+    target_size: u64 = 3,
+    target_lookups: u64 = 0,
+    noop_lookups: u64 = 0,
+    notify_lookups: u64 = 0,
+    target_lookups_at_noop: u64 = 0,
+    target_lookups_before_notify: u64 = 0,
+    notification_attempts: u64 = 0,
+    notification_ok: bool = false,
+    notification_errno: i32 = 0,
+    offered_abi_major: u32 = 0,
+    offered_abi_minor: u32 = 0,
+    offered_flags: u64 = 0,
+    reply_flags: u64 = 0,
+    negotiated_flags: u64 = 0,
+    kernel_capabilities: u64 = 0,
+}
+
+@derive(Copy)
+priv struct NotifierClientOutcome {
+    stage: u64 = 0,
+    worker_code: u64 = 0,
+    noop_ok: bool = false,
+    notify_ok: bool = false,
+    initial_size: u64 = 0,
+    cached_size_after_noop: u64 = 0,
+    notified_size: u64 = 0,
+}
+
+priv fn notifier_bytes_eq(data: [u8], text: str) -> bool {
+    if data.len() != text.len() {
+        return false
+    }
+    for i in 0..data.len() {
+        if data[i] != text.byte(i) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn notifier_attr(
+    ino: bfuser.values.INodeNo,
+    size: u64,
+    kind: bfuser.values.FileType,
+    perm: u32,
+    nlink: u32,
+) -> bfuser.values.FileAttr {
+    bfuser.values.FileAttr {
+        ino,
+        size,
+        blocks: 0,
+        atime: bfuser.values.Timestamp.EPOCH,
+        mtime: bfuser.values.Timestamp.EPOCH,
+        ctime: bfuser.values.Timestamp.EPOCH,
+        crtime: bfuser.values.Timestamp.EPOCH,
+        kind,
+        perm: bfuser.flags.Mode.permissions_of(perm),
+        nlink,
+        uid: 0,
+        gid: 0,
+        rdev: 0,
+        blksize: 4096,
+        flags: 0,
+    }
+}
+
+priv fn notifier_root_attr() -> bfuser.values.FileAttr {
+    notifier_attr(NOTIFIER_ROOT, 0, .Directory, 0o755, 2)
+}
+
+priv fn notifier_entry_with_ttl(
+    ino: bfuser.values.INodeNo,
+    size: u64,
+    attr_ttl: bfuser.filesystem.CacheTime,
+) -> bfuser.filesystem.EntryReply {
+    bfuser.filesystem.EntryReply {
+        attr: notifier_attr(ino, size, .RegularFile, 0o644, 1),
+        generation: bfuser.values.Generation { value: 0 },
+        entry_ttl: NOTIFIER_TTL,
+        attr_ttl,
+    }
+}
+
+priv fn notifier_entry(ino: bfuser.values.INodeNo, size: u64) -> bfuser.filesystem.EntryReply {
+    notifier_entry_with_ttl(ino, size, NOTIFIER_TTL)
+}
+
+priv fn notifier_attr_reply(attr: bfuser.values.FileAttr) -> bfuser.filesystem.AttrReply {
+    bfuser.filesystem.AttrReply { attr: attr.clone(), ttl: NOTIFIER_TTL }
+}
+
+priv layer Filesystem.LiveNotifier(
+    state: view Shared<Mutex<NotifierLiveState>>,
+): bfuser.filesystem.Filesystem needs { bfuser.session.Connection } {
+    fn init(
+        _req: bfuser.filesystem.RequestContext,
+        mut config: bfuser.filesystem.KernelConfig,
+    ) -> () fails { bfuser.filesystem.InitError } {
+        let notifier = bfuser.notifier.Notifier.from_config(config)
+        Shared.with_mutex(state, { mut s => {
+            s.notifier = notifier
+            s.offered_abi_major = config.version.major
+            s.offered_abi_minor = config.version.minor
+            s.offered_flags = config.offered.bits
+            s.reply_flags = bfuser.filesystem.KernelConfig.reply_flags(config).bits
+            s.negotiated_flags = bfuser.filesystem.KernelConfig.negotiated(config).bits
+            s.kernel_capabilities = config.capabilities().bits
+        } })
+    }
+
+    fn lookup(
+        _req: bfuser.filesystem.RequestContext,
+        parent: bfuser.values.INodeNo,
+        name: [u8],
+    ) -> bfuser.filesystem.EntryReply fails { bfuser.errno.Errno } {
+        if parent != NOTIFIER_ROOT {
+            fail bfuser.errno.Errno.ENOENT
+        }
+        if notifier_bytes_eq(name, NOTIFIER_TARGET_NAME) {
+            let size = Shared.with_mutex(state, { mut s => {
+                s.target_lookups += 1
+                s.target_size
+            } })
+            return notifier_entry(NOTIFIER_TARGET, size)
+        }
+        if notifier_bytes_eq(name, NOTIFIER_NOOP_NAME) {
+            Shared.with_mutex(state, { mut s => {
+                s.noop_lookups += 1
+                s.target_lookups_at_noop = s.target_lookups
+                s.target_size = 4
+            } })
+            return notifier_entry_with_ttl(NOTIFIER_NOOP, 0, bfuser.filesystem.CacheTime { seconds: 0 })
+        }
+        if notifier_bytes_eq(name, NOTIFIER_NOTIFY_NAME) {
+            Shared.with_mutex(state, { mut s => s.notify_lookups += 1 })
+            return notifier_entry_with_ttl(NOTIFIER_NOTIFY, 0, bfuser.filesystem.CacheTime { seconds: 0 })
+        }
+        fail bfuser.errno.Errno.ENOENT
+    }
+
+    fn getattr(
+        _req: bfuser.filesystem.RequestContext,
+        ino: bfuser.values.INodeNo,
+        _handle: Option<bfuser.values.FileHandle>,
+    ) -> bfuser.filesystem.AttrReply fails { bfuser.errno.Errno } {
+        if ino == NOTIFIER_ROOT {
+            return notifier_attr_reply(notifier_root_attr())
+        }
+        if ino == NOTIFIER_TARGET {
+            let size = Shared.with_mutex(state, { s => s.target_size })
+            return notifier_attr_reply(notifier_attr(NOTIFIER_TARGET, size, .RegularFile, 0o644, 1))
+        }
+        if ino == NOTIFIER_NOOP {
+            return notifier_attr_reply(notifier_attr(NOTIFIER_NOOP, 0, .RegularFile, 0o644, 1))
+        }
+        if ino == NOTIFIER_NOTIFY {
+            let pending: Option<bfuser.notifier.Notifier> = Shared.with_mutex(state, { mut s =>
+                if s.notification_attempts == 0u64 {
+                    s.target_size = 5
+                    s.target_lookups_before_notify = s.target_lookups
+                    .Some(s.notifier.clone())
+                } else {
+                    .None
+                }
+            })
+            if pending is .Some(notifier) {
+                let target_name: Vec<u8> = std.bytes.of_str(NOTIFIER_TARGET_NAME)
+                let result: Result<(), bfuser.notifier.NotifierError> =
+                    try bfuser.notifier.Notifier.inval_entry_connection(
+                        notifier,
+                        NOTIFIER_ROOT,
+                        target_name,
+                    )
+                match result {
+                    .Ok(()) => Shared.with_mutex(state, { mut s => {
+                        s.notification_attempts += 1
+                        s.notification_ok = true
+                    } }),
+                    .Err(error) => {
+                        Shared.with_mutex(state, { mut s => {
+                            s.notification_attempts += 1
+                            s.notification_errno = error.errno().code()
+                        } })
+                        fail error.errno()
+                    },
+                }
+            }
+            return notifier_attr_reply(notifier_attr(NOTIFIER_NOTIFY, 0, .RegularFile, 0o644, 1))
+        }
+        fail bfuser.errno.Errno.ENOENT
+    }
+}
+
+priv fn notifier_stage(obs: Shared<Mutex<NotifierClientOutcome>>, stage: u64) {
+    Shared.with_mutex(obs, { mut o => o.stage = stage })
+}
+
+priv fn notifier_io_code(kind: std.sys.IoKind) -> u64 {
+    match kind {
+        .NotFound => 2u64,
+        .Denied => 3u64,
+        .Invalid => 4u64,
+        .UnexpectedEof => 5u64,
+        .Other { code } => if code > 0 { code.to_u64() } else { 6u64 },
+        _ => 7u64,
+    }
+}
+
+priv fn notifier_client_ops(
+    mountpoint: str,
+    obs: Shared<Mutex<NotifierClientOutcome>>,
+) -> () needs { std.sys.Fs } fails { std.sys.IoError } {
+    let target_path = std.path.join(mountpoint, NOTIFIER_TARGET_NAME)
+    let noop_path = std.path.join(mountpoint, NOTIFIER_NOOP_NAME)
+    let notify_path = std.path.join(mountpoint, NOTIFIER_NOTIFY_NAME)
+
+    notifier_stage(obs, 1)
+    let initial_size = std.sys.Fs.stat(target_path)?.len
+    let _ = std.sys.Fs.stat(noop_path)?
+    let cached_size_after_noop = std.sys.Fs.stat(target_path)?.len
+    Shared.with_mutex(obs, { mut o => {
+        o.initial_size = initial_size
+        o.cached_size_after_noop = cached_size_after_noop
+        o.noop_ok = true
+    } })
+
+    notifier_stage(obs, 2)
+    let _ = std.sys.Fs.stat(notify_path)?
+    let _ = std.sys.Fs.stat(notify_path)?
+    let notified_size = std.sys.Fs.stat(target_path)?.len
+    Shared.with_mutex(obs, { mut o => {
+        o.notified_size = notified_size
+        o.notify_ok = true
+        o.stage = 3
+    } })
+    ()
+}
+
+priv fn notifier_unmount(mountpoint: str) needs { Kernel } {
+    let _ = try {
+        Kernel.umount2(mountpoint, MNT_DETACH)?
+        true
+    } catch {
+        std.os.Errno { code } => {
+            let _ = code
+            false
+        }
+    }
+}
+
+priv fn notifier_client_worker(
+    mountpoint: str,
+    obs: Shared<Mutex<NotifierClientOutcome>>,
+) -> u64 needs { std.sys.Fs, Kernel } {
+    let code: u64 = try {
+        notifier_client_ops(mountpoint, obs)?
+        0u64
+    } catch {
+        std.sys.IoError { kind, .. } => notifier_io_code(kind),
+    };
+    notifier_unmount(mountpoint)
+    code
+}
+
+@tag("live")
+@target(os: "linux")
+@timeout(ms: 10000)
+test "live Linux entry invalidation refreshes the kernel entry cache" {
+    provide {
+        std.sys.Host,
+        std.os.Libc,
+        MountSyscalls.Native,
+        NativeWritevSys,
+        Kernel.Libc,
+        std.tasks.PoolTasks,
+    } {
+        let dir = std.test.TempDir.with_prefix("bfuser-live-notifier")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let mountpoint = std.path.join(dir.path().clone(), "mnt")
+        std.sys.Fs.create_dir(mountpoint)?
+        let options: Vec<MountOption> = []
+        options.push(.FsName("bfuser-live-notifier"))
+        options.push(.DefaultPermissions)
+        let config = Config {
+            mount_options: options,
+            acl: .Owner,
+            n_threads: .None,
+            clone_fd: false,
+        }
+        let init = init_options(config)?
+        let direct: DirectMountResult = try {
+            mount_direct(mountpoint, config)?
+        } catch {
+            err => {
+                if err == bfuser.errno.Errno.ENOENT
+                    || err == bfuser.errno.Errno.EACCES
+                    || err == bfuser.errno.Errno.EPERM
+                    || err == bfuser.errno.Errno.ENODEV {
+                    std.test.skip("requires privileged direct /dev/fuse mount")
+                    return
+                }
+                fail err
+            },
+        };
+        let mounted_opt: Option<Mounted> = match move direct {
+            .Fallback(_) => .None,
+            .Mounted { connection, owner } => .Some(Mounted { connection, owner }),
+        };
+        let .Some(mounted) = mounted_opt else {
+            std.test.skip("requires privileged direct /dev/fuse mount")
+            return
+        };
+        let Mounted { connection, owner } = move mounted
+        let author_state = Shared.new_mutex(NotifierLiveState {
+            notifier: bfuser.notifier.Notifier.new(bfuser.flags.InitFlags.empty(), .None),
+        })
+        defer Shared.release_mutex(move author_state)
+        let client_obs = Shared.new_mutex(NotifierClientOutcome {})
+        defer Shared.release_mutex(move client_obs)
+        let transport = LinuxTransport.new(connection)
+        let owner_uid = std.os.current_euid() ?? Kernel.getuid()
+        let session = bfuser.session.Session.new_with_owner(72, owner_uid)
+        defer bfuser.session.Session.release(move session)
+        let outcome_result: Result<bfuser.session.SessionOutcome, bfuser.session.SessionFailure> =
+            scope {
+                let client = fork {
+                    notifier_client_worker(mountpoint, client_obs)
+                }
+                let run_session = provide {
+                    bfuser.session.Connection.Linux(transport.state()),
+                    Filesystem.LiveNotifier(author_state),
+                    bfuser.session.SyncFilesystem.Adapter,
+                    std.sys.Stdio.Null,
+                } {
+                    try bfuser.session.Session.run(session, init)
+                }
+                if run_session.is_err() {
+                    notifier_unmount(mountpoint)
+                }
+                let client_code = client.join_ok()
+                Shared.with_mutex(client_obs, { mut o => o.worker_code = client_code })
+                run_session
+            };
+        let session_ran = outcome_result.is_ok()
+        let outcome = match move outcome_result {
+            .Ok(value) => value,
+            .Err(failure) => {
+                let _ = failure
+                bfuser.session.SessionOutcome { session_id: 0, negotiated: .None, destroyed: false }
+            },
+        };
+        let client = Shared.with_mutex(client_obs, { o => o })
+        let author = Shared.with_mutex(author_state, { s => (
+            s.target_size,
+            s.target_lookups,
+            s.noop_lookups,
+            s.notify_lookups,
+            s.target_lookups_at_noop,
+            s.target_lookups_before_notify,
+            s.notification_attempts,
+            s.notification_ok,
+            s.notification_errno,
+            s.offered_abi_major,
+            s.offered_abi_minor,
+            s.offered_flags,
+            s.reply_flags,
+            s.negotiated_flags,
+            s.kernel_capabilities,
+        ) })
+        let negotiated_major: u32 = match outcome.negotiated {
+            .Some(value) => value.version.major,
+            .None => 0,
+        }
+        let negotiated_minor: u32 = match outcome.negotiated {
+            .Some(value) => value.version.minor,
+            .None => 0,
+        }
+        let taken = LinuxTransport.take_connection(move transport)
+        let connection_present = taken.is_some()
+        let detached_ok = match move taken {
+            .Some(connection) => {
+                let attempt: Result<UnmountOutcome, bfuser.errno.Errno> = try {
+                    owner.try_unmount(connection)?
+                };
+                let ok = match attempt {
+                    .Ok(detached) => detached == .ConnectionGone || detached == .Detached,
+                    .Err(error) => {
+                        let _ = error
+                        false
+                    },
+                };
+                LinuxConnection.close(move connection)
+                ok
+            },
+            .None => false,
+        };
+        let still_attached = owner.is_attached()
+        std.sys.Stdio.eprintln(
+            "bfuser-live-notifier entry-invalidation: negotiated=${negotiated_major}.${negotiated_minor} offered_flags=${author.11} reply_flags=${author.12} negotiated_flags=${author.13} kernel_capabilities=${author.14} initial_size=${client.initial_size} cached_size_after_noop=${client.cached_size_after_noop} notified_size=${client.notified_size} target_lookups=${author.1} notification_attempts=${author.6} notification_ok=${author.7}",
+        )
+        assert session_ran
+        assert outcome.destroyed
+        assert negotiated_major == 7
+        assert negotiated_minor >= 6
+        assert client.worker_code == 0
+        assert client.stage == 3
+        assert client.noop_ok
+        assert client.notify_ok
+        assert client.initial_size == 3
+        assert client.cached_size_after_noop == 3
+        assert client.notified_size == 5
+        assert author.0 == 5
+        assert author.1 == 2
+        assert author.2 == 1
+        assert author.3 == 1
+        assert author.4 == 1
+        assert author.5 == 1
+        assert author.6 == 1
+        assert author.7
+        assert author.8 == 0
+        assert author.9 == 7
+        assert author.10 >= 6
+        assert author.13 != 0
+        assert connection_present
+        assert detached_ok
+        assert !still_attached
+    }
+}
