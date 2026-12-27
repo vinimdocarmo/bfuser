@@ -4,7 +4,7 @@
 - Lane: XFSTESTS-async (fuse-xfstests baseline)
 - Scope: Pinned `fuse-xfstests` session-thread `--async` variant through `examples/simple --async --data-dir --auto-unmount` at `b461302` with the bounded write log (`fc4d2b5`) and signal-preserving runner (`15c74ca`), using the documented three-phase `run-xfstests.sh` contract. Actual baseline, including timeout, fixture lock/permission failures, OOM-kill cascade, and unsupported idmapped/ACL mounts; not a parity pass and no matrix cell marked pass.
 - Outcome: fail (main phase interrupted by bounded timeout; idmapped/ACL not reached)
-- Started at (UTC): 2026-12-27T15:29:43Z
+- Started at (UTC): 2026-12-27T15:29:44Z (timeline `start` marker 15:29:43Z)
 
 ## Metadata
 
@@ -43,7 +43,7 @@ The documented selection is 743 generic tests: 723 main (`781 auto - 58 pinned e
 
 | Phase | Outcome | Observed result | Notes |
 | --- | --- | --- | --- |
-| main | fail (interrupted by bounded timeout) | `Interrupted!`; `Ran: 326`, `Not run: 202`, `Failures: 80`, `Failed 80 of 326 tests`; partial log has 43 passed, 80 failed, 202 not run, 25 expunged, and `generic/355` started without result | The signal-preserving runner copied the partial result tree (16 MB, 655 files) plus `terminated.txt` and metadata, and cleaned the disposable run tree; outer `timeout` returned 124, runner recorded `exit_status=143` and `phase_completed=no` |
+| main | fail (interrupted by bounded timeout) | `Interrupted!`; `Ran: 326`, `Not run: 202`, `Failures: 80`, `Failed 80 of 326 tests`; partial log has 43 passed, 80 failed, 202 not run, 25 expunged, and `generic/355` started without result | The signal-preserving runner preserved the partial results tree (16 MB, 667 files, including `terminated.txt` and metadata), and cleaned the disposable run tree; outer `timeout` returned 124, runner recorded `exit_status=143` and `phase_completed=no` |
 | idmapped | fail (fixture incompatible; not reached by runner) | 7 idmapped tests not executed; direct fixture probe `--idmap` exited 2 without mounting (async also exited 2) | `examples/simple`: `--idmap is not supported: the simple layer does not negotiate idmapped mounts` |
 | acl | fail (fixture incompatible; not reached by runner) | 13 acl tests not executed; direct fixture probe `--posix-acl` exited 2 without mounting | `examples/simple`: `--posix-acl is not supported: the simple layer does not implement POSIX ACLs` |
 
@@ -108,9 +108,9 @@ phase_log=/tmp/xfstests-async-results/xfstests.log
 
 - Persistent store lock race on rapid unmount/remount: 28 `persistent simple store is already locked` mount-log messages (2 scratchdev + 26 testdev) break cycle/remount paths such as `generic/030`, `135`, `192`/`193`, and `248`-`251`/`258`-`266`.
 - Fixture permission mismatches: `generic/125` `ftrunc` EACCES and `generic/126` `fs_perms` output mismatch.
-- OOM: from `generic/285` onward, the fixture process is OOM-killed repeatedly (61 captured fuser OOM kills, anon-rss ~4.5-5.3 GB in these captures, `task_memcg` for this container on the shared host), triggering `_check_dmesg` failures and mount-retry lock failures.
+- OOM: from `generic/285` onward, the fixture process is OOM-killed repeatedly (61 captured fuser OOM kills, anon-rss typically ~4.5-5.3 GB with a minimum of ~3.7 GB at `generic/352`, `task_memcg` for this container on the shared host), triggering `_check_dmesg` failures and mount-retry lock failures.
 - Fixture still rejects `--idmap` and `--posix-acl` (exit 2), so the idmapped and ACL phases cannot mount or execute.
-- The main phase did not complete within 20 minutes; 397 included main tests plus all idmapped/ACL tests were not run. This is a baseline failure, not a parity pass.
+- The main phase did not complete within 20 minutes; 397 included main tests were not reached and all idmapped/ACL tests were not executed. This is a baseline failure, not a parity pass.
 
 ## Artifacts
 

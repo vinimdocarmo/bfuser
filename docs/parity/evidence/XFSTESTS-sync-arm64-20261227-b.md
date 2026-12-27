@@ -43,7 +43,7 @@ The documented selection is 743 generic tests: 723 main (`781 auto - 58 pinned e
 
 | Phase | Outcome | Observed result | Notes |
 | --- | --- | --- | --- |
-| main | fail (interrupted by bounded timeout) | `Interrupted!`; `Ran: 272`, `Not run: 151`, `Failures: 87`, `Failed 87 of 272 tests`; partial log has 33 passed, 87 failed, 151 not run, 19 expunged, and `generic/292` started without result | The runner copied 589 result files (17 MB) plus `terminated.txt` and metadata; outer `timeout` returned 137 after its 30 s kill-after expired while deleting the staged run tree (no mounts remained at inspection; the leftover run tree was in the removed disposable container). Runner recorded `exit_status=143` and `phase_completed=no` |
+| main | fail (interrupted by bounded timeout) | `Interrupted!`; `Ran: 272`, `Not run: 151`, `Failures: 87`, `Failed 87 of 272 tests`; partial log has 33 passed, 87 failed, 151 not run, 19 expunged, and `generic/292` started without result | The runner preserved the partial results tree (589 files, 17 MB), including `terminated.txt` and metadata; outer `timeout` returned 137 after its 30 s kill-after, while the runner had recorded `exit_status=143` and `phase_completed=no` |
 | idmapped | fail (fixture incompatible; not reached by runner) | 7 idmapped tests not executed; direct fixture probe `--idmap` exited 2 without mounting | `examples/simple`: `--idmap is not supported: the simple layer does not negotiate idmapped mounts` |
 | acl | fail (fixture incompatible; not reached by runner) | 13 acl tests not executed; direct fixture probe `--posix-acl` exited 2 without mounting | `examples/simple`: `--posix-acl is not supported: the simple layer does not implement POSIX ACLs` |
 
@@ -53,7 +53,7 @@ Main-phase per-test summary (full logs and list in artifacts):
 - Failed (87):
   - Fixture store lock race: `generic/030` (scratch cycle mount failed; mount log contains `persistent simple store is already locked` for `scratchdev`; 2 scratchdev lock messages total).
   - Fixture permission semantics: `generic/125` (`src/ftrunc` as `fsgqa` got `open failed: Permission denied`) and `generic/126` (`fs_perms` output mismatch with expected ALLOW/deny outcomes) — both are fixture permission mismatches; `generic/125` also coincides with the first fuser OOM kill.
-  - OOM/dmesg cascade after `generic/125`: 84 failures. Container dmesg records a global OOM kill of the fixture process (`task_memcg` for this container, `task=fuser`, PID 79432, total-vm 18,432,484 kB, anon-rss 1,333,128 kB, `oom_score_adj=250`) at 14:58 UTC. `generic/125` failed with transport-endpoint errors; 75 `*.dmesg` files record subsequent fuser OOM kills; 80 failed tests report `_check_dmesg: something found in dmesg` (including `generic/125` and `generic/133`/`192`/`193`/`210`), 4 more (`generic/170`-`173`) fail with output mismatch from failed mount retries, and `generic/288` exits 137 with a killed check line. Subsequent mount retries also logged 8 `testdev` `already locked` messages.
+  - OOM/dmesg cascade after `generic/125`: 84 failures. Container dmesg records a global OOM kill of the fixture process (`task_memcg` for this container, `task=fuser`, PID 79432, total-vm 18,432,484 kB, anon-rss 1,333,128 kB, `oom_score_adj=250`) at 14:58 UTC. `generic/125` failed with transport-endpoint errors. Across the full run, 81 failed tests report `_check_dmesg: something found in dmesg` (including `generic/125` and `generic/288`); excluding `generic/125`, 80 post-125 dmesg failures plus 4 mount-retry output mismatches (`generic/170`-`173`) make the 84 cascade failures. 75 `*.dmesg` files record fuser OOM kills (including `generic/125`), while the other 6 dmesg files (`generic/284`, `287`, `288`, `289`, `290`, `291`) record non-fuser OOM kills from the shared host yet still trigger `_check_dmesg`. Subsequent mount retries also logged 8 `testdev` `already locked` messages.
 - Expunged upstream exclusions logged (19): `generic/003`, `006`, `007`, `011`, `062`, `069`, `070`, `074`, `086`, `089`, `099`, `103`, `105`, `109`, `117`, `120`, `127`, `130`, `208`.
 - Partial/incomplete test: `generic/292` was started when `TERM` arrived and has no result line.
 - Not reached: 451 of the 723 included main tests were not started before the timeout; all 7 idmapped and 13 acl tests were not reached by the runner.
@@ -105,11 +105,11 @@ phase_log=/tmp/xfstests-sync-results/xfstests.log
 
 ## Remaining blockers
 
-- OOM: the fixture process grows large enough for the shared host's global OOM killer to kill it at `generic/125` (and repeatedly thereafter); 75 main-phase tests have fuser OOM kills in their captured dmesg. This derails the main phase and triggers `_check_dmesg`/mount-failure cascades under the host memory pressure.
+- OOM: the fixture process grows large enough for the shared host's global OOM killer to kill it at `generic/125` (and repeatedly thereafter); 75 captured dmesg files record fuser OOM kills (74 after `generic/125`), and 6 others record non-fuser host OOM kills yet still trigger `_check_dmesg`. This derails the main phase and triggers `_check_dmesg`/mount-failure cascades under the host memory pressure.
 - Persistent store lock race on rapid unmount/remount: `examples/simple` reports `persistent simple store is already locked` (2 scratchdev + 8 testdev occurrences), causing cycle-mount failures (`generic/030` and retries).
 - Permission semantics mismatches: `generic/125` `ftrunc` permission denied and `generic/126` `fs_perms` output mismatch.
 - Fixture still rejects `--idmap` and `--posix-acl` (exit 2), so the idmapped and ACL phases cannot mount or execute.
-- The main phase did not complete within 30 minutes; 451 included main tests plus all idmapped/ACL tests were not run. This is a baseline failure, not a parity pass.
+- The main phase did not complete within 30 minutes; 451 included main tests were not reached and all idmapped/ACL tests were not executed. This is a baseline failure, not a parity pass.
 
 ## Artifacts
 
