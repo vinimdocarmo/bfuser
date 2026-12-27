@@ -28,7 +28,7 @@ pass. Privileged direct mounts need root or `CAP_SYS_ADMIN`, and non-root
 ## Live Linux workflow
 
 [`.github/workflows/live-linux.yml`](../.github/workflows/live-linux.yml) is the
-native privileged `/dev/fuse` lane for the already runnable live coverage. It is
+native `/dev/fuse` live lane for the already runnable live coverage. It is
 not a PR workflow: no `pull_request` trigger is present, it references no
 secrets, and it has only `contents: read` permission. It runs on:
 
@@ -41,8 +41,19 @@ The workflow uses the same native `ubuntu-24.04` / `ubuntu-24.04-arm` matrix and
 the same checksum-pinned Blood v0.0.23 install step as the mount-free workflow.
 It does not use a container, CPU emulation, or a self-hosted runner.
 
-The lane runs as root via passwordless `sudo` on the hosted runner host. Before
-running any test it probes and records the actual environment:
+The workflow first runs a distinct unprivileged helper case as the non-root
+runner user, before the root lane can create root-owned build state. It
+requires a real non-root uid/euid, opens `/dev/fuse`, detects the helper, and
+runs `blood test --no-color --show-output --engine native --tag live-unprivileged`.
+It requires a nonempty, no-skip native test selection and
+records uid, capability, helper, and per-case outcome separately in
+`unprivileged-metadata.txt` and `unprivileged-results.tsv`. It does not modify
+`/etc/fuse.conf` or gain privileges; missing prerequisites are `not-verified`,
+never a pass.
+
+The root lane still runs as root via passwordless `sudo` on the hosted runner
+host, even if the unprivileged case could not run, so its results are always
+collected. Before running any test it probes and records the actual environment:
 
 - `/dev/fuse` exists as a character device and can be opened;
 - `fuse` is listed in `/proc/filesystems`;
@@ -78,14 +89,16 @@ notifier live test's `negotiated=...` ABI and raw flag values) in
 `root-live-tests.log` and `metadata.txt` without adding per-test noise or
 inferring feature status from it.
 
-`scripts/live/run-live-ci.sh` writes `metadata.txt`, `results.tsv`, per-command
-logs, and a separate `posix-suites.txt` under the runner temp directory. The
-workflow publishes them to the step summary and uploads them as a run artifact.
-Prerequisite detection is fail-closed: a missing `/dev/fuse`, mount permission,
-capability, helper, or native machine records the live cases as
-`not-verified` and exits non-zero; it never counts a missing prerequisite as a
-pass. The root test summary is parsed so `failed`, `refused`, or `skipped` cases
-and an empty selection fail or report `not-verified` instead of passing.
+`scripts/live/run-live-ci-unprivileged.sh` and `scripts/live/run-live-ci.sh`
+write their separate metadata, results, per-command logs, and the shared
+`posix-suites.txt` under the runner temp directory. The workflow publishes all
+of them to the step summary and uploads them as a run artifact, then fails the
+job if either the unprivileged or root step did not succeed. Prerequisite
+detection is fail-closed: a missing `/dev/fuse`, mount permission, capability,
+helper, or native machine records the affected cases as `not-verified` and
+exits non-zero; it never counts a missing prerequisite as a pass. The test
+summaries are parsed so `failed`, `refused`, or `skipped` cases and an empty or
+missing native selection fail or report `not-verified` instead of passing.
 
 The pinned `pjdfstest` and `fuse-xfstests` suites are intentionally not bound to
 this lane. The runnable `examples/simple` now persists a Blood-native snapshot
@@ -170,13 +183,14 @@ smoke commands exited 0. Its per-target records are
 artifacts record kernel, runner, libc, privilege, `/dev/fuse`, helper, and
 per-case outcomes, but not FUSE ABI or negotiated capability flags, which
 remain unknown for that run. The two `examples/simple/persistence_smoke.sh`
-cases and `--show-output` ABI diagnostics were added after that run and await
-the next hosted live run. The root live command excluded `live-unprivileged`,
-so unprivileged mode remains pending. Pinned pjdfstest and fuse-xfstests were
-reported separately as `not-run-fixture-incompatible` and remain pending; the
-canonical fetched consumer was not exercised. Full live async coverage,
-feature-specific live rows, and parity row outcomes remain pending. Neither
-workflow marks a parity row as passing.
+cases, `--show-output` ABI diagnostics, and the distinct unprivileged helper
+case were added after that run and await the next hosted live run. The first
+run's root command excluded `live-unprivileged`, so unprivileged evidence is
+still pending until that rerun. Pinned pjdfstest and fuse-xfstests were reported
+separately as `not-run-fixture-incompatible` and remain pending; the canonical
+fetched consumer was not exercised. Full live async coverage, feature-specific
+live rows, and parity row outcomes remain pending. Neither workflow marks a
+parity row as passing.
 
 The live workflow's run metadata and per-case results are attached to each run
 as artifacts. A hosted live run becomes evidence only after its run record is
