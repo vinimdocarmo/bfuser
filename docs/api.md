@@ -114,15 +114,15 @@ column names types in `bfuser.filesystem` unless stated otherwise. The default i
 | `statfs` | `StatfsReply` | Empty counts, block size 512, name limit 255, and fragment size zero. |
 | `access` | `()` | Takes an access mask. The kernel performs checks instead when `DefaultPermissions` applies. |
 | `setxattr`, `removexattr` | `()` | `setxattr` carries Linux's ACL-related `kill_sgid` bit. There is no macOS resource fork position. A missing attribute uses `Errno.NO_XATTR`. |
-| `getxattr`, `listxattr` | `XattrReply` | Size zero queries bytes required; otherwise answer with the bytes or `ERANGE`. List names are NUL-separated. `XattrReply.from_bytes` applies this size contract. |
+| `getxattr`, `listxattr` | `XattrReply` | Size zero queries bytes required; otherwise answer with the bytes or `ERANGE`. List names are NUL-separated. `XattrReply.from_bytes` applies this size contract and `XattrReply.from_names` encodes the NUL-separated list first. |
 | `getlk`, `setlk`, `flock` | `LockReply` for `getlk`; `()` otherwise | `flock` defaults to `setlk` on `0..=i64.MAX`, preserving owner, type, PID, and wait choice. The kernel negotiates POSIX and BSD flock separately. |
 | `bmap` | `BlockReply` | Applies to block-device backed filesystems. |
-| `ioctl` | `IoctlReply` | Integer result and bounded output bytes. The session rejects unrestricted ioctl with `ENOSYS` before calling the filesystem. |
+| `ioctl` | `IoctlReply` | Integer result and bounded output bytes. The session rejects unrestricted ioctl with `ENOSYS` before calling the filesystem. Output longer than `out_size` is passed through; the kernel fails the call with `EIO`. |
 | `poll` | `bfuser.flags.PollEvents` | `bfuser.flags.PollFlags.FUSE_POLL_SCHEDULE_NOTIFY` requests wakeups. The callback receives a `PollHandle` only when the kernel sets that bit. |
 | `fallocate` | `()` | Uses file position, length, and allocation flags. |
 | `lseek` | `SeekReply` | Uses file position and seek origin. |
 | `copy_file_range` | `CopyReply` | Independent source and destination positions, 64-bit length and count, and a distinct 64-bit flag type. |
-| `syncfs` | `()` | Whole-filesystem durability. Delivery depends on ABI, `FUSE_HAS_SYNCFS`, and kernel privilege and mount-type rules. |
+| `syncfs` | `()` | Whole-filesystem durability. On ordinary mounts the kernel offers `FUSE_HAS_SYNCFS` from ABI 7.47 only with `CAP_SYS_ADMIN` in the initial user namespace; otherwise `syncfs(2)` succeeds without a callback. `fuseblk` and virtiofs connections from `from_fd` get the call regardless. |
 
 Rust binds a typed sync reply to the request and wraps typed async results in
 futures. The foundation exposes the shared operation results and one set of

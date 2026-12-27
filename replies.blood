@@ -137,6 +137,16 @@ pub fn XattrReply.from_bytes(move data: Vec<u8>, size: u32) -> XattrReply fails 
     if size == 0 { .Size(len.to_u32()) } else { .Data(move data) }
 }
 
+/// Join attribute names as Linux `listxattr` expects and apply the size contract.
+pub fn XattrReply.from_names(move names: Vec<Vec<u8>>, size: u32) -> XattrReply fails { bfuser.errno.Errno } {
+    let data = std.bytes.Bytes.new()
+    for name in move names {
+        data.push_bytes(name)
+        data.push_byte(0)
+    }
+    XattrReply.from_bytes(data.into_vec(), size)?
+}
+
 pub struct DirectoryEntry {
     pub ino: bfuser.values.INodeNo,
     pub kind: bfuser.values.FileType,

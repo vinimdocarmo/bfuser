@@ -269,7 +269,8 @@ pub service Filesystem {
         fail bfuser.errno.Errno.ENOSYS
     }
 
-    /// Only restricted ioctl is delivered. The response data must fit out_size.
+    /// Only restricted ioctl is delivered. Output data may be shorter than out_size; a longer
+    /// reply makes the kernel fail the call with EIO.
     fn ioctl(_req: RequestContext, _ino: bfuser.values.INodeNo, _handle: bfuser.values.FileHandle, _flags: bfuser.flags.IoctlFlags, _cmd: u32, _input: [u8], _out_size: u32) -> IoctlReply fails { bfuser.errno.Errno } {
         fail bfuser.errno.Errno.ENOSYS
     }
@@ -290,6 +291,10 @@ pub service Filesystem {
         fail bfuser.errno.Errno.ENOSYS
     }
 
+    /// Whole-filesystem durability. `ENOSYS` makes the kernel stop asking for the connection.
+    /// On ordinary mounts the kernel offers `FUSE_HAS_SYNCFS` from 7.47 only with
+    /// `CAP_SYS_ADMIN` in the initial user namespace; otherwise `syncfs(2)` succeeds without
+    /// calling the filesystem. `fuseblk` and virtiofs connections from `from_fd` call it anyway.
     fn syncfs(_req: RequestContext, _ino: bfuser.values.INodeNo) -> () fails { bfuser.errno.Errno } {
         fail bfuser.errno.Errno.ENOSYS
     }
