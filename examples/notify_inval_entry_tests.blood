@@ -132,3 +132,31 @@ test "notify_inval_entry update emits invalidation and expire frames through the
         assert (bfuser.filesystem.Filesystem.readdir(REQUEST, dir_at(ROOT, 0), 4096)?).entries[0].name == std.bytes.of_str("Time_is_700")
     }
 }
+
+test "notify_inval_entry connection update sends invalidation and expiry frames" {
+    let state = Shared.new_mutex(EntryClockState.new(100, TIMEOUT))
+    defer Shared.release_mutex(move state)
+    let link = bfuser.session.MemoryConnection.new()
+    defer link.release()
+    provide {
+        Filesystem.EntryClock(Shared.share(state)),
+        bfuser.session.Connection.Memory(link.state()),
+    } {
+        let _ = bfuser.filesystem.Filesystem.lookup(REQUEST, ROOT, std.bytes.of_str("Time_is_100"))?
+        let invalidate = bfuser.notifier.Notifier.new(bfuser.flags.InitFlags.empty(), .None)
+        update_name_connection(state, 200, .Invalidate, invalidate)?
+        let expire = bfuser.notifier.Notifier.new(bfuser.flags.InitFlags.FUSE_HAS_EXPIRE_ONLY, .None)
+        update_name_connection(state, 300, .Expire, expire)?
+        update_name_connection(state, 400, .Disabled, expire)?
+    }
+    let sent = link.sent_frames()
+    assert sent.len() == 2
+    assert sent[0].to_bytes() == bfuser.protocol.encode_notification(.InvalidateEntry {
+        parent: ROOT,
+        name: std.bytes.of_str("Time_is_100"),
+    })?.to_bytes()
+    assert sent[1].to_bytes() == bfuser.protocol.encode_notification(.ExpireEntry {
+        parent: ROOT,
+        name: std.bytes.of_str("Time_is_200"),
+    })?.to_bytes()
+}

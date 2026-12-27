@@ -152,3 +152,33 @@ test "notify_inval_inode update emits invalidation and store frames through the 
         assert after_forget == std.bytes.of_str("The current time is 600\n")
     }
 }
+
+test "notify_inval_inode connection update sends invalidation and store frames" {
+    let state = Shared.new_mutex(InodeClockState.new(100))
+    defer Shared.release_mutex(move state)
+    let link = bfuser.session.MemoryConnection.new()
+    defer link.release()
+    let old_len = std.bytes.of_str("The current time is 100\n").len()
+    provide {
+        Filesystem.InodeClock(Shared.share(state)),
+        bfuser.session.Connection.Memory(link.state()),
+    } {
+        let _ = bfuser.filesystem.Filesystem.lookup(REQUEST, ROOT, std.bytes.of_str("current_time"))?
+        let notifier = bfuser.notifier.Notifier.new(bfuser.flags.InitFlags.empty(), .None)
+        update_clock_connection(state, 200, .Invalidate, notifier)?
+        update_clock_connection(state, 300, .Store, notifier)?
+        update_clock_connection(state, 400, .Disabled, notifier)?
+    }
+    let sent = link.sent_frames()
+    assert sent.len() == 2
+    assert sent[0].to_bytes() == bfuser.protocol.encode_notification(.InvalidateInode {
+        ino: FILE,
+        offset: 0,
+        length: old_len.to_i64(),
+    })?.to_bytes()
+    assert sent[1].to_bytes() == bfuser.protocol.encode_notification(.Store {
+        ino: FILE,
+        offset: 0,
+        data: std.bytes.of_str("The current time is 300\n"),
+    })?.to_bytes()
+}
