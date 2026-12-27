@@ -123,16 +123,24 @@ the root:
   can `provide` a direct dependency's service without holding `ffi`.
 - Grant only the capabilities that the landed bfuser manifest declares. Do not
   copy the probe's `caps: []` before checking that manifest.
-- Root-provide each exported `extern service` that bfuser requires. The probe
-  root-provided `probe.Linux` and `probe.Wrapper`. The bfuser service names are
-  an open gate. Do not guess them.
+- Root-provide each exported `extern service` that bfuser requires. The Linux
+  package exports `bfuser.linux.NativeMountSyscalls` and
+  `bfuser.mount_helper.Native`; production wiring also provides
+  `bfuser.linux.MountSyscalls.Native`, `bfuser.linux.Kernel.Libc`,
+  `bfuser.linux.MountHelperHost.Live`, `std.os.Libc`, and `std.sys.Host`.
+- `bfuser.linux.mount` and `MountHelperHost.Live` need `.Fs`, `.Env`, and
+  `.Process`; grant those on the bfuser `Dep` or through `Grant` rules. A
+  consumer that root-provides `std.os.Libc` also needs `ffi: Ffi {}` in its
+  own manifest; `allow_ffi: true` on the bfuser `Dep` grants its C services.
 - Keep raw pointers and `std.Unsafe` out of the fetched package. The probe
   needed a C wrapper for child-only mount-helper socket inheritance and for
   receiving `/dev/fuse` through `SCM_RIGHTS`. Blood builds `c_sources` from the
-  fetched package during the normal build.
+  fetched package during the normal build. The package currently declares the
+  helper symbols under `bfuser_mount_helper_*`, builds
+  `native/mount_helper.c`, and does not link libfuse.
 
-The final bfuser package path, version, capability list, FFI symbols, C
-sources, C flags, and exported service names are gates until the package
+The final bfuser package path, version, capability list in the package
+manifest, and frozen consumer entry points remain gates until the package
 foundation and Linux backend branches land on the canonical repository.
 
 ## Fresh consumer procedure

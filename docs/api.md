@@ -13,7 +13,8 @@ The target is GNU/Linux on x86-64 and arm64. The API can be compiled and tested 
 | `bfuser.notifier` | Linux notification capability and ABI gates, `ENOENT` policy, `PollNotifier`, and the callback transport seam over `protocol.encode_notification`. |
 | `bfuser.values`, `bfuser.flags`, `bfuser.errno` | IDs, inode metadata, native serialization, flag domains, and positive Linux error codes. |
 | `bfuser.session` | Notification inputs. [#4][session] adds dispatch, mount-independent connection handling, reply lifetimes, interrupts, and teardown. |
-| `bfuser.linux` | Linux mount configuration, connection adapter, mount ownership, helper handoff, unmount, and backing-ID registration with its ioctl seam. |
+| `bfuser.linux` | Linux mount configuration, connection adapter, mount ownership, direct-mount fallback, mount-helper discovery and lifecycle, unmount, and backing-ID registration with its ioctl seam. `mount` returns `Mounted { connection, owner }`; `MountOwner.unmount` stays usable after the connection is handed to a session. |
+| `bfuser.mount_helper` | Narrow native handoff boundary: Unix socket pair, child-only `_FUSE_COMMFD` inheritance, `SCM_RIGHTS` descriptor receipt, captured helper output, wait, and reap. FUSE framing and filesystem logic stay in Blood. |
 
 The protocol layer has no OS or session dependencies. `parse_request` turns complete request
 bytes and the negotiated `InitFlags` into an owned `Request` and `Operation`, with
@@ -153,15 +154,46 @@ and forget never sends a reply. Tokio runtime modes are outside the contract.
 | Kernel poll wakeup, entry and inode invalidation, store, delete, expiry, epoch, prune, and resend | `bfuser.session.Notification` has a variant for each. `bfuser.notifier` implements the capability and ABI gates, `ENOENT` policy, `PollNotifier`, and the callback transport seam over `protocol.encode_notification`. [#4][session] and [#5][linux] still bind session and connection handles to that seam and own resent-ID dispatch policy. |
 | Linux backing-file registration and passthrough | `OpenReply.passthrough` takes a wire `bfuser.filesystem.BackingId`, also usable in `CreateReply`. `bfuser.linux.BackingId` implements raw and managed registration lifetime, `BackingChannel` liveness, reuse helpers, the ioctl seam, and `BackingEligibility`. `OpenReply.ordinary` returns `EINVAL` if given the passthrough flag. Session reply wiring and live passthrough evidence remain pending. |
 
-## Consumer root authority
+### Mount helper boundary and consumer authority
 
-The production Linux direct syscall stack is root-provided. A separate consumer that
-fetches `bfuser` from Git needs `allow_ffi: true` on its `bfuser` dependency and
-`ffi: Ffi {}` in its own manifest, then root-provides `std.os.Libc`,
-`bfuser.linux.NativeMountSyscalls`, `bfuser.linux.MountSyscalls.Native`,
-`bfuser.linux.NativeWritevSys`, and `bfuser.linux.Kernel.Libc`. `NativeWritevSys`
-is the exported narrow `writev(2)` bridge; `Kernel.Libc` still requires that root
-authority and does not bypass the consumer FFI check.
+`bfuser.linux.mount` validates options, applies the upstream `AutoUnmount` plus
+`Owner` helper-version rule when not root (`fusermount3` 3.15 or later), and
+canonicalizes the mountpoint. It tries direct `mount(2)` when no `AutoUnmount`
+is requested, falls back to a helper on `EPERM`, and otherwise uses the helper.
+Discovery honors `FUSERMOUNT_PATH`, then probes `fusermount3`, `fusermount`,
+`mount_fusefs`, and their `/sbin` and `/bin` locations. Helper options escape
+Linux `fsname` values and append `allow_other` for non-owner ACLs.
+
+`bfuser.linux.MountOwner.unmount` is independent of session serving. It lazily
+detaches through `umount2(MNT_DETACH)`, falls back to `fusermount -u -q -z --`
+on `EPERM`, skips unmount by path when the connection is already dead, and
+releases an `AutoUnmount` watcher by closing its handoff socket and reaping the
+helper. A failed unmount keeps the owner attached for retry.
+
+A separate GNU/Linux consumer fetches `bfuser` with `allow_ffi: true` and grants
+the capabilities its call path reaches: `.Fs`, `.Env`, and `.Process` for
+`MountHelperHost.Live` (plus `.Stdio` or other capabilities its own entry
+uses). If the consumer root-provides `std.os.Libc` as below, it also declares
+an empty `ffi: Ffi {}` in its own package manifest. The production root wiring
+is:
+
+```blood
+provide {
+    std.sys.Host,
+    std.os.Libc,
+    bfuser.linux.NativeMountSyscalls,
+    bfuser.linux.NativeWritevSys,
+    bfuser.mount_helper.Native,
+    bfuser.linux.MountSyscalls.Native,
+    bfuser.linux.Kernel.Libc,
+    bfuser.linux.MountHelperHost.Live,
+} { ... }
+```
+
+The package builds `native/mount_helper.c` with `-pthread` for the detached
+watcher reaper and does not link libfuse. `mount` is the session-adapter seam:
+the session owns INIT and request serving over `Mounted.connection`, while the
+caller retains `Mounted.owner` for unmount and teardown.
 
 ## Backend availability
 

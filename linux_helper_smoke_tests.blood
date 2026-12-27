@@ -1,0 +1,229 @@
+namespace bfuser.linux
+
+test "Linux helper smoke test mounts escaped name and subtype and unmounts" {
+    if !std.os.linux() {
+        return
+    }
+    provide {
+        std.sys.Host,
+        std.os.Libc,
+        MountSyscalls.Native,
+        Kernel.Libc,
+        bfuser.mount_helper.Native,
+        MountHelperHost.Live,
+    } {
+        let dir = std.test.TempDir.with_prefix("bfuser-helper-smoke")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let mountpoint = std.sys.Fs.resolve(dir.path().clone())?
+        let options: Vec<MountOption> = []
+        options.push(.FsName("fuser,helper"))
+        options.push(.Subtype("bfuserhelper"))
+        options.push(.DefaultPermissions)
+        let config = Config {
+            mount_options: options,
+            acl: .Owner,
+            n_threads: .None,
+            clone_fd: false,
+        }
+        let mounted_opt: Option<Mounted> = try {
+            .Some(mount_through_helper(mountpoint, config)?)
+        } catch {
+            err => {
+                if err == bfuser.errno.Errno.ENOENT
+                    || err == bfuser.errno.Errno.EACCES
+                    || err == bfuser.errno.Errno.EPERM
+                    || err == bfuser.errno.Errno.ENODEV {
+                    return
+                }
+                fail err
+            },
+        };
+        let .Some(mounted) = mounted_opt else {
+            return
+        };
+        let Mounted { connection, owner } = move mounted
+        defer LinuxConnection.close(move connection)
+        assert owner.kind() == .Helper
+        assert owner.auto_unmount_pid() is .None
+        assert connection.is_alive()?
+        let mounts = std.sys.Fs.read_text("/proc/self/mounts") ?? ""
+        assert mounts.contains(mountpoint)
+        assert mounts.contains("fuser,helper")
+        assert mounts.contains("fuse.bfuserhelper")
+        let unmounted = owner.unmount(connection)?
+        assert unmounted == .Detached
+        assert !owner.is_attached()
+        let after = std.sys.Fs.read_text("/proc/self/mounts") ?? ""
+        assert !after.contains(mountpoint)
+    }
+}
+
+test "Linux AutoUnmount smoke test mounts through helper and reaps watcher" {
+    if !std.os.linux() {
+        return
+    }
+    provide {
+        std.sys.Host,
+        std.os.Libc,
+        MountSyscalls.Native,
+        Kernel.Libc,
+        bfuser.mount_helper.Native,
+        MountHelperHost.Live,
+    } {
+        let dir = std.test.TempDir.with_prefix("bfuser-auto-smoke")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let mountpoint = std.sys.Fs.resolve(dir.path().clone())?
+        let options: Vec<MountOption> = []
+        options.push(.AutoUnmount)
+        let config = Config {
+            mount_options: options,
+            acl: .Owner,
+            n_threads: .None,
+            clone_fd: false,
+        }
+        let mounted_opt: Option<Mounted> = try {
+            .Some(mount(mountpoint, config)?)
+        } catch {
+            err => {
+                if err == bfuser.errno.Errno.ENOENT
+                    || err == bfuser.errno.Errno.EACCES
+                    || err == bfuser.errno.Errno.EPERM
+                    || err == bfuser.errno.Errno.ENODEV {
+                    return
+                }
+                fail err
+            },
+        };
+        let .Some(mounted) = mounted_opt else {
+            return
+        };
+        let Mounted { connection, owner } = move mounted
+        defer LinuxConnection.close(move connection)
+        assert owner.kind() == .Helper
+        assert connection.is_alive()?
+        let pid = match owner.auto_unmount_pid() {
+            .Some(pid) => pid,
+            .None => {
+                assert false
+                return
+            },
+        };
+        assert std.sys.Fs.exists("/proc/${pid}") ?? false
+        let mounts = std.sys.Fs.read_text("/proc/self/mounts") ?? ""
+        assert mounts.contains(mountpoint)
+        let unmounted = owner.unmount(connection)?
+        assert unmounted == .Detached
+        assert !owner.is_attached()
+        assert owner.auto_unmount_pid() is .None
+        let after = std.sys.Fs.read_text("/proc/self/mounts") ?? ""
+        assert !after.contains(mountpoint)
+        let deadline = std.perf.now_ns() + 5_000_000_000u64
+        while std.sys.Fs.exists("/proc/${pid}") ?? false {
+            if std.perf.now_ns() >= deadline {
+                break
+            }
+        }
+        assert !(std.sys.Fs.exists("/proc/${pid}") ?? false)
+    }
+}
+
+test "Linux unprivileged unified mount falls back to helper and unmounts through helper" {
+    if !std.os.linux() {
+        return
+    }
+    provide {
+        std.sys.Host,
+        std.os.Libc,
+        MountSyscalls.Native,
+        Kernel.Libc,
+        bfuser.mount_helper.Native,
+        MountHelperHost.Live,
+    } {
+        if Kernel.getuid() == 0 {
+            return
+        }
+        let dir = std.test.TempDir.with_prefix("bfuser-unprivileged-helper")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let mountpoint = std.sys.Fs.resolve(dir.path().clone())?
+        let options: Vec<MountOption> = []
+        options.push(.FsName("bfuser-unprivileged"))
+        let config = Config {
+            mount_options: options,
+            acl: .Owner,
+            n_threads: .None,
+            clone_fd: false,
+        }
+        let mounted_opt: Option<Mounted> = try {
+            .Some(mount(mountpoint, config)?)
+        } catch {
+            err => {
+                if err == bfuser.errno.Errno.ENOENT
+                    || err == bfuser.errno.Errno.EACCES
+                    || err == bfuser.errno.Errno.EPERM
+                    || err == bfuser.errno.Errno.ENODEV {
+                    return
+                }
+                fail err
+            },
+        };
+        let .Some(mounted) = mounted_opt else {
+            return
+        };
+        let Mounted { connection, owner } = move mounted
+        defer LinuxConnection.close(move connection)
+        assert owner.kind() == .Helper
+        assert connection.is_alive()?
+        let mounts = std.sys.Fs.read_text("/proc/self/mounts") ?? ""
+        assert mounts.contains(mountpoint)
+        let unmounted = owner.unmount(connection)?
+        assert unmounted == .Detached
+        let after = std.sys.Fs.read_text("/proc/self/mounts") ?? ""
+        assert !after.contains(mountpoint)
+    }
+}
+
+test "Linux AutoUnmount Owner rejects a pre-3.15 helper for non-root" {
+    if !std.os.linux() {
+        return
+    }
+    provide {
+        std.sys.Host,
+        std.os.Libc,
+        MountSyscalls.Native,
+        Kernel.Libc,
+        bfuser.mount_helper.Native,
+        MountHelperHost.Live,
+    } {
+        let helper: str = try {
+            detect_helper()?
+        } catch {
+            err => {
+                if err == bfuser.errno.Errno.ENOENT {
+                    ""
+                } else {
+                    fail err
+                }
+            },
+        };
+        let version_ok = if helper.len() == 0 {
+            true
+        } else {
+            auto_unmount_owner_version_ok(query_helper_version(helper))
+        };
+        let expected_err: Option<bfuser.errno.Errno> = if Kernel.getuid() == 0 || version_ok {
+            .None
+        } else {
+            .Some(bfuser.errno.Errno.EINVAL)
+        };
+        let options: Vec<MountOption> = []
+        options.push(.AutoUnmount)
+        let config = Config {
+            mount_options: options,
+            acl: .Owner,
+            n_threads: .None,
+            clone_fd: false,
+        }
+        let checked = try check_auto_unmount(config.mount_options, config.acl)
+        assert checked.err() == expected_err
+    }
+}
