@@ -177,8 +177,8 @@ by issue #14:
 The durable `--data-dir` slice, symlink callbacks, hard-link callbacks, and
 permission rules have mount-free tests and hosted Linux x64/arm64 live smoke
 evidence in
-[`L-sync-x64-20261227-d`](../../docs/parity/evidence/L-sync-x64-20261227-d.md)
-and [`L-sync-arm64-20261227-f`](../../docs/parity/evidence/L-sync-arm64-20261227-f.md).
+[`L-sync-x64-20261227-e`](../../docs/parity/evidence/L-sync-x64-20261227-e.md)
+and [`L-sync-arm64-20261227-g`](../../docs/parity/evidence/L-sync-arm64-20261227-g.md).
 Local arm64 and hosted x64/arm64 pinned pjdfstest sync and session-thread async
 runs pass all 2,732 assertions without upstream exclusions; see the local arm64
 [`PJDFS-sync`](../../docs/parity/evidence/PJDFS-sync-arm64-20261227-b.md) and
@@ -189,6 +189,10 @@ records and the hosted
 [`PJDFS-sync-arm64`](../../docs/parity/evidence/PJDFS-sync-arm64-20261227-c.md),
 and
 [`PJDFS-async-arm64`](../../docs/parity/evidence/PJDFS-async-arm64-20261227-c.md)
-records. Bounded xfstests subsets now pass for new extended callbacks and the
-ACL/idmap cases, while the full 743-test matrix and canonical consumer evidence
-remain in #14.
+records. Bounded arm64 xfstests subsets at `9478429` are recorded in
+[`XFSTESTS-subset-arm64-20261227-a`](../../docs/parity/evidence/XFSTESTS-subset-arm64-20261227-a.md):
+targeted main executed passes 001/004/008/013/020/037/075 (sync also `Not run`
+012/032 for fiemap), ACL 9/9, idmap 696/697/698 pass with 644/689
+environment-limited, and pjdfstest sync/async still passes 205 files/2,732
+assertions each. That is not the full 743-test matrix; full xfstests and
+canonical consumer evidence remain in #14.

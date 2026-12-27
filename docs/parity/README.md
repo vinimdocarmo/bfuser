@@ -15,8 +15,8 @@ It holds one row for each in-scope public capability from the
 | Targets | GNU/Linux x86-64 (`linux-x64`) and GNU/Linux arm64 (`linux-arm64`) |
 | Planned FUSE ABI ceiling | 7.47 |
 | Backends in scope | Linux `/dev/fuse` through direct mount, `fusermount3`, and legacy `fusermount` |
-| Harness and CI | Latest hosted mount-free run [52123959597](https://github.com/vinimdocarmo/bfuser/actions/runs/52123959597) passed on native x86-64 and arm64 at `41a3baf`: `blood check` ok, `blood lint` completed with one `advice lint[unmarked_copy]` message (advice only), and 353 mount-free tests passed per target (`skipped=0`). Latest hosted Live Linux CI run [52123959641](https://github.com/vinimdocarmo/bfuser/actions/runs/52123959641) passed on both targets at `41a3baf` with 46 root-lane rows (14/14 root-live aggregate + 45 smoke commands), the separate unprivileged helper pass (47 total rows), host-suite config-absent 4/4 and config-active 3/3 rows, and the separate required pinned pjdfstest sync and async variants passing 205 files and 2,732 assertions each, all `pass`/0, `not-applicable` count 0, and passthrough probe `result=supported`; notifier-test ABI diagnostics are scoped to those tests and hosted kernels. Historical failed arm64 run [52109430119](https://github.com/vinimdocarmo/bfuser/actions/runs/52109430119) remains a resolved backing release-race result. The [standalone fetched-consumer fixture](../../fixtures/fetched-consumer/README.md) includes lock and smoke scripts; canonical anonymous `F-x64`/`F-arm64` evidence remains pending because the canonical repository is private and has no release tag and no hosted run exercised it. |
-| Matrix state | All row outcomes remain pending. Local host smoke and backing records, hosted x86-64 and arm64 records, the pjdfstest baseline records and local/hosted pass records, and the bounded fuse-xfstests baseline failures are listed in [Environments and evidence](environments.md). They record only their scoped results; remaining required cells stay pending. |
+| Harness and CI | Latest hosted mount-free run [52133247284](https://github.com/vinimdocarmo/bfuser/actions/runs/52133247284) passed on native x86-64 and arm64 at `0e97d80`: `blood check` ok, `blood lint` completed with two advice messages (`bool_param_flag` on `configure_mount_features` and `unmarked_copy` on `Notifier`, advice only), and 369 mount-free tests passed per target (`skipped=0`). Latest hosted Live Linux CI run [52133247220](https://github.com/vinimdocarmo/bfuser/actions/runs/52133247220) passed on both targets at `0e97d80` with 46 root-lane rows (14/14 root-live aggregate + 45 smoke commands), the separate unprivileged helper pass (47 total rows), host-suite config-absent 4/4 and config-active 3/3 rows, and the separate required pinned pjdfstest sync and async variants passing 205 files and 2,732 assertions each, all `pass`/0, `not-applicable` count 0, and passthrough probe `result=supported`; notifier-test ABI diagnostics are scoped to those tests and hosted kernels. Historical failed arm64 run [52109430119](https://github.com/vinimdocarmo/bfuser/actions/runs/52109430119) remains a resolved backing release-race result. The [standalone fetched-consumer fixture](../../fixtures/fetched-consumer/README.md) includes lock and smoke scripts; canonical anonymous `F-x64`/`F-arm64` evidence remains pending because the canonical repository is private and has no release tag and no hosted run exercised it. |
+| Matrix state | All row outcomes remain pending. Local host smoke and backing records, hosted x86-64 and arm64 records, the pjdfstest baseline and local/hosted pass records, the bounded fuse-xfstests baseline failures, and the bounded arm64 extended-simple subset record are listed in [Environments and evidence](environments.md). They record only their scoped results; remaining required cells stay pending. |
 | Blood API reference | Foundation public names follow [PR #16][pr-16] at the time of writing; the foundation is not merged on this branch. Names for later session, mount, notifier, async, and backing entry points are planned names owned by their issues. |
 
 Environment metadata for the recorded and future runs is defined in [Environments and evidence](environments.md).
@@ -24,8 +24,9 @@ The ledger includes local pass records, hosted target pass records, the two
 pjdfstest baseline failures, the local arm64 and hosted x86-64/arm64 pjdfstest
 sync and session-thread async pass records that resolved those failures, and
 four bounded fuse-xfstests baseline failures (two at `06551c1`, two at
-`b461302`). Historical failed arm64 run `52109430119` is kept as a resolved
-test-race result, not a pass record.
+`b461302`), and the bounded arm64 extended-simple subset at `9478429` that is
+not a full 743-test xfstests pass. Historical failed arm64 run `52109430119` is
+kept as a resolved test-race result, not a pass record.
 
 ## How to read the matrix
 
@@ -132,12 +133,15 @@ tests and kernels. Row outcomes remain pending until every required cell is
 evaluated. The pinned pjdfstest baseline failures at revision `1658f60` were
 resolved by the hard-link and permission fixes: local arm64 sync and
 session-thread async pass all 2,732 assertions across 205 files with no
-exclusions, and the hosted required step at `41a3baf` passes both variants on
-both x86-64 and arm64 with the same 205 files and 2,732 assertions
+exclusions, and the hosted required step passes both variants on both x86-64
+and arm64 at `41a3baf` and `0e97d80` with the same 205 files and 2,732
+assertions
 ([sync x64](evidence/PJDFS-sync-x64-20261227-a.md),
 [async x64](evidence/PJDFS-async-x64-20261227-a.md),
 [sync arm64](evidence/PJDFS-sync-arm64-20261227-c.md),
-[async arm64](evidence/PJDFS-async-arm64-20261227-c.md)). The bounded
+[async arm64](evidence/PJDFS-async-arm64-20261227-c.md)); the `0e97d80` rerun is
+recorded in [L-sync-x64-20261227-e](evidence/L-sync-x64-20261227-e.md) and
+[L-sync-arm64-20261227-g](evidence/L-sync-arm64-20261227-g.md). The bounded
 `fuse-xfstests` arm64 baselines at revision `06551c1`
 ([sync](evidence/XFSTESTS-sync-arm64-20261227-a.md),
 [async](evidence/XFSTESTS-async-arm64-20261227-a.md)) timed out in the main
@@ -150,8 +154,15 @@ runner at `b461302`, bounded sync and async baselines
 but still timed out in the main phase with `persistent simple store is already
 locked` remount races, permission mismatches (`generic/125`/`126`), and repeated
 fuser OOM-kill / `_check_dmesg` cascades; their partial result trees and
-terminated metadata were preserved, `--idmap`/`--posix-acl` remain rejected, and
-neither run is a pass. See [Environments and evidence](environments.md).
+terminated metadata were preserved, and neither run is a pass. The bounded
+extended-simple arm64 subset at `9478429`
+([XFSTESTS-subset-arm64-20261227-a](evidence/XFSTESTS-subset-arm64-20261227-a.md))
+passes the seven executed targeted main tests in sync/async (`001`/`004`/`008`/
+`013`/`020`/`037`/`075`; sync also records `012`/`032` `Not run`), ACL 9/9 in
+each variant, idmap `696`/`697`/`698` in each variant with `644`/`689`
+environment-limited failures, and pjdfstest sync/async `Files=205, Tests=2732`
+with `Result: PASS`; it is not the full 743-test matrix or a full row outcome.
+See [Environments and evidence](environments.md).
 
 [E-arm64-20261227-b](evidence/E-arm64-20261227-b.md) adds arm64 live example
 evidence for restricted ioctl, poll wakeup, inode invalidation/store, and entry
@@ -161,8 +172,10 @@ records live poll and notification effects through the owned
 `52109430119` as a resolved backing release-race test result. The local arm64 and
 hosted x86-64/arm64 pjdfstest pass records mark live sync and session-thread
 async cells for the simple-supported metadata and namespace operations exercised
-by that suite; they do not mark extended operations, xfstests, or any full row
-outcome.
+by that suite. The bounded extended-simple arm64 subset record additionally
+marks only scoped live cells for tmpfile, fallocate zero range, and xattr/ACL
+paths it exercised; it does not mark a full 743-test xfstests pass, the full
+matrix, or any full row outcome.
 
 The protocol count contains 62 request, error, INIT, interrupt, async,
 notification, backing, and serialization rows plus 11 public value and flag rows.
