@@ -372,7 +372,7 @@ test "session-thread adapter runs typed-return Filesystem callbacks through exis
     link.push(as_batch_forget_frame(610, nodes))
     link.push(as_destroy_frame(611))
     link.close()
-    let session = Session.new(40)
+    let session = Session.new_with_owner(40, 1000)
     defer session.release()
     let outcome = provide {
         Connection.Memory(link.state()),
@@ -543,7 +543,7 @@ test "cancellation is selective, cleanup is owed, and flush is never interrupted
     link.push(as_flush_frame(704, 1))
     link.push(as_destroy_frame(705))
     link.close()
-    let session = Session.new(41)
+    let session = Session.new_with_owner(41, 1000)
     defer session.release()
     let outcome = provide {
         Connection.Memory(link.state()),
@@ -633,7 +633,7 @@ test "session-thread adapter preserves INIT failures and their wire errno" {
     defer SessionInterrupt.release_state(move control)
     let link = MemoryConnection.new()
     defer link.release()
-    let session = Session.new(42)
+    let session = Session.new_with_owner(42, 1000)
     defer session.release()
     provide {
         Connection.Memory(link.state()),

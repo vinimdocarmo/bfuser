@@ -433,7 +433,7 @@ test "INIT runs filesystem init before serving and negotiates offered flags" {
     defer release_defer_state(move state)
     let link = MemoryConnection.new()
     defer link.release()
-    let session = Session.new(7)
+    let session = Session.new_with_owner(7, 1000)
     defer session.release()
     provide { Connection.Memory(link.state()), RecordingFs(state.share()), std.sys.Stdio.Null } {
         assert Session.phase(session) == .Handshaking
@@ -464,7 +464,7 @@ test "INIT newer-major retry sends version only and keeps waiting" {
     defer release_defer_state(move state)
     let link = MemoryConnection.new()
     defer link.release()
-    let session = Session.new(8)
+    let session = Session.new_with_owner(8, 1000)
     defer session.release()
     provide { Connection.Memory(link.state()), RecordingFs(state.share()), std.sys.Stdio.Null } {
         let retry = Session.handshake_frame(session, init_frame(101, 8, 0, offered_flags().bits), options())?
@@ -488,7 +488,7 @@ test "INIT unsupported version sends encode_init_unsupported with EPROTO" {
     defer release_defer_state(move state)
     let link = MemoryConnection.new()
     defer link.release()
-    let session = Session.new(9)
+    let session = Session.new_with_owner(9, 1000)
     defer session.release()
     provide { Connection.Memory(link.state()), RecordingFs(state.share()), std.sys.Stdio.Null } {
         let result: Result<HandshakeStep, SessionFailure> =
@@ -511,7 +511,7 @@ test "INIT unsupported version sends encode_init_unsupported with EPROTO" {
 test "INIT failure keeps the original mounter error and sends its wire errno" {
     let link = MemoryConnection.new()
     defer link.release()
-    let session = Session.new(10)
+    let session = Session.new_with_owner(10, 1000)
     defer session.release()
     provide { Connection.Memory(link.state()), FailInit, std.sys.Stdio.Null } {
         let result: Result<HandshakeStep, SessionFailure> =
@@ -539,7 +539,7 @@ test "non-INIT before handshake completion gets EIO and no callback" {
     defer release_defer_state(move state)
     let link = MemoryConnection.new()
     defer link.release()
-    let session = Session.new(11)
+    let session = Session.new_with_owner(11, 1000)
     defer session.release()
     provide { Connection.Memory(link.state()), RecordingFs(state.share()), std.sys.Stdio.Null } {
         let result: Result<HandshakeStep, SessionFailure> =
@@ -592,7 +592,7 @@ test "session dispatch completes inline replies and drops no-reply forgets" {
     defer release_defer_state(move state)
     let link = MemoryConnection.new()
     defer link.release()
-    let session = Session.new(20)
+    let session = Session.new_with_owner(20, 1000)
     defer session.release()
     provide { Connection.Memory(link.state()), RecordingFs(state.share()), std.sys.Stdio.Null } {
         let _ = Session.handshake_frame(session, init_frame(200, 7, 47, offered_flags().bits), options())?
@@ -633,7 +633,7 @@ test "session dispatch completes inline replies and drops no-reply forgets" {
 test "session preserves vectored data reply parts" {
     let link = MemoryConnection.new()
     defer link.release()
-    let session = Session.new(21)
+    let session = Session.new_with_owner(21, 1000)
     defer session.release()
     provide { Connection.Memory(link.state()), VectoredFs, std.sys.Stdio.Null } {
         let _ = Session.handshake_frame(session, init_frame(210, 7, 47, offered_flags().bits), options())?
@@ -657,7 +657,7 @@ test "setxattr unknown extension bits are rejected with ENOTSUP before the callb
     defer release_defer_state(move state)
     let link = MemoryConnection.new()
     defer link.release()
-    let session = Session.new(22)
+    let session = Session.new_with_owner(22, 1000)
     defer session.release()
     provide { Connection.Memory(link.state()), RecordingFs(state.share()), std.sys.Stdio.Null } {
         let _ = Session.handshake_frame(session, init_frame(220, 7, 47, offered_flags().bits), options())?
@@ -683,7 +683,7 @@ test "unrestricted ioctl is rejected with ENOSYS before the callback" {
     defer release_defer_state(move state)
     let link = MemoryConnection.new()
     defer link.release()
-    let session = Session.new(23)
+    let session = Session.new_with_owner(23, 1000)
     defer session.release()
     provide { Connection.Memory(link.state()), RecordingFs(state.share()), std.sys.Stdio.Null } {
         let _ = Session.handshake_frame(session, init_frame(230, 7, 47, offered_flags().bits), options())?
@@ -708,7 +708,7 @@ test "non-wide copy_file_range lengths clamp to the page-aligned 32-bit maximum"
     defer release_defer_state(move state)
     let link = MemoryConnection.new()
     defer link.release()
-    let session = Session.new(24)
+    let session = Session.new_with_owner(24, 1000)
     defer session.release()
     provide { Connection.Memory(link.state()), RecordingFs(state.share()), std.sys.Stdio.Null } {
         let _ = Session.handshake_frame(session, init_frame(240, 7, 47, offered_flags().bits), options())?
@@ -739,7 +739,7 @@ test "readdir replies encode against the request size carried in the reply token
     defer release_defer_state(move state)
     let link = MemoryConnection.new()
     defer link.release()
-    let session = Session.new(25)
+    let session = Session.new_with_owner(25, 1000)
     defer session.release()
     provide { Connection.Memory(link.state()), RecordingFs(state.share()), std.sys.Stdio.Null } {
         let _ = Session.handshake_frame(session, init_frame(250, 7, 47, offered_flags().bits), options())?
@@ -761,7 +761,7 @@ test "a deferred sync reply can answer EINTR after an EAGAIN interrupt retry" {
     defer release_held(move held)
     let link = MemoryConnection.new()
     defer link.release()
-    let session = Session.new(26)
+    let session = Session.new_with_owner(26, 1000)
     defer session.release()
     provide { Connection.Memory(link.state()), DeferFs(state.share(), held), std.sys.Stdio.Null } {
         let _ = Session.handshake_frame(session, init_frame(300, 7, 47, offered_flags().bits), options())?
@@ -803,7 +803,7 @@ test "an early interrupt is held until dispatch and passed on when the handler d
     defer release_held(move held)
     let link = MemoryConnection.new()
     defer link.release()
-    let session = Session.new(27)
+    let session = Session.new_with_owner(27, 1000)
     defer session.release()
     provide { Connection.Memory(link.state()), DeferFs(state.share(), held), std.sys.Stdio.Null } {
         let _ = Session.handshake_frame(session, init_frame(310, 7, 47, offered_flags().bits), options())?
@@ -832,7 +832,7 @@ test "ENOSYS disables interrupt callbacks and answers the interrupt request" {
     defer release_held(move held)
     let link = MemoryConnection.new()
     defer link.release()
-    let session = Session.new(28)
+    let session = Session.new_with_owner(28, 1000)
     defer session.release()
     provide { Connection.Memory(link.state()), DeferFs(state.share(), held), std.sys.Stdio.Null } {
         let _ = Session.handshake_frame(session, init_frame(320, 7, 47, offered_flags().bits), options())?
@@ -874,7 +874,7 @@ test "abandoning a deferred sync reply sends EIO" {
     defer release_held(move held)
     let link = MemoryConnection.new()
     defer link.release()
-    let session = Session.new(29)
+    let session = Session.new_with_owner(29, 1000)
     defer session.release()
     provide { Connection.Memory(link.state()), DeferFs(state.share(), held), std.sys.Stdio.Null } {
         let _ = Session.handshake_frame(session, init_frame(330, 7, 47, offered_flags().bits), options())?
@@ -899,7 +899,7 @@ test "session run serves INIT, dispatch, and destroy once when the connection en
     link.push(init_frame(400, 7, 47, offered_flags().bits))
     link.push(lookup_frame(401, 1, [102, 111, 111]))
     link.close()
-    let session = Session.new(30)
+    let session = Session.new_with_owner(30, 1000)
     defer session.release()
     let outcome = provide { Connection.Memory(link.state()), RecordingFs(state.share()), std.sys.Stdio.Null } {
         Session.run(session, options())?
@@ -926,7 +926,7 @@ test "session run stops delivery after a destroy request and answers it after de
     link.push(lookup_frame(411, 1, [102]))
     link.push(destroy_frame(412))
     link.close()
-    let session = Session.new(31)
+    let session = Session.new_with_owner(31, 1000)
     defer session.release()
     let outcome = provide { Connection.Memory(link.state()), RecordingFs(state.share()), std.sys.Stdio.Null } {
         Session.run(session, options())?
@@ -949,7 +949,7 @@ test "session run answers a decoded operation error with its protocol errno" {
     link.push(init_frame(420, 7, 47, offered_flags().bits))
     link.push(frame(99, 421, 0, []))
     link.close()
-    let session = Session.new(32)
+    let session = Session.new_with_owner(32, 1000)
     defer session.release()
     let outcome = provide { Connection.Memory(link.state()), RecordingFs(state.share()), std.sys.Stdio.Null } {
         Session.run(session, options())?
@@ -966,7 +966,7 @@ test "destroy runs once before its reply and refuses later requests with EIO" {
     defer release_defer_state(move state)
     let link = MemoryConnection.new()
     defer link.release()
-    let session = Session.new(33)
+    let session = Session.new_with_owner(33, 1000)
     defer session.release()
     provide { Connection.Memory(link.state()), RecordingFs(state.share()), std.sys.Stdio.Null } {
         let _ = Session.handshake_frame(session, init_frame(500, 7, 47, offered_flags().bits), options())?
@@ -1002,7 +1002,7 @@ test "destroy waits for active dispatch and interrupts remain allowed while wait
     defer release_defer_state(move state)
     let link = MemoryConnection.new()
     defer link.release()
-    let session = Session.new(34)
+    let session = Session.new_with_owner(34, 1000)
     defer session.release()
     provide { Connection.Memory(link.state()), RecordingFs(state.share()), std.sys.Stdio.Null } {
         let _ = Session.handshake_frame(session, init_frame(510, 7, 47, offered_flags().bits), options())?
@@ -1035,7 +1035,7 @@ test "reply send errors are logged and later replies still flush" {
     defer release_defer_state(move state)
     let link = MemoryConnection.new()
     defer link.release()
-    let session = Session.new(35)
+    let session = Session.new_with_owner(35, 1000)
     defer session.release()
     provide { Connection.Memory(link.state()), RecordingFs(state.share()), std.sys.Stdio.Capture } {
         let _ = Session.handshake_frame(session, init_frame(520, 7, 47, offered_flags().bits), options())?
