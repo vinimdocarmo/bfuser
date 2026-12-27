@@ -23,9 +23,9 @@ Environment metadata for the recorded and future runs is defined in [Environment
 The ledger includes local pass records, hosted target pass records, the two
 pjdfstest baseline failures, the local arm64 and hosted x86-64/arm64 pjdfstest
 sync and session-thread async pass records that resolved those failures, and
-four bounded fuse-xfstests baseline failures (two at `06551c1`, two at
-`b461302`), and the bounded arm64 extended-simple subset at `9478429` that is
-not a full 743-test xfstests pass. Historical failed arm64 run `52109430119` is
+six bounded fuse-xfstests baseline failures (two at `06551c1`, two at
+`b461302`, two at `bb59a18`), and the bounded arm64 extended-simple subset at
+`9478429` that is not a full 743-test xfstests pass. Historical failed arm64 run `52109430119` is
 kept as a resolved test-race result, not a pass record.
 
 ## How to read the matrix
@@ -154,7 +154,23 @@ runner at `b461302`, bounded sync and async baselines
 but still timed out in the main phase with `persistent simple store is already
 locked` remount races, permission mismatches (`generic/125`/`126`), and repeated
 fuser OOM-kill / `_check_dmesg` cascades; their partial result trees and
-terminated metadata were preserved, and neither run is a pass. The bounded
+terminated metadata were preserved, and neither run is a pass. At `bb59a18` the
+new disk-backed content store removed the OOM kills and slowness: full
+three-phase sync and async baselines
+([sync c](evidence/XFSTESTS-sync-arm64-20261227-c.md),
+[async c](evidence/XFSTESTS-async-arm64-20261227-c.md)) completed inside the
+1800 s bound (566 s sync, 590 s async) with no timeout, termination metadata, or
+OOM (`memory.peak` 2.30 GB, `oom_kill` 0). Both are still failures, not passes:
+sync main `Ran: 723` (115 passed, 90 failed, 518 not run, 58 expunged), idmapped
+`Failed 6 of 8`, ACL `Failed 1 of 15`; async main `Ran: 723` (116 passed, 94
+failed, 513 not run, 58 expunged), idmapped `Failed 6 of 8`, ACL `Failed 1 of
+15`. Remaining blockers are `persistent simple store is already locked`
+remount races (118 sync / 123 async mount-log lines causing 77 / 81 main
+failures), permission/ownership mismatches (9 main plus ACL `generic/318`), and
+functional mismatches (`generic/285` SEEK_HOLE, `generic/528` btime,
+`generic/633` fscaps, `generic/697` POSIX ACL/setgid) plus idmapped failures
+(`generic/633`, `644`, `689`, `696`, `697`, `698`). The observed phase selection
+is 723 main + 8 idmapped + 15 ACL = 746 tests. The bounded
 extended-simple arm64 subset at `9478429`
 ([XFSTESTS-subset-arm64-20261227-a](evidence/XFSTESTS-subset-arm64-20261227-a.md))
 passes the seven executed targeted main tests in sync/async (`001`/`004`/`008`/

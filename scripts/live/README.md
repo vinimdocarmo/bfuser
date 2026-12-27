@@ -34,6 +34,15 @@ result trees and termination metadata; see
 [`XFSTESTS-sync-arm64-20261227-b`](../../docs/parity/evidence/XFSTESTS-sync-arm64-20261227-b.md)
 and
 [`XFSTESTS-async-arm64-20261227-b`](../../docs/parity/evidence/XFSTESTS-async-arm64-20261227-b.md).
+At `bb59a18` the disk-backed content store removed those OOM kills and
+slowness: full sync and async three-phase baselines completed within the 1800 s
+bound (566 s sync, 590 s async) with no timeout or OOM, but still failed on the
+store lock remount race, permission mismatches, and functional mismatches (sync
+main 90 failures, async main 94; idmapped 6 of 8 and ACL 1 of 15 both variants);
+see
+[`XFSTESTS-sync-arm64-20261227-c`](../../docs/parity/evidence/XFSTESTS-sync-arm64-20261227-c.md)
+and
+[`XFSTESTS-async-arm64-20261227-c`](../../docs/parity/evidence/XFSTESTS-async-arm64-20261227-c.md).
 Those are not parity passes. The bounded arm64 extended-simple subset at
 `9478429` is recorded in
 [`XFSTESTS-subset-arm64-20261227-a`](../../docs/parity/evidence/XFSTESTS-subset-arm64-20261227-a.md):
@@ -51,11 +60,13 @@ and
 sync/async 205 files/2,732 assertions each, 0 not-applicable, passthrough probe
 supported). Notifier tests printed the scoped ABI diagnostics.
 
-Remaining `fuse-xfstests` work is a full three-phase rerun on Linux x86-64 and
-arm64 with `/dev/fuse` and the required privileges/helpers. The example now
-supports the fixture flags, ACL/idmap phases, and bounded subsets; locks, bmap,
-ioctl, poll, and full backing/sparse semantics remain gaps. Per-case results
-feed the parity matrix owned by #13.
+Remaining `fuse-xfstests` work is a full three-phase rerun on Linux x86-64 and a
+rerun on arm64 after fixing the `bb59a18` baseline blockers, with `/dev/fuse`
+and the required privileges/helpers. The example now supports the fixture
+flags, ACL/idmap phases, and full-suite execution without OOM/timeout, but
+store-lock remount races, permission/ownership mismatches, SEEK_HOLE/btime/
+fscaps/POSIX ACL semantics, locks, bmap, ioctl, poll, and full backing/sparse
+semantics remain gaps. Per-case results feed the parity matrix owned by #13.
 
 ## Pinned upstream inputs
 
@@ -302,11 +313,19 @@ and `cp`, so the tests never execute real suite cases or touch a real mount.
   and
   [`L-sync-arm64-20261227-g`](../../docs/parity/evidence/L-sync-arm64-20261227-g.md).
   The bounded arm64 xfstests baselines at `b461302` made heavy tests fast but
-  still timed out in the main phase: `persistent simple store is already locked`
-  remount races, `generic/125`/`126` permission mismatches, and repeated fuser
-  OOM-kill/`_check_dmesg` cascades remain; those baselines rejected
+  still timed out in the main phase with `persistent simple store is already
+  locked` remount races, `generic/125`/`126` permission mismatches, and repeated
+  fuser OOM-kill/`_check_dmesg` cascades; those baselines rejected
   `--idmap`/`--posix-acl` and preserved partial results and terminated metadata
-  on signal. The later bounded extended-simple subset at `9478429` is recorded
+  on signal. At `bb59a18` the disk-backed content store removed the OOM/slowness
+  and both full three-phase baselines completed within 1800 s with no timeout or
+  OOM, but still failed (sync main 90 failures, async main 94; idmapped 6 of 8
+  and ACL 1 of 15 both variants) on store-lock remount races, permission
+  mismatches, and functional mismatches; see
+  [`XFSTESTS-sync-arm64-20261227-c`](../../docs/parity/evidence/XFSTESTS-sync-arm64-20261227-c.md)
+  and
+  [`XFSTESTS-async-arm64-20261227-c`](../../docs/parity/evidence/XFSTESTS-async-arm64-20261227-c.md).
+  The later bounded extended-simple subset at `9478429` is recorded
   in
   [`XFSTESTS-subset-arm64-20261227-a`](../../docs/parity/evidence/XFSTESTS-subset-arm64-20261227-a.md)
   (targeted main executed passes, ACL 9/9, idmap 696/697/698 with 644/689
