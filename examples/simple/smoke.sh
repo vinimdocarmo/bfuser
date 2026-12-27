@@ -2,6 +2,7 @@
 # Live smoke check for the runnable in-memory simple example. Requires Linux,
 # /dev/fuse, and direct mount permission or a usable fusermount helper. Extra
 # arguments are passed to the server, for example --direct-io or --async.
+# --auto-unmount sets the All ACL; non-root helper mounts need user_allow_other.
 set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd -P)"

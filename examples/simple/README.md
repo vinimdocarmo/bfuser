@@ -55,7 +55,9 @@ examples/simple/smoke.sh --auto-unmount
 ```
 
 It needs Linux, `/dev/fuse`, and either direct mount permission or a working
-`fusermount3`/`fusermount` helper. It is not part of the mount-free CI job.
+`fusermount3`/`fusermount` helper. `--auto-unmount` sets the `All` ACL, which
+mounts with `allow_other`; a non-root helper mount therefore also needs
+`user_allow_other` in `/etc/fuse.conf`. It is not part of the mount-free CI job.
 
 ## Relationship to the pinned #14 fixture
 
