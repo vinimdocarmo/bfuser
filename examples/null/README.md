@@ -41,4 +41,7 @@ examples/null/smoke.sh --auto-unmount --allow-root
 ```
 
 It needs Linux, `/dev/fuse`, and either direct mount permission or a working
-`fusermount3`/`fusermount` helper. It is not part of the mount-free CI job.
+`fusermount3`/`fusermount` helper. `--auto-unmount` without `--allow-root` and
+`--allow-root` mount with `allow_other`; a non-root helper mount therefore also
+needs `user_allow_other` in `/etc/fuse.conf`. It is not part of the mount-free
+CI job.

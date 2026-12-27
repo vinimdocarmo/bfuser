@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Live smoke check for the runnable null example. Requires Linux, /dev/fuse,
 # and direct mount permission or a usable fusermount helper. Extra arguments
-# are passed to the server.
+# are passed to the server. --auto-unmount and --allow-root mount with
+# allow_other; non-root helper mounts need user_allow_other in /etc/fuse.conf.
 set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd -P)"
