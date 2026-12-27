@@ -12,6 +12,14 @@ test "native JSON rejects file type bits in a permission mask" {
     assert mode.is_err()
 }
 
+test "permission bits are exported as Mode.Bits with their range bound" {
+    let bits: bfuser.flags.Mode.Bits = bfuser.flags.Mode.Bits(0o644)
+    let mode = bfuser.flags.Mode { bits }
+    assert mode.bits == 0o644
+    assert mode.bits <= 0o7777
+    assert mode.contains(bfuser.flags.Mode.S_IRUSR.union(bfuser.flags.Mode.S_IWUSR))
+}
+
 test "Linux open request access mode ignores the other bits" {
     let read = bfuser.flags.OpenFlags { bits: 0x800 }
     let write = bfuser.flags.OpenFlags { bits: 0x801 }
