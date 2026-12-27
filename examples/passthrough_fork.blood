@@ -10,7 +10,6 @@ priv const TTL: bfuser.filesystem.CacheTime = bfuser.filesystem.CacheTime { seco
 priv const EPOCH: bfuser.values.Timestamp = bfuser.values.Timestamp.EPOCH
 priv const MAX_REQUEST_PATH: u64 = 4096
 
-
 priv fn close_raw_quiet(raw: i32) needs { std.os.Libc } {
     if raw < 0 {
         return
@@ -83,7 +82,7 @@ priv fn bytes_eq_text(data: [u8], text: str) -> bool {
     true
 }
 
-fn parse_fd(text: str) -> Option<i32> {
+priv fn parse_fd(text: str) -> Option<i32> {
     let parsed: u64 = try {
         std.num.parse_u64(text)?
     } catch {
@@ -98,7 +97,7 @@ fn parse_fd(text: str) -> Option<i32> {
 /// Ask the broker process for a raw backing ID over the Unix socket. The request is a
 /// little-endian length prefix plus the constrained backing path; the reply is a raw
 /// little-endian `u32` backing ID for `BackingId.wrap_raw`.
-pub fn request_backing_id(socket_fd: i32, backing_path: str) -> Result<u32, bfuser.errno.Errno> needs { std.os.Libc } {
+priv fn request_backing_id(socket_fd: i32, backing_path: str) -> Result<u32, bfuser.errno.Errno> needs { std.os.Libc } {
     let path_len = backing_path.len()
     if path_len > MAX_REQUEST_PATH {
         return .Err(bfuser.errno.Errno.ENAMETOOLONG)
@@ -555,13 +554,9 @@ priv fn remove_handle(mut handles: Vec<u64>, fh: u64) -> bool {
     let found = false
     while index < handles.len() {
         if handles[index] == fh {
-            let removed: Result<u64, std.NotFound> = try {
-                handles.remove_copy(index)?
+            let _ = handles.remove_copy(index) catch {
+                std.NotFound { .. } => 0,
             };
-            match removed {
-                .Ok(_) => (),
-                .Err(_) => (),
-            }
             found = true
             break
         }
@@ -611,6 +606,9 @@ priv fn read_fallback(
 ) -> bfuser.filesystem.DataReply needs { std.sys.Stdio, std.sys.Fs } fails { bfuser.errno.Errno } {
     if file.ino.value != FILE_INO {
         fail bfuser.errno.Errno.ENOENT
+    }
+    if !state.open_handles.contains(file.handle.value) {
+        fail bfuser.errno.Errno.EBADF
     }
     std.sys.Stdio.eprintln(
         "read() fallback: fh ${file.handle.value}, offset ${file.offset}, size ${size}",
