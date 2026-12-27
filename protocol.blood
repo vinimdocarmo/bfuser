@@ -332,7 +332,12 @@ pub enum Operation {
     SetAttr { handle: Option<bfuser.values.FileHandle>, changes: bfuser.values.SetAttr, kill_suid_gid: bool },
     Statx { handle: Option<bfuser.values.FileHandle>, mask: bfuser.flags.StatxMask },
     ReadLink,
-    SymLink { name: Vec<u8>, target: Vec<u8> },
+    SymLink {
+        name: Vec<u8>,
+        target: Vec<u8>,
+        owner: bfuser.values.Owner,
+        security_contexts: Vec<bfuser.filesystem.SecurityContext>,
+    },
     MkNod { creation: bfuser.filesystem.Creation, name: Vec<u8>, kind: bfuser.values.FileType, rdev: u32 },
     MkDir { creation: bfuser.filesystem.Creation, name: Vec<u8> },
     Unlink { name: Vec<u8> },
@@ -552,7 +557,12 @@ priv fn parse_operation(
         6 => {
             let name = r.cstr()?
             let target = r.cstr()?
-            Operation.SymLink { name: move name, target: move target }
+            Operation.SymLink {
+                name: move name,
+                target: move target,
+                owner,
+                security_contexts: move contexts,
+            }
         }
         8 => {
             let mode = r.u32_le()?
