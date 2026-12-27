@@ -1,9 +1,8 @@
 namespace bfuser.linux
 
+@tag("live")
+@target(os: "linux")
 test "real Linux transport performs a sync INIT exchange over /dev/fuse" {
-    if !std.os.linux() {
-        return
-    }
     provide { std.sys.Host, std.os.Libc, MountSyscalls.Native, NativeWritevSys, Kernel.Libc } {
         let dir = std.test.TempDir.with_prefix("bfuser-transport-smoke")?
         defer std.test.TempDir.close_quiet(move dir)
@@ -22,21 +21,12 @@ test "real Linux transport performs a sync INIT exchange over /dev/fuse" {
         assert init.default_permissions
         assert init.page_size > 0
 
-        let result = try {
-            mount_direct(mountpoint, config)?
-        } catch {
-            err => {
-                if err == bfuser.errno.Errno.ENOENT
-                    || err == bfuser.errno.Errno.EACCES
-                    || err == bfuser.errno.Errno.EPERM
-                    || err == bfuser.errno.Errno.ENODEV {
-                    return
-                }
-                fail err
-            },
-        };
+        let result = mount_direct(mountpoint, config)?
         match result {
-            .Fallback(_) => return,
+            .Fallback(_) => {
+                assert false
+                return
+            },
             .Mounted { connection, owner } => {
                 let transport = LinuxTransport.new(connection)
                 let session = bfuser.session.Session.new(70)

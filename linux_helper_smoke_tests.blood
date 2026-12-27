@@ -1,9 +1,8 @@
 namespace bfuser.linux
 
+@tag("live")
+@target(os: "linux")
 test "Linux helper smoke test mounts escaped name and subtype and unmounts" {
-    if !std.os.linux() {
-        return
-    }
     provide {
         std.sys.Host,
         std.os.Libc,
@@ -25,22 +24,7 @@ test "Linux helper smoke test mounts escaped name and subtype and unmounts" {
             n_threads: .None,
             clone_fd: false,
         }
-        let mounted_opt: Option<Mounted> = try {
-            .Some(mount_through_helper(mountpoint, config)?)
-        } catch {
-            err => {
-                if err == bfuser.errno.Errno.ENOENT
-                    || err == bfuser.errno.Errno.EACCES
-                    || err == bfuser.errno.Errno.EPERM
-                    || err == bfuser.errno.Errno.ENODEV {
-                    return
-                }
-                fail err
-            },
-        };
-        let .Some(mounted) = mounted_opt else {
-            return
-        };
+        let mounted = mount_through_helper(mountpoint, config)?
         let Mounted { connection, owner } = move mounted
         defer LinuxConnection.close(move connection)
         assert owner.kind() == .Helper
@@ -58,10 +42,9 @@ test "Linux helper smoke test mounts escaped name and subtype and unmounts" {
     }
 }
 
+@tag("live")
+@target(os: "linux")
 test "Linux AutoUnmount smoke test mounts through helper and reaps watcher" {
-    if !std.os.linux() {
-        return
-    }
     provide {
         std.sys.Host,
         std.os.Libc,
@@ -81,22 +64,7 @@ test "Linux AutoUnmount smoke test mounts through helper and reaps watcher" {
             n_threads: .None,
             clone_fd: false,
         }
-        let mounted_opt: Option<Mounted> = try {
-            .Some(mount(mountpoint, config)?)
-        } catch {
-            err => {
-                if err == bfuser.errno.Errno.ENOENT
-                    || err == bfuser.errno.Errno.EACCES
-                    || err == bfuser.errno.Errno.EPERM
-                    || err == bfuser.errno.Errno.ENODEV {
-                    return
-                }
-                fail err
-            },
-        };
-        let .Some(mounted) = mounted_opt else {
-            return
-        };
+        let mounted = mount(mountpoint, config)?
         let Mounted { connection, owner } = move mounted
         defer LinuxConnection.close(move connection)
         assert owner.kind() == .Helper
@@ -127,10 +95,10 @@ test "Linux AutoUnmount smoke test mounts through helper and reaps watcher" {
     }
 }
 
+@tag("live")
+@tag("live-unprivileged")
+@target(os: "linux")
 test "Linux unprivileged unified mount falls back to helper and unmounts through helper" {
-    if !std.os.linux() {
-        return
-    }
     provide {
         std.sys.Host,
         std.os.Libc,
@@ -139,9 +107,7 @@ test "Linux unprivileged unified mount falls back to helper and unmounts through
         bfuser.mount_helper.Native,
         MountHelperHost.Live,
     } {
-        if Kernel.getuid() == 0 {
-            return
-        }
+        assert Kernel.getuid() != 0
         let dir = std.test.TempDir.with_prefix("bfuser-unprivileged-helper")?
         defer std.test.TempDir.close_quiet(move dir)
         let mountpoint = std.sys.Fs.resolve(dir.path().clone())?
@@ -153,22 +119,7 @@ test "Linux unprivileged unified mount falls back to helper and unmounts through
             n_threads: .None,
             clone_fd: false,
         }
-        let mounted_opt: Option<Mounted> = try {
-            .Some(mount(mountpoint, config)?)
-        } catch {
-            err => {
-                if err == bfuser.errno.Errno.ENOENT
-                    || err == bfuser.errno.Errno.EACCES
-                    || err == bfuser.errno.Errno.EPERM
-                    || err == bfuser.errno.Errno.ENODEV {
-                    return
-                }
-                fail err
-            },
-        };
-        let .Some(mounted) = mounted_opt else {
-            return
-        };
+        let mounted = mount(mountpoint, config)?
         let Mounted { connection, owner } = move mounted
         defer LinuxConnection.close(move connection)
         assert owner.kind() == .Helper

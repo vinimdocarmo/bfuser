@@ -9,10 +9,21 @@ the normal package commands:
 
 - `blood check`
 - `blood lint`
-- `blood test`
+- `blood test --skip-tag live`
 
 The workflow does not use `/dev/fuse`, a mount helper, mount privileges, or CPU
-emulation. Live-mount suites remain in issue #14 and do not run here.
+emulation. Tests that need a real mount or helper carry the `live` tag, so
+`--skip-tag live` excludes them from selection instead of running them and
+counting an unavailable environment as a pass. Live-mount suites remain in
+issue #14 and do not run here.
+
+A live-enabled run selects those tests explicitly with `blood test --tag live`
+on a GNU/Linux host with accessible `/dev/fuse` and the required privileges or
+helper (use `--skip-tag live-unprivileged` as root, or `--tag live-unprivileged`
+as a non-root user with a helper). Live tests fail when a mount, helper handoff,
+or expected mount-table effect cannot be achieved; they do not silently return a
+pass. Privileged direct mounts need root or `CAP_SYS_ADMIN`, and non-root
+`AutoUnmount` with the `Owner` ACL needs `fusermount3` 3.15 or later.
 
 ## Runners and prerequisites
 
