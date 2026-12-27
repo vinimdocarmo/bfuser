@@ -1057,49 +1057,6 @@ priv fn serve_background_worker(
     }
 }
 
-priv fn join_background_workers(
-    move tasks: Vec<std.tasks.Task<Result<Option<SessionOutcome>, SessionFailure>, std.tasks.NoError>>,
-) -> Result<SessionOutcome, SessionFailure> needs { std.tasks.Tasks } {
-    let failure: Option<SessionFailure> = .None
-    let outcome: Option<SessionOutcome> = .None
-    while tasks.len_linear() > 0u64 {
-        let popped: Result<std.tasks.Task<Result<Option<SessionOutcome>, SessionFailure>, std.tasks.NoError>, std.NotFound> =
-            try { tasks.pop_linear()? }
-        match popped {
-            .Ok(task) => {
-                let report = std.tasks.Task.join_ok(move task)
-                match move report {
-                    .Ok(report_opt) => match report_opt {
-                        .Some(done) => outcome = .Some(done),
-                        .None => (),
-                    },
-                    .Err(error) => {
-                        if failure.is_none() {
-                            failure = .Some(move error)
-                        } else {
-                            let _ = error
-                        }
-                    },
-                }
-            },
-            .Err(_) => break,
-        }
-    }
-    match tasks.into_empty() {
-        .Ok(()) => (),
-        .Err(remaining) => remaining.drain_with(|move task| {
-            let _ = std.tasks.Task.join_ok(move task)
-        }),
-    }
-    match move failure {
-        .Some(error) => .Err(move error),
-        .None => match outcome {
-            .Some(done) => .Ok(done),
-            .None => .Err(SessionFailure.Protocol),
-        },
-    }
-}
-
 /// Run INIT synchronously, then serve on one scoped worker while `body` runs on the caller's
 /// thread. The caller gets an independent `SessionControl` and a borrowed context value to
 /// request stop or inspect its own state. When `body` returns (or its result is produced),
@@ -1250,6 +1207,82 @@ pub fn Session.with_background<T: ?Discard>(
     }
 }
 
+/// Runs the scoped worker tasks without taking a caller callback, so the outer scoped
+/// background API can keep its callback parameter intact across Blood's fork lowering.
+priv fn run_background_worker_tasks(
+    workers: u64,
+    options: bfuser.protocol.InitOptions,
+    channel: std.sync.Channel<Session>,
+) -> Result<SessionOutcome, SessionFailure> needs {
+    Connection,
+    SyncFilesystem,
+    std.sys.Stdio,
+    std.tasks.Tasks,
+} {
+    scope {
+        let tasks = Vec.new_linear<std.tasks.Task<Result<Option<SessionOutcome>, SessionFailure>, std.tasks.NoError>>()
+        for _ in 0..workers {
+            let task = fork {
+                let received: Option<Session> = try {
+                    .Some(channel.recv()?)
+                } catch {
+                    std.sync.ChannelClosed { .. } => .None
+                }
+                let result: Result<Option<SessionOutcome>, SessionFailure> = match received {
+                    .Some(moved) => {
+                        let served: Result<Option<SessionOutcome>, SessionFailure> = try {
+                            serve_background_worker(moved, options)?
+                        }
+                        Session.release(move moved)
+                        served
+                    },
+                    .None => Result<Option<SessionOutcome>, SessionFailure>.Err(SessionFailure.Protocol),
+                }
+                result
+            }
+            tasks.push_linear(move task)
+        }
+        let failure: Option<SessionFailure> = .None
+        let final_outcome: Option<SessionOutcome> = .None
+        while tasks.len_linear() > 0u64 {
+            let popped: Result<std.tasks.Task<Result<Option<SessionOutcome>, SessionFailure>, std.tasks.NoError>, std.NotFound> =
+                try { tasks.pop_linear()? }
+            match popped {
+                .Ok(task) => {
+                    let report = std.tasks.Task.join_ok(move task)
+                    match move report {
+                        .Ok(report_opt) => match report_opt {
+                            .Some(done) => final_outcome = .Some(done),
+                            .None => (),
+                        },
+                        .Err(error) => {
+                            if failure.is_none() {
+                                failure = .Some(move error)
+                            } else {
+                                let _ = error
+                            }
+                        },
+                    }
+                },
+                .Err(_) => break,
+            }
+        }
+        match tasks.into_empty() {
+            .Ok(()) => (),
+            .Err(remaining) => remaining.drain_with(|move task| {
+                let _ = std.tasks.Task.join_ok(move task)
+            }),
+        }
+        match move failure {
+            .Some(error) => .Err(move error),
+            .None => match final_outcome {
+                .Some(done) => .Ok(done),
+                .None => .Err(SessionFailure.Protocol),
+            },
+        }
+    }
+}
+
 /// Run INIT once on the caller's thread, then serve on several scoped sync workers sharing
 /// one session state, reply outbox, and interrupt tracker. The caller body gets one
 /// `SessionControl`; when it returns, all workers are stopped and joined, callbacks already
@@ -1291,81 +1324,151 @@ pub fn Session.with_background_workers<T: ?Discard>(
         sessions.push_linear(Session.share_worker(session))
     }
     sessions.push_linear(move session)
-    let outcome: Option<BackgroundResult<T>> = scope {
-        let tasks = Vec.new_linear<std.tasks.Task<Result<Option<SessionOutcome>, SessionFailure>, std.tasks.NoError>>()
-        for _ in 0..workers {
-            let task = fork {
-                let received: Option<Session> = try {
-                    .Some(channel.recv()?)
-                } catch {
-                    std.sync.ChannelClosed { .. } => .None
-                }
-                let result: Result<Option<SessionOutcome>, SessionFailure> = match received {
-                    .Some(moved) => {
-                        let served: Result<Option<SessionOutcome>, SessionFailure> = try {
-                            serve_background_worker(moved, options)?
-                        }
-                        Session.release(move moved)
-                        served
-                    },
-                    .None => Result<Option<SessionOutcome>, SessionFailure>.Err(SessionFailure.Protocol),
-                }
-                result
-            }
-            tasks.push_linear(move task)
-        }
-        let send_failed = false
-        while sessions.len_linear() > 0u64 {
-            let popped: Result<Session, std.NotFound> = try { sessions.pop_linear()? }
-            match popped {
-                .Ok(worker_session) => {
-                    if send_failed {
-                        Session.release(move worker_session)
-                    } else {
-                        let sent = channel.send(move worker_session)
-                        match sent {
-                            .Ok(()) => (),
-                            .Err(.Full { item }) => {
-                                Session.release(move item)
-                                send_failed = true
-                                std.sync.Channel.close(channel)
-                            },
-                            .Err(.Closed { item }) => {
-                                Session.release(move item)
-                                send_failed = true
-                                std.sync.Channel.close(channel)
-                            },
-                        }
+    let send_failed = false
+    while sessions.len_linear() > 0u64 {
+        let popped: Result<Session, std.NotFound> = try { sessions.pop_linear()? }
+        match popped {
+            .Ok(worker_session) => {
+                if send_failed {
+                    Session.release(move worker_session)
+                } else {
+                    let sent = channel.send(move worker_session)
+                    match sent {
+                        .Ok(()) => (),
+                        .Err(.Full { item }) => {
+                            Session.release(move item)
+                            send_failed = true
+                            std.sync.Channel.close(channel)
+                        },
+                        .Err(.Closed { item }) => {
+                            Session.release(move item)
+                            send_failed = true
+                            std.sync.Channel.close(channel)
+                        },
                     }
-                },
-                .Err(_) => break,
-            }
+                }
+            },
+            .Err(_) => break,
         }
-        match sessions.into_empty() {
-            .Ok(()) => (),
-            .Err(remaining) => remaining.drain_with(|move worker_session| {
-                Session.release(move worker_session)
-            }),
+    }
+    match sessions.into_empty() {
+        .Ok(()) => (),
+        .Err(remaining) => remaining.drain_with(|move worker_session| {
+            Session.release(move worker_session)
+        }),
+    }
+    if send_failed {
+        std.sync.Channel.close_drain(move channel, |move item| {
+            Session.release(move item)
+        })
+        fail SessionFailure.Protocol
+    }
+    let background: BackgroundResult<T> = scope {
+        let worker_task = fork {
+            run_background_worker_tasks(workers, options, channel)
         }
-        if send_failed {
-            SessionControl.stop(control)
-            let ignored = join_background_workers(move tasks)
-            let _ = ignored
-            .None
-        } else {
-            let value = body(control)
-            SessionControl.stop(control)
-            let outcome_result = join_background_workers(move tasks)
-            .Some(BackgroundResult { value, outcome: outcome_result })
-        }
+        let value = body(control)
+        SessionControl.stop(control)
+        let outcome_result = std.tasks.Task.join_ok(move worker_task)
+        BackgroundResult { value, outcome: outcome_result }
     }
     std.sync.Channel.close_drain(move channel, |move item| {
         Session.release(move item)
     })
-    match outcome {
-        .Some(result) => result,
-        .None => fail SessionFailure.Protocol,
+    background
+}
+
+/// Multi-worker variant of `with_background_context`: the borrowed context is passed to the
+/// caller body alongside the shared `SessionControl`. The same one-INIT, concurrent callback,
+/// coordinated destroy/finish, and once-only join contract applies.
+@inline
+pub fn Session.with_background_workers_context<T: ?Discard, C: ?Discard>(
+    move session: Session,
+    options: bfuser.protocol.InitOptions,
+    workers: u64,
+    context: C,
+    body: |SessionControl, C| -> T from { body },
+) -> BackgroundResult<T> needs {
+    Connection,
+    SyncFilesystem,
+    std.sys.Stdio,
+    std.tasks.Tasks,
+} fails { SessionFailure } {
+    if workers == 0u64 {
+        Session.release(move session)
+        fail SessionFailure.Protocol
     }
+    let handshake_result: Result<(), SessionFailure> = try { handshake_session(session, options)? }
+    match handshake_result {
+        .Ok(()) => (),
+        .Err(failure) => {
+            Session.release(move session)
+            fail failure
+        },
+    }
+    std.sync.Shared.with_mutex(session.state, { mut state =>
+        state.workers_running = workers
+    })
+    let control = Session.control(session)
+    defer SessionControl.release(move control)
+    let channel = std.sync.Channel.new<Session>(workers)
+    let sessions = Vec.new_linear<Session>()
+    for _ in 0..(workers - 1u64) {
+        sessions.push_linear(Session.share_worker(session))
+    }
+    sessions.push_linear(move session)
+    let send_failed = false
+    while sessions.len_linear() > 0u64 {
+        let popped: Result<Session, std.NotFound> = try { sessions.pop_linear()? }
+        match popped {
+            .Ok(worker_session) => {
+                if send_failed {
+                    Session.release(move worker_session)
+                } else {
+                    let sent = channel.send(move worker_session)
+                    match sent {
+                        .Ok(()) => (),
+                        .Err(.Full { item }) => {
+                            Session.release(move item)
+                            send_failed = true
+                            std.sync.Channel.close(channel)
+                        },
+                        .Err(.Closed { item }) => {
+                            Session.release(move item)
+                            send_failed = true
+                            std.sync.Channel.close(channel)
+                        },
+                    }
+                }
+            },
+            .Err(_) => break,
+        }
+    }
+    match sessions.into_empty() {
+        .Ok(()) => (),
+        .Err(remaining) => remaining.drain_with(|move worker_session| {
+            Session.release(move worker_session)
+        }),
+    }
+    if send_failed {
+        std.sync.Channel.close_drain(move channel, |move item| {
+            Session.release(move item)
+        })
+        fail SessionFailure.Protocol
+    }
+    let background: BackgroundResult<T> = scope {
+        let worker_task = fork {
+            run_background_worker_tasks(workers, options, channel)
+        }
+        let value = body(control, context)
+        SessionControl.stop(control)
+        let outcome_result = std.tasks.Task.join_ok(move worker_task)
+        BackgroundResult { value, outcome: outcome_result }
+    }
+    std.sync.Channel.close_drain(move channel, |move item| {
+        Session.release(move item)
+    })
+    background
 }
 
 @derive(Copy, Eq)
