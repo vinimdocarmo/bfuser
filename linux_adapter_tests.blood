@@ -53,6 +53,8 @@ struct FakeState {
     ioctl_clone_errno: i32 = 0,
     uid: u32 = 1000,
     gid: u32 = 2000,
+    page_size: u32 = 4096,
+    page_size_errno: i32 = 0,
     mount_errno: i32 = 0,
     umount2_script: Vec<i32> = [],
     umount2_index: u64 = 0,
@@ -195,6 +197,20 @@ priv layer Kernel.Fake(move state: Shared<Mutex<FakeState>>): Kernel {
 
     fn getgid() -> u32 {
         Shared.with_mutex(state, { s => s.gid })
+    }
+
+    fn page_size() -> u32 fails { std.os.Errno } {
+        let outcome: Result<u32, i32> = Shared.with_mutex(state, { s =>
+            if s.page_size_errno != 0 {
+                .Err(s.page_size_errno)
+            } else {
+                .Ok(s.page_size)
+            }
+        })
+        match outcome {
+            .Ok(size) => size,
+            .Err(code) => fail std.os.Errno { code },
+        }
     }
 
     fn mount(
@@ -418,30 +434,40 @@ test "connection maps fatal read errors and rejects malformed or oversized frame
     }
 }
 
-test "connection writes replies with one vectored call and maps write errors" {
+test "connection writes protocol reply frames with one vectored call and maps write errors" {
     let state = Shared.new_mutex(FakeState {})
     defer Shared.release_mutex(move state)
     provide { Kernel.Fake(Shared.share(state)) } {
         let connection = LinuxConnection.from_external_fd_with_limit(9, 128)
-        let header: [u8] = [1, 2]
-        let body: [u8] = [3]
-        let tail: [u8] = [4, 5, 6]
-        let parts: [[u8]] = [header, body, tail]
-        let written = connection.write_reply(parts)?
-        assert written == 6
+        let segments: Vec<Vec<u8>> = [[0x68, 0x65], [0x6c, 0x6c, 0x6f]]
+        let frame = bfuser.protocol.encode_response(
+            bfuser.values.RequestId { value: 7 },
+            .Data(.Vectored(segments)),
+        )?
+        assert frame.parts.len() == 3
+        let header = frame.parts[0].clone()
+        let first_payload = frame.parts[1].clone()
+        let second_payload = frame.parts[2].clone()
+        let written = connection.write_frame(frame)?
+        assert written == 21
+
         Shared.with_mutex(state, { mut s => s.writev_errno = bfuser.errno.Errno.EPIPE.code() })
-        let broken = try connection.write_reply(parts)
+        let error_frame = bfuser.protocol.encode_error(
+            bfuser.values.RequestId { value: 8 },
+            bfuser.errno.Errno.EACCES,
+        )
+        let broken = try connection.write_frame(error_frame)
         assert broken.err() == .Some(bfuser.errno.Errno.EPIPE)
+        let writes = fake_writes(state)
+        assert writes.len() == 2
+        assert writes[0].fd == 9
+        assert writes[0].total == 21
+        assert writes[0].segments.len() == 3
+        assert writes[0].segments[0] == header
+        assert writes[0].segments[1] == first_payload
+        assert writes[0].segments[2] == second_payload
         connection.close()
     }
-    let writes = fake_writes(state)
-    assert writes.len() == 2
-    assert writes[0].fd == 9
-    assert writes[0].total == 6
-    assert writes[0].segments.len() == 3
-    assert writes[0].segments[0] == [1, 2]
-    assert writes[0].segments[1] == [3]
-    assert writes[0].segments[2] == [4, 5, 6]
 }
 
 test "connection liveness retries EINTR and distinguishes POLLERR from a live detached device" {
@@ -855,5 +881,59 @@ test "helper unmount can mark the direct mount owner detached" {
             .Poll { .. } | .Umount2 { .. } => assert false,
             _ => (),
         }
+    }
+}
+
+
+test "connection request frames decode through the protocol codec" {
+    let state = Shared.new_mutex(FakeState {})
+    defer Shared.release_mutex(move state)
+    let request = fake_request_frame([0x66, 0x6f, 0x6f, 0x00])
+    push_read(state, .Chunk(request))
+    provide { Kernel.Fake(Shared.share(state)) } {
+        let connection = LinuxConnection.from_external_fd_with_limit(13, 128)
+        let event = connection.read_request()?
+        let .Request(bytes) = event else {
+            assert false
+            return
+        };
+        let parsed = bfuser.protocol.parse_request(bytes, bfuser.flags.InitFlags.empty())?
+        assert parsed.id().value == 7
+        assert parsed.nodeid().value == 1
+        let .Lookup { name } = parsed.operation else {
+            assert false
+            return
+        };
+        assert name == [0x66, 0x6f, 0x6f]
+        connection.close()
+    }
+}
+
+test "init options use the real kernel page size and mount configuration" {
+    let options: Vec<MountOption> = []
+    options.push(.DefaultPermissions)
+    let config = fake_config(options, .All)
+    let state = Shared.new_mutex(FakeState { page_size: 65536 })
+    defer Shared.release_mutex(move state)
+    provide { Kernel.Fake(Shared.share(state)) } {
+        let init = init_options(config)?
+        assert init.default_permissions
+        assert init.acl == .All
+        assert init.page_size == 65536
+        let started = bfuser.protocol.start_init(bfuser.protocol.InitRequest {
+            version: bfuser.values.Version { major: 7, minor: 47 },
+            max_readahead: 65536,
+            offered: bfuser.flags.InitFlags.FUSE_MAX_PAGES,
+        }, init)
+        let .Config(negotiated) = started else {
+            assert false
+            return
+        };
+        assert negotiated.max_pages() == 256
+    }
+    Shared.with_mutex(state, { mut s => s.page_size_errno = bfuser.errno.Errno.EIO.code() })
+    provide { Kernel.Fake(Shared.share(state)) } {
+        let failed = try init_options(config)
+        assert failed.err() == .Some(bfuser.errno.Errno.EIO)
     }
 }

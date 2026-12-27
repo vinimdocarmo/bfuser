@@ -1,0 +1,50 @@
+namespace bfuser.linux
+
+test "privileged Linux direct mount smoke test mounts and detaches" {
+    if !std.os.linux() {
+        return
+    }
+    provide { std.sys.Host, std.os.Libc, MountSyscalls.Native, Kernel.Libc } {
+        let dir = std.test.TempDir.with_prefix("bfuser-smoke")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let mountpoint = dir.path().clone()
+        let options: Vec<MountOption> = []
+        options.push(.FsName("bfuser-smoke"))
+        options.push(.DefaultPermissions)
+        let config = Config {
+            mount_options: options,
+            acl: .Owner,
+            n_threads: .None,
+            clone_fd: false,
+        }
+        let init = init_options(config)?
+        assert init.page_size > 0
+
+        let result = try {
+            mount_direct(mountpoint, config)?
+        } catch {
+            err => {
+                if err == bfuser.errno.Errno.ENOENT
+                    || err == bfuser.errno.Errno.EACCES
+                    || err == bfuser.errno.Errno.EPERM
+                    || err == bfuser.errno.Errno.ENODEV {
+                    return
+                }
+                fail err
+            },
+        };
+        match result {
+            .Fallback(_) => return,
+            .Mounted { connection, owner } => {
+                let mounts = std.sys.Fs.read_text("/proc/self/mounts") ?? ""
+                assert mounts.contains(mountpoint)
+                let detached = owner.try_unmount(connection)?
+                assert detached == .Detached
+                assert !owner.is_attached()
+                let after = std.sys.Fs.read_text("/proc/self/mounts") ?? ""
+                assert !after.contains(mountpoint)
+                connection.close()
+            },
+        }
+    }
+}

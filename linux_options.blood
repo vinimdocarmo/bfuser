@@ -75,18 +75,13 @@ fn has_byte(value: str, wanted: u8) -> bool {
     false
 }
 
-fn check_option_value(
-    option: MountOption,
-    value: str,
-    comma_and_backslash: bool,
-) -> () fails { bfuser.errno.Errno } {
+fn check_option_value(value: str, comma_and_backslash: bool) -> () fails { bfuser.errno.Errno } {
     if has_byte(value, 0) {
         fail bfuser.errno.Errno.EINVAL
     }
     if comma_and_backslash && (has_byte(value, ',') || has_byte(value, '\\')) {
         fail bfuser.errno.Errno.EINVAL
     }
-    let _ = option
     ()
 }
 
@@ -96,9 +91,9 @@ fn check_option_value(
 pub fn check_option_values(options: [MountOption]) -> () fails { bfuser.errno.Errno } {
     for option in options {
         match option {
-            .FsName(value) => check_option_value(option, value, false)?,
-            .Subtype(value) => check_option_value(option, value, true)?,
-            .Custom(value) => check_option_value(option, value, true)?,
+            .FsName(value) => check_option_value(value, false)?,
+            .Subtype(value) => check_option_value(value, true)?,
+            .Custom(value) => check_option_value(value, true)?,
             _ => {}
         }
     }

@@ -8,9 +8,9 @@ pub const O_CLOEXEC: i32 = 0o2000000
 
 /// A `fuse_in_header` is 40 bytes: length, opcode, request id, node id, uid, gid, pid,
 /// extension length, and padding.
-pub const FUSE_IN_HEADER_BYTES: u64 = 40
+pub const FUSE_IN_HEADER_BYTES: u64 = bfuser.protocol.REQUEST_HEADER_SIZE
 /// Upstream's maximum write size plus header and extension allowance.
-pub const MAX_REQUEST_BYTES: u64 = 16 * 1024 * 1024 + 4096
+pub const MAX_REQUEST_BYTES: u64 = bfuser.protocol.READ_BUFFER_SIZE
 
 /// Outcome of one complete request read from the FUSE device.
 pub enum ReadEvent {
@@ -176,6 +176,19 @@ pub fn LinuxConnection.write_reply(connection: LinuxConnection, parts: [[u8]]) -
         std.os.Errno { code } => fail bfuser.errno.Errno.from_i32(code),
     };
     written
+}
+
+/// Sends a protocol-encoded reply through one vectored write, preserving every
+/// `ReplyFrame.parts` segment.
+pub fn LinuxConnection.write_frame(
+    connection: LinuxConnection,
+    frame: bfuser.protocol.ReplyFrame,
+) -> u64 needs { Kernel } fails { bfuser.errno.Errno } {
+    let views: Vec<[u8]> = []
+    for i in 0..frame.parts.len() {
+        views.push(frame.parts[i].view_of())
+    }
+    connection.write_reply(views.view_of())?
 }
 
 /// Opens a fresh `/dev/fuse` descriptor and clones this connection into it with

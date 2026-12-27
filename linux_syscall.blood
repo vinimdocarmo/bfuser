@@ -29,6 +29,9 @@ pub service Kernel {
     fn getuid() -> u32;
     fn getgid() -> u32;
 
+    /// Returns the host page size, used for the INIT `max_pages` calculation.
+    fn page_size() -> u32 fails { std.os.Errno };
+
     /// Calls Linux `mount(2)`. `source` and `data` are absent when the syscall takes
     /// `NULL` for that argument.
     fn mount(
@@ -43,12 +46,13 @@ pub service Kernel {
     fn umount2(target: str, flags: i32) -> () fails { std.os.Errno };
 }
 
-/// Kernel calls missing from Blood's `std.os.Libc` service. Issue #6's manifest
-/// integration supplies the narrow direct FFI/C-backed layer; adapter tests replace the
-/// whole `Kernel` service instead.
+/// Kernel calls missing from Blood's `std.os.Libc` service. `MountSyscalls.Native`
+/// implements them with direct named FFI; adapter tests replace the whole `Kernel`
+/// service instead.
 pub service MountSyscalls {
     fn getuid() -> u32;
     fn getgid() -> u32;
+    fn page_size() -> u32 fails { std.os.Errno };
     fn mount(
         source: Option<str>,
         target: str,
@@ -122,6 +126,10 @@ pub layer Kernel.Libc: Kernel needs { std.os.Libc, MountSyscalls } {
 
     fn getgid() -> u32 {
         MountSyscalls.getgid()
+    }
+
+    fn page_size() -> u32 fails { std.os.Errno } {
+        MountSyscalls.page_size()?
     }
 
     fn mount(

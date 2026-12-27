@@ -1,0 +1,85 @@
+namespace bfuser.linux
+
+/// Direct named Linux syscalls that `std.os.Libc` does not expose.
+pub shareable extern service NativeMountSyscalls {
+    fn getuid() -> u32 = "getuid";
+    fn getgid() -> u32 = "getgid";
+    fn sysconf(name: i32) -> i64 fails { std.os.Errno } = "sysconf";
+    fn mount(
+        source: Option<std.ffi.CStr>,
+        target: std.ffi.CStr,
+        fstype: std.ffi.CStr,
+        flags: std.ffi.CULong,
+        data: Option<std.ffi.CStr>,
+    ) -> i32 fails { std.os.Errno } = "mount";
+    fn umount2(target: std.ffi.CStr, flags: i32) -> i32 fails { std.os.Errno } = "umount2";
+}
+
+priv const SC_PAGESIZE: i32 = 30
+
+priv fn cstr(value: str) -> std.ffi.CStr needs { std.mem.Arena } fails { std.os.Errno } {
+    let out = try {
+        std.ffi.CStr.from_str(value)?
+    } catch {
+        std.Malformed { .. } => fail std.os.Errno { code: std.os.EINVAL },
+    };
+    out
+}
+
+priv fn optional_cstr(value: Option<str>) -> Option<std.ffi.CStr> needs { std.mem.Arena } fails { std.os.Errno } {
+    match value {
+        .Some(text) => .Some(cstr(text)?),
+        .None => .None,
+    }
+}
+
+/// Direct named FFI implementation of the calls missing from `std.os.Libc`. The mount
+/// option strings are converted into the current `std.mem.Arena` for each syscall.
+pub layer MountSyscalls.Native: MountSyscalls needs { NativeMountSyscalls } {
+    fn getuid() -> u32 {
+        NativeMountSyscalls.getuid()
+    }
+
+    fn getgid() -> u32 {
+        NativeMountSyscalls.getgid()
+    }
+
+    fn page_size() -> u32 fails { std.os.Errno } {
+        let value = NativeMountSyscalls.sysconf(SC_PAGESIZE)?
+        if value <= 0 {
+            fail std.os.Errno { code: std.os.EINVAL }
+        }
+        value.to_u32()
+    }
+
+    fn mount(
+        source: Option<str>,
+        target: str,
+        fstype: str,
+        flags: u64,
+        data: Option<str>,
+    ) -> () fails { std.os.Errno } {
+        provide { std.mem.Arena } {
+            let source_c = optional_cstr(source)?
+            let target_c = cstr(target)?
+            let fstype_c = cstr(fstype)?
+            let data_c = optional_cstr(data)?
+            let _ = NativeMountSyscalls.mount(
+                source_c,
+                target_c,
+                fstype_c,
+                std.ffi.CULong.from_u64(flags),
+                data_c,
+            )?
+            ()
+        }
+    }
+
+    fn umount2(target: str, flags: i32) -> () fails { std.os.Errno } {
+        provide { std.mem.Arena } {
+            let target_c = cstr(target)?
+            let _ = NativeMountSyscalls.umount2(target_c, flags)?
+            ()
+        }
+    }
+}

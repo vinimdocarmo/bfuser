@@ -64,6 +64,23 @@ fn option_present(options: [MountOption], wanted: MountOption) -> bool {
     false
 }
 
+
+/// Build protocol INIT options with the kernel's real page size for `max_pages`.
+/// The session owns the INIT exchange; the Linux adapter supplies the OS-dependent
+/// page size and the mount-derived ACL/default-permissions choices.
+pub fn init_options(config: view Config) -> bfuser.protocol.InitOptions needs { Kernel } fails { bfuser.errno.Errno } {
+    let page_size: u32 = try {
+        Kernel.page_size()?
+    } catch {
+        std.os.Errno { code } => fail bfuser.errno.Errno.from_i32(code),
+    };
+    bfuser.protocol.InitOptions {
+        default_permissions: option_present(config.mount_options, .DefaultPermissions),
+        acl: config.acl,
+        page_size,
+    }
+}
+
 fn first_subtype(options: [MountOption]) -> Option<str> {
     for option in options {
         if option is .Subtype(value) {
@@ -129,8 +146,8 @@ fn open_mountpoint(mountpoint: str) -> i32 needs { Kernel } fails { bfuser.errno
 
 fn mountpoint_mode(mountpoint: str) -> u32 needs { Kernel } fails { bfuser.errno.Errno } {
     let fd = open_mountpoint(mountpoint)?
-    let mode: Option<u32> = try {
-        .Some(Kernel.fstat_mode(fd)?)
+    let mode: u32 = try {
+        Kernel.fstat_mode(fd)?
     } catch {
         e => {
             close_quiet(fd)
@@ -138,10 +155,7 @@ fn mountpoint_mode(mountpoint: str) -> u32 needs { Kernel } fails { bfuser.errno
         }
     };
     close_quiet(fd)
-    let .Some(value) = mode else {
-        fail bfuser.errno.Errno.EIO
-    };
-    value
+    mode
 }
 
 fn direct_mount_flags(config: view Config) -> u64 fails { bfuser.errno.Errno } {
