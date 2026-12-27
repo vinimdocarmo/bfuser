@@ -1,0 +1,756 @@
+#!/usr/bin/env bash
+# Tests for the live suite preparation. Uses mock commands and fixtures only;
+# never executes real suite cases or touches a real mount.
+set -u
+
+REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd -P)"
+LIVE_DIR="$REPO_ROOT/scripts/live"
+LIB="$LIVE_DIR/lib/live-common.sh"
+
+TMP_ROOT="$(mktemp -d "${TMPDIR:-/tmp}/bfuser-live-tests.XXXXXX")" || exit 1
+TMP_ROOT="$(cd "$TMP_ROOT" && pwd -P)"
+trap 'rm -rf "$TMP_ROOT"' EXIT
+
+# shellcheck source=../../scripts/live/lib/live-common.sh
+. "$LIB"
+
+TEST_COUNT=0
+fail() {
+    printf 'FAIL: %s\n' "$*" >&2
+    exit 1
+}
+
+ok() {
+    TEST_COUNT=$((TEST_COUNT + 1))
+    printf 'ok %d - %s\n' "$TEST_COUNT" "$1"
+}
+
+assert_eq() {
+    [ "$1" = "$2" ] || fail "${3:-values differ}: expected '$2', got '$1'"
+}
+
+assert_contains() {
+    case "$1" in
+        *"$2"*) ;;
+        *) fail "${3:-missing text}: '$2' not in '$1'" ;;
+    esac
+}
+
+assert_not_contains() {
+    case "$1" in
+        *"$2"*) fail "${3:-unexpected text}: '$2' in '$1'" ;;
+        *) ;;
+    esac
+}
+
+assert_file() {
+    [ -f "$1" ] || fail "missing file: $1"
+}
+
+assert_no_file() {
+    [ ! -e "$1" ] || fail "unexpected file: $1"
+}
+
+assert_empty_dir() {
+    local first
+    first=$(find "$1" -mindepth 1 -maxdepth 1 -print -quit 2>/dev/null) || first=""
+    [ -z "$first" ] || fail "directory is not empty: $1 (found $first)"
+}
+
+# --- syntax checks ---------------------------------------------------------
+
+for script in "$LIVE_DIR"/*.sh "$LIVE_DIR/lib/live-common.sh" "$0"; do
+    bash -n "$script" || fail "syntax error in $script"
+done
+ok "shell syntax checks"
+
+# --- pure library guards ---------------------------------------------------
+
+cat > "$TMP_ROOT/escaped-mountinfo" <<'EOF'
+101 1 0:45 / /tmp/bfuser\040space rw - fuse.fuser fuser rw
+EOF
+fstype=$(mount_fstype_for "/tmp/bfuser space" "$TMP_ROOT/escaped-mountinfo") || fail "escaped mountinfo parse failed"
+assert_eq "$fstype" "fuse.fuser" "escaped mountinfo fstype"
+if mount_fstype_for "/tmp/other" "$TMP_ROOT/escaped-mountinfo" >/dev/null 2>&1; then
+    fail "unexpected fstype for unmounted path"
+fi
+cat > "$TMP_ROOT/nested-mountinfo" <<'EOF'
+101 1 0:45 / /run/tree rw - fuse.fuser fuser rw
+102 1 0:46 / /run/tree/nested rw - tmpfs tmpfs rw
+103 1 0:47 / /run/tree/bind/sub rw - fuse.fuser fuser rw
+104 1 0:48 / /run/other rw - ext4 /dev/sda1 rw
+EOF
+mounts=$(mountpoints_under "/run/tree" "$TMP_ROOT/nested-mountinfo") || fail "nested mount inspection failed"
+assert_contains "$mounts" "/run/tree" "base mount detected"
+assert_contains "$mounts" "/run/tree/nested" "nested mount detected"
+assert_contains "$mounts" "/run/tree/bind/sub" "bind mount detected"
+assert_not_contains "$mounts" "/run/other" "unrelated mount ignored"
+if (mountpoints_under "/run/tree" "$TMP_ROOT/does-not-exist" >/dev/null 2>&1); then
+    fail "missing mountinfo should fail inspection"
+fi
+printf 'malformed line without separator\n' > "$TMP_ROOT/bad-mountinfo"
+if (mountpoints_under "/run/tree" "$TMP_ROOT/bad-mountinfo" >/dev/null 2>&1); then
+    fail "malformed mountinfo should fail inspection"
+fi
+ok "mountinfo parser handles escapes, nested mounts, bind mounts, and inspection failure"
+
+if output=$(validate_variant async 2>&1); then
+    assert_eq "$output" "async-session-thread" "async canonical variant"
+else
+    fail "async alias should canonicalize"
+fi
+if output=$(validate_variant sync 2>&1); then
+    assert_eq "$output" "sync" "sync variant"
+else
+    fail "sync should be accepted"
+fi
+if output=$(validate_variant tokio 2>&1); then
+    fail "tokio variant should be rejected"
+else
+    assert_contains "$output" "Tokio runtime variant is excluded" "tokio rejection message"
+fi
+if (validate_variant bogus >/dev/null 2>&1); then
+    fail "unknown variant should be rejected"
+fi
+ok "variant validation rejects Tokio and unknown values"
+
+EMPTY_ROOT="$TMP_ROOT/empty-root"
+mkdir "$EMPTY_ROOT"
+root=$(validate_disposable_root "$EMPTY_ROOT") || fail "empty disposable root rejected"
+assert_eq "$root" "$EMPTY_ROOT" "canonical empty root"
+if (validate_disposable_root "$TMP_ROOT" >/dev/null 2>&1); then
+    fail "non-empty directory should be rejected as disposable root"
+fi
+ln -s "$EMPTY_ROOT" "$TMP_ROOT/symlink-root"
+if (validate_disposable_root "$TMP_ROOT/symlink-root" >/dev/null 2>&1); then
+    fail "symlink disposable root should be rejected"
+fi
+if (validate_disposable_root "/" >/dev/null 2>&1); then
+    fail "/ should be rejected as disposable root"
+fi
+if (validate_disposable_root "relative/root" >/dev/null 2>&1); then
+    fail "relative disposable root should be rejected"
+fi
+ok "disposable root guard requires an empty non-system directory"
+
+# Real local git repo for pin verification.
+GIT_REPO="$TMP_ROOT/git-pin-repo"
+mkdir "$GIT_REPO"
+git -C "$GIT_REPO" init -q || fail "git init failed"
+printf 'hello\n' > "$GIT_REPO/file"
+git -C "$GIT_REPO" add file || fail "git add failed"
+git -C "$GIT_REPO" -c user.email=test@example.invalid -c user.name=test commit -q -m initial || fail "git commit failed"
+GIT_SHA=$(git -C "$GIT_REPO" rev-parse HEAD)
+verify_git_pin "$GIT_REPO" "$GIT_SHA" test || fail "matching git pin rejected"
+if (verify_git_pin "$GIT_REPO" "0000000000000000000000000000000000000000" test >/dev/null 2>&1); then
+    fail "mismatched git pin should be rejected"
+fi
+printf 'dirty\n' >> "$GIT_REPO/file"
+if (verify_git_pin "$GIT_REPO" "$GIT_SHA" test >/dev/null 2>&1); then
+    fail "dirty git checkout should be rejected"
+fi
+ok "git pin verification checks revision and tracked cleanliness"
+
+# --- exclusion provenance --------------------------------------------------
+
+EXCLUSIONS="$LIVE_DIR/xfstests-exclusions.txt"
+assert_file "$EXCLUSIONS"
+assert_eq "$(grep -Ec '^generic/[0-9]+$' "$EXCLUSIONS")" "58" "upstream exclusion count"
+duplicates=$(grep -E '^generic/[0-9]+$' "$EXCLUSIONS" | sort | uniq -d)
+assert_eq "$duplicates" "" "duplicate exclusions"
+assert_contains "$(cat "$EXCLUSIONS")" "Writes directly to scratch block dev" "upstream reason preserved"
+assert_contains "$(cat "$EXCLUSIONS")" "Too slow (>2min each)" "upstream reason preserved"
+ok "exclusions preserve 58 pinned upstream entries and reasons"
+
+# --- mock commands ---------------------------------------------------------
+
+REAL_TEE="$(command -v tee)" || fail "real tee not found"
+REAL_CP="$(command -v cp)" || fail "real cp not found"
+export REAL_TEE REAL_CP
+
+MOCKBIN="$TMP_ROOT/mockbin"
+mkdir "$MOCKBIN"
+
+cat > "$MOCKBIN/uname" <<'EOF'
+#!/usr/bin/env bash
+case "${1:-}" in
+    -s) printf 'Linux\n' ;;
+    -m) printf 'x86_64\n' ;;
+    -r) printf '6.12.0-test\n' ;;
+    *) printf 'Linux\n' ;;
+esac
+EOF
+
+cat > "$MOCKBIN/id" <<'EOF'
+#!/usr/bin/env bash
+if [ "${1:-}" = "-u" ]; then
+    printf '0\n'
+else
+    printf 'uid=0(root) gid=0(root)\n'
+fi
+EOF
+
+cat > "$MOCKBIN/git" <<'EOF'
+#!/usr/bin/env bash
+if [ "${1:-}" != "-C" ] || [ $# -lt 4 ]; then
+    exit 1
+fi
+dir=$2
+shift 2
+sub=$1
+case "$sub" in
+    rev-parse)
+        case "$dir" in
+            *pjdfstest*) printf '%s\n' "${MOCK_PJDFS_REV:?}" ;;
+            *fuse-xfstests*) printf '%s\n' "${MOCK_XFS_REV:?}" ;;
+            *) exit 1 ;;
+        esac
+        ;;
+    status)
+        exit 0
+        ;;
+    *)
+        exit 1
+        ;;
+esac
+EOF
+
+cat > "$MOCKBIN/prove" <<'EOF'
+#!/usr/bin/env bash
+printf 'cwd=%s\n' "$PWD" >> "${MOCK_PROVE_LOG:?}"
+printf 'args=%s\n' "$*" >> "${MOCK_PROVE_LOG:?}"
+printf 'mock prove output\n'
+exit "${MOCK_PROVE_EXIT:-0}"
+EOF
+
+for cmd in bc openssl dd findmnt; do
+    cat > "$MOCKBIN/$cmd" <<'EOF'
+#!/usr/bin/env bash
+exit 0
+EOF
+done
+
+cat > "$MOCKBIN/mountpoint" <<'EOF'
+#!/usr/bin/env bash
+exit 1
+EOF
+
+cat > "$MOCKBIN/umount" <<'EOF'
+#!/usr/bin/env bash
+exit 0
+EOF
+
+cat > "$MOCKBIN/tee" <<'EOF'
+#!/usr/bin/env bash
+if [ "${MOCK_TEE_FAIL:-0}" = "1" ]; then
+    exit 9
+fi
+exec "$REAL_TEE" "$@"
+EOF
+
+cat > "$MOCKBIN/cp" <<'EOF'
+#!/usr/bin/env bash
+if [ -n "${MOCK_CP_FAIL_MATCH:-}" ]; then
+    for arg in "$@"; do
+        case "$arg" in
+            *"$MOCK_CP_FAIL_MATCH"*) exit 10 ;;
+        esac
+    done
+fi
+exec "$REAL_CP" "$@"
+EOF
+
+chmod +x "$MOCKBIN"/*
+export PATH="$MOCKBIN:$PATH"
+
+# Fake pjdfstest checkout.
+PJDFS_SUITE="$TMP_ROOT/suites/pjdfstest"
+mkdir -p "$PJDFS_SUITE/.git"
+cat > "$PJDFS_SUITE/pjdfstest" <<'EOF'
+#!/usr/bin/env bash
+exit 0
+EOF
+chmod +x "$PJDFS_SUITE/pjdfstest"
+
+# Fake fuse-xfstests checkout with a mock check script that records invocations.
+XFS_SUITE="$TMP_ROOT/suites/fuse-xfstests"
+mkdir -p "$XFS_SUITE/.git" "$XFS_SUITE/include" "$XFS_SUITE/tests/generic" "$XFS_SUITE/results/generic"
+: > "$XFS_SUITE/include/builddefs"
+: > "$XFS_SUITE/tests/generic/group.list"
+printf 'stale suite result\n' > "$XFS_SUITE/results/generic/stale.result"
+cat > "$XFS_SUITE/check" <<'EOF'
+#!/usr/bin/env bash
+set -u
+tag=main
+for arg in "$@"; do
+    if [ "$arg" = "idmapped" ]; then
+        tag=idmapped
+    fi
+    if [ "$arg" = "acl" ]; then
+        tag=acl
+    fi
+done
+{
+    printf 'tag=%s\n' "$tag"
+    printf 'pwd=%s\n' "$PWD"
+    printf 'args=%s\n' "$*"
+    printf 'FSTYP=%s\n' "${FSTYP:-}"
+    printf 'TEST_DEV=%s\n' "${TEST_DEV:-}"
+    printf 'TEST_DIR=%s\n' "${TEST_DIR:-}"
+    printf 'SCRATCH_DEV=%s\n' "${SCRATCH_DEV:-}"
+    printf 'SCRATCH_MNT=%s\n' "${SCRATCH_MNT:-}"
+    printf 'FUSER_EXTRA_MOUNT_OPTIONS=%s\n' "${FUSER_EXTRA_MOUNT_OPTIONS:-}"
+    printf 'HOST_OPTIONS=%s\n' "${HOST_OPTIONS:-}"
+    printf 'RESULT_BASE=%s\n' "${RESULT_BASE:-}"
+    printf 'PATH=%s\n' "${PATH:-}"
+} >> "${MOCK_CHECK_LOG:?}"
+results_base="${RESULT_BASE:-results}"
+mkdir -p "$results_base/generic"
+printf 'phase %s\n' "$tag" > "$results_base/generic/${tag}.result"
+printf 'reason for %s\n' "$tag" > "$results_base/generic/${tag}.notrun"
+if [ "${MOCK_LEFTOVER_MOUNT:-0}" = "1" ]; then
+    run_root=$(dirname "$(dirname "$TEST_DEV")")
+    printf '999 1 0:99 / %s/nested-mount rw - tmpfs tmpfs rw\n' "$run_root" >> "${BFUSER_LIVE_MOUNTINFO:?}"
+    printf '1000 1 0:100 / %s/nested-bind rw - fuse.fuser fuser rw\n' "$run_root" >> "${BFUSER_LIVE_MOUNTINFO:?}"
+fi
+printf 'mock check %s\n' "$tag"
+case "$tag" in
+    main) exit "${MOCK_CHECK_EXIT_MAIN:-0}" ;;
+    idmapped) exit "${MOCK_CHECK_EXIT_IDMAP:-0}" ;;
+    acl) exit "${MOCK_CHECK_EXIT_ACL:-0}" ;;
+esac
+EOF
+chmod +x "$XFS_SUITE/check"
+
+# Fake compatible mount fixture command and logs directory.
+FAKE_MOUNT="$TMP_ROOT/mock-mount-command"
+cat > "$FAKE_MOUNT" <<'EOF'
+#!/usr/bin/env bash
+exit 0
+EOF
+chmod +x "$FAKE_MOUNT"
+MOCK_LOGS="$TMP_ROOT/code-logs"
+mkdir "$MOCK_LOGS"
+FAKE_FUSE="$TMP_ROOT/fake-fuse"
+: > "$FAKE_FUSE"
+MOCK_ENV="MOCK_PJDFS_REV=$PJDFSTEST_REVISION MOCK_XFS_REV=$XFSTESTS_REVISION BFUSER_LIVE_DEV_FUSE=$FAKE_FUSE BFUSER_LIVE_CODE_LOGS_DIR=$MOCK_LOGS"
+
+# --- pjdfstest runner ------------------------------------------------------
+
+MOUNT_DIR="$TMP_ROOT/mounted"
+mkdir "$MOUNT_DIR"
+MOUNT_CANONICAL="$(cd "$MOUNT_DIR" && pwd -P)"
+MOUNTINFO="$TMP_ROOT/mountinfo"
+printf '101 1 0:45 / %s rw - fuse.fuser fuser rw\n' "$MOUNT_CANONICAL" > "$MOUNTINFO"
+RESULTS="$TMP_ROOT/pjdfs-results"
+PROVE_LOG="$TMP_ROOT/prove.log"
+
+if output=$(env $MOCK_ENV BFUSER_LIVE_MOUNTINFO="$MOUNTINFO" MOCK_PROVE_LOG="$PROVE_LOG" \
+    "$LIVE_DIR/run-pjdfstest.sh" --check --mount "$MOUNT_DIR" --suite-dir "$PJDFS_SUITE" \
+    --results-dir "$RESULTS" --variant tokio 2>&1); then
+    fail "pjdfstest tokio variant should be rejected"
+else
+    assert_contains "$output" "Tokio runtime variant is excluded" "pjdfstest tokio message"
+fi
+
+if output=$(env $MOCK_ENV BFUSER_LIVE_MOUNTINFO="$MOUNTINFO" MOCK_PROVE_LOG="$PROVE_LOG" \
+    "$LIVE_DIR/run-pjdfstest.sh" --check --mount "$MOUNT_DIR" --suite-dir "$PJDFS_SUITE" \
+    --results-dir "$RESULTS" --variant sync 2>&1); then
+    assert_contains "$output" "suite=pjdfstest" "pjdfstest check output"
+    assert_contains "$output" "filters_and_exclusions=none" "pjdfstest no exclusions"
+else
+    fail "pjdfstest check failed: $output"
+fi
+assert_no_file "$RESULTS"
+assert_no_file "$PROVE_LOG"
+ok "pjdfstest --check validates plan without running cases"
+
+if output=$(env $MOCK_ENV BFUSER_LIVE_MOUNTINFO="$TMP_ROOT/no-mount-info" MOCK_PROVE_LOG="$PROVE_LOG" \
+    "$LIVE_DIR/run-pjdfstest.sh" --check --mount "$MOUNT_DIR" --suite-dir "$PJDFS_SUITE" \
+    --results-dir "$RESULTS" --variant sync 2>&1); then
+    fail "pjdfstest should reject unmounted path"
+else
+    assert_contains "$output" "not mounted" "unmounted rejection"
+fi
+
+printf '102 1 0:50 / %s rw - ext4 /dev/sda1 rw\n' "$MOUNT_CANONICAL" > "$TMP_ROOT/ext4-mountinfo"
+if output=$(env $MOCK_ENV BFUSER_LIVE_MOUNTINFO="$TMP_ROOT/ext4-mountinfo" MOCK_PROVE_LOG="$PROVE_LOG" \
+    "$LIVE_DIR/run-pjdfstest.sh" --check --mount "$MOUNT_DIR" --suite-dir "$PJDFS_SUITE" \
+    --results-dir "$RESULTS" --variant sync 2>&1); then
+    fail "pjdfstest should reject non-FUSE mount"
+else
+    assert_contains "$output" "non-FUSE mount" "non-FUSE rejection"
+fi
+
+if output=$(env $MOCK_ENV BFUSER_LIVE_MOUNTINFO="$MOUNTINFO" MOCK_PROVE_LOG="$PROVE_LOG" \
+    "$LIVE_DIR/run-pjdfstest.sh" --check --mount "$MOUNT_DIR" --suite-dir "$PJDFS_SUITE" \
+    --results-dir "$MOUNT_CANONICAL/results" --variant sync 2>&1); then
+    fail "pjdfstest should reject results inside mount"
+else
+    assert_contains "$output" "results directory must be outside" "results containment rejection"
+fi
+ok "pjdfstest guards refuse unsafe mounts and results paths"
+
+set +u
+env $MOCK_ENV BFUSER_LIVE_MOUNTINFO="$MOUNTINFO" MOCK_PROVE_LOG="$PROVE_LOG" MOCK_PROVE_EXIT=5 \
+    "$LIVE_DIR/run-pjdfstest.sh" --mount "$MOUNT_DIR" --suite-dir "$PJDFS_SUITE" \
+    --results-dir "$RESULTS" --variant async-session-thread >/dev/null 2>&1
+status=$?
+set -u
+assert_eq "$status" "5" "pjdfstest exit propagation"
+assert_file "$RESULTS/pjdfs.log"
+assert_file "$RESULTS/metadata.txt"
+assert_eq "$(cat "$RESULTS/exit_status")" "5" "pjdfstest exit status file"
+assert_contains "$(cat "$RESULTS/pjdfs.log")" "mock prove output" "pjdfstest log"
+assert_contains "$(cat "$PROVE_LOG")" "cwd=$MOUNT_CANONICAL" "prove runs from mount"
+assert_contains "$(cat "$PROVE_LOG")" "args=-rf $PJDFS_SUITE/tests" "prove upstream arguments"
+assert_contains "$(cat "$RESULTS/metadata.txt")" "variant=async-session-thread" "pjdfstest metadata variant"
+assert_contains "$(cat "$RESULTS/metadata.txt")" "suite_revision=$PJDFSTEST_REVISION" "pjdfstest metadata pin"
+ok "pjdfstest orchestration records logs, metadata, and exit status"
+
+# Reusing a non-empty results directory must not replace or mix old evidence.
+prove_count_before=$(grep -c '^cwd=' "$PROVE_LOG")
+if output=$(env $MOCK_ENV BFUSER_LIVE_MOUNTINFO="$MOUNTINFO" MOCK_PROVE_LOG="$PROVE_LOG" \
+    "$LIVE_DIR/run-pjdfstest.sh" --mount "$MOUNT_DIR" --suite-dir "$PJDFS_SUITE" \
+    --results-dir "$RESULTS" --variant sync 2>&1); then
+    fail "reusing non-empty pjdfstest results directory should fail"
+else
+    assert_contains "$output" "results directory is not empty" "pjdfstest fresh results refusal"
+fi
+assert_eq "$(grep -c '^cwd=' "$PROVE_LOG")" "$prove_count_before" "pjdfstest must not run on stale results"
+
+stale_results="$TMP_ROOT/pjdfs-stale"
+mkdir -p "$stale_results/results-main/generic"
+printf 'old log\n' > "$stale_results/pjdfs.log"
+printf 'old notrun\n' > "$stale_results/results-main/generic/old.notrun"
+if output=$(env $MOCK_ENV BFUSER_LIVE_MOUNTINFO="$MOUNTINFO" MOCK_PROVE_LOG="$PROVE_LOG" \
+    "$LIVE_DIR/run-pjdfstest.sh" --check --mount "$MOUNT_DIR" --suite-dir "$PJDFS_SUITE" \
+    --results-dir "$stale_results" --variant sync 2>&1); then
+    fail "pjdfstest --check should reject non-empty results directory"
+else
+    assert_contains "$output" "results directory is not empty" "pjdfstest check fresh results refusal"
+fi
+assert_eq "$(cat "$stale_results/pjdfs.log")" "old log" "old pjdfstest log preserved"
+assert_eq "$(cat "$stale_results/results-main/generic/old.notrun")" "old notrun" "old pjdfstest notrun preserved"
+assert_no_file "$stale_results/metadata.txt"
+ok "pjdfstest refuses non-empty results directories without touching old evidence"
+
+empty_results="$TMP_ROOT/pjdfs-empty-results"
+mkdir "$empty_results"
+if output=$(env $MOCK_ENV BFUSER_LIVE_MOUNTINFO="$MOUNTINFO" MOCK_PROVE_LOG="$PROVE_LOG" \
+    "$LIVE_DIR/run-pjdfstest.sh" --check --mount "$MOUNT_DIR" --suite-dir "$PJDFS_SUITE" \
+    --results-dir "$empty_results" --variant sync 2>&1); then
+    assert_contains "$output" "suite=pjdfstest" "pjdfstest empty results check"
+else
+    fail "fresh empty results directory should be accepted: $output"
+fi
+assert_empty_dir "$empty_results"
+
+tee_results="$TMP_ROOT/pjdfs-tee-fail"
+tee_prove_log="$TMP_ROOT/prove-tee-fail.log"
+set +u
+output=$(env $MOCK_ENV BFUSER_LIVE_MOUNTINFO="$MOUNTINFO" MOCK_PROVE_LOG="$tee_prove_log" \
+    MOCK_PROVE_EXIT=0 MOCK_TEE_FAIL=1 \
+    "$LIVE_DIR/run-pjdfstest.sh" --mount "$MOUNT_DIR" --suite-dir "$PJDFS_SUITE" \
+    --results-dir "$tee_results" --variant sync 2>&1)
+status=$?
+set -u
+if [ "$status" -eq 0 ]; then
+    fail "pjdfstest must fail when tee fails"
+fi
+assert_eq "$status" "9" "pjdfstest tee status propagation"
+assert_eq "$(cat "$tee_results/exit_status")" "9" "pjdfstest tee failure status file"
+assert_no_file "$tee_results/pjdfs.log"
+assert_contains "$output" "log is missing or empty" "pjdfstest missing log failure"
+ok "pjdfstest tee failure cannot report a pass"
+
+# --- xfstests fixture checks ----------------------------------------------
+
+violating_root="$TMP_ROOT/populated-root"
+mkdir "$violating_root"
+: > "$violating_root/existing-file"
+
+run_xfs_check() {
+    local fixture=$1
+    env $MOCK_ENV BFUSER_LIVE_MOUNTINFO="$MOUNTINFO" MOCK_CHECK_LOG="$TMP_ROOT/check.log" \
+        "$LIVE_DIR/run-xfstests.sh" --check --fixture "$fixture" --suite-dir "$XFS_SUITE" \
+        --results-dir "$TMP_ROOT/xfs-results" --variant sync
+}
+
+make_fixture() {
+    local file=$1 root=$2 command=$3 extra=${4:-}
+    {
+        printf 'DISPOSABLE_ROOT=%s\n' "$root"
+        printf 'MOUNT_COMMAND=%s\n' "$command"
+        [ -z "$extra" ] || printf '%s\n' "$extra"
+    } > "$file"
+}
+
+FIXTURE_ROOT="$TMP_ROOT/fixture-root"
+mkdir "$FIXTURE_ROOT"
+FIXTURE="$TMP_ROOT/fixture.conf"
+make_fixture "$FIXTURE" "$FIXTURE_ROOT" "$FAKE_MOUNT" "MOUNT_MODE=direct"
+if output=$(run_xfs_check "$FIXTURE" 2>&1); then
+    assert_contains "$output" "suite=fuse-xfstests" "xfstests check suite"
+    assert_contains "$output" "phase_main=./check -E" "xfstests main plan"
+    assert_contains "$output" "phase_idmapped=./check -g idmapped -e generic/645" "xfstests idmap plan"
+    assert_contains "$output" "phase_acl=./check -g acl" "xfstests acl plan"
+else
+    fail "xfstests check failed: $output"
+fi
+assert_empty_dir "$FIXTURE_ROOT"
+assert_no_file "$TMP_ROOT/xfs-results"
+assert_no_file "$TMP_ROOT/check.log"
+ok "xfstests --check validates fixture and ordered phase plan"
+
+make_fixture "$TMP_ROOT/bad-fixture-populated.conf" "$violating_root" "$FAKE_MOUNT"
+if output=$(run_xfs_check "$TMP_ROOT/bad-fixture-populated.conf" 2>&1); then
+    fail "non-empty fixture root should be rejected"
+else
+    assert_contains "$output" "empty dedicated directory" "non-empty fixture rejection"
+fi
+
+make_fixture "$TMP_ROOT/bad-fixture-root.conf" "/" "$FAKE_MOUNT"
+if output=$(run_xfs_check "$TMP_ROOT/bad-fixture-root.conf" 2>&1); then
+    fail "/ fixture root should be rejected"
+else
+    assert_contains "$output" "not a dedicated suite directory" "/ fixture rejection"
+fi
+
+make_fixture "$TMP_ROOT/bad-fixture-command.conf" "$FIXTURE_ROOT" "$TMP_ROOT/missing-command"
+if output=$(run_xfs_check "$TMP_ROOT/bad-fixture-command.conf" 2>&1); then
+    fail "missing mount command should be rejected"
+else
+    assert_contains "$output" "MOUNT_COMMAND does not exist" "missing mount command rejection"
+fi
+
+make_fixture "$TMP_ROOT/bad-fixture-key.conf" "$FIXTURE_ROOT" "$FAKE_MOUNT" "UNKNOWN=value"
+if output=$(run_xfs_check "$TMP_ROOT/bad-fixture-key.conf" 2>&1); then
+    fail "unknown fixture key should be rejected"
+else
+    assert_contains "$output" "unknown key" "unknown fixture key rejection"
+fi
+
+make_fixture "$TMP_ROOT/bad-fixture-mode.conf" "$FIXTURE_ROOT" "$FAKE_MOUNT" "MOUNT_MODE=bogus"
+if output=$(run_xfs_check "$TMP_ROOT/bad-fixture-mode.conf" 2>&1); then
+    fail "invalid mount mode should be rejected"
+else
+    assert_contains "$output" "invalid MOUNT_MODE" "invalid mount mode rejection"
+fi
+ok "xfstests fixture guard rejects unsafe or malformed fixtures"
+
+# --- xfstests orchestration with mock suite --------------------------------
+
+XFS_RESULTS="$TMP_ROOT/xfs-results"
+CHECK_LOG="$TMP_ROOT/check.log"
+set +u
+env $MOCK_ENV BFUSER_LIVE_MOUNTINFO="$MOUNTINFO" MOCK_CHECK_LOG="$CHECK_LOG" \
+    MOCK_CHECK_EXIT_MAIN=0 MOCK_CHECK_EXIT_IDMAP=0 MOCK_CHECK_EXIT_ACL=0 \
+    "$LIVE_DIR/run-xfstests.sh" --fixture "$FIXTURE" --suite-dir "$XFS_SUITE" \
+    --results-dir "$XFS_RESULTS" --variant async-session-thread >/dev/null 2>&1
+status=$?
+set -u
+assert_eq "$status" "0" "xfstests all-pass exit status"
+assert_empty_dir "$FIXTURE_ROOT"
+assert_file "$XFS_RESULTS/metadata.txt"
+assert_file "$XFS_RESULTS/xfstests.log"
+assert_file "$XFS_RESULTS/xfstests_idmap.log"
+assert_file "$XFS_RESULTS/xfstests_acl.log"
+assert_file "$XFS_RESULTS/xfstests_mount.log"
+assert_file "$XFS_RESULTS/xfstests-exclusions.txt"
+assert_file "$XFS_RESULTS/results-main/generic/main.result"
+assert_file "$XFS_RESULTS/results-idmapped/generic/idmapped.result"
+assert_file "$XFS_RESULTS/results-acl/generic/acl.result"
+assert_file "$XFS_RESULTS/results-main/generic/main.notrun"
+assert_file "$XFS_RESULTS/results-idmapped/generic/idmapped.notrun"
+assert_file "$XFS_RESULTS/results-acl/generic/acl.notrun"
+assert_no_file "$XFS_RESULTS/results-main/generic/idmapped.result"
+assert_no_file "$XFS_RESULTS/results-main/generic/acl.result"
+assert_no_file "$XFS_RESULTS/results-main/generic/idmapped.notrun"
+assert_no_file "$XFS_RESULTS/results-idmapped/generic/main.result"
+assert_no_file "$XFS_RESULTS/results-idmapped/generic/acl.result"
+assert_no_file "$XFS_RESULTS/results-idmapped/generic/main.notrun"
+assert_no_file "$XFS_RESULTS/results-acl/generic/main.result"
+assert_no_file "$XFS_RESULTS/results-acl/generic/idmapped.result"
+assert_no_file "$XFS_RESULTS/results-acl/generic/main.notrun"
+assert_no_file "$XFS_RESULTS/results-main/generic/stale.result"
+assert_no_file "$XFS_RESULTS/results-idmapped/generic/stale.result"
+assert_no_file "$XFS_RESULTS/results-acl/generic/stale.result"
+assert_eq "$(cat "$XFS_RESULTS/exit_status")" "0" "xfstests status file"
+assert_contains "$(cat "$XFS_RESULTS/metadata.txt")" "variant=async-session-thread" "xfstests metadata variant"
+assert_contains "$(cat "$XFS_RESULTS/metadata.txt")" "suite_revision=$XFSTESTS_REVISION" "xfstests metadata pin"
+assert_eq "$(grep -c '^tag=' "$CHECK_LOG")" "3" "xfstests runs three phases"
+
+check_text=$(cat "$CHECK_LOG")
+assert_contains "$check_text" "tag=main" "xfstests main phase"
+assert_contains "$check_text" "args=-E $EXCLUSIONS" "xfstests exclusions argument"
+assert_contains "$check_text" "tag=idmapped" "xfstests idmap phase"
+assert_contains "$check_text" "args=-g idmapped -e generic/645" "xfstests idmap arguments"
+assert_contains "$check_text" "tag=acl" "xfstests acl phase"
+assert_contains "$check_text" "args=-g acl" "xfstests acl arguments"
+assert_contains "$check_text" "FSTYP=fuse.fuser" "xfstests FSTYP"
+assert_contains "$check_text" "HOST_OPTIONS=/dev/null" "xfstests HOST_OPTIONS"
+# Options appear in phase order: main, idmapped, acl.
+main_block=$(awk '/tag=main/{f=1} /tag=idmapped/{f=0} f' "$CHECK_LOG")
+idmap_block=$(awk '/tag=idmapped/{f=1} /tag=acl/{f=0} f' "$CHECK_LOG")
+acl_block=$(awk '/tag=acl/{f=1} f' "$CHECK_LOG")
+assert_contains "$main_block" "FUSER_EXTRA_MOUNT_OPTIONS=--auto-unmount --dev --async" "main mount options"
+assert_contains "$idmap_block" "FUSER_EXTRA_MOUNT_OPTIONS=--auto-unmount --dev --idmap --async" "idmapped mount options"
+assert_contains "$acl_block" "FUSER_EXTRA_MOUNT_OPTIONS=--auto-unmount --dev --posix-acl --async" "acl mount options"
+assert_contains "$main_block" "TEST_DEV=$FIXTURE_ROOT/run." "main test data under fixture root"
+assert_contains "$main_block" "SCRATCH_DEV=$FIXTURE_ROOT/run." "main scratch data under fixture root"
+assert_contains "$main_block" "PATH=$FIXTURE_ROOT/run." "fixture bin on PATH"
+assert_contains "$main_block" "RESULT_BASE=$FIXTURE_ROOT/run." "main result base under run root"
+assert_contains "$main_block" "results-main" "main result base unique"
+assert_contains "$idmap_block" "results-idmapped" "idmapped result base unique"
+assert_contains "$acl_block" "results-acl" "acl result base unique"
+ok "xfstests orchestration runs all phases with isolated results and pinned filters"
+
+# Reusing a non-empty results directory must not replace or mix old evidence.
+check_count_before=$(grep -c '^tag=' "$CHECK_LOG")
+if output=$(env $MOCK_ENV BFUSER_LIVE_MOUNTINFO="$MOUNTINFO" MOCK_CHECK_LOG="$CHECK_LOG" \
+    "$LIVE_DIR/run-xfstests.sh" --fixture "$FIXTURE" --suite-dir "$XFS_SUITE" \
+    --results-dir "$XFS_RESULTS" --variant sync 2>&1); then
+    fail "reusing non-empty xfstests results directory should fail"
+else
+    assert_contains "$output" "results directory is not empty" "xfstests fresh results refusal"
+fi
+assert_eq "$(grep -c '^tag=' "$CHECK_LOG")" "$check_count_before" "xfstests must not run on stale results"
+assert_eq "$(cat "$XFS_RESULTS/exit_status")" "0" "old xfstests status preserved"
+
+stale_xfs_results="$TMP_ROOT/xfs-stale"
+mkdir -p "$stale_xfs_results/results-main/generic"
+printf 'old log\n' > "$stale_xfs_results/xfstests.log"
+printf 'old notrun\n' > "$stale_xfs_results/results-main/generic/old.notrun"
+if output=$(env $MOCK_ENV BFUSER_LIVE_MOUNTINFO="$MOUNTINFO" MOCK_CHECK_LOG="$CHECK_LOG" \
+    "$LIVE_DIR/run-xfstests.sh" --check --fixture "$FIXTURE" --suite-dir "$XFS_SUITE" \
+    --results-dir "$stale_xfs_results" --variant sync 2>&1); then
+    fail "xfstests --check should reject non-empty results directory"
+else
+    assert_contains "$output" "results directory is not empty" "xfstests check fresh results refusal"
+fi
+assert_eq "$(cat "$stale_xfs_results/xfstests.log")" "old log" "old xfstests log preserved"
+assert_eq "$(cat "$stale_xfs_results/results-main/generic/old.notrun")" "old notrun" "old xfstests notrun preserved"
+assert_no_file "$stale_xfs_results/metadata.txt"
+assert_empty_dir "$FIXTURE_ROOT"
+ok "xfstests refuses non-empty results directories without touching old evidence"
+
+tee_xfs_results="$TMP_ROOT/xfs-tee-fail"
+tee_check_log="$TMP_ROOT/check-tee-fail.log"
+set +u
+output=$(env $MOCK_ENV BFUSER_LIVE_MOUNTINFO="$MOUNTINFO" MOCK_CHECK_LOG="$tee_check_log" \
+    MOCK_TEE_FAIL=1 \
+    "$LIVE_DIR/run-xfstests.sh" --fixture "$FIXTURE" --suite-dir "$XFS_SUITE" \
+    --results-dir "$tee_xfs_results" --variant sync 2>&1)
+status=$?
+set -u
+if [ "$status" -eq 0 ]; then
+    fail "xfstests must fail when tee fails"
+fi
+assert_eq "$status" "9" "xfstests tee status propagation"
+assert_eq "$(cat "$tee_xfs_results/exit_status")" "9" "xfstests tee failure status file"
+assert_no_file "$tee_xfs_results/xfstests.log"
+assert_no_file "$tee_xfs_results/xfstests_idmap.log"
+assert_no_file "$tee_xfs_results/xfstests_acl.log"
+assert_contains "$output" "log is missing or empty" "xfstests missing log failure"
+assert_empty_dir "$FIXTURE_ROOT"
+ok "xfstests tee failure cannot report a pass"
+
+copy_xfs_results="$TMP_ROOT/xfs-copy-fail"
+copy_check_log="$TMP_ROOT/check-copy-fail.log"
+set +u
+output=$(env $MOCK_ENV BFUSER_LIVE_MOUNTINFO="$MOUNTINFO" MOCK_CHECK_LOG="$copy_check_log" \
+    MOCK_CP_FAIL_MATCH="results-main/" \
+    "$LIVE_DIR/run-xfstests.sh" --fixture "$FIXTURE" --suite-dir "$XFS_SUITE" \
+    --results-dir "$copy_xfs_results" --variant sync 2>&1)
+status=$?
+set -u
+if [ "$status" -eq 0 ]; then
+    fail "xfstests must fail when phase results copy fails"
+fi
+assert_eq "$status" "1" "xfstests copy failure status"
+assert_eq "$(cat "$copy_xfs_results/exit_status")" "1" "xfstests copy failure status file"
+assert_contains "$output" "could not copy phase main results" "xfstests copy failure warning"
+assert_no_file "$copy_xfs_results/results-main/generic/main.result"
+assert_empty_dir "$FIXTURE_ROOT"
+ok "xfstests result copy failure cannot report a pass"
+
+# Cleanup of fake run root and first-failure status precedence.
+rm -rf "$XFS_RESULTS" "$CHECK_LOG"
+XFS_RESULTS="$TMP_ROOT/xfs-results-fail"
+set +u
+env $MOCK_ENV BFUSER_LIVE_MOUNTINFO="$MOUNTINFO" MOCK_CHECK_LOG="$CHECK_LOG" \
+    MOCK_CHECK_EXIT_MAIN=4 MOCK_CHECK_EXIT_IDMAP=5 MOCK_CHECK_EXIT_ACL=6 \
+    "$LIVE_DIR/run-xfstests.sh" --fixture "$FIXTURE" --suite-dir "$XFS_SUITE" \
+    --results-dir "$XFS_RESULTS" --variant sync >/dev/null 2>&1
+status=$?
+set -u
+assert_eq "$status" "4" "xfstests first failure wins"
+assert_eq "$(cat "$XFS_RESULTS/exit_status")" "4" "xfstests failure status file"
+assert_eq "$(grep -c '^tag=' "$CHECK_LOG")" "3" "xfstests still runs all phases after failure"
+assert_empty_dir "$FIXTURE_ROOT"
+ok "xfstests combines phase failures in upstream order and cleans up"
+
+# Results inside disposable root are refused before creating run state.
+mkdir -p "$TMP_ROOT/empty-fixture-root2"
+make_fixture "$TMP_ROOT/fixture2.conf" "$TMP_ROOT/empty-fixture-root2" "$FAKE_MOUNT"
+if output=$(env $MOCK_ENV BFUSER_LIVE_MOUNTINFO="$MOUNTINFO" MOCK_CHECK_LOG="$CHECK_LOG" \
+    "$LIVE_DIR/run-xfstests.sh" --fixture "$TMP_ROOT/fixture2.conf" --suite-dir "$XFS_SUITE" \
+    --results-dir "$TMP_ROOT/empty-fixture-root2/results" --variant sync 2>&1); then
+    fail "results inside fixture root should be rejected"
+else
+    assert_contains "$output" "results directory must be outside" "xfstests results containment"
+fi
+assert_empty_dir "$TMP_ROOT/empty-fixture-root2"
+ok "xfstests refuses results inside disposable root"
+
+# Cleanup must leave the run tree if any mount (including a bind mount) is
+# listed under it in mountinfo, and must not recurse if inspection fails.
+nested_fixture_root="$TMP_ROOT/nested-fixture-root"
+mkdir "$nested_fixture_root"
+make_fixture "$TMP_ROOT/nested-fixture.conf" "$nested_fixture_root" "$FAKE_MOUNT"
+nested_mountinfo="$TMP_ROOT/nested-run-mountinfo"
+cp "$MOUNTINFO" "$nested_mountinfo"
+nested_results="$TMP_ROOT/xfs-nested-results"
+nested_check_log="$TMP_ROOT/nested-check.log"
+set +u
+output=$(env $MOCK_ENV BFUSER_LIVE_MOUNTINFO="$nested_mountinfo" MOCK_CHECK_LOG="$nested_check_log" \
+    MOCK_LEFTOVER_MOUNT=1 \
+    "$LIVE_DIR/run-xfstests.sh" --fixture "$TMP_ROOT/nested-fixture.conf" --suite-dir "$XFS_SUITE" \
+    --results-dir "$nested_results" --variant sync 2>&1)
+status=$?
+set -u
+assert_eq "$status" "0" "nested-mount run suite status"
+assert_contains "$output" "mounts remain under the run tree" "nested mount cleanup warning"
+assert_contains "$output" "nested-bind" "bind mount detected under run tree"
+remaining=$(find "$nested_fixture_root" -mindepth 1 -maxdepth 1 -type d -name 'run.*' -print -quit)
+[ -n "$remaining" ] || fail "cleanup deleted run tree despite nested/bind mount"
+rm -rf "$nested_fixture_root"
+
+inspect_fixture_root="$TMP_ROOT/inspect-fail-fixture-root"
+mkdir "$inspect_fixture_root"
+make_fixture "$TMP_ROOT/inspect-fail-fixture.conf" "$inspect_fixture_root" "$FAKE_MOUNT"
+inspect_results="$TMP_ROOT/xfs-inspect-fail-results"
+inspect_check_log="$TMP_ROOT/inspect-fail-check.log"
+set +u
+output=$(env $MOCK_ENV BFUSER_LIVE_MOUNTINFO="$TMP_ROOT/missing-inspection-mountinfo" \
+    MOCK_CHECK_LOG="$inspect_check_log" \
+    "$LIVE_DIR/run-xfstests.sh" --fixture "$TMP_ROOT/inspect-fail-fixture.conf" --suite-dir "$XFS_SUITE" \
+    --results-dir "$inspect_results" --variant sync 2>&1)
+status=$?
+set -u
+assert_eq "$status" "0" "inspection-failure run suite status"
+assert_contains "$output" "could not inspect mountinfo" "inspection failure warning"
+remaining=$(find "$inspect_fixture_root" -mindepth 1 -maxdepth 1 -type d -name 'run.*' -print -quit)
+[ -n "$remaining" ] || fail "cleanup deleted run tree after mountinfo inspection failure"
+rm -rf "$inspect_fixture_root"
+ok "xfstests cleanup fails closed on nested/bind mounts and mountinfo errors"
+
+# --- help and preparation script checks ------------------------------------
+
+for script in "$LIVE_DIR/prepare-suites.sh" "$LIVE_DIR/run-pjdfstest.sh" "$LIVE_DIR/run-xfstests.sh"; do
+    "$script" --help >/dev/null || fail "--help failed for $script"
+done
+ok "runners expose help text"
+
+printf 'all %d checks passed\n' "$TEST_COUNT"

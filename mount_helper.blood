@@ -1,0 +1,135 @@
+namespace bfuser.mount_helper
+
+/// Parent and child ends of the Unix socket pair used to hand off a FUSE descriptor.
+@derive(Copy, Eq, Show)
+@repr(C)
+pub struct SocketPair {
+    pub child: i32,
+    pub receive: i32,
+}
+
+/// Narrow C wrapper for mount-helper handoff details that Blood cannot express from a
+/// fetched package. Helper discovery, option formatting, direct-mount fallback, and
+/// AutoUnmount lifetime belong above this seam.
+pub shareable extern service Native {
+    fn socket_pair(mut pair: SocketPair) -> i32 fails { std.os.Errno } = "bfuser_mount_helper_socket_pair";
+    fn spawn_helper(
+        helper: std.ffi.CStr,
+        options: std.ffi.CStr,
+        mountpoint: std.ffi.CStr,
+        child_sock: i32,
+    ) -> i32 fails { std.os.Errno } = "bfuser_mount_helper_spawn";
+    fn receive_fd(sock: i32) -> i32 fails { std.os.Errno } = "bfuser_mount_helper_recv_fd";
+    fn wait_helper(pid: i32) -> i32 fails { std.os.Errno } = "bfuser_mount_helper_wait";
+    fn fcntl(fd: i32, command: i32, ...argument: i32) -> i32 fails { std.os.Errno } = "fcntl";
+    fn read(fd: i32, mut buf: [u8]) -> i64 fails { std.os.Errno } = "read";
+    fn close(fd: i32) -> i32 fails { std.os.Errno } = "close";
+}
+
+/// The descriptor received from a mount helper together with its exit status.
+@derive(Copy, Eq, Show)
+pub struct Handoff {
+    pub fuse_fd: i32,
+    pub helper_status: i32,
+}
+
+/// A live mount helper whose handoff socket stays open in the parent. This shape also
+/// serves AutoUnmount, where the caller keeps `receive_sock` open until teardown.
+@derive(Copy, Eq, Show)
+pub struct PendingHelper {
+    pub receive_sock: i32,
+    pub helper_pid: i32,
+}
+
+/// Creates a close-on-exec socket pair for one mount-helper handoff.
+pub fn create_socket_pair() -> SocketPair needs { Native } fails { std.os.Errno } {
+    let pair: SocketPair = SocketPair { child: -1, receive: -1 };
+    let _ = Native.socket_pair(mut pair)?;
+    pair
+}
+
+/// Starts `helper` with `child_sock` inherited only by the child and `_FUSE_COMMFD`
+/// set to the inherited descriptor number.
+pub fn spawn_helper(
+    helper: std.ffi.CStr,
+    options: std.ffi.CStr,
+    mountpoint: std.ffi.CStr,
+    child_sock: i32,
+) -> i32 needs { Native } fails { std.os.Errno } {
+    Native.spawn_helper(helper, options, mountpoint, child_sock)?
+}
+
+/// Receives the helper's descriptor through SCM_RIGHTS. The result is close-on-exec.
+pub fn receive_fuse_fd(sock: i32) -> i32 needs { Native } fails { std.os.Errno } {
+    Native.receive_fd(sock)?
+}
+
+/// Waits for a helper and returns its exit status, or 128 + signal when signaled.
+pub fn wait_helper(pid: i32) -> i32 needs { Native } fails { std.os.Errno } {
+    Native.wait_helper(pid)?
+}
+
+/// Closes a raw descriptor without surfacing close errors during cleanup.
+pub fn close_fd(fd: i32) needs { Native } {
+    let _ = Native.close(fd) catch { std.os.Errno { .. } => -1 };
+}
+
+/// Creates the socket pair, spawns the helper, and closes the parent's child endpoint.
+/// On failure both parent descriptors are closed and no child is left running.
+pub fn start_helper(
+    helper: std.ffi.CStr,
+    options: std.ffi.CStr,
+    mountpoint: std.ffi.CStr,
+) -> PendingHelper needs { Native } fails { std.os.Errno } {
+    let pair: SocketPair = create_socket_pair()?;
+    let pid: i32 = 0;
+    let spawn_err: Option<std.os.Errno> = try {
+        pid = spawn_helper(helper, options, mountpoint, pair.child)?;
+        .None
+    } catch {
+        e => .Some(move e),
+    };
+    if spawn_err is .Some(e) {
+        close_fd(pair.child);
+        close_fd(pair.receive);
+        fail e;
+    };
+    close_fd(pair.child);
+    PendingHelper { receive_sock: pair.receive, helper_pid: pid }
+}
+
+/// Completes a one-shot helper handoff. The receive socket is closed, the helper is
+/// reaped on every path, and a received descriptor is closed if waiting fails or the
+/// receive itself failed.
+pub fn handshake(
+    helper: std.ffi.CStr,
+    options: std.ffi.CStr,
+    mountpoint: std.ffi.CStr,
+) -> Handoff needs { Native } fails { std.os.Errno } {
+    let pending: PendingHelper = start_helper(helper, options, mountpoint)?;
+    let fuse_fd: i32 = 0;
+    let receive_err: Option<std.os.Errno> = try {
+        fuse_fd = receive_fuse_fd(pending.receive_sock)?;
+        .None
+    } catch {
+        e => .Some(move e),
+    };
+    close_fd(pending.receive_sock);
+    let helper_status: i32 = 0;
+    let wait_err: Option<std.os.Errno> = try {
+        helper_status = wait_helper(pending.helper_pid)?;
+        .None
+    } catch {
+        e => .Some(move e),
+    };
+    if wait_err is .Some(e) {
+        if receive_err is .None {
+            close_fd(fuse_fd);
+        };
+        fail e;
+    };
+    if receive_err is .Some(e) {
+        fail e;
+    };
+    Handoff { fuse_fd, helper_status }
+}
