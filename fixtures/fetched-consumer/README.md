@@ -72,6 +72,10 @@ pass.
   build, protocol, and real-mount checks on
   [x86-64](../../docs/parity/evidence/F-x64-20261227-a.md) and
   [arm64](../../docs/parity/evidence/F-arm64-20261227-a.md).
+- Canonical `v0.0.2` and its commit both passed independent anonymous lock,
+  build, protocol, and real-mount checks on
+  [x86-64](../../docs/parity/evidence/F-x64-20261227-b.md) and
+  [arm64](../../docs/parity/evidence/F-arm64-20261227-b.md).
 - Local non-release mechanics validation (2026-12-27): a disposable `file://`
   Git fixture containing the `cde5a47` tree and a local annotated tag passed
   equivalent lock verification and `smoke.sh` for both selectors on Linux arm64

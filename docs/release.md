@@ -15,10 +15,10 @@ Repeat these checks before a release.
 | --- | --- |
 | Canonical repository | `vinimdocarmo/bfuser`, SHA-1 object format |
 | Visibility | Public |
-| Release tags and releases | `v0.0.1` (preparing `v0.0.2`) |
+| Release tags and releases | `v0.0.1`, `v0.0.2` |
 | Anonymous GitHub API | Reachable |
 | Anonymous `git ls-remote` | Succeeds |
-| Anonymous fresh consumer | Passed for `v0.0.1` on x86-64 and arm64 |
+| Anonymous fresh consumer | Passed for `v0.0.1` and `v0.0.2` on x86-64 and arm64 |
 
 Do not count an authenticated run, a local path dependency, or a temporary
 fixture repository as anonymous verification. A release requires a fresh
@@ -235,10 +235,15 @@ The standalone fixture is committed under `fixtures/fetched-consumer/`:
   real-mount smoke with an isolated fresh package cache.
 
 The [v0.0.1 release](https://github.com/vinimdocarmo/bfuser/releases/tag/v0.0.1)
-uses the public canonical repository. Fresh independent tag and commit pins
-passed on [native x86-64](parity/evidence/F-x64-20261227-a.md) and
-[native arm64](parity/evidence/F-arm64-20261227-a.md). Both locked the same
-commit and package hash and passed the protocol and real-mount checks.
+and [v0.0.2 release](https://github.com/vinimdocarmo/bfuser/releases/tag/v0.0.2)
+use the public canonical repository. Fresh independent tag and commit pins
+passed on native x86-64 and arm64: [v0.0.1 x86-64](parity/evidence/F-x64-20261227-a.md),
+[v0.0.1 arm64](parity/evidence/F-arm64-20261227-a.md),
+[v0.0.2 x86-64](parity/evidence/F-x64-20261227-b.md), and
+[v0.0.2 arm64](parity/evidence/F-arm64-20261227-b.md). Each release's tag and
+commit locks matched on commit and package hash
+(`blake3:c72c838e61d8451bdabb9ef80aa8c636ac3ff2b9999cb4d9877b26abddcd7cad`
+for v0.0.2) and passed the protocol and real-mount checks.
 
 A disposable local `file://` Git fixture containing the `cde5a47` tree and a
 local annotated tag validated the equivalent mechanics on Linux arm64 without

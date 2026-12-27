@@ -12,7 +12,8 @@ It holds one row for each in-scope public capability from the
 | Reference revision | [cberner/fuser `b5b0f1d681914755582087bfe8b86bf754ff6509`][reference], manifest version 0.23.0 |
 | Reference basis | The pinned manifest identifies 0.23.0 and the pinned ABI source advertises 7.47. Older upstream changelog headings and README usage snippets do not override the pin. |
 | Blood version | 0.0.25 |
-| Released bfuser version | [`v0.0.1`](https://github.com/vinimdocarmo/bfuser/releases/tag/v0.0.1), `ba8f272dd9bcd1893154f88b79515ca374d79eab`. Anonymous tag and commit consumer checks passed on [x86-64](evidence/F-x64-20261227-a.md) and [arm64](evidence/F-arm64-20261227-a.md). |
+| Released bfuser version | [`v0.0.1`](https://github.com/vinimdocarmo/bfuser/releases/tag/v0.0.1), `ba8f272dd9bcd1893154f88b79515ca374d79eab`; [`v0.0.2`](https://github.com/vinimdocarmo/bfuser/releases/tag/v0.0.2), `5fc0eced65edaf053433aca2fd261a46ca7833b9`. Anonymous tag and commit consumer checks passed on [x86-64](evidence/F-x64-20261227-b.md) and [arm64](evidence/F-arm64-20261227-b.md) for both releases. |
+| Harness and CI | Release revision `5fc0ece` passed [mount-free CI](https://github.com/vinimdocarmo/bfuser/actions/runs/52181730040) and [Live Linux CI](https://github.com/vinimdocarmo/bfuser/actions/runs/52181732831) on native x86-64 and arm64, including sync and async `pjdfstest`. Earlier parity runs are recorded in [Environments and evidence](environments.md). |
 | Targets | GNU/Linux x86-64 (`linux-x64`) and GNU/Linux arm64 (`linux-arm64`) |
 | Planned FUSE ABI ceiling | 7.47 |
 | Backends in scope | Linux `/dev/fuse` through direct mount, `fusermount3`, and legacy `fusermount` |
