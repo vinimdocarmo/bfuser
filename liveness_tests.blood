@@ -1,0 +1,339 @@
+namespace bfuser.session
+
+priv fn live_id(value: u64) -> bfuser.values.RequestId {
+    bfuser.values.RequestId { value }
+}
+
+priv fn live_ino(value: u64) -> bfuser.values.INodeNo {
+    bfuser.values.INodeNo { value }
+}
+
+priv fn live_frame_full(opcode: u32, unique: u64, nodeid: u64, uid: u32, payload: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(40 + payload.len())
+    out.push_u32_le((40 + payload.len()).to_u32())
+    out.push_u32_le(opcode)
+    out.push_u64_le(unique)
+    out.push_u64_le(nodeid)
+    out.push_u32_le(uid)
+    out.push_u32_le(uid)
+    out.push_u32_le(42)
+    out.push_u16_le(0)
+    out.push_u16_le(0)
+    out.push_bytes(payload)
+    out.into_vec()
+}
+
+priv fn live_frame(opcode: u32, unique: u64, nodeid: u64, uid: u32, payload: [u8]) -> Vec<u8> {
+    live_frame_full(opcode, unique, nodeid, uid, payload)
+}
+
+priv fn live_init_frame(unique: u64) -> Vec<u8> {
+    let payload = std.bytes.Bytes.with_capacity(16)
+    payload.push_u32_le(7)
+    payload.push_u32_le(47)
+    payload.push_u32_le(0x20000)
+    payload.push_u32_le((bfuser.filesystem.DEFAULT_INIT_FLAGS.bits & 0xffff_ffff).to_u32())
+    live_frame(26, unique, 0, 0, payload.into_vec())
+}
+
+priv fn live_lookup_frame(unique: u64, parent: u64, uid: u32, name: [u8]) -> Vec<u8> {
+    let payload = std.bytes.Bytes.new()
+    payload.push_bytes(name)
+    payload.push_byte(0)
+    live_frame(1, unique, parent, uid, payload.into_vec())
+}
+
+priv fn live_interrupt_frame(unique: u64, uid: u32, target: u64) -> Vec<u8> {
+    let payload = std.bytes.Bytes.with_capacity(8)
+    payload.push_u64_le(target)
+    live_frame(36, unique, 0, uid, payload.into_vec())
+}
+
+priv fn live_options() -> bfuser.protocol.InitOptions {
+    bfuser.protocol.InitOptions {
+        default_permissions: false,
+        acl: .Owner,
+        page_size: 4096,
+    }
+}
+
+priv fn live_attr(ino_value: u64) -> bfuser.values.FileAttr {
+    bfuser.values.FileAttr {
+        ino: live_ino(ino_value),
+        size: 0,
+        blocks: 0,
+        atime: bfuser.values.Timestamp.EPOCH,
+        mtime: bfuser.values.Timestamp.EPOCH,
+        ctime: bfuser.values.Timestamp.EPOCH,
+        crtime: bfuser.values.Timestamp.EPOCH,
+        kind: .RegularFile,
+        perm: bfuser.flags.Mode.permissions_of(0o644),
+        nlink: 1,
+        uid: 1000,
+        gid: 1000,
+        rdev: 0,
+        blksize: 4096,
+        flags: 0,
+    }
+}
+
+priv fn live_entry(ino_value: u64) -> bfuser.filesystem.EntryReply {
+    bfuser.filesystem.EntryReply {
+        attr: live_attr(ino_value),
+        generation: bfuser.values.Generation { value: 1 },
+        entry_ttl: bfuser.filesystem.CacheTime { seconds: 1 },
+        attr_ttl: bfuser.filesystem.CacheTime { seconds: 1 },
+    }
+}
+
+@derive(Copy)
+priv struct LiveState {
+    lookup_calls: u64,
+    interrupt_calls: u64,
+    eagain_remaining: u64,
+    destroy_calls: u64,
+}
+
+priv fn live_new_state(eagain_remaining: u64) -> std.sync.Shared<std.sync.Mutex<LiveState>> {
+    std.sync.Shared.new_mutex(LiveState {
+        lookup_calls: 0,
+        interrupt_calls: 0,
+        eagain_remaining,
+        destroy_calls: 0,
+    })
+}
+
+priv fn live_snapshot(state: std.sync.Shared<std.sync.Mutex<LiveState>>) -> LiveState {
+    std.sync.Shared.with_mutex(state, { s => s })
+}
+
+priv fn live_release_held(move held: std.sync.Shared<std.sync.Mutex<Vec<Reply<bfuser.filesystem.EntryReply>>>>) {
+    std.sync.Shared.release_mutex_with(move held, |move items| {
+        items.drain_with(|move item| { let _ = item.abandon() })
+    })
+}
+
+priv fn live_take_held(held: std.sync.Shared<std.sync.Mutex<Vec<Reply<bfuser.filesystem.EntryReply>>>>) -> Option<Reply<bfuser.filesystem.EntryReply>> {
+    std.sync.Shared.with_mutex(held, { mut items => items.try_pop() })
+}
+
+priv layer LivenessFs(
+    move state: std.sync.Shared<std.sync.Mutex<LiveState>>,
+    held: std.sync.Shared<std.sync.Mutex<Vec<Reply<bfuser.filesystem.EntryReply>>>>,
+): SyncFilesystem {
+    fn lookup(
+        req: bfuser.filesystem.RequestContext,
+        parent: bfuser.values.INodeNo,
+        name: [u8],
+        move reply: Reply<bfuser.filesystem.EntryReply>,
+    ) -> () {
+        let _ = (req, parent, name)
+        std.sync.Shared.with_mutex(state, { mut s => s.lookup_calls += 1u64 })
+        std.sync.Shared.with_mutex(held, { mut items => items.push_linear(move reply) })
+    }
+
+    fn interrupt(req: bfuser.filesystem.RequestContext, target: bfuser.values.RequestId) -> () fails { bfuser.errno.Errno } {
+        let _ = (req, target)
+        let retry = std.sync.Shared.with_mutex(state, { mut s =>
+            s.interrupt_calls += 1u64
+            if s.eagain_remaining > 0u64 {
+                s.eagain_remaining -= 1u64
+                true
+            } else {
+                false
+            }
+        })
+        if retry {
+            fail bfuser.errno.Errno.EAGAIN
+        }
+        ()
+    }
+
+    fn destroy() -> () {
+        std.sync.Shared.with_mutex(state, { mut s => s.destroy_calls += 1u64 })
+    }
+}
+
+test "Session.run wakes on a due EAGAIN interrupt retry without another request" {
+    let state = live_new_state(1)
+    defer std.sync.Shared.release_mutex(move state)
+    let held = std.sync.Shared.new_mutex(Vec.new_linear<Reply<bfuser.filesystem.EntryReply>>())
+    defer live_release_held(move held)
+    let link = MemoryConnection.new()
+    defer link.release()
+    link.hold_open(true)
+    link.end_after_timeouts(2)
+    link.push(live_init_frame(900))
+    link.push(live_lookup_frame(901, 1, 1000, [97]))
+    link.push(live_interrupt_frame(902, 1000, 901))
+    let session = Session.new_with_owner(70, 1000)
+    defer session.release()
+    let outcome = provide {
+        Connection.Memory(link.state()),
+        LivenessFs(state.share(), held),
+        std.sys.Stdio.Null,
+    } {
+        Session.run(session, live_options())?
+    }
+    assert outcome.destroyed
+    assert Session.phase(session) == .Ended
+    let snapshot = live_snapshot(state)
+    assert snapshot.lookup_calls == 1
+    assert snapshot.interrupt_calls == 2
+    assert snapshot.destroy_calls == 1
+    let history = link.timeout_history()
+    assert history.len() == 2
+    assert history[0] > 0u64 && history[0] <= SESSION_REPLY_POLL_NS
+    assert history[1] == SESSION_REPLY_POLL_NS
+    assert link.sent_frames().len() == 1
+}
+
+@timeout(ms: 5000)
+test "Session.run flushes a deferred reply completed while waiting with no new request" {
+    let state = live_new_state(0)
+    defer std.sync.Shared.release_mutex(move state)
+    let held = std.sync.Shared.new_mutex(Vec.new_linear<Reply<bfuser.filesystem.EntryReply>>())
+    defer live_release_held(move held)
+    let link = MemoryConnection.new()
+    defer link.release()
+    link.hold_open(true)
+    link.push(live_init_frame(910))
+    link.push(live_lookup_frame(911, 1, 1000, [97]))
+    let shared_state = link.state()
+    defer std.sync.Shared.release_mutex(move shared_state)
+    let pause = std.sync.WaitFlag.new()
+    defer pause.close()
+    let session = Session.new_with_owner(71, 1000)
+    defer session.release()
+    let outcome = provide {
+        Connection.Memory(link.state()),
+        LivenessFs(state.share(), held),
+        std.sys.Stdio.Null,
+        std.tasks.PoolTasks,
+    } {
+        scope {
+            let worker = fork {
+                let worker_link = MemoryConnection.from_state(move shared_state.share())
+                while worker_link.timeout_calls() == 0u64 {
+                    let _ = pause.wait_timeout(200_000u64)
+                }
+                let deferred = loop {
+                    match live_take_held(held) {
+                        .Some(reply) => break reply,
+                        .None => {
+                            let _ = pause.wait_timeout(200_000u64)
+                        },
+                    }
+                }
+                assert deferred.complete(live_entry(4))
+                while worker_link.sent_count() < 2u64 {
+                    let _ = pause.wait_timeout(200_000u64)
+                }
+                worker_link.close()
+                worker_link.release()
+            }
+            let run_result = try Session.run(session, live_options())
+            worker.join_ok()
+            match move run_result {
+                .Ok(outcome) => outcome,
+                .Err(error) => fail error.clone(),
+            }
+        }
+    }
+    assert outcome.destroyed
+    assert Session.phase(session) == .Ended
+    assert link.timeout_calls() >= 1u64
+    let sent = link.sent_frames()
+    assert sent.len() == 2
+    assert sent[0].unique == live_id(910) && sent[0].error == 0
+    assert sent[1].unique == live_id(911) && sent[1].error == 0
+    let bytes = sent[1].to_bytes()
+    assert std.bytes.load_u64_le(bytes, 16) == 4u64
+    let snapshot = live_snapshot(state)
+    assert snapshot.interrupt_calls == 0
+    assert snapshot.destroy_calls == 1
+}
+
+test "post-INIT receive error still runs destroy and finish before returning" {
+    let state = live_new_state(0)
+    defer std.sync.Shared.release_mutex(move state)
+    let held = std.sync.Shared.new_mutex(Vec.new_linear<Reply<bfuser.filesystem.EntryReply>>())
+    defer live_release_held(move held)
+    let link = MemoryConnection.new()
+    defer link.release()
+    link.hold_open(true)
+    link.push(live_init_frame(920))
+    link.push(live_lookup_frame(921, 1, 1000, [97]))
+    link.fail_receive(bfuser.errno.Errno.ENXIO)
+    let session = Session.new_with_owner(72, 1000)
+    defer session.release()
+    let result: Result<SessionOutcome, SessionFailure> = provide {
+        Connection.Memory(link.state()),
+        LivenessFs(state.share(), held),
+        std.sys.Stdio.Null,
+    } {
+        try Session.run(session, live_options())
+    }
+    let .Err(failure) = result else { assert false; return }
+    match failure {
+        .Connection(error) => assert error == bfuser.errno.Errno.ENXIO,
+        _ => assert false,
+    }
+    assert Session.phase(session) == .Ended
+    let snapshot = live_snapshot(state)
+    assert snapshot.lookup_calls == 1
+    assert snapshot.destroy_calls == 1
+    assert link.sent_frames().len() == 1
+}
+
+test "post-INIT malformed protocol frame still runs destroy and finish before returning" {
+    let state = live_new_state(0)
+    defer std.sync.Shared.release_mutex(move state)
+    let held = std.sync.Shared.new_mutex(Vec.new_linear<Reply<bfuser.filesystem.EntryReply>>())
+    defer live_release_held(move held)
+    let link = MemoryConnection.new()
+    defer link.release()
+    link.push(live_init_frame(930))
+    link.push([1, 2, 3])
+    let session = Session.new_with_owner(73, 1000)
+    defer session.release()
+    let result: Result<SessionOutcome, SessionFailure> = provide {
+        Connection.Memory(link.state()),
+        LivenessFs(state.share(), held),
+        std.sys.Stdio.Null,
+    } {
+        try Session.run(session, live_options())
+    }
+    let .Err(failure) = result else { assert false; return }
+    match failure {
+        .Protocol => (),
+        _ => assert false,
+    }
+    assert Session.phase(session) == .Ended
+    assert live_snapshot(state).destroy_calls == 1
+    assert link.sent_frames().len() == 1
+}
+
+priv layer LegacyConnection: Connection {
+    fn receive() -> Incoming fails { bfuser.errno.Errno } {
+        .EndOfStream
+    }
+
+    fn send(move frame: bfuser.protocol.ReplyFrame) fails { bfuser.errno.Errno } {
+        let _ = frame
+        fail bfuser.errno.Errno.EIO
+    }
+}
+
+test "existing transports keep old receive behavior with the default timed receive" {
+    provide { LegacyConnection } {
+        let received = Connection.receive_timeout(1_000_000)?
+        match received {
+            .Incoming(incoming) => match incoming {
+                .EndOfStream => (),
+                _ => assert false,
+            },
+            .Timeout => assert false,
+        }
+    }
+}
