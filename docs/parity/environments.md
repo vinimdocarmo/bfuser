@@ -1,13 +1,10 @@
 # Environments and evidence
 
 Targets, environment metadata, coverage axes, the upstream test basis, and the
-pending test lanes for the parity matrix. Nine Linux evidence records exist at
-this baseline: five local arm64 records (deterministic, backing passthrough,
-basic smoke, effect smoke, and notifier entry invalidation) and four hosted Live
-Linux CI target records (linux-x64 and linux-arm64 at `04a75d4` and `9a9798c`).
-The latest hosted mount-free run
-[52110121008](https://github.com/vinimdocarmo/bfuser/actions/runs/52110121008)
-passed on both native targets at revision `9a9798c`; its scoped outcome is
+pending test lanes for the parity matrix. The ledger below records local arm64
+runs, hosted native Linux CI runs, and the two pjdfstest baseline failures. The
+latest hosted mount-free run at revision `9a9798c` passed on both targets; its
+scoped outcome is
 recorded in the D lane status below and does not add row-level cell evidence.
 
 ## Target toolchain
@@ -95,18 +92,26 @@ mount environment lacks idmap, statx, tmpfile, or fusectl support. Each live cas
 records both the kernel-visible result and the filesystem callback or reply where
 that adds evidence.
 
-The pinned pjdfstest and fuse-xfstests suites remain pending. At the latest
-hosted live tested revision `9a9798c`, `examples/simple` accepts its own
-`--data-dir` Blood snapshot format, `--auto-unmount`, and session-thread
-`--async`, and its smoke/persistence checks pass, but it still rejects the pinned
-fixture flags `--suid`, `--dev`, `--idmap`, and `--posix-acl`, as well as
-`--fsck`, extra workers, and `--clone-fd`, and lacks the extended callbacks
+The pinned suites remain pending. A local Linux arm64 pjdfstest baseline exists
+at revision `1658f60`, before later hard-link and launcher changes: both sync
+([PJDFS-sync-arm64-20261227-a](evidence/PJDFS-sync-arm64-20261227-a.md)) and
+session-thread `--async`
+([PJDFS-async-arm64-20261227-a](evidence/PJDFS-async-arm64-20261227-a.md)) ran
+all 205 files and 2,732 assertions through `run-pjdfstest.sh` with no upstream
+exclusions and no test edits, and each failed 268 assertions across 24 files
+(2,464 passed, 0 skipped, 0 not-run; exit status 1). They remain pending fixture
+compatibility and are not passes. The recorded failures included the then-missing
+hard links plus path-search, sticky-directory, ownership, and timestamp
+permission checks. At the latest hosted revision `9a9798c`, basic smoke,
+persistence, shared and cloned descriptor workers, and unprivileged helper
+fallback passed. Current fixture flags and compatibility are documented in
+`examples/simple/README.md`; unsupported effects are still not accepted.
 required by those suites: symlink, hard link, mknod, tmpfile, xattr and POSIX
 ACL operations, locks, bmap, ioctl, poll, fallocate, lseek, copy_file_range,
 syncfs, readdirplus, statx, and durable/backing-file semantics. The hosted live
 lane reports both suites as `not-run-fixture-incompatible` in `posix-suites.txt`.
-A suite run against this fixture would fail or skip those paths and cannot meet
-#14 acceptance; see [`examples/simple/README.md`](../../examples/simple/README.md)
+A full parity run against this fixture fails the remaining unsupported
+paths and cannot meet #14 acceptance; see [`examples/simple/README.md`](../../examples/simple/README.md)
 and the hosted live records below.
 
 The first hosted live run `52107453646` did not record FUSE ABI or negotiated
@@ -176,6 +181,8 @@ run and link it from the changed matrix cells.
 | E-arm64-20261227-b | E-arm64 | linux-arm64 | Ubuntu 20.04.6, glibc 2.31, Linux 7.0.14-linuxkit privileged Docker container, Blood 0.0.23, direct `/dev/fuse` and `fusermount3` | Live smoke for runnable effect examples: ioctl, poll + poll_client, notify_inval_inode, notify_inval_entry | pass | [E-arm64-20261227-b](evidence/E-arm64-20261227-b.md) |
 | L-sync-x64-20261227-b | L-sync-x64 (also E-x64) | linux-x64 | Ubuntu 24.04.5 hosted runner, glibc 2.39, Linux 7.0.0-1020-azure x86_64, Blood 0.0.23, root + unprivileged uid 1001, `/dev/fuse`, fusermount3 3.14.0; notifier test observed negotiated 7.45 | Hosted Live Linux CI run 52110121016: 9/9 root live aggregate (shared/cloned FD workers), unprivileged helper fallback, 11 smoke/persistence cases | pass | [L-sync-x64-20261227-b](evidence/L-sync-x64-20261227-b.md) |
 | L-sync-arm64-20261227-c | L-sync-arm64 (also E-arm64) | linux-arm64 | Ubuntu 24.04.5 hosted runner, glibc 2.39, Linux 7.0.0-1020-azure aarch64, Blood 0.0.23, root + unprivileged uid 1001, `/dev/fuse`, fusermount3 3.14.0; notifier test observed negotiated 7.45 | Hosted Live Linux CI run 52110121016: 9/9 root live aggregate (shared/cloned FD workers), unprivileged helper fallback, 11 smoke/persistence cases; prior failed run retained as resolved test race | pass | [L-sync-arm64-20261227-c](evidence/L-sync-arm64-20261227-c.md) |
+| PJDFS-sync-arm64-20261227-a | PJDFS-sync (pjdfstest baseline) | linux-arm64 | Ubuntu 24.04.5, glibc 2.39, Linux 7.0.14-linuxkit privileged Docker container without host mounts, Blood 0.0.23, root `/dev/fuse`, fusermount3 3.14.0, `examples/simple --data-dir --auto-unmount` | Pinned pjdfstest `d3beed6` synchronous variant, no upstream exclusions: 205 files, 2,732 assertions, 2,464 passed, 268 failed, 0 skipped, 0 not-run | fail (baseline pending compatibility; not a parity pass) | [PJDFS-sync-arm64-20261227-a](evidence/PJDFS-sync-arm64-20261227-a.md) |
+| PJDFS-async-arm64-20261227-a | PJDFS-async (pjdfstest baseline) | linux-arm64 | Ubuntu 24.04.5, glibc 2.39, Linux 7.0.14-linuxkit privileged Docker container without host mounts, Blood 0.0.23, root `/dev/fuse`, fusermount3 3.14.0, `examples/simple --async --data-dir --auto-unmount` | Pinned pjdfstest `d3beed6` session-thread async variant, no upstream exclusions: 205 files, 2,732 assertions, 2,464 passed, 268 failed, 0 skipped, 0 not-run | fail (baseline pending compatibility; not a parity pass) | [PJDFS-async-arm64-20261227-a](evidence/PJDFS-async-arm64-20261227-a.md) |
 
 [reference]: https://github.com/cberner/fuser/tree/b5b0f1d681914755582087bfe8b86bf754ff6509
 [issue-12]: https://github.com/vinimdocarmo/bfuser/issues/12

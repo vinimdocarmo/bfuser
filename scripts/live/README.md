@@ -1,10 +1,16 @@
 # Live POSIX suite preparation
 
 Prepared runners, checks, and the native `/dev/fuse` live CI lane for issue
-#14. No pinned pjdfstest or fuse-xfstests suite run has been executed. The
-separate hosted live CI lane ran the root live tests, unprivileged helper case,
-and supported hello/null/simple smoke and persistence commands; its latest
-per-target evidence is recorded in
+#14. Pinned suites are not bound into CI. A local Linux arm64 pjdfstest baseline
+at revision `1658f60` recorded sync and session-thread `--async` failures pending
+fixture compatibility (205 files, 2,732 assertions, 2,464 passed, 268 failed per
+variant): see
+[`PJDFS-sync-arm64-20261227-a`](../../docs/parity/evidence/PJDFS-sync-arm64-20261227-a.md)
+and
+[`PJDFS-async-arm64-20261227-a`](../../docs/parity/evidence/PJDFS-async-arm64-20261227-a.md).
+Those are not parity passes. The separate hosted live CI lane ran the root live
+tests, unprivileged helper case, and supported hello/null/simple smoke and
+persistence commands; its latest x86-64 evidence is recorded in
 [`L-sync-x64-20261227-b`](../../docs/parity/evidence/L-sync-x64-20261227-b.md)
 and
 [`L-sync-arm64-20261227-c`](../../docs/parity/evidence/L-sync-arm64-20261227-c.md)
@@ -185,11 +191,10 @@ touch a real mount.
   and
   [`L-sync-arm64-20261227-c`](../../docs/parity/evidence/L-sync-arm64-20261227-c.md).
   The notifier entry-invalidation test printed the only ABI diagnostic, scoped
-  to that test and hosted kernels; the backing test did not print its own
-  ABI/flags. Historical failed arm64 run 52109430119 is kept in those records as
-  a resolved release-race test result.
-- Run real pjdfstest and xfstests suites on disposable Linux x86-64 and arm64
-  environments with `/dev/fuse` and record kernel, ABI, privilege, mount mode,
-  suite revisions, exclusions, and per-case outcomes in #13's matrix. Bind
-  those suites into CI only after `examples/simple` satisfies their fixture
-  contract; they are not part of `run-live-ci.sh` today.
+  to that test and hosted kernels. Historical failed arm64 run 52109430119 is
+  kept in those records as a resolved release-race test result.
+- Re-run pjdfstest after the fixture compatibility fixes, and run pinned xfstests
+  on disposable Linux x86-64 and arm64 environments with `/dev/fuse`. Record
+  kernel, ABI, privilege, mount mode, suite revisions, exclusions, and per-case
+  outcomes in #13's matrix. Bind those suites into CI only after the fixture
+  contract is met; they are not part of `run-live-ci.sh` today.
