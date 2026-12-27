@@ -22,8 +22,10 @@ existing callback layers with live smoke scripts. The effect packages
 [`notify_inval_entry`](notify_inval_entry/README.md) serve the effect layers
 with live client/notification smokes. `examples/ioctl` uses the shared
 `bfuser.linux.mount_and_serve` entrypoint; the poll and notification packages
-reuse the mount, transport, session, and unmount pieces directly so they retain
-the mounted descriptor for notifier callback frames. Backing workflows remain
+run the session on `Session.with_background_context` with an owned
+`Connection.Linux(transport.state())` handle so update loops call the notifier
+connection methods while the session serves, then clean up through the mount
+owner and transport. Backing workflows remain
 pending. The `simple` package persists a Blood-native tree in `--data-dir`
 mode but does not yet satisfy the pinned xfstests fixture contract.
 

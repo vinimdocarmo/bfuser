@@ -20,7 +20,7 @@ It holds one row for each in-scope public capability from the
 | Blood API reference | Foundation public names follow [PR #16][pr-16] at the time of writing; the foundation is not merged on this branch. Names for later session, mount, notifier, async, and backing entry points are planned names owned by their issues. |
 
 Environment metadata for the recorded and future runs is defined in [Environments and evidence](environments.md).
-The evidence ledger includes five local pass records and two hosted live target
+The evidence ledger includes six local pass records and two hosted live target
 pass records. The scoped hosted mount-free run passed on both targets.
 
 ## How to read the matrix
@@ -121,7 +121,11 @@ callback paths listed in that record. L-sync-arm64-20261227-a marks PR-42 live s
 
 [E-arm64-20261227-b](evidence/E-arm64-20261227-b.md) adds arm64 live example
 evidence for restricted ioctl, poll wakeup, inode invalidation/store, and entry
-invalidation/expiry.
+invalidation/expiry through the callback seam.
+[E-arm64-20261227-c](evidence/E-arm64-20261227-c.md) records those live effect
+examples through the owned `Connection.Linux` handle, background session,
+`Notifier`/`PollNotifier` connection methods, and production mount-owner
+cleanup.
 
 The protocol count contains 62 request, error, INIT, interrupt, async,
 notification, backing, and serialization rows plus 11 public value and flag rows.
