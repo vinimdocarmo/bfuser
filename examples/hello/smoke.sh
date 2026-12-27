@@ -1,0 +1,100 @@
+#!/usr/bin/env bash
+# Live smoke check for the runnable hello example. Requires Linux, /dev/fuse,
+# and direct mount permission or a usable fusermount helper.
+set -euo pipefail
+
+REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd -P)"
+TMP_ROOT="$(mktemp -d "${TMPDIR:-/tmp}/bfuser-hello-smoke.XXXXXX")"
+BIN="$TMP_ROOT/bfuser-example-hello"
+MNT="$TMP_ROOT/mnt"
+OUT="$TMP_ROOT/server.out"
+ERR="$TMP_ROOT/server.err"
+mkdir "$MNT"
+SERVER_PID=""
+
+unmount_mount() {
+    if command -v fusermount3 >/dev/null 2>&1; then
+        fusermount3 -u -q -z -- "$MNT"
+    elif command -v fusermount >/dev/null 2>&1; then
+        fusermount -u -q -z -- "$MNT"
+    elif command -v umount >/dev/null 2>&1; then
+        umount -l -- "$MNT"
+    else
+        return 1
+    fi
+}
+
+cleanup() {
+    rc=$?
+    if [ -n "$SERVER_PID" ] && kill -0 "$SERVER_PID" 2>/dev/null; then
+        unmount_mount 2>/dev/null || true
+        kill "$SERVER_PID" 2>/dev/null || true
+        wait "$SERVER_PID" 2>/dev/null || true
+    fi
+    rm -rf "$TMP_ROOT"
+    return "$rc"
+}
+trap cleanup EXIT
+
+if [ "$(uname -s)" != "Linux" ]; then
+    echo "smoke: requires Linux" >&2
+    exit 1
+fi
+if [ ! -e /dev/fuse ]; then
+    echo "smoke: /dev/fuse is missing" >&2
+    exit 1
+fi
+
+(cd "$REPO_ROOT" && blood build bfuser_example_hello.main -o "$BIN") >/dev/null
+"$BIN" --mount-point "$MNT" >"$OUT" 2>"$ERR" &
+SERVER_PID=$!
+
+mounted=0
+for _ in $(seq 1 100); do
+    if grep -Fq " $MNT " /proc/self/mounts; then
+        mounted=1
+        break
+    fi
+    if ! kill -0 "$SERVER_PID" 2>/dev/null; then
+        break
+    fi
+    sleep 0.05
+done
+if [ "$mounted" -ne 1 ]; then
+    echo "smoke: mount did not appear" >&2
+    cat "$OUT" >&2 || true
+    cat "$ERR" >&2 || true
+    wait "$SERVER_PID" || true
+    exit 1
+fi
+
+content="$(cat "$MNT/hello.txt")"
+if [ "$content" != "Hello World!" ]; then
+    echo "smoke: unexpected hello.txt content: $content" >&2
+    exit 1
+fi
+listing="$(ls "$MNT")"
+case "$listing" in
+    *hello.txt*) ;;
+    *) echo "smoke: hello.txt missing from readdir" >&2; exit 1 ;;
+esac
+stats="$(cat "$MNT/stats-per-thread")"
+case "$stats" in
+    [0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9]) ;;
+    *) echo "smoke: unexpected stats-per-thread content: $stats" >&2; exit 1 ;;
+esac
+
+unmount_mount
+if ! wait "$SERVER_PID"; then
+    echo "smoke: server exited non-zero after external unmount" >&2
+    cat "$OUT" >&2 || true
+    cat "$ERR" >&2 || true
+    SERVER_PID=""
+    exit 1
+fi
+SERVER_PID=""
+if grep -Fq " $MNT " /proc/self/mounts; then
+    echo "smoke: mount remained after external unmount" >&2
+    exit 1
+fi
+echo "hello smoke passed: cat hello.txt, readdir, stats, external unmount"

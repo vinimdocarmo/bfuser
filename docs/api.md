@@ -13,7 +13,7 @@ The target is GNU/Linux on x86-64 and arm64. The API can be compiled and tested 
 | `bfuser.notifier` | Linux notification capability and ABI gates, `ENOENT` policy, `PollNotifier`, and the callback transport seam over `protocol.encode_notification`. |
 | `bfuser.values`, `bfuser.flags`, `bfuser.errno` | IDs, inode metadata, native serialization, flag domains, and positive Linux error codes. |
 | `bfuser.session` | Notification inputs. [#4][session] adds dispatch, mount-independent connection handling, reply lifetimes, interrupts, and teardown. |
-| `bfuser.linux` | Linux mount configuration, `LinuxConnection`, `LinuxTransport` and `Connection.Linux`, mount ownership, direct-to-helper fallback, and backing registration. `mount` returns `Mounted { connection, owner }`. |
+| `bfuser.linux` | Linux mount configuration, `LinuxConnection`, `LinuxTransport` and `Connection.Linux`, mount ownership, direct-to-helper fallback, backing registration, the effective-UID process identity, and the synchronous mount/serve entrypoint. `mount` returns `Mounted { connection, owner }`. |
 | `bfuser.mount_helper` | Narrow native handoff boundary: Unix socket pair, child-only `_FUSE_COMMFD` inheritance, `SCM_RIGHTS` descriptor receipt, captured helper output, wait, and reap. FUSE framing and filesystem logic stay in Blood. |
 
 The protocol layer has no OS or session dependencies. `parse_request` turns complete request
@@ -91,9 +91,18 @@ so payload parts are not flattened, maps write errno values unchanged, and repor
 write as `EIO`. The connection remains the descriptor owner: session end never closes it,
 `close` closes it once through `LinuxConnection.close`, and `take_connection` hands the
 same ownership back without closing. This pure transport adapter does not construct a
-`Session`; after the #4 session owner-ACL work is integrated, the future Linux mount/start
-entrypoint must supply the process effective UID (`geteuid`, not `getuid`) to the session
-before serving so the default `SessionAcl.Owner` and `RootAndOwner` checks have an owner UID.
+`Session`. The Linux entrypoint constructs `Session.new_with_owner` with
+`ProcessIdentity.effective_uid()` (`geteuid`, not `getuid`) before serving so the default
+`SessionAcl.Owner` and `RootAndOwner` checks have the process effective owner UID.
+
+`bfuser.linux.mount_and_serve`, `serve_mounted`, and `serve_device_fd` connect the mount,
+ACL, transport, and synchronous session seams without duplicating session dispatch. They
+accept the default single-worker configuration (`n_threads` absent or one, `clone_fd`
+false) and reject other worker configurations with `ENOTSUP`. A mounted owner is unmounted
+before the connection descriptor is closed on normal completion and on setup, session, or
+unmount failures; an external device descriptor is closed after serving. `ServeOutcome`
+carries the session outcome and unmount outcome, and `ServeError` identifies the failing
+seam.
 
 `bfuser.filesystem.Filesystem` is a Blood service. A filesystem layer can override a
 subset of its methods, including methods that need host capabilities. Use
@@ -197,10 +206,12 @@ provide {
     std.os.Libc,
     bfuser.linux.NativeMountSyscalls,
     bfuser.linux.NativeWritevSys,
+    bfuser.linux.NativeProcessIdentity,
     bfuser.mount_helper.Native,
     bfuser.linux.MountSyscalls.Native,
     bfuser.linux.Kernel.Libc,
     bfuser.linux.MountHelperHost.Live,
+    bfuser.linux.ProcessIdentity.Native,
 } { ... }
 ```
 

@@ -1,0 +1,206 @@
+namespace bfuser.linux
+
+/// Process identity used for session caller ACL filtering. The Linux adapter supplies the
+/// effective UID (`geteuid`), which can differ from the real UID used by `getuid`.
+pub service ProcessIdentity {
+    fn effective_uid() -> u32;
+}
+
+/// Direct named FFI for the effective UID call missing from Blood's `std.os`.
+pub shareable extern service NativeProcessIdentity {
+    fn geteuid() -> u32 = "geteuid";
+}
+
+/// Production process identity over the narrow effective-UID FFI.
+pub layer ProcessIdentity.Native: ProcessIdentity needs { NativeProcessIdentity } {
+    fn effective_uid() -> u32 {
+        NativeProcessIdentity.geteuid()
+    }
+}
+
+/// Why a mount/serve entrypoint call stopped. Mount ownership is released before any
+/// cleanup failure is reported.
+pub enum ServeError {
+    Mount(bfuser.errno.Errno),
+    UnsupportedConfig(bfuser.errno.Errno),
+    InitOptions(bfuser.errno.Errno),
+    Session(bfuser.session.SessionFailure),
+    Unmount(bfuser.errno.Errno),
+}
+
+@derive(Copy, Eq)
+pub struct ServeOutcome {
+    pub session: bfuser.session.SessionOutcome,
+    pub unmount: UnmountOutcome,
+}
+
+priv fn serve_session(
+    move session: bfuser.session.Session,
+    transport: LinuxTransport,
+    options: bfuser.protocol.InitOptions,
+) -> bfuser.session.SessionOutcome needs {
+    Kernel,
+    bfuser.session.SyncFilesystem,
+    std.sys.Stdio,
+} fails { bfuser.session.SessionFailure } {
+    defer bfuser.session.Session.release(move session)
+    provide { bfuser.session.Connection.Linux(transport.state()) } {
+        bfuser.session.Session.run(session, options)?
+    }
+}
+
+priv fn validate_single_worker(config: view Config) -> () fails { ServeError } {
+    if config.clone_fd {
+        fail ServeError.UnsupportedConfig(bfuser.errno.Errno.ENOTSUP)
+    }
+    match config.n_threads {
+        .None => (),
+        .Some(count) => {
+            if count != 1 {
+                fail ServeError.UnsupportedConfig(bfuser.errno.Errno.ENOTSUP)
+            }
+        },
+    }
+    ()
+}
+
+priv fn serving_options(
+    config: view Config,
+) -> bfuser.protocol.InitOptions needs { Kernel } fails { ServeError } {
+    validate_single_worker(config)?
+    let options: Result<bfuser.protocol.InitOptions, bfuser.errno.Errno> =
+        try { init_options(config)? }
+    match options {
+        .Ok(options) => options,
+        .Err(error) => fail ServeError.InitOptions(error),
+    }
+}
+
+priv fn stop_mounted(
+    mut owner: MountOwner,
+    move transport: LinuxTransport,
+) -> UnmountOutcome needs { Kernel, MountHelperHost } fails { bfuser.errno.Errno } {
+    let restored = LinuxTransport.take_connection(move transport)
+    let .Some(connection) = restored else {
+        fail bfuser.errno.Errno.EIO
+    };
+    defer LinuxConnection.close(move connection)
+    owner.unmount(connection)?
+}
+
+/// Serve one existing mounted connection with the synchronous session and release the
+/// mount after serving ends or fails. The session owner UID is the process effective UID.
+pub fn serve_mounted(
+    move mounted: Mounted,
+    config: view Config,
+    session_id: u64,
+) -> ServeOutcome needs {
+    Kernel,
+    MountHelperHost,
+    ProcessIdentity,
+    bfuser.session.SyncFilesystem,
+    std.sys.Stdio,
+} fails { ServeError } {
+    let Mounted { connection, owner } = move mounted
+    let transport = LinuxTransport.new(move connection)
+    let options: Result<bfuser.protocol.InitOptions, ServeError> =
+        try { serving_options(config)? }
+    let primary: Result<bfuser.session.SessionOutcome, ServeError> = match options {
+        .Ok(options) => {
+            let session = bfuser.session.Session.new_with_owner(
+                session_id,
+                ProcessIdentity.effective_uid(),
+            )
+            let result: Result<
+                bfuser.session.SessionOutcome,
+                bfuser.session.SessionFailure,
+            > = try { serve_session(move session, transport, options)? }
+            match move result {
+                .Ok(outcome) => .Ok(outcome),
+                .Err(failure) => .Err(ServeError.Session(move failure)),
+            }
+        },
+        .Err(error) => .Err(error),
+    }
+    let unmount: Result<UnmountOutcome, bfuser.errno.Errno> =
+        try { stop_mounted(mut owner, move transport)? }
+    match primary {
+        .Ok(outcome) => match unmount {
+            .Ok(unmount) => ServeOutcome { session: outcome, unmount },
+            .Err(error) => fail ServeError.Unmount(error),
+        },
+        .Err(error) => {
+            match unmount {
+                .Ok(_) => (),
+                .Err(cleanup_error) => {
+                    std.sys.Stdio.eprintln(
+                        "bfuser: unmount cleanup failed with errno ${cleanup_error.code()}",
+                    )
+                },
+            }
+            fail error
+        },
+    }
+}
+
+/// Serve an externally supplied FUSE device descriptor without mount ownership. The
+/// descriptor is owned by the transport and closed after serving ends or fails.
+pub fn serve_device_fd(
+    fd: i32,
+    config: view Config,
+    session_id: u64,
+) -> bfuser.session.SessionOutcome needs {
+    Kernel,
+    ProcessIdentity,
+    bfuser.session.SyncFilesystem,
+    std.sys.Stdio,
+} fails { ServeError } {
+    let connection = LinuxConnection.from_external_fd(fd)
+    let transport = LinuxTransport.new(move connection)
+    let options: Result<bfuser.protocol.InitOptions, ServeError> =
+        try { serving_options(config)? }
+    let primary: Result<bfuser.session.SessionOutcome, ServeError> = match options {
+        .Ok(options) => {
+            let session = bfuser.session.Session.new_with_owner(
+                session_id,
+                ProcessIdentity.effective_uid(),
+            )
+            let result: Result<
+                bfuser.session.SessionOutcome,
+                bfuser.session.SessionFailure,
+            > = try { serve_session(move session, transport, options)? }
+            match move result {
+                .Ok(outcome) => .Ok(outcome),
+                .Err(failure) => .Err(ServeError.Session(move failure)),
+            }
+        },
+        .Err(error) => .Err(error),
+    }
+    LinuxTransport.close(move transport)
+    match primary {
+        .Ok(outcome) => outcome,
+        .Err(error) => fail error,
+    }
+}
+
+/// Establish an owned Linux mount from the caller's `Config` and block serving it until
+/// the session ends, then unmount and close the connection.
+pub fn mount_and_serve(
+    mountpoint: str,
+    config: view Config,
+    session_id: u64,
+) -> ServeOutcome needs {
+    Kernel,
+    MountHelperHost,
+    ProcessIdentity,
+    bfuser.session.SyncFilesystem,
+    std.sys.Stdio,
+} fails { ServeError } {
+    validate_single_worker(config)?
+    let mounted: Result<Mounted, bfuser.errno.Errno> = try { mount(mountpoint, config)? }
+    let mounted = match move mounted {
+        .Ok(mounted) => mounted,
+        .Err(error) => fail ServeError.Mount(error),
+    }
+    serve_mounted(move mounted, config, session_id)?
+}
