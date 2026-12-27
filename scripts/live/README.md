@@ -1,8 +1,15 @@
 # Live POSIX suite preparation
 
 Prepared runners, checks, and the native `/dev/fuse` live CI lane for issue
-#14. No pinned pjdfstest or fuse-xfstests suite run has been executed. The
-separate hosted live CI lane ran the root live tests and supported
+#14. No pinned pjdfstest or fuse-xfstests suite is bound into CI or has run
+there. A local Linux arm64 pjdfstest baseline against the current writable
+`examples/simple` fixture after persistent symlinks recorded real sync and
+session-thread `--async` failures pending fixture compatibility (205 files, 2,732
+assertions, 2,464 passed, 268 failed, 0 skipped, 0 not-run per variant); see
+[`PJDFS-sync-arm64-20261227-a`](../../docs/parity/evidence/PJDFS-sync-arm64-20261227-a.md)
+and
+[`PJDFS-async-arm64-20261227-a`](../../docs/parity/evidence/PJDFS-async-arm64-20261227-a.md).
+Those are not parity passes. The separate hosted live CI lane ran the root live tests and supported
 hello/null/simple smoke commands; its per-target evidence is recorded in
 [`L-sync-x64-20261227-a`](../../docs/parity/evidence/L-sync-x64-20261227-a.md)
 and
@@ -183,8 +190,10 @@ touch a real mount.
   That artifact does not record negotiated FUSE ABI, capability flags, or
   unprivileged helper evidence; the persistence smoke cases, `--show-output`
   live diagnostics, and the unprivileged case await the next hosted run.
-- Run real pjdfstest and xfstests suites on disposable Linux x86-64 and arm64
-  environments with `/dev/fuse` and record kernel, ABI, privilege, mount mode,
-  suite revisions, exclusions, and per-case outcomes in #13's matrix. Bind
-  those suites into CI only after `examples/simple` satisfies their fixture
-  contract; they are not part of `run-live-ci.sh` today.
+- Re-run pjdfstest on both targets and run real xfstests suites on disposable
+  Linux x86-64 and arm64 environments with `/dev/fuse` after `examples/simple`
+  satisfies their fixture contract; record kernel, ABI, privilege, mount mode,
+  suite revisions, exclusions, and per-case outcomes in #13's matrix, and update
+  the arm64 pjdfstest baseline records once compatibility failures are fixed.
+  Bind those suites into CI only after the fixture contract is met; they are not
+  part of `run-live-ci.sh` today.
