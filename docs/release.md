@@ -14,11 +14,11 @@ Repeat these checks before a release.
 | Check | Result |
 | --- | --- |
 | Canonical repository | `vinimdocarmo/bfuser`, SHA-1 object format |
-| Visibility | Private |
-| Release tags and releases | None (`0` tags, `0` releases) |
-| Anonymous GitHub API | HTTP 404 |
-| Anonymous `git ls-remote` | Fails with `Repository not found` and authentication failed |
-| Anonymous fresh consumer | Blocked |
+| Visibility | Public |
+| Release tags and releases | `v0.0.1` (preparing `v0.0.2`) |
+| Anonymous GitHub API | Reachable |
+| Anonymous `git ls-remote` | Succeeds |
+| Anonymous fresh consumer | Passed for `v0.0.1` on x86-64 and arm64 |
 
 Do not count an authenticated run, a local path dependency, or a temporary
 fixture repository as anonymous verification. A release requires a fresh
