@@ -1,0 +1,15 @@
+namespace bfuser.session
+
+/// A request to change kernel state outside a filesystem reply.
+/// A session sends it on the connection that owns its handles and inode numbers.
+pub enum Notification {
+    Poll(bfuser.filesystem.PollHandle),
+    InvalidateEntry { parent: bfuser.values.INodeNo, name: Vec<u8> },
+    InvalidateInode { ino: bfuser.values.INodeNo, offset: i64, length: i64 },
+    Store { ino: bfuser.values.INodeNo, offset: u64, data: Vec<u8> },
+    Delete { parent: bfuser.values.INodeNo, child: bfuser.values.INodeNo, name: Vec<u8> },
+    ExpireEntry { parent: bfuser.values.INodeNo, name: Vec<u8> },
+    IncEpoch,
+    Prune(Vec<bfuser.values.INodeNo>),
+    Resend,
+}

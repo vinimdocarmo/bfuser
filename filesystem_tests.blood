@@ -1,0 +1,164 @@
+namespace bfuser.filesystem
+
+priv const REQUEST: RequestContext = RequestContext { id: bfuser.values.RequestId { value: 1 }, pid: 7 }
+priv const INO: bfuser.values.INodeNo = bfuser.values.INodeNo.ROOT
+
+test "a stateless filesystem can open and release a file or directory" {
+    provide { Filesystem.Default } {
+        let flags = bfuser.flags.OpenFlags { bits: 0 }
+        let opened = Filesystem.open(REQUEST, INO, flags, false)?
+        let directory = Filesystem.opendir(REQUEST, INO, flags)?
+        assert opened.handle == bfuser.values.FileHandle { value: 0 }
+        assert directory.handle == bfuser.values.FileHandle { value: 0 }
+        let .Ordinary(open_flags) = opened.mode() else {
+            assert false
+            return
+        }
+        let .Ordinary(directory_flags) = directory.mode() else {
+            assert false
+            return
+        }
+        assert open_flags == bfuser.flags.FopenFlags.empty()
+        assert directory_flags == bfuser.flags.FopenFlags.empty()
+        Filesystem.release(REQUEST, INO, opened.handle, flags, .None, false)?
+        Filesystem.releasedir(REQUEST, INO, directory.handle, flags)?
+    }
+}
+
+test "passthrough requires a backing ID in an open reply" {
+    let handle = bfuser.values.FileHandle { value: 10 }
+    let flags = bfuser.flags.FopenFlags.FOPEN_PASSTHROUGH
+    let invalid = try OpenReply.ordinary(handle, flags)
+    assert invalid.err() == .Some(bfuser.errno.Errno.EINVAL)
+    let backing_id = BackingId { raw: 7 }
+    let opened = OpenReply.passthrough(handle, bfuser.flags.FopenFlags.empty(), backing_id)
+    assert opened.mode() == .Passthrough(flags, backing_id)
+}
+
+test "unimplemented callbacks distinguish permission from unsupported operations" {
+    provide { Filesystem.Default } {
+        let name: Vec<u8> = [255]
+        let target: Vec<u8> = [47, 254]
+        let labels: Vec<SecurityContext> = []
+        let owner = bfuser.values.Owner { uid: 8, gid: 9, supplementary_gid: .None }
+        let link = try Filesystem.link(REQUEST, INO, INO, name)
+        let symlink = try Filesystem.symlink(REQUEST, INO, name, target, owner, labels)
+        let lookup = try Filesystem.lookup(REQUEST, INO, name)
+        let sync = try Filesystem.syncfs(REQUEST, INO)
+        let interrupt = try Filesystem.interrupt(REQUEST, REQUEST.id)
+        assert link.err() == .Some(bfuser.errno.Errno.EPERM)
+        assert symlink.err() == .Some(bfuser.errno.Errno.EPERM)
+        assert lookup.err() == .Some(bfuser.errno.Errno.ENOSYS)
+        assert sync.err() == .Some(bfuser.errno.Errno.ENOSYS)
+        assert interrupt.err() == .Some(bfuser.errno.Errno.ENOSYS)
+    }
+}
+
+test "default statfs reports empty counts with the upstream units" {
+    provide { Filesystem.Default } {
+        let reply = Filesystem.statfs(REQUEST, INO)?
+        assert reply.blocks == 0
+        assert reply.blocks_free == 0
+        assert reply.blocks_available == 0
+        assert reply.files == 0
+        assert reply.files_free == 0
+        assert reply.block_size == 512
+        assert reply.name_limit == 255
+        assert reply.fragment_size == 0
+    }
+}
+
+priv layer LockCheck: Filesystem {
+    fn setlk(req: RequestContext, ino: bfuser.values.INodeNo, handle: bfuser.values.FileHandle, lock: SetLock) -> () fails { bfuser.errno.Errno } {
+        assert req == REQUEST
+        assert ino == INO
+        assert handle.value == 19
+        assert lock.owner.value == 23
+        assert lock.range.start == 0
+        assert lock.range.end == 9223372036854775807
+        assert lock.lock_type == .Write
+        assert lock.pid == 8
+        assert lock.wait
+        fail bfuser.errno.Errno.EAGAIN
+    }
+}
+
+test "default flock forwards a whole-file lock and propagates the setlk outcome" {
+    provide { LockCheck } {
+        let handle = bfuser.values.FileHandle { value: 19 }
+        let owner = bfuser.values.LockOwner { value: 23 }
+        let result = try Filesystem.flock(REQUEST, INO, handle, owner, .Write, 8, true)
+        assert result.err() == .Some(bfuser.errno.Errno.EAGAIN)
+    }
+}
+
+priv layer RecordForgets: Filesystem needs { std.sys.Fs } {
+    fn forget(req: RequestContext, node: Forget) -> () {
+        assert req == REQUEST
+        let ino = node.ino.value
+        let count = node.lookups
+        std.sys.write_text("/$ino", "$count") catch {
+            std.sys.IoError { .. } => { assert false }
+        }
+    }
+}
+
+test "default batch forget delivers each lookup count to the filesystem" {
+    let nodes: Vec<Forget> = [
+        Forget { ino: INO, lookups: 1 },
+        Forget { ino: bfuser.values.INodeNo { value: 2 }, lookups: 3 },
+    ]
+    provide { std.sys.MemFs, RecordForgets } {
+        Filesystem.batch_forget(REQUEST, nodes)
+        assert std.sys.Fs.read_text("/1")? == "1"
+        assert std.sys.Fs.read_text("/2")? == "3"
+    }
+}
+
+priv layer EchoTarget: Filesystem {
+    fn symlink(_req: RequestContext, _parent: bfuser.values.INodeNo, name: [u8], target: [u8], _owner: bfuser.values.Owner, _labels: [SecurityContext]) -> EntryReply fails { bfuser.errno.Errno } {
+        assert name[0] == 255
+        assert target[1] == 254
+        fail bfuser.errno.Errno.EEXIST
+    }
+}
+
+test "names and symlink targets keep non-UTF-8 bytes through callback dispatch" {
+    provide { EchoTarget } {
+        let name: Vec<u8> = [255]
+        let target: Vec<u8> = [47, 254]
+        let labels: Vec<SecurityContext> = []
+        let owner = bfuser.values.Owner { uid: 8, gid: 9, supplementary_gid: .None }
+        let result = try Filesystem.symlink(REQUEST, INO, name, target, owner, labels)
+        assert result.err() == .Some(bfuser.errno.Errno.EEXIST)
+    }
+}
+
+test "INIT keeps the mounter error separate from the wire errno" {
+    let original = std.sys.IoError { path: "backing directory", kind: .Denied }
+    let without_errno = InitError { error: original.clone() }
+    assert without_errno.error == original
+    assert without_errno.wire_errno().code() == 5
+
+    let with_errno = InitError { error: original.clone(), native_errno: .Some(bfuser.errno.Errno.EPERM) }
+    assert with_errno.error == original
+    assert with_errno.wire_errno().code() == 1
+}
+
+test "xattr reply can report a size, return raw bytes, or refuse a short buffer" {
+    let value: Vec<u8> = [255, 0, 254, 0]
+    let size = XattrReply.from_bytes(move value.clone(), 0)?
+    let .Size(count) = size else {
+        assert false
+        return
+    }
+    assert count == 4
+    let small = try XattrReply.from_bytes(move value.clone(), 3)
+    assert small.err() == .Some(bfuser.errno.Errno.ERANGE)
+    let large = XattrReply.from_bytes(move value, 4)?
+    let .Data(bytes) = large else {
+        assert false
+        return
+    }
+    assert bytes == [255, 0, 254, 0]
+}

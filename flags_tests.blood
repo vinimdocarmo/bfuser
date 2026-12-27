@@ -1,0 +1,79 @@
+namespace bfuser.flags_tests
+
+test "Linux permission masks exclude the inode type" {
+    let mode = bfuser.flags.Mode.permissions_of(0o104754)
+    assert mode.bits == 0o4754
+    assert mode.contains(bfuser.flags.Mode.S_ISUID.union(bfuser.flags.Mode.S_IRWXU))
+    assert !mode.contains(bfuser.flags.Mode.S_ISGID)
+}
+
+test "native JSON rejects file type bits in a permission mask" {
+    let mode = try std.json.decode<bfuser.flags.Mode>("{\"bits\":33188}")
+    assert mode.is_err()
+}
+
+test "Linux open request access mode ignores the other bits" {
+    let read = bfuser.flags.OpenFlags { bits: 0x800 }
+    let write = bfuser.flags.OpenFlags { bits: 0x801 }
+    let read_write = bfuser.flags.OpenFlags { bits: 0x802 }
+    let invalid = bfuser.flags.OpenFlags { bits: 0x803 }
+    assert read.acc_mode() == .ReadOnly
+    assert write.acc_mode() == .WriteOnly
+    assert read_write.acc_mode() == .ReadWrite
+    assert invalid.acc_mode() == .ReadOnly
+}
+
+test "open replies use their own wire bits" {
+    let direct = bfuser.flags.FopenFlags.FOPEN_DIRECT_IO
+    let parallel = bfuser.flags.FopenFlags.FOPEN_PARALLEL_DIRECT_WRITES
+    let flags = direct.union(parallel)
+    assert flags.bits == 0x41
+    assert flags.contains(direct)
+    assert !flags.contains(bfuser.flags.FopenFlags.FOPEN_KEEP_CACHE)
+    assert bfuser.flags.FopenFlags.empty().bits == 0
+}
+
+test "Linux operation flags keep the documented wire values" {
+    assert bfuser.flags.AccessFlags.F_OK.is_empty()
+    let access = bfuser.flags.AccessFlags.R_OK.union(bfuser.flags.AccessFlags.X_OK)
+    assert !access.is_empty()
+    assert access.bits == 5
+    assert bfuser.flags.RenameFlags.RENAME_WHITEOUT.bits == 4
+    assert bfuser.flags.WriteFlags.FUSE_WRITE_CACHE.bits == 1
+    assert bfuser.flags.WriteFlags.FUSE_WRITE_KILL_SUIDGID.bits == 4
+    assert bfuser.flags.FallocateFlags.FALLOC_FL_PUNCH_HOLE.union(bfuser.flags.FallocateFlags.FALLOC_FL_KEEP_SIZE).bits == 3
+    assert bfuser.flags.FallocateFlags.FALLOC_FL_ZERO_RANGE.bits == 0x10
+    assert bfuser.flags.XattrFlags.XATTR_CREATE.bits == 1
+    assert bfuser.flags.XattrFlags.XATTR_REPLACE.bits == 2
+    assert bfuser.flags.PollFlags.FUSE_POLL_SCHEDULE_NOTIFY.bits == 1
+    assert bfuser.flags.PollEvents.POLLIN.union(bfuser.flags.PollEvents.POLLHUP).bits == 0x11
+    assert bfuser.flags.IoctlFlags.FUSE_IOCTL_UNRESTRICTED.bits == 2
+    assert bfuser.flags.CopyFileRangeFlags.empty().bits == 0
+}
+
+test "lock and seek conversions reject invalid Linux values" {
+    assert bfuser.flags.LockType.from_linux(0) == .Some(.Read)
+    assert bfuser.flags.LockType.from_linux(1) == .Some(.Write)
+    assert bfuser.flags.LockType.from_linux(2) == .Some(.Unlock)
+    assert bfuser.flags.LockType.from_linux(3).is_none()
+    let unlock: bfuser.flags.LockType = .Unlock
+    assert unlock.to_linux() == 2
+
+    assert bfuser.flags.Whence.from_linux(3) == .Some(.Data)
+    assert bfuser.flags.Whence.from_linux(4) == .Some(.Hole)
+    assert bfuser.flags.Whence.from_linux(0).is_none()
+    let hole: bfuser.flags.Whence = .Hole
+    assert hole.to_linux() == 4
+}
+
+test "INIT keeps both capability words and unknown bits" {
+    let unknown = bfuser.flags.InitFlags { bits: 0x8000_0000_0000_0000 }
+    let async = bfuser.flags.InitFlags.FUSE_ASYNC_READ
+    let syncfs = bfuser.flags.InitFlags.FUSE_HAS_SYNCFS
+    let offered = unknown.union(async).union(syncfs)
+
+    assert offered.bits == 0x8000_1000_0000_0001
+    assert offered.contains(async.union(syncfs))
+    assert offered.intersection(syncfs) == syncfs
+    assert offered.difference(async.union(syncfs)) == unknown
+}

@@ -1,0 +1,167 @@
+namespace bfuser.values
+
+/// Kernel request identity. The kernel may reuse it after the request completes.
+@derive(Copy, Eq, Ord, std.Hash, std.Json)
+pub struct RequestId { pub value: u64 }
+
+/// Filesystem-assigned inode number.
+@derive(Copy, Eq, Ord, std.Hash, std.Json)
+pub struct INodeNo { pub value: u64 }
+
+pub const INodeNo.ROOT: INodeNo = INodeNo { value: 1 }
+
+/// Distinguishes successive uses of the same inode number.
+@derive(Copy, Eq, Ord, std.Hash)
+pub struct Generation { pub value: u64 }
+
+/// Filesystem-assigned identity of an open file or directory.
+@derive(Copy, Eq, Ord, std.Hash, std.Json)
+pub struct FileHandle { pub value: u64 }
+
+pub const FileHandle.STATELESS: FileHandle = FileHandle { value: 0 }
+
+/// Identifies a POSIX file table or an open file description for flock.
+@derive(Copy, Eq, Ord, std.Hash, std.Json)
+pub struct LockOwner { pub value: u64 }
+
+/// FUSE ABI version, ordered by major and then minor.
+@derive(Copy, Eq, Ord, std.Json)
+pub struct Version {
+    pub major: u32,
+    pub minor: u32,
+}
+
+@derive(Copy, Eq, std.Hash, std.Json)
+pub enum FileType {
+    NamedPipe,
+    CharDevice,
+    BlockDevice,
+    Directory,
+    RegularFile,
+    Symlink,
+    Socket,
+}
+
+/// Decodes the file type in a Linux mode. A missing type means a regular file
+/// for mknod; unrecognized type or high bits are invalid.
+pub fn FileType.from_linux_mode(raw_mode: u32) -> Option<FileType> {
+    match raw_mode & 0xffff_f000 {
+        0 => .Some(.RegularFile),
+        0o010000 => .Some(.NamedPipe),
+        0o020000 => .Some(.CharDevice),
+        0o040000 => .Some(.Directory),
+        0o060000 => .Some(.BlockDevice),
+        0o100000 => .Some(.RegularFile),
+        0o120000 => .Some(.Symlink),
+        0o140000 => .Some(.Socket),
+        _ => .None,
+    }
+}
+
+pub fn FileType.to_linux_mode(kind: FileType) -> u32 {
+    match kind {
+        .NamedPipe => 0o010000,
+        .CharDevice => 0o020000,
+        .BlockDevice => 0o060000,
+        .Directory => 0o040000,
+        .RegularFile => 0o100000,
+        .Symlink => 0o120000,
+        .Socket => 0o140000,
+    }
+}
+
+/// Time since the Unix epoch. Nanoseconds count forward from the signed whole second.
+@derive(Copy, Eq, Ord, std.Json)
+pub struct Timestamp {
+    pub seconds: i64,
+    pub nanoseconds: std.time.Nano,
+}
+
+pub const Timestamp.EPOCH: Timestamp = Timestamp { seconds: 0, nanoseconds: 0 }
+
+@derive(Eq, std.Json)
+pub struct FileAttr {
+    pub ino: INodeNo,
+    /// Logical size in bytes.
+    pub size: u64,
+    /// Allocated space in 512-byte units, independent of `blksize`.
+    pub blocks: u64,
+    pub atime: Timestamp,
+    pub mtime: Timestamp,
+    pub ctime: Timestamp,
+    /// macOS creation time. Linux reports birth time via `StatxAttr.btime`.
+    pub crtime: Timestamp,
+    pub kind: FileType,
+    pub perm: bfuser.flags.Mode,
+    pub nlink: u32,
+    pub uid: u32,
+    pub gid: u32,
+    /// Device number for character and block devices.
+    pub rdev: u32,
+    /// Preferred I/O block size reported by stat.
+    pub blksize: u32,
+    /// macOS file flags. Set to zero on Linux.
+    pub flags: u32,
+}
+
+@derive(Eq)
+pub struct StatxAttr {
+    pub attr: FileAttr,
+    pub btime: Option<Timestamp>,
+    /// The FUSE reply carries these bits, but Linux currently discards them.
+    pub attributes: bfuser.flags.StatxAttributes,
+    /// Distinguishes an unset attribute from an unknown one.
+    pub attributes_mask: bfuser.flags.StatxAttributes,
+}
+
+pub fn StatxAttr.from_attr(move attr: FileAttr) -> StatxAttr {
+    StatxAttr {
+        attr: attr,
+        btime: .None,
+        attributes: bfuser.flags.StatxAttributes.empty(),
+        attributes_mask: bfuser.flags.StatxAttributes.empty(),
+    }
+}
+
+pub fn StatxAttr.mask(value: StatxAttr) -> bfuser.flags.StatxMask {
+    let basic = bfuser.flags.StatxMask.BASIC_STATS
+    if value.btime.is_some() {
+        return basic.union(bfuser.flags.StatxMask.BTIME)
+    }
+    basic
+}
+
+@derive(Copy, Eq)
+pub enum TimeOrNow {
+    SpecificTime(Timestamp),
+    Now,
+}
+
+/// Only fields set to `Some` are changed.
+@derive(Eq, std.Default)
+pub struct SetAttr {
+    pub mode: Option<bfuser.flags.Mode> = .None,
+    pub uid: Option<u32> = .None,
+    pub gid: Option<u32> = .None,
+    pub size: Option<u64> = .None,
+    pub atime: Option<TimeOrNow> = .None,
+    pub mtime: Option<TimeOrNow> = .None,
+    pub ctime: Option<Timestamp> = .None,
+    /// macOS only.
+    pub crtime: Option<Timestamp> = .None,
+    /// macOS only.
+    pub chgtime: Option<Timestamp> = .None,
+    /// macOS only.
+    pub bkuptime: Option<Timestamp> = .None,
+    /// macOS only.
+    pub flags: Option<u32> = .None,
+}
+
+/// Ownership assigned by the kernel for creation, separate from caller IDs.
+@derive(Copy, Eq, std.Hash)
+pub struct Owner {
+    pub uid: u32,
+    pub gid: u32,
+    /// Parent directory's group if the caller belongs to it via a supplementary group.
+    pub supplementary_gid: Option<u32>,
+}
