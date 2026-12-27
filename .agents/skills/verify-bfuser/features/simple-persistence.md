@@ -23,10 +23,13 @@ A user can mount the `simple` example filesystem to create, write, append, trunc
 
 Preconditions:
 
-- `control-bfuser doctor` reports `mode=live-linux`.
-- GNU/Linux with `/dev/fuse`; direct mount privilege or a working fusermount helper.
-- Non-root `--auto-unmount` mounts with `allow_other`, requiring active `user_allow_other` in `/etc/fuse.conf`.
-- Use a fresh disposable `$SCRATCH_ROOT`; never point `--data-dir` at an existing store or a mountpoint owned by another run. Stop and report blocked on non-Linux hosts.
+- `control-bfuser doctor` reports `mode=live-linux` (direct GNU/Linux host) or `mode=live-docker` (Docker lane with `prepare-docker` already run).
+- GNU/Linux with `/dev/fuse` and direct mount privilege or a working fusermount helper, or the Docker lane's privileged native-architecture Linux container.
+- On a Docker lane (`mode=live-docker`), insert `--runner docker` after `capture` in every live command below, for example:
+  `.agents/skills/verify-bfuser/scripts/control-bfuser capture --runner docker --feature simple-persistence --label memory -- bash examples/simple/smoke.sh`.
+  Inside Docker the repo is `/work`, `$SCRATCH_ROOT` is `/tmp/bfuser-verify-scratch`, and `$BFUSER_VERIFY_EVIDENCE` is `/evidence`; keep `--data-dir` under container-local `/tmp` or `/evidence`, never a macOS host bind mount.
+- Non-root `--auto-unmount` mounts with `allow_other`, requiring active `user_allow_other` in host `/etc/fuse.conf`.
+- Use a fresh disposable `$SCRATCH_ROOT`; never point `--data-dir` at an existing store or a mountpoint owned by another run. Stop and report blocked when neither host GNU/Linux nor the Docker lane is available.
 
 - **Build once.** Run `.agents/skills/verify-bfuser/scripts/control-bfuser capture --feature simple-persistence --label build -- blood build bfuser_example_simple.main -o "$SCRATCH_ROOT/bfuser-example-simple"`. Exit code `0`; executable exists.
 - **In-memory operations smoke.** Run `.agents/skills/verify-bfuser/scripts/control-bfuser capture --feature simple-persistence --label memory -- bash examples/simple/smoke.sh`. Exit code `0`; output ends with `simple smoke passed: mount flags, worker descriptors, create, write, append, truncate, chmod, mkdir, rename, readdir, unlink, rmdir, external unmount`.
@@ -48,4 +51,5 @@ Preconditions:
 - `--fsck` and verbosity flags are rejected with exit `2`, not treated as no-ops. Permission-denied mount failures also exit `2`; other failure kinds exit `1`.
 - `--auto-unmount` sets the `All` ACL and mounts `allow_other`; non-root helper mounts need `user_allow_other`.
 - Smoke scripts self-clean their temporary directories and mounted trees; keep copied output/environment evidence outside them.
-- On macOS the simple binary cannot link (Linux-only symbols) and live scripts fail with `requires Linux`; report the live feature blocked and use only the mount-free parser/store tests there.
+- Do not run the simple binary or live scripts directly on macOS: they fail at link/with `requires Linux`. Use the Docker lane with `--runner docker` when `doctor` reports `mode=live-docker`; otherwise report the live feature blocked and use only the mount-free parser/store tests.
+- Docker captures use `--rm` and a removal trap. After driving or a failed/interrupted attempt run `.agents/skills/verify-bfuser/scripts/control-bfuser cleanup` and confirm `docker ps -a --filter label=bfuser.verify=1 --format '{{.Names}} {{.Status}}'` is empty. Never run broad Docker prune commands; the cached image is removed only with `cleanup --remove-image`.

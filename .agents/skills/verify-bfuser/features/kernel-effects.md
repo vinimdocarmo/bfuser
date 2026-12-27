@@ -25,10 +25,13 @@ A user can mount the effect examples on GNU/Linux and observe real kernel-visibl
 
 Preconditions:
 
-- `control-bfuser doctor` reports `mode=live-linux`; GNU/Linux with `/dev/fuse` and direct mount privilege or a working fusermount helper.
-- `clang` or `cc` is available (the ioctl smoke builds a disposable C client; the poll client/probe build C helpers).
-- Non-root `--auto-unmount` mounts need active `user_allow_other` in `/etc/fuse.conf`.
-- Use a fresh disposable scratch root; on non-Linux hosts stop and report these live entry points blocked.
+- `control-bfuser doctor` reports `mode=live-linux` (direct GNU/Linux host) or `mode=live-docker` (Docker lane with `prepare-docker` already run).
+- GNU/Linux with `/dev/fuse` and direct mount privilege or a working fusermount helper, or the Docker lane's privileged native-architecture Linux container; `clang` or `cc` is available (the ioctl smoke builds a disposable C client; the poll client/probe build C helpers).
+- On a Docker lane (`mode=live-docker`), insert `--runner docker` after `capture` in every live command below, for example:
+  `.agents/skills/verify-bfuser/scripts/control-bfuser capture --runner docker --feature kernel-effects --label ioctl -- bash examples/ioctl/smoke.sh`.
+  Inside Docker the repo is `/work`, `$SCRATCH_ROOT` is `/tmp/bfuser-verify-scratch`, and `$BFUSER_VERIFY_EVIDENCE` is `/evidence`.
+- Non-root `--auto-unmount` mounts on host GNU/Linux need active `user_allow_other` in `/etc/fuse.conf`.
+- Use a fresh disposable scratch root; stop and report these live entry points blocked when neither host GNU/Linux nor the Docker lane is available.
 
 - **Restricted ioctl smoke.** Run `.agents/skills/verify-bfuser/scripts/control-bfuser capture --feature kernel-effects --label ioctl -- bash examples/ioctl/smoke.sh`. Exit code `0`; output ends with `ioctl smoke passed: GET_SIZE, SET_SIZE grow/shrink, fixed zero attr size, unknown command EINVAL, non-file EINVAL, external unmount`. Capture `--auto-unmount` as a second label.
 - **Poll client smoke.** Run `control-bfuser capture --feature kernel-effects --label poll-client -- bash examples/poll_client/smoke.sh`. Exit code `0`; output ends with `poll_client smoke passed: 16 regular-file slots polled and read in nonblocking mode`.
@@ -50,4 +53,5 @@ Preconditions:
 - `--only-expire` requires kernel `FUSE_HAS_EXPIRE_ONLY`; otherwise expiry returns `ENOTSUP` instead of acting as a no-op.
 - `poll_client/smoke.sh` needs Linux and a C compiler and creates its own temporary regular files; it does not mount a filesystem. The real mount poll integration is `examples/poll/smoke.sh`.
 - Smoke scripts self-clean temp roots; capture proof before cleanup. Never kill servers by name or unmount paths this run did not create.
-- On macOS these scripts exit `requires Linux` and live tests skip with target OS mismatch; report blocked, never passed.
+- On macOS a direct host run exits `requires Linux` and live tests skip with target OS mismatch. Use `--runner docker` when `doctor` reports `mode=live-docker`; otherwise report blocked, never passed. The Docker runner starts as root, so do not use it to claim the `live-unprivileged` helper selection; run that as a real non-root Linux user on a host or CI.
+- Docker captures use `--rm` and a removal trap. After driving or a failed/interrupted attempt run `.agents/skills/verify-bfuser/scripts/control-bfuser cleanup` and confirm `docker ps -a --filter label=bfuser.verify=1 --format '{{.Names}} {{.Status}}'` is empty. Never run broad Docker prune commands; the cached image is removed only with `cleanup --remove-image`.

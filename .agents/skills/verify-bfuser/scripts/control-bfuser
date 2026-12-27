@@ -1,31 +1,100 @@
 #!/usr/bin/env bash
 # Verification harness for bfuser.
-# Read-only doctor plus evidence-capturing command wrapper.
+# Read-only doctor, evidence-capturing command wrapper, Docker arm64 lane,
+# and cleanup for verification containers/scratch.
 set -u
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/../../../.." && pwd -P)"
+DOCKER_DIR="$SCRIPT_DIR/../docker"
+DOCKERFILE="$DOCKER_DIR/Dockerfile"
+CONTAINER_TO_CLEAN=""
 
 usage() {
     cat <<'EOF'
 Usage:
   control-bfuser doctor
-  control-bfuser capture --feature ID --label NAME -- COMMAND [ARGS...]
+  control-bfuser prepare-docker [--rebuild]
+  control-bfuser capture [--runner host|docker] --feature ID --label NAME -- COMMAND [ARGS...]
+  control-bfuser cleanup [--run-id ID] [--remove-image]
   control-bfuser -h | --help
 
 doctor is read-only. It checks the checkout, pinned Blood toolchain, host
-mode, and GNU/Linux live prerequisites.
+mode, GNU/Linux live prerequisites, and the Docker verification lane when
+Docker is available.
 
-capture runs COMMAND, records its stdout/stderr/exit code plus metadata under
+prepare-docker builds the cached native-architecture verification image once
+and reuses it afterward; --rebuild forces a rebuild. It never builds per run.
+
+capture runs COMMAND on the host (default) or inside a disposable privileged
+Linux container (--runner docker), records stdout/stderr/exit code plus
+metadata under
   $BFUSER_VERIFY_EVIDENCE/$BFUSER_VERIFY_RUN_ID/<feature>/
 and returns COMMAND's exit status. For pipelines or shell redirections use:
   control-bfuser capture --feature ID --label NAME -- bash -c '...'
+Docker captures are removed on exit; nothing persists except evidence and the
+cached toolchain image.
+
+cleanup removes only verification containers labelled with this run ID and
+this run's host scratch directory. It never removes evidence, unrelated
+containers, or unrelated images. --remove-image also removes the cached
+toolchain image tag for this host architecture.
 EOF
+}
+
+host_arch_to_platform() {
+    case "$(uname -m 2>/dev/null || printf unknown)" in
+        arm64|aarch64) printf 'linux/arm64' ;;
+        x86_64|amd64) printf 'linux/amd64' ;;
+        *) printf '' ;;
+    esac
+}
+
+docker_arch_for_platform() {
+    case "$1" in
+        linux/arm64) printf 'aarch64' ;;
+        linux/amd64) printf 'x86_64' ;;
+        *) printf '' ;;
+    esac
+}
+
+blood_host_for_platform() {
+    case "$1" in
+        linux/arm64) printf 'linux-arm64' ;;
+        linux/amd64) printf 'linux-x86_64' ;;
+    esac
+}
+
+blood_sha_for_platform() {
+    case "$1" in
+        linux/arm64) printf '68a0dd09f4386ee8a39c4120857e015fc94afa1830ca98341bb7a0fb294b2249' ;;
+        linux/amd64) printf '0c5e90877eda2a174500dbe02f37b35b0c5e771a7e60919b3eb42cb517fd7e84' ;;
+    esac
+}
+
+docker_image_name() {
+    case "$1" in
+        linux/arm64) printf 'bfuser-verify-toolchain:0.0.25-arm64' ;;
+        linux/amd64) printf 'bfuser-verify-toolchain:0.0.25-x86_64' ;;
+    esac
+}
+
+docker_ready() {
+    command -v docker >/dev/null 2>&1 || return 1
+    docker info >/dev/null 2>&1 || return 1
+}
+
+cleanup_container() {
+    if [ -n "${CONTAINER_TO_CLEAN:-}" ]; then
+        docker rm -f "$CONTAINER_TO_CLEAN" >/dev/null 2>&1 || true
+    fi
 }
 
 do_doctor() {
     local fail=0 here expected blood_bin version host_os uid helper candidate allow_other
     local mode="mount-free" live="unavailable" reason="" live_ok=1 rev dirty
+    local docker_platform expected_arch server_os server_arch server_kernel image probe_name
+    local probe_out probe_rc probe_version stale
 
     here="$(pwd -P)"
     printf 'repo=%s\n' "$REPO_ROOT"
@@ -131,6 +200,64 @@ do_doctor() {
         else
             live="blocked"
         fi
+    else
+        if ! command -v docker >/dev/null 2>&1; then
+            printf 'docker=absent\n'
+            live="unavailable"
+        elif ! docker info >/dev/null 2>&1; then
+            printf 'docker=unreachable\n'
+            live="blocked"
+            reason="${reason} docker daemon not reachable;"
+        else
+            printf 'docker=ready\n'
+            server_os="$(docker info --format '{{.OSType}}' 2>/dev/null || printf unknown)"
+            server_arch="$(docker info --format '{{.Architecture}}' 2>/dev/null || printf unknown)"
+            server_kernel="$(docker info --format '{{.KernelVersion}}' 2>/dev/null || printf unknown)"
+            printf 'docker_os=%s\n' "$server_os"
+            printf 'docker_arch=%s\n' "$server_arch"
+            printf 'docker_kernel=%s\n' "$server_kernel"
+            docker_platform="$(host_arch_to_platform)"
+            expected_arch="$(docker_arch_for_platform "$docker_platform")"
+            if [ -z "$docker_platform" ]; then
+                live="blocked"
+                reason="${reason} unsupported host architecture for the Docker lane;"
+            elif [ "$server_os" != "linux" ] || [ "$server_arch" != "$expected_arch" ]; then
+                live="blocked"
+                reason="${reason} Docker server must be native linux/$expected_arch (got $server_os/$server_arch);"
+            else
+                image="$(docker_image_name "$docker_platform")"
+                printf 'docker_image=%s\n' "$image"
+                if docker image inspect "$image" >/dev/null 2>&1; then
+                    printf 'docker_image_present=yes\n'
+                    probe_name="bfuser-verify-doctor-$$"
+                    probe_out="$(docker run --rm --privileged --platform "$docker_platform" \
+                        --name "$probe_name" --label bfuser.verify=1 --label bfuser.verify.run=doctor \
+                        "$image" sh -lc 'set -e; test -e /dev/fuse; test -c /dev/fuse; grep -Eq "(^|[[:space:]])fuse$" /proc/filesystems; command -v fusermount3 >/dev/null 2>&1 || command -v fusermount >/dev/null 2>&1; blood --version' 2>&1)"
+                    probe_rc=$?
+                    if [ "$probe_rc" -eq 0 ]; then
+                        probe_version="$(printf '%s\n' "$probe_out" | head -n 1)"
+                        printf 'docker_probe_blood=%s\n' "$probe_version"
+                        printf 'docker_dev_fuse=present\n'
+                        printf 'docker_fuse_filesystem=yes\n'
+                        live="docker"
+                        mode="live-docker"
+                    else
+                        printf 'docker_probe=failed\n'
+                        live="blocked"
+                        reason="${reason} Docker live probe failed: $(printf '%s' "$probe_out" | tr '\n' '; ' | sed 's/; $//');"
+                    fi
+                else
+                    printf 'docker_image_present=no\n'
+                    live="docker-image-missing"
+                    reason="${reason} verification image $image not built (run control-bfuser prepare-docker);"
+                fi
+                stale="$(docker ps -aq --filter label=bfuser.verify=1 2>/dev/null | wc -l | tr -d '[:space:]')"
+                printf 'docker_verify_containers=%s\n' "${stale:-0}"
+                if [ "${stale:-0}" != "0" ]; then
+                    printf 'note=verification containers exist; run control-bfuser cleanup --run-id <id> or inspect docker ps -a --filter label=bfuser.verify=1\n'
+                fi
+            fi
+        fi
     fi
 
     printf 'live=%s\n' "$live"
@@ -147,8 +274,68 @@ do_doctor() {
     return 0
 }
 
+do_prepare_docker() {
+    local rebuild=0 platform image blood_host sha rc
+
+    while [ $# -gt 0 ]; do
+        case "$1" in
+            --rebuild)
+                rebuild=1
+                shift
+                ;;
+            -h|--help)
+                usage
+                return 0
+                ;;
+            *)
+                printf 'control-bfuser: unknown prepare-docker option: %s\n' "$1" >&2
+                return 2
+                ;;
+        esac
+    done
+
+    if ! command -v docker >/dev/null 2>&1; then
+        printf 'control-bfuser: docker is not on PATH\n' >&2
+        return 1
+    fi
+    if ! docker info >/dev/null 2>&1; then
+        printf 'control-bfuser: docker daemon is not reachable\n' >&2
+        return 1
+    fi
+    platform="$(host_arch_to_platform)"
+    if [ -z "$platform" ]; then
+        printf 'control-bfuser: unsupported host architecture for the Docker lane\n' >&2
+        return 1
+    fi
+    image="$(docker_image_name "$platform")"
+
+    if [ "$rebuild" -eq 0 ] && docker image inspect "$image" >/dev/null 2>&1; then
+        printf 'docker_image=%s state=present (reused; use --rebuild to rebuild)\n' "$image"
+        return 0
+    fi
+
+    blood_host="$(blood_host_for_platform "$platform")"
+    sha="$(blood_sha_for_platform "$platform")"
+    docker build --platform "$platform" \
+        --tag "$image" \
+        --label bfuser.verify=1 \
+        --label bfuser.verify.image=toolchain \
+        --build-arg "BLOOD_VERSION=0.0.25" \
+        --build-arg "BLOOD_HOST=$blood_host" \
+        --build-arg "BLOOD_SHA256=$sha" \
+        -f "$DOCKERFILE" "$DOCKER_DIR"
+    rc=$?
+    if [ "$rc" -ne 0 ]; then
+        printf 'control-bfuser: docker image build failed (exit %s)\n' "$rc" >&2
+        return "$rc"
+    fi
+    printf 'docker_image=%s state=built\n' "$image"
+    return 0
+}
+
 do_capture() {
-    local feature="" label="" evidence_root run_id dir prefix started cmdline part rev rc
+    local feature="" label="" runner="host" evidence_root run_id dir prefix started cmdline part rev rc
+    local docker_platform docker_image docker_arch server_arch server_os container_name
 
     while [ $# -gt 0 ]; do
         case "$1" in
@@ -160,6 +347,11 @@ do_capture() {
             --label)
                 [ $# -ge 2 ] || { printf 'control-bfuser: --label requires a name\n' >&2; return 2; }
                 label=$2
+                shift 2
+                ;;
+            --runner)
+                [ $# -ge 2 ] || { printf 'control-bfuser: --runner requires host or docker\n' >&2; return 2; }
+                runner=$2
                 shift 2
                 ;;
             --)
@@ -177,6 +369,13 @@ do_capture() {
         esac
     done
 
+    case "$runner" in
+        host|docker) ;;
+        *)
+            printf 'control-bfuser: --runner must be host or docker (got %s)\n' "$runner" >&2
+            return 2
+            ;;
+    esac
     [ -n "$feature" ] || { printf 'control-bfuser: capture requires --feature\n' >&2; return 2; }
     [ -n "$label" ] || { printf 'control-bfuser: capture requires --label\n' >&2; return 2; }
     [ $# -gt 0 ] || { printf 'control-bfuser: capture requires a command after --\n' >&2; return 2; }
@@ -192,6 +391,37 @@ do_capture() {
 
     evidence_root="${BFUSER_VERIFY_EVIDENCE:-${TMPDIR:-/tmp}/bfuser-verify-evidence}"
     run_id="${BFUSER_VERIFY_RUN_ID:-$(date -u +%Y%m%dT%H%M%SZ)-$$}"
+
+    if [ "$runner" = "docker" ]; then
+        if ! command -v docker >/dev/null 2>&1; then
+            printf 'control-bfuser: docker is not on PATH\n' >&2
+            return 2
+        fi
+        if ! docker info >/dev/null 2>&1; then
+            printf 'control-bfuser: docker daemon is not reachable\n' >&2
+            return 2
+        fi
+        docker_platform="$(host_arch_to_platform)"
+        if [ -z "$docker_platform" ]; then
+            printf 'control-bfuser: unsupported host architecture for the Docker lane\n' >&2
+            return 2
+        fi
+        docker_arch="$(docker_arch_for_platform "$docker_platform")"
+        server_os="$(docker info --format '{{.OSType}}' 2>/dev/null || printf unknown)"
+        server_arch="$(docker info --format '{{.Architecture}}' 2>/dev/null || printf unknown)"
+        if [ "$server_os" != "linux" ] || [ "$server_arch" != "$docker_arch" ]; then
+            printf 'control-bfuser: Docker server is %s/%s; this lane requires native linux/%s\n' "$server_os" "$server_arch" "$docker_arch" >&2
+            return 2
+        fi
+        docker_image="$(docker_image_name "$docker_platform")"
+        if ! docker image inspect "$docker_image" >/dev/null 2>&1; then
+            printf 'control-bfuser: Docker image %s is missing; run: .agents/skills/verify-bfuser/scripts/control-bfuser prepare-docker\n' "$docker_image" >&2
+            return 2
+        fi
+        container_name="bfuser-verify-$(printf '%s-%s-%s-%s' "$run_id" "$feature" "$label" "$$" | tr -c 'A-Za-z0-9_.-' '-')"
+        container_name="${container_name:0:200}"
+    fi
+
     dir="$evidence_root/$run_id/$feature"
     mkdir -p "$dir" || return 1
     prefix="$dir/$label"
@@ -207,6 +437,12 @@ do_capture() {
     {
         printf 'feature=%s\n' "$feature"
         printf 'label=%s\n' "$label"
+        printf 'runner=%s\n' "$runner"
+        if [ "$runner" = "docker" ]; then
+            printf 'docker_container=%s\n' "$container_name"
+            printf 'docker_image=%s\n' "$docker_image"
+            printf 'docker_platform=%s\n' "$docker_platform"
+        fi
         printf 'started_at=%s\n' "$started"
         printf 'cwd=%s\n' "$(pwd -P)"
         printf 'host_os=%s\n' "$(uname -s 2>/dev/null || printf unknown)"
@@ -215,8 +451,34 @@ do_capture() {
         printf 'command=%s\n' "$cmdline"
     } > "$prefix.meta"
 
-    "$@" >"$prefix.stdout" 2>"$prefix.stderr"
-    rc=$?
+    if [ "$runner" = "docker" ]; then
+        CONTAINER_TO_CLEAN="$container_name"
+        trap cleanup_container EXIT INT TERM
+        docker run --rm --privileged --platform "$docker_platform" \
+            --name "$container_name" \
+            --label bfuser.verify=1 \
+            --label "bfuser.verify.run=$run_id" \
+            --label "bfuser.verify.feature=$feature" \
+            --label "bfuser.verify.label=$label" \
+            -v "$REPO_ROOT:/work" \
+            -v "$evidence_root:/evidence" \
+            -w /work \
+            -e "BFUSER_VERIFY_RUN_ID=$run_id" \
+            -e BFUSER_VERIFY_EVIDENCE=/evidence \
+            -e SCRATCH_ROOT=/tmp/bfuser-verify-scratch \
+            -e TMPDIR=/tmp \
+            -e HOME=/root \
+            "$docker_image" \
+            sh -lc 'mkdir -p "$SCRATCH_ROOT"; exec "$@"' sh "$@" \
+            >"$prefix.stdout" 2>"$prefix.stderr"
+        rc=$?
+        cleanup_container
+        CONTAINER_TO_CLEAN=""
+        trap - EXIT INT TERM
+    else
+        "$@" >"$prefix.stdout" 2>"$prefix.stderr"
+        rc=$?
+    fi
 
     cat "$prefix.stdout"
     if [ -s "$prefix.stderr" ]; then
@@ -232,6 +494,94 @@ do_capture() {
     return "$rc"
 }
 
+do_cleanup() {
+    local remove_image=0 run_id="" evidence_root rc=0 ids count platform image scratch stale
+    local default_tmp
+
+    while [ $# -gt 0 ]; do
+        case "$1" in
+            --remove-image)
+                remove_image=1
+                shift
+                ;;
+            --run-id)
+                [ $# -ge 2 ] || { printf 'control-bfuser: --run-id requires a value\n' >&2; return 2; }
+                run_id=$2
+                shift 2
+                ;;
+            -h|--help)
+                usage
+                return 0
+                ;;
+            *)
+                printf 'control-bfuser: unknown cleanup option: %s\n' "$1" >&2
+                return 2
+                ;;
+        esac
+    done
+
+    run_id="${run_id:-${BFUSER_VERIFY_RUN_ID:-}}"
+    evidence_root="${BFUSER_VERIFY_EVIDENCE:-${TMPDIR:-/tmp}/bfuser-verify-evidence}"
+
+    if docker_ready; then
+        if [ -n "$run_id" ]; then
+            ids="$(docker ps -aq --filter "label=bfuser.verify.run=$run_id" 2>/dev/null || true)"
+            if [ -n "$ids" ]; then
+                count="$(printf '%s\n' "$ids" | wc -l | tr -d '[:space:]')"
+                # shellcheck disable=SC2086
+                if ! docker rm -f $ids >/dev/null 2>&1; then
+                    printf 'cleanup: failed to remove one or more verification containers\n' >&2
+                    rc=1
+                fi
+                printf 'removed_containers=%s\n' "$count"
+            else
+                printf 'removed_containers=0\n'
+            fi
+        else
+            printf 'cleanup: no run id; skipping container removal (set BFUSER_VERIFY_RUN_ID or pass --run-id)\n'
+        fi
+        if [ "$remove_image" -eq 1 ]; then
+            platform="$(host_arch_to_platform)"
+            image="$(docker_image_name "$platform")"
+            if [ -n "$image" ] && docker image inspect "$image" >/dev/null 2>&1; then
+                if docker image rm "$image" >/dev/null 2>&1; then
+                    printf 'removed_image=%s\n' "$image"
+                else
+                    printf 'cleanup: failed to remove image %s\n' "$image" >&2
+                    rc=1
+                fi
+            else
+                printf 'removed_image=none\n'
+            fi
+        fi
+        stale="$(docker ps -aq --filter label=bfuser.verify=1 2>/dev/null | wc -l | tr -d '[:space:]')"
+        printf 'remaining_verify_containers=%s\n' "${stale:-0}"
+        if [ "${stale:-0}" != "0" ]; then
+            printf 'cleanup: verification containers still exist; inspect docker ps -a --filter label=bfuser.verify=1 and remove only runs you own\n'
+        fi
+    else
+        printf 'docker=unavailable (no container cleanup)\n'
+    fi
+
+    if [ -n "$run_id" ]; then
+        default_tmp="${TMPDIR:-/tmp}"
+        scratch="$default_tmp/bfuser-verify-scratch-$run_id"
+        if [ -e "$scratch" ]; then
+            if command -v mountpoint >/dev/null 2>&1 && mountpoint -q "$scratch" 2>/dev/null; then
+                printf 'scratch_left=%s (mountpoint still active)\n' "$scratch"
+                rc=1
+            else
+                rm -rf "$scratch"
+                printf 'removed_scratch=%s\n' "$scratch"
+            fi
+        else
+            printf 'removed_scratch=none\n'
+        fi
+    fi
+    printf 'evidence=%s (kept)\n' "$evidence_root"
+    return "$rc"
+}
+
 command_name="${1:-}"
 if [ $# -gt 0 ]; then
     shift
@@ -241,8 +591,16 @@ case "$command_name" in
         do_doctor
         exit $?
         ;;
+    prepare-docker)
+        do_prepare_docker "$@"
+        exit $?
+        ;;
     capture)
         do_capture "$@"
+        exit $?
+        ;;
+    cleanup)
+        do_cleanup "$@"
         exit $?
         ;;
     -h|--help)

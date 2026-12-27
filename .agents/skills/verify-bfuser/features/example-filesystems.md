@@ -24,10 +24,13 @@ A user can build and mount the runnable `hello`, `async_hello`, `null`, and othe
 
 Preconditions:
 
-- `control-bfuser doctor` reports `mode=live-linux`.
-- GNU/Linux with `/dev/fuse`; direct mount privilege (root or `CAP_SYS_ADMIN`) or a working `fusermount3`/`fusermount` helper.
-- Non-root helper mounts using `--auto-unmount` or `--allow-root` mount with `allow_other`; `/etc/fuse.conf` must have an active `user_allow_other` line.
-- `$SCRATCH_ROOT` is a fresh directory for this run. On any non-Linux host, stop here and report the live entry points blocked.
+- `control-bfuser doctor` reports `mode=live-linux` (direct GNU/Linux host) or `mode=live-docker` (Docker lane with `prepare-docker` already run).
+- GNU/Linux with `/dev/fuse` and direct mount privilege (root or `CAP_SYS_ADMIN`) or a working `fusermount3`/`fusermount` helper, or the Docker lane's privileged native-architecture Linux container.
+- On a Docker lane (`mode=live-docker`), insert `--runner docker` after `capture` in every live command below, for example:
+  `.agents/skills/verify-bfuser/scripts/control-bfuser capture --runner docker --feature example-filesystems --label hello-sync -- bash examples/hello/smoke.sh`.
+  Inside Docker the repo is `/work`, `$SCRATCH_ROOT` is `/tmp/bfuser-verify-scratch`, and `$BFUSER_VERIFY_EVIDENCE` is `/evidence`; nothing is written to a macOS host mount.
+- Non-root helper mounts using `--auto-unmount` or `--allow-root` mount with `allow_other`; on host GNU/Linux `/etc/fuse.conf` must have an active `user_allow_other` line.
+- `$SCRATCH_ROOT` is a fresh directory for host-live runs. Stop here on non-Linux hosts without a healthy Docker live lane and report the live entry points blocked.
 
 - **Build one binary.** Run `.agents/skills/verify-bfuser/scripts/control-bfuser capture --feature example-filesystems --label build -- blood build bfuser_example_hello.main -o "$SCRATCH_ROOT/bfuser-example-hello"`. Exit code `0`; `$SCRATCH_ROOT/bfuser-example-hello` exists and is executable. Launch is ready for the direct server command.
 - **Sync hello smoke.** Run `.agents/skills/verify-bfuser/scripts/control-bfuser capture --feature example-filesystems --label hello-sync -- bash examples/hello/smoke.sh`. Exit code `0`; output ends with `hello smoke passed: worker descriptors, cat hello.txt, readdir, stats, external unmount`. The harness mounts a fresh temp mountpoint, waits for the mount, checks `cat hello.txt` is `Hello World!`, `ls` contains `hello.txt`, one 20-digit stats line exists, unmounts externally, waits for server exit `0`, and verifies no mount remains.
@@ -42,7 +45,8 @@ Preconditions:
 
 ## Gotchas
 
-- The live example binaries cannot be built or mounted on macOS: `blood build` fails with undefined Linux-only symbols (`_bfuser_slice_ref`, `_bfuser_writev`, `_umount2`), and smoke scripts exit `1` with `smoke: requires Linux`. Report blocked; do not count mount-free CLI tests as live verification.
+- Do not run live commands directly on a macOS host: `blood build` fails at link with Linux-only symbols (`_bfuser_slice_ref`, `_bfuser_writev`, `_umount2`), and smoke scripts exit `1` with `smoke: requires Linux`. Use `--runner docker` from a `mode=live-docker` doctor result; if the Docker lane is unavailable, report live blocked and do not count mount-free CLI tests as live verification.
+- Docker captures use `--rm` and a removal trap. After driving or after a failed/interrupted attempt run `.agents/skills/verify-bfuser/scripts/control-bfuser cleanup` and confirm `docker ps -a --filter label=bfuser.verify=1 --format '{{.Names}} {{.Status}}'` is empty. Never prune shared Docker resources; the cached image remains unless you run `cleanup --remove-image`.
 - A second server may not reuse a mounted directory; use a fresh mountpoint per run. Never kill servers by name; the smoke scripts track and clean up only their own PIDs and temp roots.
 - `--auto-unmount` and `--allow-root` mount with `allow_other`; non-root helper mounts fail with exit `2` when `user_allow_other` is absent from `/etc/fuse.conf`.
 - `--n-threads 0`, invalid counts, unsupported options, and `--clone-fd` constraints fail with exit `2`; they are rejected, not ignored.

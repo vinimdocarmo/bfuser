@@ -21,13 +21,16 @@ A user can mount the `passthrough` example over a caller-supplied backing file a
 
 Preconditions:
 
-- `control-bfuser doctor` reports `mode=live-linux`; GNU/Linux with `/dev/fuse` and direct mount privilege or a working fusermount helper.
-- `clang` or `cc` is available for the probe/smoke helper builds.
+- `control-bfuser doctor` reports `mode=live-linux` (direct GNU/Linux host) or `mode=live-docker` (Docker lane with `prepare-docker` already run).
+- GNU/Linux with `/dev/fuse` and direct mount privilege or a working fusermount helper, or the Docker lane's privileged native-architecture Linux container; `clang` or `cc` is available for the probe/smoke helper builds.
+- On a Docker lane (`mode=live-docker`), insert `--runner docker` after `capture` in every live command below, for example:
+  `.agents/skills/verify-bfuser/scripts/control-bfuser capture --runner docker --feature passthrough-backing --label managed -- bash examples/passthrough/smoke.sh`.
+  Inside Docker the repo is `/work`, `$SCRATCH_ROOT` is `/tmp/bfuser-verify-scratch`, and `$BFUSER_VERIFY_EVIDENCE` is `/evidence`; keep backing files and scratch under container-local `/tmp`, never a macOS host bind mount.
 - Probe passthrough support first: `.agents/skills/verify-bfuser/scripts/control-bfuser capture --feature passthrough-backing --label probe -- bash scripts/live/probe-fuse-passthrough.sh`.
   - Exit `0` with stdout `probe: result=supported`: proceed to smokes.
   - Exit `2` with `probe: result=unsupported`: record the passthrough paths `not-applicable` with the probe log; do not run or claim the smokes as passes.
   - Any other exit / `probe: result=error`: record `not-verified` and report the probe reason.
-- Non-root `--auto-unmount`/`--allow-root` helper mounts need active `user_allow_other` in `/etc/fuse.conf`. Use a fresh scratch root and backing file; stop and report blocked on non-Linux hosts.
+- Non-root `--auto-unmount`/`--allow-root` helper mounts on host GNU/Linux need active `user_allow_other` in `/etc/fuse.conf`. Use a fresh scratch root and backing file; stop and report blocked when neither host GNU/Linux nor the Docker lane is available.
 
 - **Probe prerequisites.** Run the probe capture above. Exit `0`; output contains `probe: result=supported` (evidence includes the INIT offer/ABI and backing_open/close results).
 - **Managed passthrough smoke.** Run `.agents/skills/verify-bfuser/scripts/control-bfuser capture --feature passthrough-backing --label managed -- bash examples/passthrough/smoke.sh`. Exit code `0`; output ends with `passthrough smoke passed: concurrent reuse, backing bytes, release-close reopen, external unmount`. The smoke creates a disposable non-newline backing file, checks both concurrent handles read the actual backing bytes, observes exactly one `MISS` plus one `HIT` in the server log, checks a fresh `MISS` after release, and verifies clean external unmount.
@@ -45,4 +48,5 @@ Preconditions:
 - The broker variant uses safe descriptor inheritance rather than `SCM_RIGHTS`; do not replace it with a same-process stub when verifying the separate-broker claim.
 - `--n-threads` other than `1` and `--clone-fd` are rejected for passthrough examples. `--auto-unmount`/`--allow-root` need helper `allow_other` (non-root requires `user_allow_other`).
 - The six passthrough smokes are optional-not-applicable in the hosted lane and are gated separately; the rest of the lane still determines its outcome, but a skipped/absent effect is never reported as a pass.
-- On macOS the examples cannot link and the probe/smokes fail with Linux prerequisite errors; report blocked, never passed.
+- Do not run the examples or probe directly on macOS: they fail at link/with Linux prerequisite errors. Use `--runner docker` when `doctor` reports `mode=live-docker` and the probe reports `result=supported`; otherwise report blocked/not-applicable, never passed. Keep backing files off macOS host bind mounts (the runner's container-local `/tmp` is safe).
+- Docker captures use `--rm` and a removal trap. After driving or a failed/interrupted attempt run `.agents/skills/verify-bfuser/scripts/control-bfuser cleanup` and confirm `docker ps -a --filter label=bfuser.verify=1 --format '{{.Names}} {{.Status}}'` is empty. Never run broad Docker prune commands; the cached image is removed only with `cleanup --remove-image`.
