@@ -19,9 +19,17 @@ pub shareable service Kernel {
     /// Returns the full `st_mode` of an open descriptor, including file-type bits.
     fn fstat_mode(fd: i32) -> u32 fails { std.os.Errno };
 
-    /// Polls a descriptor without blocking and returns its returned events. A descriptor
-    /// with no ready events returns zero.
+    /// Polls a descriptor for liveness without requesting data readiness and returns its
+    /// returned events. A descriptor with no ready events returns zero.
     fn poll_events(fd: i32, timeout_ms: i32) -> i16 fails { std.os.Errno };
+
+    /// Polls a descriptor for read readiness (`POLLIN`) up to `timeout_ms` and returns its
+    /// returned events, or zero on timeout. The default delegates to `poll_events` so
+    /// existing test kernels keep compiling; `Kernel.Libc` overrides it to request `POLLIN`
+    /// without changing liveness polling's error-only interest.
+    fn poll_read(fd: i32, timeout_ms: i32) -> i16 fails { std.os.Errno } {
+        Kernel.poll_events(fd, timeout_ms)?
+    }
 
     /// Performs `FUSE_DEV_IOC_CLONE`: clones `source_fd` into the newly opened
     /// `target_fd`.
@@ -164,6 +172,16 @@ pub layer Kernel.Libc: Kernel needs { std.os.Libc, MountSyscalls, NativeWritevSy
 
     fn poll_events(fd: i32, timeout_ms: i32) -> i16 fails { std.os.Errno } {
         let batch = std.os.poll_batch(fd, 0)
+        let ready = std.os.Libc.poll(mut batch, std.ffi.CNfds.from_u64(1), timeout_ms)?
+        if ready > 0 {
+            batch.items[0].revents
+        } else {
+            0
+        }
+    }
+
+    fn poll_read(fd: i32, timeout_ms: i32) -> i16 fails { std.os.Errno } {
+        let batch = std.os.poll_batch(fd, std.os.POLLIN)
         let ready = std.os.Libc.poll(mut batch, std.ffi.CNfds.from_u64(1), timeout_ms)?
         if ready > 0 {
             batch.items[0].revents

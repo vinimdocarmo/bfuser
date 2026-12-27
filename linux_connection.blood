@@ -116,24 +116,58 @@ pub fn LinuxConnection.is_alive(connection: LinuxConnection) -> bool needs { Ker
     }
 }
 
+/// Linux `POLLNVAL` from `<poll.h>`, the descriptor was not open when polled.
+priv const POLLNVAL: i16 = 0x020
+
+/// Round a nanosecond wait up to a poll millisecond timeout without overflowing the
+/// signed millisecond argument.
+priv fn poll_timeout_ms(remaining_ns: u64) -> i32 {
+    if remaining_ns == 0u64 {
+        return 0
+    }
+    let whole_ms = remaining_ns / 1_000_000u64
+    let rounded = if remaining_ns % 1_000_000u64 == 0u64 {
+        whole_ms
+    } else {
+        whole_ms + 1u64
+    }
+    if rounded > std.i32.MAX.to_u64() {
+        std.i32.MAX
+    } else {
+        rounded.to_i32()
+    }
+}
+
+/// Remove one complete buffered frame, failing on an invalid buffered header. Returns
+/// `None` when no complete frame is buffered.
+priv fn LinuxConnection.take_buffered_request(mut connection: LinuxConnection) -> Option<Vec<u8>> fails { bfuser.errno.Errno } {
+    if connection.pending.len() < 4 {
+        return .None
+    }
+    let view = connection.pending.view_of()
+    let length = std.bytes.load_u32_le(view, 0).to_u64()
+    if length < FUSE_IN_HEADER_BYTES || length > connection.max_request_bytes {
+        fail bfuser.errno.Errno.EIO
+    }
+    if connection.pending.len() < length {
+        return .None
+    }
+    let frame: Vec<u8> = []
+    frame.push_bytes(connection.pending.view_range(0, length))
+    connection.pending.drop_front(length)
+    .Some(move frame)
+}
+
 /// Reads one complete request frame. Partial stream reads are accumulated until the
 /// length in the frame header is satisfied; `/dev/fuse` normally returns the whole frame
 /// in one read. Retries `ENOENT`, `EINTR`, and `EAGAIN` as the upstream channel does.
 pub fn LinuxConnection.read_request(mut connection: LinuxConnection) -> ReadEvent needs { Kernel } fails { bfuser.errno.Errno } {
     let fd = connection.raw_fd()
     loop {
-        if connection.pending.len() >= 4 {
-            let view = connection.pending.view_of()
-            let length = std.bytes.load_u32_le(view, 0).to_u64()
-            if length < FUSE_IN_HEADER_BYTES || length > connection.max_request_bytes {
-                fail bfuser.errno.Errno.EIO
-            }
-            if connection.pending.len() >= length {
-                let frame: Vec<u8> = []
-                frame.push_bytes(connection.pending.view_range(0, length))
-                connection.pending.drop_front(length)
-                return .Request(move frame)
-            }
+        let buffered = connection.take_buffered_request()?
+        match move buffered {
+            .Some(frame) => return .Request(move frame),
+            .None => (),
         }
 
         let read_count: Option<u64> = try {
@@ -162,6 +196,102 @@ pub fn LinuxConnection.read_request(mut connection: LinuxConnection) -> ReadEven
             fail bfuser.errno.Errno.EIO
         }
         connection.pending.push_bytes(connection.scratch.view_range(0, count))
+    }
+}
+
+/// Reads one complete request frame, polling the descriptor for read readiness for at
+/// most `timeout_ns`. Returns `None` when the deadline passes without a complete frame.
+/// Buffered bytes stay owned by the connection across timeouts, and poll/read errors map
+/// to the same `Errno` values as `read_request`.
+pub fn LinuxConnection.read_request_timeout(
+    mut connection: LinuxConnection,
+    timeout_ns: u64,
+) -> Option<ReadEvent> needs { Kernel } fails { bfuser.errno.Errno } {
+    let fd = connection.raw_fd()
+    let started_ns = std.perf.now_ns()
+    let deadline_ns = if timeout_ns > u64.MAX - started_ns {
+        u64.MAX
+    } else {
+        started_ns + timeout_ns
+    }
+    let first_poll = true
+    let made_progress = false
+    loop {
+        let buffered = connection.take_buffered_request()?
+        match move buffered {
+            .Some(frame) => return .Some(.Request(move frame)),
+            .None => (),
+        }
+
+        let now_ns = std.perf.now_ns()
+        let poll_ms: i32 = if first_poll {
+            poll_timeout_ms(timeout_ns)
+        } else if timeout_ns == 0u64 {
+            if !made_progress {
+                return .None
+            }
+            0
+        } else if now_ns >= deadline_ns {
+            return .None
+        } else {
+            poll_timeout_ms(deadline_ns - now_ns)
+        };
+        first_poll = false
+        made_progress = false
+        let events: Option<i16> = try {
+            .Some(Kernel.poll_read(fd, poll_ms)?)
+        } catch {
+            std.os.Errno { code } => {
+                if code == std.os.EINTR {
+                    .None
+                } else {
+                    fail bfuser.errno.Errno.from_i32(code)
+                }
+            }
+        };
+        let .Some(revents) = events else {
+            if timeout_ns == 0u64 || std.perf.now_ns() >= deadline_ns {
+                return .None
+            }
+            continue
+        };
+        if revents == 0 {
+            return .None
+        }
+        if (revents & POLLNVAL) != 0 {
+            fail bfuser.errno.Errno.EBADF
+        }
+        if (revents & (std.os.POLLIN | std.os.POLLERR | std.os.POLLHUP)) == 0 {
+            fail bfuser.errno.Errno.EIO
+        }
+
+        let read_count: Option<u64> = try {
+            .Some(Kernel.read(fd, mut connection.scratch.view_of_mut())?)
+        } catch {
+            std.os.Errno { code } => {
+                if code == std.os.ENOENT || code == std.os.EINTR || code == std.os.EAGAIN {
+                    .None
+                } else if code == bfuser.errno.Errno.ENODEV.code() || code == bfuser.errno.Errno.ECONNABORTED.code() {
+                    return .Some(.Disconnected)
+                } else {
+                    fail bfuser.errno.Errno.from_i32(code)
+                }
+            }
+        };
+        let .Some(count) = read_count else {
+            if timeout_ns == 0u64 || std.perf.now_ns() >= deadline_ns {
+                return .None
+            }
+            continue
+        };
+        if count == 0 {
+            if connection.pending.is_empty() {
+                return .Some(.EndOfStream)
+            }
+            fail bfuser.errno.Errno.EIO
+        }
+        connection.pending.push_bytes(connection.scratch.view_range(0, count))
+        made_progress = true
     }
 }
 

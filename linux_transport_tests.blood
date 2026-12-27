@@ -14,6 +14,18 @@ struct TransportWrite {
     total: u64,
 }
 
+@derive(Copy, Eq, Show)
+enum TransportPollStep {
+    Events(i16),
+    Err(i32),
+}
+
+@derive(Copy, Eq, Show)
+struct TransportPoll {
+    fd: i32,
+    timeout_ms: i32,
+}
+
 struct TransportFakeState {
     read_script: Vec<TransportReadStep> = [],
     read_index: u64 = 0,
@@ -21,6 +33,10 @@ struct TransportFakeState {
     write_calls: Vec<TransportWrite> = [],
     writev_errno: i32 = 0,
     writev_limit: u64 = 0,
+    poll_script: Vec<TransportPollStep> = [],
+    poll_index: u64 = 0,
+    poll_calls: Vec<TransportPoll> = [],
+    poll_block: bool = false,
     close_calls: Vec<i32> = [],
     mount_calls: u64 = 0,
     umount_calls: u64 = 0,
@@ -98,6 +114,30 @@ priv layer Kernel.TransportFake(move state: Shared<Mutex<TransportFakeState>>): 
         0
     }
 
+    fn poll_read(fd: i32, timeout_ms: i32) -> i16 fails { std.os.Errno } {
+        let step: TransportPollStep = Shared.with_mutex(state, { mut s => {
+            s.poll_calls.push(TransportPoll { fd, timeout_ms })
+            let scripted = s.poll_script.get_cloned(s.poll_index)
+            let next = match scripted {
+                .Some(value) => value,
+                .None => TransportPollStep.Events(0),
+            }
+            s.poll_index += 1
+            next
+        } })
+        match step {
+            .Events(events) => {
+                if events == 0 && Shared.with_mutex(state, { s => s.poll_block }) && timeout_ms > 0 {
+                    let wait = std.sync.WaitFlag.new()
+                    let _ = wait.wait_timeout(timeout_ms.to_u64() * 1_000_000u64)
+                    wait.close()
+                }
+                events
+            },
+            .Err(code) => fail std.os.Errno { code },
+        }
+    }
+
     fn ioctl_clone(target_fd: i32, source_fd: i32) -> () fails { std.os.Errno } {
         let _ = (target_fd, source_fd)
         ()
@@ -144,6 +184,14 @@ priv fn transport_push_read(state: view Shared<Mutex<TransportFakeState>>, move 
     Shared.with_mutex(state, { mut s => s.read_script.push(move step) })
 }
 
+priv fn transport_push_poll(state: view Shared<Mutex<TransportFakeState>>, move step: TransportPollStep) {
+    Shared.with_mutex(state, { mut s => s.poll_script.push(move step) })
+}
+
+priv fn transport_polls(state: view Shared<Mutex<TransportFakeState>>) -> Vec<TransportPoll> {
+    Shared.with_mutex(state, { s => s.poll_calls.clone() })
+}
+
 priv fn transport_fuse_frame(opcode: u32, unique: u64, nodeid: u64, payload: [u8]) -> Vec<u8> {
     let out = std.bytes.Bytes.with_capacity(40 + payload.len())
     out.push_u32_le((40 + payload.len()).to_u32())
@@ -170,6 +218,82 @@ priv fn transport_init_frame(unique: u64) -> Vec<u8> {
     payload.push_u32_le(0x20000)
     payload.push_u32_le(0)
     transport_fuse_frame(26, unique, 0, payload.into_vec())
+}
+
+priv fn transport_lookup_frame(unique: u64) -> Vec<u8> {
+    let payload = std.bytes.Bytes.new()
+    payload.push_byte(97)
+    payload.push_byte(0)
+    transport_fuse_frame(1, unique, 1, payload.into_vec())
+}
+
+priv fn transport_interrupt_frame(unique: u64, target: u64) -> Vec<u8> {
+    let payload = std.bytes.Bytes.with_capacity(8)
+    payload.push_u64_le(target)
+    transport_fuse_frame(36, unique, 0, payload.into_vec())
+}
+
+@derive(Copy)
+priv struct TransportTimedState {
+    lookup_calls: u64,
+    interrupt_calls: u64,
+    eagain_remaining: u64,
+    destroy_calls: u64,
+}
+
+priv fn transport_timed_snapshot(state: Shared<Mutex<TransportTimedState>>) -> TransportTimedState {
+    Shared.with_mutex(state, { s => s })
+}
+
+priv fn transport_take_held(
+    held: Shared<Mutex<Vec<bfuser.session.Reply<bfuser.filesystem.EntryReply>>>>,
+) -> Option<bfuser.session.Reply<bfuser.filesystem.EntryReply>> {
+    Shared.with_mutex(held, { mut items => items.try_pop() })
+}
+
+priv fn transport_release_held(
+    move held: Shared<Mutex<Vec<bfuser.session.Reply<bfuser.filesystem.EntryReply>>>>,
+) {
+    Shared.release_mutex_with(move held, |move items| {
+        items.drain_with(|move item| { let _ = item.abandon() })
+    })
+}
+
+priv layer TransportTimedFs(
+    move state: Shared<Mutex<TransportTimedState>>,
+    held: Shared<Mutex<Vec<bfuser.session.Reply<bfuser.filesystem.EntryReply>>>>,
+): bfuser.session.SyncFilesystem {
+    fn lookup(
+        req: bfuser.filesystem.RequestContext,
+        parent: bfuser.values.INodeNo,
+        name: [u8],
+        move reply: bfuser.session.Reply<bfuser.filesystem.EntryReply>,
+    ) -> () {
+        let _ = (req, parent, name)
+        Shared.with_mutex(state, { mut s => s.lookup_calls += 1u64 })
+        Shared.with_mutex(held, { mut items => items.push_linear(move reply) })
+    }
+
+    fn interrupt(req: bfuser.filesystem.RequestContext, target: bfuser.values.RequestId) -> () fails { bfuser.errno.Errno } {
+        let _ = (req, target)
+        let retry = Shared.with_mutex(state, { mut s =>
+            s.interrupt_calls += 1u64
+            if s.eagain_remaining > 0u64 {
+                s.eagain_remaining -= 1u64
+                true
+            } else {
+                false
+            }
+        })
+        if retry {
+            fail bfuser.errno.Errno.EAGAIN
+        }
+        ()
+    }
+
+    fn destroy() -> () {
+        Shared.with_mutex(state, { mut s => s.destroy_calls += 1u64 })
+    }
 }
 
 priv fn transport_request_id(value: u64) -> bfuser.values.RequestId {
@@ -279,6 +403,355 @@ test "Linux transport sends vectored reply frames unchanged and maps write error
     assert Shared.with_mutex(state, { s => s.umount_calls }) == 0
 }
 
+test "Linux transport timed receive rounds waits and returns Timeout without reading" {
+    let state = Shared.new_mutex(TransportFakeState {})
+    defer Shared.release_mutex(move state)
+    provide { Kernel.TransportFake(Shared.share(state)) } {
+        let transport = LinuxTransport.new(LinuxConnection.from_external_fd_with_limit(47, 128))
+        let layer_state = transport.state()
+        defer LinuxTransport.close(move transport)
+        provide { bfuser.session.Connection.Linux(layer_state) } {
+            assert bfuser.session.Connection.receive_timeout(0u64)? is .Timeout
+            assert bfuser.session.Connection.receive_timeout(1u64)? is .Timeout
+            assert bfuser.session.Connection.receive_timeout(1_000_000u64)? is .Timeout
+            assert bfuser.session.Connection.receive_timeout(1_000_001u64)? is .Timeout
+            assert bfuser.session.Connection.receive_timeout(10_000_000u64)? is .Timeout
+            assert bfuser.session.Connection.receive_timeout(u64.MAX)? is .Timeout
+        }
+    }
+    let polls = transport_polls(state)
+    assert polls.len() == 6
+    for poll in polls {
+        assert poll.fd == 47
+    }
+    assert polls[0].timeout_ms == 0
+    assert polls[1].timeout_ms == 1
+    assert polls[2].timeout_ms == 1
+    assert polls[3].timeout_ms == 2
+    assert polls[4].timeout_ms == 10
+    assert polls[5].timeout_ms == std.i32.MAX
+    assert Shared.with_mutex(state, { s => s.read_fds.is_empty() })
+}
+
+test "Linux transport timed receive serves buffered frames without polling" {
+    let state = Shared.new_mutex(TransportFakeState {})
+    defer Shared.release_mutex(move state)
+    let first = transport_request_frame([1, 2, 3])
+    let second = transport_request_frame([4, 5])
+    let combined: Vec<u8> = []
+    combined.push_bytes(first.view_of())
+    combined.push_bytes(second.view_of())
+    transport_push_read(state, .Chunk(combined))
+    provide { Kernel.TransportFake(Shared.share(state)) } {
+        let transport = LinuxTransport.new(LinuxConnection.from_external_fd_with_limit(48, 128))
+        let layer_state = transport.state()
+        defer LinuxTransport.close(move transport)
+        provide { bfuser.session.Connection.Linux(layer_state) } {
+            let got_first = bfuser.session.Connection.receive()?
+            match got_first {
+                .Request(bytes) => assert bytes == first,
+                _ => assert false,
+            }
+            let got_second = bfuser.session.Connection.receive_timeout(0u64)?
+            match got_second {
+                .Incoming(.Request(bytes)) => assert bytes == second,
+                _ => assert false,
+            }
+        }
+    }
+    assert transport_polls(state).is_empty()
+    assert Shared.with_mutex(state, { s => s.read_fds.len() }) == 1
+}
+
+test "Linux transport timed receive keeps partial buffered bytes across timeouts" {
+    let state = Shared.new_mutex(TransportFakeState {})
+    defer Shared.release_mutex(move state)
+    let frame = transport_request_frame([9, 8, 7, 6])
+    transport_push_poll(state, .Events(std.os.POLLIN))
+    transport_push_read(state, .Chunk(frame[0..20].to_vec()))
+    transport_push_poll(state, .Events(0))
+    transport_push_poll(state, .Events(std.os.POLLIN))
+    transport_push_read(state, .Chunk(frame[20..frame.len()].to_vec()))
+    provide { Kernel.TransportFake(Shared.share(state)) } {
+        let transport = LinuxTransport.new(LinuxConnection.from_external_fd_with_limit(49, 128))
+        let layer_state = transport.state()
+        defer LinuxTransport.close(move transport)
+        provide { bfuser.session.Connection.Linux(layer_state) } {
+            assert bfuser.session.Connection.receive_timeout(5_000_000u64)? is .Timeout
+            let complete = bfuser.session.Connection.receive_timeout(5_000_000u64)?
+            match complete {
+                .Incoming(.Request(bytes)) => assert bytes == frame,
+                _ => assert false,
+            }
+        }
+    }
+    let polls = transport_polls(state)
+    assert polls.len() == 3
+    assert polls[0].timeout_ms == 5
+    assert polls[1].timeout_ms > 0 && polls[1].timeout_ms <= 5
+    assert polls[2].timeout_ms == 5
+    assert Shared.with_mutex(state, { s => s.read_fds.len() }) == 2
+}
+
+test "Linux transport timed receive finishes a ready partial frame with zero timeout" {
+    let state = Shared.new_mutex(TransportFakeState {})
+    defer Shared.release_mutex(move state)
+    let frame = transport_request_frame([3, 2, 1])
+    transport_push_poll(state, .Events(std.os.POLLIN))
+    transport_push_read(state, .Chunk(frame[0..10].to_vec()))
+    transport_push_poll(state, .Events(std.os.POLLIN))
+    transport_push_read(state, .Chunk(frame[10..frame.len()].to_vec()))
+    provide { Kernel.TransportFake(Shared.share(state)) } {
+        let transport = LinuxTransport.new(LinuxConnection.from_external_fd_with_limit(54, 128))
+        let layer_state = transport.state()
+        defer LinuxTransport.close(move transport)
+        provide { bfuser.session.Connection.Linux(layer_state) } {
+            let complete = bfuser.session.Connection.receive_timeout(0u64)?
+            match complete {
+                .Incoming(.Request(bytes)) => assert bytes == frame,
+                _ => assert false,
+            }
+        }
+    }
+    let polls = transport_polls(state)
+    assert polls.len() == 2
+    assert polls[0].timeout_ms == 0 && polls[1].timeout_ms == 0
+    assert Shared.with_mutex(state, { s => s.read_fds.len() }) == 2
+}
+
+test "Linux transport timed receive maps poll errors EINTR and revents" {
+    let state = Shared.new_mutex(TransportFakeState {})
+    defer Shared.release_mutex(move state)
+    let first = transport_request_frame([11])
+    let second = transport_request_frame([12])
+    transport_push_poll(state, .Err(std.os.EINTR))
+    transport_push_poll(state, .Events(0))
+    transport_push_poll(state, .Err(bfuser.errno.Errno.EBADF.code()))
+    transport_push_poll(state, .Events(std.os.POLLIN))
+    transport_push_read(state, .Chunk(first.clone()))
+    transport_push_poll(state, .Events(std.os.POLLIN | std.os.POLLERR))
+    transport_push_read(state, .Chunk(second.clone()))
+    transport_push_poll(state, .Events(std.os.POLLERR))
+    transport_push_read(state, .Err(bfuser.errno.Errno.ENODEV.code()))
+    transport_push_poll(state, .Events(std.os.POLLHUP))
+    transport_push_read(state, .Eof)
+    transport_push_poll(state, .Events(0x020))
+    transport_push_poll(state, .Events(std.os.POLLIN))
+    transport_push_read(state, .Err(bfuser.errno.Errno.EACCES.code()))
+    transport_push_poll(state, .Events(std.os.POLLOUT))
+    provide { Kernel.TransportFake(Shared.share(state)) } {
+        let transport = LinuxTransport.new(LinuxConnection.from_external_fd_with_limit(50, 128))
+        let layer_state = transport.state()
+        defer LinuxTransport.close(move transport)
+        provide { bfuser.session.Connection.Linux(layer_state) } {
+            assert bfuser.session.Connection.receive_timeout(4_000_000u64)? is .Timeout
+            let bad_poll = try bfuser.session.Connection.receive_timeout(1_000_000u64)
+            assert bad_poll.err() == .Some(bfuser.errno.Errno.EBADF)
+            let got_first = bfuser.session.Connection.receive_timeout(1_000_000u64)?
+            match got_first {
+                .Incoming(.Request(bytes)) => assert bytes == first,
+                _ => assert false,
+            }
+            let got_second = bfuser.session.Connection.receive_timeout(1_000_000u64)?
+            match got_second {
+                .Incoming(.Request(bytes)) => assert bytes == second,
+                _ => assert false,
+            }
+            assert bfuser.session.Connection.receive_timeout(1_000_000u64)? is .Incoming(.Disconnected)
+            assert bfuser.session.Connection.receive_timeout(1_000_000u64)? is .Incoming(.EndOfStream)
+            let invalid = try bfuser.session.Connection.receive_timeout(1_000_000u64)
+            assert invalid.err() == .Some(bfuser.errno.Errno.EBADF)
+            let denied = try bfuser.session.Connection.receive_timeout(1_000_000u64)
+            assert denied.err() == .Some(bfuser.errno.Errno.EACCES)
+            let unexpected = try bfuser.session.Connection.receive_timeout(1_000_000u64)
+            assert unexpected.err() == .Some(bfuser.errno.Errno.EIO)
+        }
+    }
+    let polls = transport_polls(state)
+    assert polls.len() == 10
+    assert polls[0].timeout_ms == 4
+    assert polls[1].timeout_ms > 0 && polls[1].timeout_ms <= 4
+    assert polls[2].timeout_ms == 1
+    assert Shared.with_mutex(state, { s => s.read_fds.len() }) == 5
+}
+
+test "Linux transport timed receive retries read EINTR and EAGAIN without spinning" {
+    let state = Shared.new_mutex(TransportFakeState {})
+    defer Shared.release_mutex(move state)
+    let frame = transport_request_frame([21, 22])
+    transport_push_poll(state, .Events(std.os.POLLIN))
+    transport_push_read(state, .Err(std.os.EINTR))
+    transport_push_poll(state, .Events(std.os.POLLIN))
+    transport_push_read(state, .Chunk(frame.clone()))
+    transport_push_poll(state, .Events(std.os.POLLIN))
+    transport_push_read(state, .Err(std.os.EAGAIN))
+    transport_push_poll(state, .Events(0))
+    transport_push_poll(state, .Events(std.os.POLLIN))
+    transport_push_read(state, .Err(std.os.ENOENT))
+    transport_push_poll(state, .Events(std.os.POLLIN))
+    transport_push_read(state, .Eof)
+    transport_push_poll(state, .Events(std.os.POLLIN))
+    transport_push_read(state, .Err(std.os.EAGAIN))
+    provide { Kernel.TransportFake(Shared.share(state)) } {
+        let transport = LinuxTransport.new(LinuxConnection.from_external_fd_with_limit(51, 128))
+        let layer_state = transport.state()
+        defer LinuxTransport.close(move transport)
+        provide { bfuser.session.Connection.Linux(layer_state) } {
+            let retried = bfuser.session.Connection.receive_timeout(3_000_000u64)?
+            match retried {
+                .Incoming(.Request(bytes)) => assert bytes == frame,
+                _ => assert false,
+            }
+            assert bfuser.session.Connection.receive_timeout(3_000_000u64)? is .Timeout
+            assert bfuser.session.Connection.receive_timeout(3_000_000u64)? is .Incoming(.EndOfStream)
+            assert bfuser.session.Connection.receive_timeout(0u64)? is .Timeout
+        }
+    }
+    let polls = transport_polls(state)
+    assert polls.len() == 7
+    assert Shared.with_mutex(state, { s => s.read_fds.len() }) == 6
+}
+
+@timeout(ms: 5000)
+test "Linux transport timed receive flushes a deferred reply while poll idles" {
+    let state = Shared.new_mutex(TransportFakeState { poll_block: true })
+    defer Shared.release_mutex(move state)
+    let fs_state = Shared.new_mutex(TransportTimedState {
+        lookup_calls: 0,
+        interrupt_calls: 0,
+        eagain_remaining: 0,
+        destroy_calls: 0,
+    })
+    defer Shared.release_mutex(move fs_state)
+    let held = Shared.new_mutex(Vec.new_linear<bfuser.session.Reply<bfuser.filesystem.EntryReply>>())
+    defer transport_release_held(move held)
+    transport_push_read(state, .Chunk(transport_init_frame(610)))
+    transport_push_read(state, .Chunk(transport_lookup_frame(611)))
+    transport_push_read(state, .Eof)
+    let pause = std.sync.WaitFlag.new()
+    defer pause.close()
+    let transport = LinuxTransport.new(LinuxConnection.from_external_fd_with_limit(52, 4096))
+    let session = bfuser.session.Session.new_with_owner(74, 1000)
+    defer bfuser.session.Session.release(session)
+    let outcome = provide {
+        Kernel.TransportFake(Shared.share(state)),
+        TransportTimedFs(fs_state.share(), held),
+        std.sys.Stdio.Null,
+        std.tasks.PoolTasks,
+    } {
+        scope {
+            let worker = fork {
+                while transport_polls(state).is_empty() {
+                    let _ = pause.wait_timeout(200_000u64)
+                }
+                let deferred = loop {
+                    match transport_take_held(held) {
+                        .Some(reply) => break reply,
+                        .None => {
+                            let _ = pause.wait_timeout(200_000u64)
+                        },
+                    }
+                }
+                assert deferred.error(bfuser.errno.Errno.EIO)
+            }
+            let run_result: Result<bfuser.session.SessionOutcome, bfuser.session.SessionFailure> = provide {
+                bfuser.session.Connection.Linux(transport.state()),
+            } {
+                try bfuser.session.Session.run(session, transport_init_options())
+            }
+            transport.close()
+            worker.join_ok()
+            match move run_result {
+                .Ok(done) => done,
+                .Err(error) => fail error.clone(),
+            }
+        }
+    }
+    assert outcome.destroyed
+    assert bfuser.session.Session.phase(session) == .Ended
+    let polls = transport_polls(state)
+    assert !polls.is_empty()
+    assert polls[0].timeout_ms == 10
+    let writes = Shared.with_mutex(state, { s => s.write_calls.clone() })
+    assert writes.len() == 2
+    let header = writes[1].segments[0]
+    assert header[4] == 0xfb && header[5] == 0xff && header[6] == 0xff && header[7] == 0xff
+    let snapshot = transport_timed_snapshot(fs_state)
+    assert snapshot.lookup_calls == 1
+    assert snapshot.destroy_calls == 1
+}
+
+@timeout(ms: 5000)
+test "Linux transport timed receive wakes on a due EAGAIN interrupt retry" {
+    let state = Shared.new_mutex(TransportFakeState { poll_block: true })
+    defer Shared.release_mutex(move state)
+    let fs_state = Shared.new_mutex(TransportTimedState {
+        lookup_calls: 0,
+        interrupt_calls: 0,
+        eagain_remaining: 1,
+        destroy_calls: 0,
+    })
+    defer Shared.release_mutex(move fs_state)
+    let held = Shared.new_mutex(Vec.new_linear<bfuser.session.Reply<bfuser.filesystem.EntryReply>>())
+    defer transport_release_held(move held)
+    transport_push_read(state, .Chunk(transport_init_frame(620)))
+    transport_push_read(state, .Chunk(transport_lookup_frame(621)))
+    transport_push_read(state, .Chunk(transport_interrupt_frame(622, 621)))
+    transport_push_read(state, .Eof)
+    transport_push_poll(state, .Events(std.os.POLLIN))
+    let pause = std.sync.WaitFlag.new()
+    defer pause.close()
+    let transport = LinuxTransport.new(LinuxConnection.from_external_fd_with_limit(53, 4096))
+    let session = bfuser.session.Session.new_with_owner(75, 1000)
+    defer bfuser.session.Session.release(session)
+    let outcome = provide {
+        Kernel.TransportFake(Shared.share(state)),
+        TransportTimedFs(fs_state.share(), held),
+        std.sys.Stdio.Null,
+        std.tasks.PoolTasks,
+    } {
+        scope {
+            let worker = fork {
+                while transport_timed_snapshot(fs_state).interrupt_calls < 2u64 {
+                    let _ = pause.wait_timeout(200_000u64)
+                }
+                let deferred = loop {
+                    match transport_take_held(held) {
+                        .Some(reply) => break reply,
+                        .None => {
+                            let _ = pause.wait_timeout(200_000u64)
+                        },
+                    }
+                }
+                assert deferred.error(bfuser.errno.Errno.EIO)
+            }
+            let run_result: Result<bfuser.session.SessionOutcome, bfuser.session.SessionFailure> = provide {
+                bfuser.session.Connection.Linux(transport.state()),
+            } {
+                try bfuser.session.Session.run(session, transport_init_options())
+            }
+            transport.close()
+            worker.join_ok()
+            match move run_result {
+                .Ok(done) => done,
+                .Err(error) => fail error.clone(),
+            }
+        }
+    }
+    assert outcome.destroyed
+    assert bfuser.session.Session.phase(session) == .Ended
+    let polls = transport_polls(state)
+    assert polls.len() >= 2
+    assert polls[1].timeout_ms > 0 && polls[1].timeout_ms <= 10
+    let snapshot = transport_timed_snapshot(fs_state)
+    assert snapshot.lookup_calls == 1
+    assert snapshot.interrupt_calls == 2
+    assert snapshot.destroy_calls == 1
+    let writes = Shared.with_mutex(state, { s => s.write_calls.clone() })
+    assert writes.len() == 2
+    assert writes[0].fd == 53 && writes[1].fd == 53
+}
+
 test "Linux transport closes once and a closed layer rejects reads and writes without syscalls" {
     let state = Shared.new_mutex(TransportFakeState {})
     defer Shared.release_mutex(move state)
@@ -289,6 +762,7 @@ test "Linux transport closes once and a closed layer rejects reads and writes wi
         transport.close()
         provide { bfuser.session.Connection.Linux(layer_state) } {
             assert bfuser.session.Connection.receive()? is .Disconnected
+            assert bfuser.session.Connection.receive_timeout(1_000_000u64)? is .Incoming(.Disconnected)
             let sent = try bfuser.session.Connection.send(
                 bfuser.protocol.encode_empty(transport_request_id(1)),
             )
