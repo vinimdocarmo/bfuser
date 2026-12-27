@@ -58,9 +58,9 @@ so payload parts are not flattened, maps write errno values unchanged, and repor
 write as `EIO`. The connection remains the descriptor owner: session end never closes it,
 `close` closes it once through `LinuxConnection.close`, and `take_connection` hands the
 same ownership back without closing. This pure transport adapter does not construct a
-`Session`; the future Linux mount/start entrypoint must supply the effective UID (`geteuid`,
-not `getuid`) through `Session.new_with_owner` or `Session.set_owner_uid` before serving
-so the default `SessionAcl.Owner` and `RootAndOwner` checks have an owner UID.
+`Session`; after the #4 session owner-ACL work is integrated, the future Linux mount/start
+entrypoint must supply the process effective UID (`geteuid`, not `getuid`) to the session
+before serving so the default `SessionAcl.Owner` and `RootAndOwner` checks have an owner UID.
 
 `bfuser.filesystem.Filesystem` is a Blood service. A filesystem layer can override a
 subset of its methods, including methods that need host capabilities. Use

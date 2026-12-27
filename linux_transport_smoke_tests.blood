@@ -70,8 +70,8 @@ test "real Linux transport performs a sync INIT exchange over /dev/fuse" {
                     assert false
                     return
                 };
+                defer LinuxConnection.close(move connection)
                 let detached = owner.try_unmount(connection)?
-                connection.close()
                 assert detached == .Detached
                 assert !owner.is_attached()
                 assert exchange?
