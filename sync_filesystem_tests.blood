@@ -1,0 +1,130 @@
+namespace bfuser.session
+
+priv fn request(id: u64) -> bfuser.filesystem.RequestContext {
+    bfuser.filesystem.RequestContext {
+        id: bfuser.values.RequestId { value: id },
+        uid: .Some(10),
+        gid: .Some(20),
+        pid: 30,
+    }
+}
+
+priv fn sync_test_attr(ino: u64) -> bfuser.values.FileAttr {
+    bfuser.values.FileAttr {
+        ino: bfuser.values.INodeNo { value: ino },
+        size: 0,
+        blocks: 0,
+        atime: bfuser.values.Timestamp.EPOCH,
+        mtime: bfuser.values.Timestamp.EPOCH,
+        ctime: bfuser.values.Timestamp.EPOCH,
+        crtime: bfuser.values.Timestamp.EPOCH,
+        kind: .RegularFile,
+        perm: bfuser.flags.Mode.permissions_of(0o644),
+        nlink: 1,
+        uid: 10,
+        gid: 20,
+        rdev: 0,
+        blksize: 4096,
+        flags: 0,
+    }
+}
+
+priv fn sync_entry_reply(ino: u64) -> bfuser.filesystem.EntryReply {
+    bfuser.filesystem.EntryReply {
+        attr: sync_test_attr(ino),
+        generation: bfuser.values.Generation { value: 1 },
+        entry_ttl: bfuser.filesystem.CacheTime { seconds: 1 },
+        attr_ttl: bfuser.filesystem.CacheTime { seconds: 1 },
+    }
+}
+
+test "sync filesystem defaults preserve ENOSYS, EPERM, and open/statfs outcomes" {
+    let outbox = ReplyOutbox.new()
+    defer outbox.release()
+    provide { SyncFilesystem.Default } {
+        let lookup: Reply<bfuser.filesystem.EntryReply> = outbox.reply(bfuser.values.RequestId { value: 1 })
+        SyncFilesystem.lookup(request(1), bfuser.values.INodeNo.ROOT, [97], move lookup)
+        let link: Reply<bfuser.filesystem.EntryReply> = outbox.reply(bfuser.values.RequestId { value: 2 })
+        SyncFilesystem.link(request(2), bfuser.values.INodeNo.ROOT, bfuser.values.INodeNo.ROOT, [98], move link)
+        let opened: Reply<bfuser.filesystem.OpenReply> = outbox.reply(bfuser.values.RequestId { value: 3 })
+        SyncFilesystem.open(request(3), bfuser.values.INodeNo.ROOT, bfuser.flags.OpenFlags { bits: 0 }, false, move opened)
+        let stats: Reply<bfuser.filesystem.StatfsReply> = outbox.reply(bfuser.values.RequestId { value: 4 })
+        SyncFilesystem.statfs(request(4), bfuser.values.INodeNo.ROOT, move stats)
+        let flush: Reply<()> = outbox.reply(bfuser.values.RequestId { value: 5 })
+        SyncFilesystem.flush(
+            request(5),
+            bfuser.values.INodeNo.ROOT,
+            bfuser.values.FileHandle.STATELESS,
+            bfuser.values.LockOwner { value: 0 },
+            move flush,
+        )
+    }
+    let messages = outbox.take()
+    assert messages.len() == 5
+    let .Error(e1) = messages[0].outcome else { assert false; return }
+    let .Error(e2) = messages[1].outcome else { assert false; return }
+    assert e1 == bfuser.errno.Errno.ENOSYS
+    assert e2 == bfuser.errno.Errno.EPERM
+    let .Open(opened) = messages[2].outcome else { assert false; return }
+    assert opened.handle == bfuser.values.FileHandle.STATELESS
+    assert opened.mode() == bfuser.filesystem.OpenMode.Ordinary(bfuser.flags.FopenFlags.empty())
+    let .Statfs(stats) = messages[3].outcome else { assert false; return }
+    assert stats.block_size == 512 && stats.name_limit == 255
+    let .Error(e5) = messages[4].outcome else { assert false; return }
+    assert e5 == bfuser.errno.Errno.ENOSYS
+}
+
+test "default batch forget forwards every node to forget" {
+    let outbox = ReplyOutbox.new()
+    defer outbox.release()
+    let calls = std.sync.Shared.new_mutex(Vec.new<u64>())
+    defer std.sync.Shared.release_mutex(move calls)
+    provide { RecordForget(calls.share()) } {
+        let nodes: Vec<bfuser.filesystem.Forget> = [
+            bfuser.filesystem.Forget { ino: bfuser.values.INodeNo { value: 1 }, lookups: 2 },
+            bfuser.filesystem.Forget { ino: bfuser.values.INodeNo { value: 2 }, lookups: 3 },
+        ]
+        SyncFilesystem.batch_forget(request(1), nodes)
+    }
+    let seen = std.sync.Shared.with_mutex(calls, { v => v.clone() })
+    assert seen == [1, 2]
+}
+
+priv layer RecordForget(move calls: std.sync.Shared<std.sync.Mutex<Vec<u64>>>): SyncFilesystem {
+    fn forget(req: bfuser.filesystem.RequestContext, node: bfuser.filesystem.Forget) -> () {
+        let _ = req
+        std.sync.Shared.with_mutex(calls, { mut v => v.push(node.ino.value) })
+    }
+}
+
+priv layer FoundationLookup: bfuser.filesystem.Filesystem {
+    fn lookup(
+        req: bfuser.filesystem.RequestContext,
+        parent: bfuser.values.INodeNo,
+        name: [u8],
+    ) -> bfuser.filesystem.EntryReply fails { bfuser.errno.Errno } {
+        let _ = req
+        if parent == bfuser.values.INodeNo.ROOT && name[0] == 102u8 {
+            sync_entry_reply(9)
+        } else {
+            fail bfuser.errno.Errno.ENOENT
+        }
+    }
+}
+
+test "sync filesystem adapter forwards callback results and errors" {
+    let outbox = ReplyOutbox.new()
+    defer outbox.release()
+    provide { FoundationLookup, SyncFilesystem.Adapter } {
+        let found: Reply<bfuser.filesystem.EntryReply> = outbox.reply(bfuser.values.RequestId { value: 1 })
+        SyncFilesystem.lookup(request(1), bfuser.values.INodeNo.ROOT, [102], move found)
+        let missing: Reply<bfuser.filesystem.EntryReply> = outbox.reply(bfuser.values.RequestId { value: 2 })
+        SyncFilesystem.lookup(request(2), bfuser.values.INodeNo.ROOT, [120], move missing)
+    }
+    let messages = outbox.take()
+    assert messages.len() == 2
+    let .Entry(entry) = messages[0].outcome else { assert false; return }
+    assert entry.attr.ino.value == 9
+    let .Error(error) = messages[1].outcome else { assert false; return }
+    assert error == bfuser.errno.Errno.ENOENT
+}

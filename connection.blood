@@ -1,27 +1,30 @@
 namespace bfuser.session
 
-/// A transport message boundary supplied by the connection to the session. Request frames
-/// are still bytes here: protocol decoding belongs to #3.
+/// A transport event supplied by the connection to the session. Request events carry one
+/// complete request frame as bytes; protocol decoding belongs to #3. `EndOfStream` and
+/// `Disconnected` are both normal session endings, matching the Linux adapter's
+/// `ReadEvent` outcomes.
 pub enum Incoming {
-    Frame(Vec<u8>),
-    Closed,
+    Request(Vec<u8>),
+    EndOfStream,
+    Disconnected,
 }
 
 /// Transport seam between the session core and the Linux adapter (#5) or a test link.
-/// `receive` returns one complete request frame or `Closed` when the peer is gone; transport
-/// errors (other than a normal close) are reported as `IoError`. `send` takes one complete
-/// encoded reply frame.
+/// Replies stay as protocol `ReplyFrame` values so vectored payload parts reach a vectored
+/// write without being flattened. Transport errors are reported as errno values
+/// distinct from the normal `EndOfStream`/`Disconnected` events.
 pub shareable service Connection {
-    fn receive() -> Incoming fails { std.sys.IoError };
-    fn send(bytes: [u8]) -> () fails { std.sys.IoError };
+    fn receive() -> Incoming fails { bfuser.errno.Errno };
+    fn send(move frame: bfuser.protocol.ReplyFrame) fails { bfuser.errno.Errno };
 }
 
 pub struct MemoryState {
     priv inbound: Vec<Vec<u8>>,
     priv next: u64,
-    priv sent: Vec<Vec<u8>>,
-    priv closed: bool,
+    priv sent: Vec<bfuser.protocol.ReplyFrame>,
     priv fail_send: bool,
+    priv disconnected: bool,
 }
 
 pub linear struct MemoryConnection {
@@ -34,8 +37,8 @@ pub fn MemoryConnection.new() -> MemoryConnection {
             inbound: [],
             next: 0,
             sent: [],
-            closed: false,
             fail_send: false,
+            disconnected: false,
         }),
     }
 }
@@ -48,16 +51,23 @@ pub fn MemoryConnection.push(conn: MemoryConnection, move frame: Vec<u8>) {
     std.sync.Shared.with_mutex(conn.state, { mut state => state.inbound.push(move frame) })
 }
 
+/// Mark subsequent empty receives as a normal end of stream.
 pub fn MemoryConnection.close(conn: MemoryConnection) {
-    std.sync.Shared.with_mutex(conn.state, { mut state => state.closed = true })
+    std.sync.Shared.with_mutex(conn.state, { mut state => state.disconnected = false })
+}
+
+/// Mark subsequent empty receives as a kernel disconnect.
+pub fn MemoryConnection.disconnect(conn: MemoryConnection) {
+    std.sync.Shared.with_mutex(conn.state, { mut state => state.disconnected = true })
 }
 
 pub fn MemoryConnection.fail_next_send(conn: MemoryConnection, fail: bool) {
     std.sync.Shared.with_mutex(conn.state, { mut state => state.fail_send = fail })
 }
 
-pub fn MemoryConnection.sent_frames(conn: MemoryConnection) -> Vec<Vec<u8>> {
-    std.sync.Shared.with_mutex(conn.state, { state => state.sent.clone() })
+/// Remove all sent frames, preserving their vectored parts.
+pub fn MemoryConnection.sent_frames(conn: MemoryConnection) -> Vec<bfuser.protocol.ReplyFrame> {
+    std.sync.Shared.with_mutex(conn.state, { mut state => std.mem.take(mut state.sent) })
 }
 
 pub fn MemoryConnection.release(move conn: MemoryConnection) {
@@ -66,33 +76,38 @@ pub fn MemoryConnection.release(move conn: MemoryConnection) {
 }
 
 pub layer Connection.Memory(move state: std.sync.Shared<std.sync.Mutex<MemoryState>>): Connection {
-    fn receive() -> Incoming fails { std.sys.IoError } {
+    fn receive() -> Incoming fails { bfuser.errno.Errno } {
         let next: Option<Vec<u8>> = std.sync.Shared.with_mutex(state, { mut s =>
             if s.next < s.inbound.len() {
                 let index = s.next
                 s.next += 1
                 .Some(s.inbound[index].clone())
+            } else if s.disconnected {
+                .None
             } else {
                 .None
             }
         })
         match move next {
-            .Some(frame) => .Frame(move frame),
-            .None => .Closed,
+            .Some(frame) => .Request(move frame),
+            .None => {
+                let disconnected = std.sync.Shared.with_mutex(state, { s => s.disconnected })
+                if disconnected { .Disconnected } else { .EndOfStream }
+            },
         }
     }
 
-    fn send(bytes: [u8]) -> () fails { std.sys.IoError } {
+    fn send(move frame: bfuser.protocol.ReplyFrame) fails { bfuser.errno.Errno } {
         let failed = std.sync.Shared.with_mutex(state, { mut s =>
             if s.fail_send {
                 true
             } else {
-                s.sent.push(bytes.to_vec())
+                s.sent.push(move frame)
                 false
             }
         })
         if failed {
-            fail std.sys.io(std.sys.IoKind.Other { code: std.os.EIO }, "memory connection")
+            fail bfuser.errno.Errno.EIO
         }
     }
 }

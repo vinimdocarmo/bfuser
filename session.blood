@@ -40,7 +40,7 @@ pub enum SessionFailure {
     Init(bfuser.filesystem.InitError),
     InitRejected(bfuser.errno.Errno),
     HandshakeClosed,
-    Connection(std.sys.IoError),
+    Connection(bfuser.errno.Errno),
     Protocol,
 }
 
@@ -101,6 +101,12 @@ pub enum BackgroundOutcome {
     DetachedAfterUnmount,
 }
 
+@derive(Copy, Eq)
+pub struct BackgroundStatus {
+    pub unmount_succeeded: bool,
+    pub connection_ended: bool,
+}
+
 /// Classify a background owner operation without conflating waiting, unmounting, self-join,
 /// external detach, and bounded detach after a live connection.
 pub fn background_outcome(
@@ -108,9 +114,10 @@ pub fn background_outcome(
     session_id: u64,
     mode: BackgroundMode,
     operation: BackgroundOperation,
-    unmount_succeeded: bool,
-    connection_ended: bool,
+    status: BackgroundStatus,
 ) -> BackgroundOutcome {
+    let unmount_succeeded = status.unmount_succeeded
+    let connection_ended = status.connection_ended
     if caller_session == session_id {
         if operation is .Drop {
             if mode is .External {
@@ -157,6 +164,7 @@ priv struct SessionState {
     version: Option<bfuser.values.Version>,
     negotiated: bfuser.flags.InitFlags,
     kernel_capabilities: bfuser.flags.InitFlags,
+    page_size: u32,
 }
 
 pub linear struct Session {
@@ -178,6 +186,7 @@ pub fn Session.new(id: u64) -> Session {
             version: .None,
             negotiated: bfuser.flags.InitFlags.empty(),
             kernel_capabilities: bfuser.flags.InitFlags.empty(),
+            page_size: 4096,
         }),
         replies: ReplyOutbox.new(),
         interrupts: InterruptTracker.new(),
@@ -223,46 +232,76 @@ priv fn Session.queue_error(session: Session, id: bfuser.values.RequestId, error
     let _ = reply.error(error)
 }
 
-pub fn Session.handshake_frame(session: Session, frame: [u8], settings: InitSettings) -> HandshakeStep needs { Protocol, SyncFilesystem } fails { SessionFailure } {
+priv fn Session.queue_outcome(session: Session, id: bfuser.values.RequestId, move outcome: ReplyOutcome) {
+    let reply: Reply<()> = session.replies.reply(id)
+    let _ = reply.complete_outcome(move outcome)
+}
+
+/// Perform the session-owned INIT ordering using the protocol layer's handshake decisions.
+/// Newer-major requests get a version-only reply and keep waiting for another INIT. ABI
+/// versions below the minimum get `encode_init_unsupported`. Non-INIT frames before INIT are
+/// answered with `EIO` and end the handshake.
+pub fn Session.handshake_frame(
+    session: Session,
+    frame: [u8],
+    options: bfuser.protocol.InitOptions,
+) -> HandshakeStep needs { SyncFilesystem } fails { SessionFailure } {
     let phase = Session.phase(session)
     if !(phase is .Handshaking) {
         fail SessionFailure.Protocol
     }
-    let decoded = Protocol.decode_init(frame, settings)
-    match decoded {
-        .Run { context, config } => {
-            let working_config = config
-            let result: Result<(), bfuser.filesystem.InitError> = try SyncFilesystem.init(context, mut working_config)
-            match move result {
-                .Err(error) => {
-                    let code = bfuser.filesystem.InitError.wire_errno(error)
-                    Session.queue_error(session, context.id, code)
-                    fail SessionFailure.Init(move error)
+    let parsed: Result<bfuser.protocol.Request, bfuser.protocol.RequestError> =
+        try bfuser.protocol.parse_request(frame, bfuser.flags.InitFlags.empty())
+    let request = match parsed {
+        .Ok(request) => request,
+        .Err(_) => fail SessionFailure.Protocol,
+    }
+    let unique = request.header.unique
+    let context = request.context
+    match move request.operation {
+        .Init(init) => {
+            match bfuser.protocol.start_init(init, options) {
+                .RetryNewerMajor => {
+                    let reply: Reply<bfuser.values.Version> = session.replies.reply(unique)
+                    let _ = reply.complete(bfuser.protocol.ABI_VERSION)
+                    .Retry
                 },
-                .Ok(()) => {
-                    let negotiated = working_config.offered.intersection(working_config.requested)
-                    std.sync.Shared.with_mutex(session.state, { mut state =>
-                        state.phase = .Serving
-                        state.version = .Some(working_config.version)
-                        state.negotiated = negotiated
-                        state.kernel_capabilities = working_config.offered
-                    })
-                    let reply: Reply<bfuser.filesystem.KernelConfig> = session.replies.reply(context.id)
-                    let _ = reply.complete(working_config)
-                    .Ready
+                .UnsupportedVersion => {
+                    Session.queue_outcome(session, unique, ReplyOutcome.InitUnsupported)
+                    fail SessionFailure.InitRejected(bfuser.errno.Errno.EPROTO)
+                },
+                .Config(config) => {
+                    let working_config = config
+                    let result: Result<(), bfuser.filesystem.InitError> = try SyncFilesystem.init(context, mut working_config)
+                    match move result {
+                        .Err(error) => {
+                            let code = bfuser.filesystem.InitError.wire_errno(error)
+                            Session.queue_error(session, unique, code)
+                            fail SessionFailure.Init(move error)
+                        },
+                        .Ok(()) => {
+                            let negotiated = bfuser.filesystem.KernelConfig.negotiated(working_config)
+                            let capabilities = bfuser.filesystem.KernelConfig.capabilities(working_config)
+                            let page_size = if options.page_size == 0u32 { 4096u32 } else { options.page_size }
+                            std.sync.Shared.with_mutex(session.state, { mut state =>
+                                state.phase = .Serving
+                                state.version = .Some(working_config.version)
+                                state.negotiated = negotiated
+                                state.kernel_capabilities = capabilities
+                                state.page_size = page_size
+                            })
+                            let reply: Reply<bfuser.filesystem.KernelConfig> = session.replies.reply(unique)
+                            let _ = reply.complete(working_config)
+                            .Ready
+                        },
+                    }
                 },
             }
         },
-        .NewerMajor { id, version } => {
-            let reply: Reply<bfuser.values.Version> = session.replies.reply(id)
-            let _ = reply.complete(version)
-            .Retry
+        _ => {
+            Session.queue_error(session, unique, bfuser.errno.Errno.EIO)
+            fail SessionFailure.Protocol
         },
-        .Reject { id, errno } => {
-            Session.queue_error(session, id, errno)
-            fail SessionFailure.InitRejected(errno)
-        },
-        .Malformed => fail SessionFailure.Protocol,
     }
 }
 
@@ -337,6 +376,7 @@ pub fn Session.run_destroy(session: Session) -> bool needs { SyncFilesystem } {
     true
 }
 
+@derive(Copy)
 priv enum PassResult {
     Done,
     Retry(u64),
@@ -400,21 +440,22 @@ priv fn handle_interrupt(session: Session, context: bfuser.filesystem.RequestCon
     }
 }
 
-pub fn Session.dispatch(session: Session, move request: Request, now_ns: u64) -> DispatchResult needs { SyncFilesystem } {
+pub fn Session.dispatch(session: Session, move request: bfuser.protocol.Request, now_ns: u64) -> DispatchResult needs { SyncFilesystem } {
+    let header = request.header
     let context = request.context
-    let id = context.id
+    let id = header.unique
     let phase = Session.phase(session)
     if !(phase is .Serving) {
         let interrupt_allowed = std.sync.Shared.with_mutex(session.state, { state =>
             state.phase is .Destroying && !state.destroy_claimed && !state.destroy_done
         })
         let expects_reply = match request.operation {
-            .Interrupt(_) | .Forget(_) | .BatchForget(_) => false,
+            .Interrupt { .. } | .Forget { .. } | .BatchForget { .. } => false,
             _ => true,
         }
         if !expects_reply {
             match move request.operation {
-                .Interrupt(target) => {
+                .Interrupt { target } => {
                     if interrupt_allowed {
                         return handle_interrupt(session, context, target, now_ns)
                     }
@@ -440,10 +481,10 @@ pub fn Session.dispatch(session: Session, move request: Request, now_ns: u64) ->
                 },
             }
         },
-        .Interrupt(target) => handle_interrupt(session, context, target, now_ns),
+        .Interrupt { target } => handle_interrupt(session, context, target, now_ns),
         other => {
             let expects_reply = match other {
-                .Forget(_) | .BatchForget(_) => false,
+                .Forget { .. } | .BatchForget { .. } => false,
                 _ => true,
             }
             if !Session.begin_worker(session) {
@@ -453,11 +494,12 @@ pub fn Session.dispatch(session: Session, move request: Request, now_ns: u64) ->
                 }
                 return .Dropped
             }
+            let page_size = std.sync.Shared.with_mutex(session.state, { state => state.page_size })
             if expects_reply {
                 session.interrupts.dispatching(id)
                 let _ = session.interrupts.begin_dispatch(id, now_ns)
             }
-            dispatch_operation(context, move other, session.replies)
+            dispatch_operation(header, context, move other, session.replies, page_size)
             if expects_reply {
                 session.interrupts.dispatched(id)
                 if session.replies.has_message(id) {
@@ -482,17 +524,62 @@ pub fn Session.dispatch(session: Session, move request: Request, now_ns: u64) ->
     }
 }
 
-/// Drain completed replies in completion order, encoding each through the protocol seam and
-/// writing it to the connection. Send failures are logged and do not stop later replies.
-pub fn Session.flush_replies(session: Session) -> FlushReport needs { Connection, Protocol, std.sys.Stdio } {
+priv fn encode_reply_message(
+    id: bfuser.values.RequestId,
+    move outcome: ReplyOutcome,
+    directory_size: u32,
+    copy_wide: bool,
+) -> bfuser.protocol.ReplyFrame fails { bfuser.protocol.EncodeError } {
+    match move outcome {
+        .Init(config) => bfuser.protocol.encode_init_reply(id, config),
+        .InitVersionOnly(_version) => bfuser.protocol.encode_init_version_only(id),
+        .InitUnsupported => bfuser.protocol.encode_init_unsupported(id),
+        .Error(error) => bfuser.protocol.encode_error(id, error),
+        .Empty => bfuser.protocol.encode_empty(id),
+        .Entry(reply) => bfuser.protocol.encode_response(id, .Entry(reply))?,
+        .Attr(reply) => bfuser.protocol.encode_response(id, .Attr(reply))?,
+        .Statx(reply) => bfuser.protocol.encode_response(id, .Statx(reply))?,
+        .Open(reply) => bfuser.protocol.encode_response(id, .Open(reply))?,
+        .Create(reply) => bfuser.protocol.encode_response(id, .Create(reply))?,
+        .Data(reply) => bfuser.protocol.encode_response(id, .Data(reply))?,
+        .Write(reply) => bfuser.protocol.encode_response(id, .Write(reply))?,
+        .Directory(reply) => bfuser.protocol.encode_response(id, .Directory { reply, size: directory_size })?,
+        .DirectoryPlus(reply) => bfuser.protocol.encode_response(id, .DirectoryPlus { reply, size: directory_size })?,
+        .Statfs(reply) => bfuser.protocol.encode_response(id, .Statfs(reply))?,
+        .Xattr(reply) => bfuser.protocol.encode_response(id, .Xattr(reply))?,
+        .Lock(reply) => bfuser.protocol.encode_response(id, .Lock(reply))?,
+        .Block(reply) => bfuser.protocol.encode_response(id, .Block(reply))?,
+        .Ioctl(reply) => bfuser.protocol.encode_response(id, .Ioctl(reply))?,
+        .Poll(events) => bfuser.protocol.encode_response(id, .Poll(events))?,
+        .Seek(reply) => bfuser.protocol.encode_response(id, .Seek(reply))?,
+        .Copy(reply) => bfuser.protocol.encode_response(id, .Copy { reply, wide: copy_wide })?,
+    }
+}
+
+/// Drain completed replies in completion order, encode each through the protocol layer, and
+/// write it to the connection. Send failures are logged and do not stop later replies.
+pub fn Session.flush_replies(session: Session) -> FlushReport needs { Connection, std.sys.Stdio } {
     let messages = session.replies.take()
     let sent = 0u64
     let failed = 0u64
     for message in move messages {
         let id = message.id
+        let directory_size = message.directory_size
+        let copy_wide = message.copy_wide
+        let outcome = message.outcome
         session.interrupts.answered(id)
-        let frame = Protocol.encode_reply(message)
-        let result: Result<(), std.sys.IoError> = try Connection.send(frame)
+        let encoded: Result<bfuser.protocol.ReplyFrame, bfuser.protocol.EncodeError> =
+            try encode_reply_message(id, move outcome, directory_size, copy_wide)
+        let frame: bfuser.protocol.ReplyFrame = match move encoded {
+            .Ok(frame) => move frame,
+            .Err(error) => {
+                let _ = error
+                failed += 1
+                std.sys.Stdio.eprintln("bfuser: failed to encode reply for request ${id.value}")
+                bfuser.protocol.encode_error(id, bfuser.errno.Errno.EIO)
+            },
+        }
+        let result: Result<(), bfuser.errno.Errno> = try Connection.send(move frame)
         match result {
             .Ok(()) => sent += 1,
             .Err(error) => {
@@ -528,7 +615,7 @@ pub fn Session.is_ready(session: Session) -> bool {
 }
 
 priv fn receive_or_fail() -> Incoming needs { Connection } fails { SessionFailure } {
-    let received: Result<Incoming, std.sys.IoError> = try Connection.receive()
+    let received: Result<Incoming, bfuser.errno.Errno> = try Connection.receive()
     match received {
         .Ok(incoming) => incoming,
         .Err(error) => fail SessionFailure.Connection(error),
@@ -537,15 +624,22 @@ priv fn receive_or_fail() -> Incoming needs { Connection } fails { SessionFailur
 
 /// Run INIT, then serve decoded requests from the connection until the connection closes or
 /// a destroy request ends the session. The connection seam keeps this independent of mounts.
-pub fn Session.run(session: Session, settings: InitSettings) -> SessionOutcome needs { Connection, Protocol, SyncFilesystem, std.sys.Stdio } fails { SessionFailure } {
+pub fn Session.run(
+    session: Session,
+    options: bfuser.protocol.InitOptions,
+) -> SessionOutcome needs { Connection, SyncFilesystem, std.sys.Stdio } fails { SessionFailure } {
     loop {
         let incoming = receive_or_fail()?
         match incoming {
-            .Closed => fail SessionFailure.HandshakeClosed,
-            .Frame(frame) => {
-                match Session.handshake_frame(session, frame, settings)? {
-                    .Ready => break,
-                    .Retry => continue,
+            .EndOfStream | .Disconnected => fail SessionFailure.HandshakeClosed,
+            .Request(frame) => {
+                let step: Result<HandshakeStep, SessionFailure> =
+                    try Session.handshake_frame(session, frame, options)
+                let _ = Session.flush_replies(session)
+                match move step {
+                    .Ok(.Ready) => break,
+                    .Ok(.Retry) => continue,
+                    .Err(failure) => fail failure.clone(),
                 }
             },
         }
@@ -555,22 +649,35 @@ pub fn Session.run(session: Session, settings: InitSettings) -> SessionOutcome n
         let _ = Session.poll_interrupts(session, std.perf.now_ns())
         let incoming = receive_or_fail()?
         match incoming {
-            .Closed => serving = false,
-            .Frame(frame) => {
-                let decoded = Protocol.decode_frame(frame)
-                match decoded {
-                    .Request(request) => {
+            .EndOfStream | .Disconnected => serving = false,
+            .Request(frame) => {
+                let negotiated = Session.negotiated(session)
+                let flags = match negotiated {
+                    .Some(value) => value.negotiated,
+                    .None => bfuser.flags.InitFlags.empty(),
+                }
+                let parsed: Result<bfuser.protocol.Request, bfuser.protocol.RequestError> =
+                    try bfuser.protocol.parse_request(frame, flags)
+                match parsed {
+                    .Ok(request) => {
                         let result = Session.dispatch(session, move request, std.perf.now_ns())
                         let _ = Session.flush_replies(session)
                         if result is .Destroyed {
                             serving = false
                         }
                     },
-                    .Error { id, errno } => {
-                        Session.queue_error(session, id, errno)
-                        let _ = Session.flush_replies(session)
+                    .Err(error) => {
+                        let code = bfuser.protocol.RequestError.errno(error)
+                        let header_decoded: Result<bfuser.protocol.RequestHeader, bfuser.protocol.RequestError> =
+                            try bfuser.protocol.RequestHeader.decode(frame)
+                        match header_decoded {
+                            .Ok(header) => {
+                                Session.queue_error(session, header.unique, code)
+                                let _ = Session.flush_replies(session)
+                            },
+                            .Err(_) => fail SessionFailure.Protocol,
+                        }
                     },
-                    .Malformed => fail SessionFailure.Protocol,
                 }
             },
         }

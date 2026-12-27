@@ -23,12 +23,21 @@ pub enum ReplyOutcome {
     Copy(bfuser.filesystem.CopyReply),
     Init(bfuser.filesystem.KernelConfig),
     InitVersionOnly(bfuser.values.Version),
+    InitUnsupported,
 }
 
 /// A completed reply waiting for the session to encode and send it.
 pub struct ReplyMessage {
     pub id: bfuser.values.RequestId,
     pub outcome: ReplyOutcome,
+    pub directory_size: u32 = 0,
+    pub copy_wide: bool = false,
+}
+
+@derive(Copy)
+pub struct ReplyMeta {
+    pub directory_size: u32 = 0,
+    pub copy_wide: bool = false,
 }
 
 @derive(Copy, Eq)
@@ -180,10 +189,15 @@ pub fn ReplyOutbox.new() -> ReplyOutbox {
 /// Bind a fresh reply token to a request. The token must be completed, failed, or
 /// abandoned exactly once; moving it to deferred work is safe.
 pub fn ReplyOutbox.reply<T>(outbox: ReplyOutbox, id: bfuser.values.RequestId) -> Reply<T> {
+    outbox.reply_with_meta<T>(id, ReplyMeta {})
+}
+
+pub fn ReplyOutbox.reply_with_meta<T>(outbox: ReplyOutbox, id: bfuser.values.RequestId, meta: ReplyMeta) -> Reply<T> {
     Reply<T> {
         id,
         state: std.sync.Shared.new_mutex(ReplyState { answered: false }),
         messages: outbox.messages.share(),
+        meta,
         marker: ReplyMarker<T> { _unused: () },
     }
 }
@@ -224,6 +238,7 @@ pub linear struct Reply<T> {
     priv id: bfuser.values.RequestId,
     priv state: std.sync.Shared<std.sync.Mutex<ReplyState>>,
     priv messages: std.sync.Shared<std.sync.Mutex<Vec<ReplyMessage>>>,
+    priv meta: ReplyMeta,
     priv marker: ReplyMarker<T>,
 }
 
@@ -244,8 +259,12 @@ pub fn Reply.abandon<T>(move reply: Reply<T>) -> bool {
     reply.finish(ReplyOutcome.Error(bfuser.errno.Errno.EIO))
 }
 
+pub fn Reply.complete_outcome<T>(move reply: Reply<T>, move outcome: ReplyOutcome) -> bool {
+    reply.finish(move outcome)
+}
+
 priv fn Reply.finish<T>(move reply: Reply<T>, move outcome: ReplyOutcome) -> bool {
-    let Reply { id, state, messages, marker } = move reply
+    let Reply { id, state, messages, meta, marker } = move reply
     let ReplyMarker { _unused } = marker
     let _ = _unused
     let first = std.sync.Shared.with_mutex(state, { mut current =>
@@ -258,7 +277,12 @@ priv fn Reply.finish<T>(move reply: Reply<T>, move outcome: ReplyOutcome) -> boo
     })
     if first {
         std.sync.Shared.with_mutex(messages, { mut queue =>
-            queue.push(ReplyMessage { id, outcome: move outcome })
+            queue.push(ReplyMessage {
+                id,
+                outcome: move outcome,
+                directory_size: meta.directory_size,
+                copy_wide: meta.copy_wide,
+            })
         })
     }
     std.sync.Shared.release_mutex(move state)

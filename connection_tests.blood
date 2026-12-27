@@ -1,5 +1,9 @@
 namespace bfuser.session
 
+priv fn conn_id(value: u64) -> bfuser.values.RequestId {
+    bfuser.values.RequestId { value }
+}
+
 test "memory connection delivers complete request frames and records reply frames" {
     let link = MemoryConnection.new()
     defer link.release()
@@ -10,16 +14,17 @@ test "memory connection delivers complete request frames and records reply frame
         let first = Connection.receive()?
         let second = Connection.receive()?
         let done = Connection.receive()?
-        let .Frame(a) = first else { assert false; return }
-        let .Frame(b) = second else { assert false; return }
+        let .Request(a) = first else { assert false; return }
+        let .Request(b) = second else { assert false; return }
         assert a == [1, 2, 3]
         assert b == [4, 5]
-        assert done is .Closed
-        Connection.send([9, 8])?
+        assert done is .EndOfStream
+        Connection.send(bfuser.protocol.encode_error(conn_id(11), bfuser.errno.Errno.ENOENT))?
     }
     let sent = link.sent_frames()
     assert sent.len() == 1
-    assert sent[0] == [9, 8]
+    assert sent[0].unique == conn_id(11)
+    assert sent[0].error == -2
 }
 
 test "memory connection reports send failure without recording the frame" {
@@ -28,19 +33,46 @@ test "memory connection reports send failure without recording the frame" {
     link.fail_next_send(true)
     let failed = provide { Connection.Memory(link.state()) } {
         try {
-            Connection.send([1])?
+            Connection.send(bfuser.protocol.encode_empty(conn_id(1)))?
             false
         } catch {
-            std.sys.IoError { .. } => true,
+            e => {
+                let _ = e
+                true
+            },
         }
     }
     assert failed
     link.fail_next_send(false)
     provide { Connection.Memory(link.state()) } {
-        Connection.send([2])?
+        Connection.send(bfuser.protocol.encode_empty(conn_id(2)))?
     }
     let sent = link.sent_frames()
     assert sent.len() == 1
-    assert sent[0] == [2]
+    assert sent[0].unique == conn_id(2)
 }
 
+test "memory connection reports disconnect separately from end of stream" {
+    let link = MemoryConnection.new()
+    defer link.release()
+    link.disconnect()
+    provide { Connection.Memory(link.state()) } {
+        assert Connection.receive()? is .Disconnected
+    }
+}
+
+test "memory connection preserves vectored reply frame parts" {
+    let link = MemoryConnection.new()
+    defer link.release()
+    let segments: Vec<Vec<u8>> = [[0x68, 0x65], [0x6c, 0x6c, 0x6f]]
+    let frame = bfuser.protocol.encode_response(conn_id(7), .Data(.Vectored(move segments)))?
+    provide { Connection.Memory(link.state()) } {
+        Connection.send(frame)?
+    }
+    let sent = link.sent_frames()
+    assert sent.len() == 1
+    assert sent[0].parts.len() == 3
+    assert sent[0].parts[1] == [0x68, 0x65]
+    assert sent[0].parts[2] == [0x6c, 0x6c, 0x6f]
+    assert sent[0].total_len == 21
+}
