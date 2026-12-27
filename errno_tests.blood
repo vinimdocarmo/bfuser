@@ -69,7 +69,9 @@ test "raw I/O errors take precedence over the portable kind" {
 
 test "Blood system I/O errors convert to Linux errno" {
     let not_found = std.sys.IoError { kind: .NotFound, path: "missing" }
+    let not_permitted = std.sys.IoError { kind: .NotPermitted, path: "denied" }
     let raw = std.sys.IoError { kind: .Other { code: 95 }, path: "" }
     assert Errno.from_io_error(not_found).code() == 2
+    assert Errno.from_io_error(not_permitted).code() == 1
     assert Errno.from_io_error(raw).code() == 95
 }

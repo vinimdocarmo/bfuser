@@ -4,7 +4,7 @@
 
 [`.github/workflows/mount-free.yml`](../.github/workflows/mount-free.yml) runs on
 every push and pull request for `bfuser` on native GNU/Linux x86-64 and arm64.
-It installs the official Blood v0.0.23 assets with SHA-256 verification and runs
+It installs the official Blood v0.0.25 assets with SHA-256 verification and runs
 the normal package commands:
 
 - `blood check`
@@ -38,7 +38,7 @@ secrets, and it has only `contents: read` permission. It runs on:
   `native/**`, or the package/workspace manifests).
 
 The workflow uses the same native `ubuntu-24.04` / `ubuntu-24.04-arm` matrix and
-the same checksum-pinned Blood v0.0.23 install step as the mount-free workflow.
+the same checksum-pinned Blood v0.0.25 install step as the mount-free workflow.
 It does not use a container, CPU emulation, or a self-hosted runner.
 
 The workflow first runs a distinct unprivileged helper case as the non-root
@@ -259,15 +259,15 @@ arm64 job.
 ## Pinned Blood assets
 
 Both assets come from the official
-[Blood v0.0.23 release][blood-release]. The workflow downloads the archive and
+[Blood v0.0.25 release][blood-release]. The workflow downloads the archive and
 `SHA256SUMS.txt`, requires the matching entry to equal the pinned digest below,
 verifies it with `sha256sum -c`, extracts `blood` and `std-store/sysroot.k2`,
 and adds `blood` to `GITHUB_PATH`.
 
 | Host | Asset | SHA-256 |
 | --- | --- | --- |
-| `linux-x86_64` | `blood-0.0.23-linux-x86_64.tar.gz` | `22bc7b4896607dfc0d69dab91db54416b94367b81646e77d12054f682866ec9a` |
-| `linux-arm64` | `blood-0.0.23-linux-arm64.tar.gz` | `d91624e00ac7560d213b17b6e0e44bd147710971a15a4fbd6985bf6efb506d7e` |
+| `linux-x86_64` | `blood-0.0.25-linux-x86_64.tar.gz` | `0c5e90877eda2a174500dbe02f37b35b0c5e771a7e60919b3eb42cb517fd7e84` |
+| `linux-arm64` | `blood-0.0.25-linux-arm64.tar.gz` | `68a0dd09f4386ee8a39c4120857e015fc94afa1830ca98341bb7a0fb294b2249` |
 
 The live workflow reuses these exact assets and checksums. `actions/checkout`
 is pinned to the `v7.0.1` commit SHA in both workflows, and the live workflow
@@ -328,4 +328,4 @@ is not a parity claim.
 [billing]: https://docs.github.com/en/billing/concepts/product-billing/github-actions#included-compute-usage-and-storage
 [ubuntu-x64]: https://github.com/actions/runner-images/blob/main/images/ubuntu/Ubuntu2404-Readme.md
 [ubuntu-arm64]: https://github.com/actions/runner-images/blob/main/images/ubuntu/Ubuntu2404-Arm64-Readme.md
-[blood-release]: https://github.com/anomalyco/blood/releases/tag/v0.0.23
+[blood-release]: https://github.com/anomalyco/blood/releases/tag/v0.0.25
