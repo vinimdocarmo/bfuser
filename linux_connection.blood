@@ -35,12 +35,13 @@ fn frame_length(bytes: [u8]) -> u32 {
 
 /// An owned Linux FUSE device connection. External callers construct it from their own
 /// descriptor; the direct mount owner supplies one from a mount it owns. A connection
-/// never unmounts anything by itself.
-pub struct LinuxConnection {
-    priv fd: i32,
+/// never unmounts anything by itself. Its `BackingChannel` is the single owner of the
+/// descriptor's lifetime; strong channel shares keep the descriptor open after close.
+pub linear struct LinuxConnection {
     priv max_request_bytes: u64,
     priv scratch: Vec<u8>,
     priv pending: Vec<u8>,
+    priv backing: BackingChannel,
 }
 
 /// Opens `/dev/fuse` for an owned direct mount or a worker clone.
@@ -70,48 +71,42 @@ pub fn LinuxConnection.from_external_fd_with_limit(
         max_request_bytes
     }
     LinuxConnection {
-        fd,
         max_request_bytes: limit,
         scratch: std.Vec.zeroed_u8(limit),
         pending: [],
+        backing: BackingChannel.new(fd),
     }
 }
 
 /// The raw descriptor, for poll or diagnostic checks while this connection is alive.
 pub fn LinuxConnection.raw_fd(connection: LinuxConnection) -> i32 {
-    connection.fd
+    BackingChannel.raw_fd(connection.backing)
 }
 
-/// The backing liveness channel for this connection. The session owns both values and
-/// must close the channel before closing the connection so managed backing IDs skip
-/// close ioctls once the connection no longer exists.
+/// A strong share of this connection's backing lifetime. The shared state keeps the
+/// descriptor open after `LinuxConnection.close` until every strong channel handle closes.
 pub fn LinuxConnection.backing_channel(connection: LinuxConnection) -> BackingChannel {
-    BackingChannel.new(connection.fd)
+    BackingChannel.share(connection.backing)
 }
 
-/// Closes the device descriptor. Close errors are ignored during cleanup, matching the
-/// descriptor drop behavior of the upstream device handle. Close backing channels created
-/// with `backing_channel()` before this call so managed backing IDs skip stale-fd ioctls.
+/// Releases this connection's strong lifetime handle. The descriptor closes only when the
+/// last strong channel handle closes, under the lifetime lock; close errors are ignored
+/// during cleanup, matching the upstream device handle drop.
 pub fn LinuxConnection.close(move connection: LinuxConnection) -> () needs { Kernel } {
-    let closed: bool = try {
-        Kernel.close(connection.fd)?
-        true
-    } catch {
-        std.os.Errno { code } => {
-            let _ = code
-            false
-        }
-    };
-    let _ = closed
-    ()
+    let LinuxConnection { max_request_bytes, scratch, pending, backing } = move connection
+    let _ = max_request_bytes
+    let _ = scratch
+    let _ = pending
+    BackingChannel.close(move backing)
 }
 
 /// True while the kernel connection is alive. A lazily detached mount can still have a
 /// live connection; only `POLLERR` means the connection is dead.
 pub fn LinuxConnection.is_alive(connection: LinuxConnection) -> bool needs { Kernel } {
+    let fd = connection.raw_fd()
     loop {
         let events: Option<i16> = try {
-            .Some(Kernel.poll_events(connection.fd, 0)?)
+            .Some(Kernel.poll_events(fd, 0)?)
         } catch {
             std.os.Errno { code } => {
                 if code == std.os.EINTR {
@@ -131,6 +126,7 @@ pub fn LinuxConnection.is_alive(connection: LinuxConnection) -> bool needs { Ker
 /// length in the frame header is satisfied; `/dev/fuse` normally returns the whole frame
 /// in one read. Retries `ENOENT`, `EINTR`, and `EAGAIN` as the upstream channel does.
 pub fn LinuxConnection.read_request(mut connection: LinuxConnection) -> ReadEvent needs { Kernel } fails { bfuser.errno.Errno } {
+    let fd = connection.raw_fd()
     loop {
         if connection.pending.len() >= 4 {
             let view = connection.pending.view_of()
@@ -147,7 +143,7 @@ pub fn LinuxConnection.read_request(mut connection: LinuxConnection) -> ReadEven
         }
 
         let read_count: Option<u64> = try {
-            .Some(Kernel.read(connection.fd, mut connection.scratch.view_of_mut())?)
+            .Some(Kernel.read(fd, mut connection.scratch.view_of_mut())?)
         } catch {
             std.os.Errno { code } => {
                 if code == std.os.ENOENT || code == std.os.EINTR || code == std.os.EAGAIN {
@@ -179,7 +175,7 @@ pub fn LinuxConnection.read_request(mut connection: LinuxConnection) -> ReadEven
 /// encoding belong to the protocol layer; the adapter only keeps the segments vectored.
 pub fn LinuxConnection.write_reply(connection: LinuxConnection, parts: [[u8]]) -> u64 needs { Kernel } fails { bfuser.errno.Errno } {
     let written: u64 = try {
-        Kernel.writev(connection.fd, parts)?
+        Kernel.writev(connection.raw_fd(), parts)?
     } catch {
         std.os.Errno { code } => fail bfuser.errno.Errno.from_i32(code),
     };
@@ -202,9 +198,10 @@ pub fn LinuxConnection.write_frame(
 /// Opens a fresh `/dev/fuse` descriptor and clones this connection into it with
 /// `FUSE_DEV_IOC_CLONE`, for a worker that needs its own descriptor.
 pub fn LinuxConnection.clone_fd(connection: LinuxConnection) -> LinuxConnection needs { Kernel } fails { bfuser.errno.Errno } {
+    let source_fd = connection.raw_fd()
     let cloned_fd = open_fuse_device()?
     let clone_error: Option<bfuser.errno.Errno> = try {
-        Kernel.ioctl_clone(cloned_fd, connection.fd)?
+        Kernel.ioctl_clone(cloned_fd, source_fd)?
         .None
     } catch {
         std.os.Errno { code } => .Some(bfuser.errno.Errno.from_i32(code)),

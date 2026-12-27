@@ -48,11 +48,19 @@ depth `1..=2`, and the `FUSE_WRITEBACK_CACHE` conflict; kernel eligibility and f
 (`EPERM`, `EINVAL`, `EBADF`, `ELOOP`, `EOPNOTSUPP`, `ENOTTY`, `ENOENT`) remain ioctl errno
 values rather than being rewritten.
 
-The remaining session wiring is to bind a `BackingChannel` (created with
-`LinuxConnection.backing_channel()` and shared as needed) to the session connection's
-lifetime, close all strong channel handles before closing the device descriptor, and pass
-the channel to `open`/`create` reply handlers so they can call `BackingId.create` or
-`wrap_raw` and build passthrough `OpenReply`/`CreateReply` values. That reply integration
+`LinuxConnection` is linear and owns the single strong `BackingChannel` that owns its
+descriptor lifetime. `LinuxConnection.backing_channel()` returns a strong share over that
+same lifetime, so closing the connection handle keeps the descriptor open until every
+strong channel handle closes; managed `BackingId` values hold only observer references and
+do not keep it alive. Descriptor close and managed open/close ioctls run under the shared
+lifetime lock, so the last close marks the descriptor closed before releasing the lock and
+no managed operation can ioctl a closed or reused number. `BackingChannel.new` takes
+ownership of a standalone descriptor and its last close closes it as well.
+
+The remaining session wiring is to take strong `LinuxConnection.backing_channel()` shares
+for reply handlers that may outlive the connection handle, release every strong share at
+teardown, and pass the channel to open/create handlers so they can call `BackingId.create`
+or `wrap_raw` and build passthrough `OpenReply`/`CreateReply` values. That reply integration
 and the live privileged passthrough run are not part of this branch.
 
 `bfuser.filesystem.Filesystem` is a Blood service. A filesystem layer can override a

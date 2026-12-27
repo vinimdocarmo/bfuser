@@ -353,6 +353,34 @@ fn fake_config(move options: Vec<MountOption>, acl: SessionAcl) -> Config {
     }
 }
 
+fn mount_error(path: str, config: Config) -> Option<bfuser.errno.Errno> needs { Kernel } {
+    let outcome = try mount_direct(path, config)
+    match move outcome {
+        .Ok(mounted) => {
+            match move mounted {
+                .Mounted { connection, owner } => {
+                    let _ = owner
+                    LinuxConnection.close(move connection)
+                },
+                .Fallback(_) => (),
+            }
+            .None
+        },
+        .Err(error) => .Some(error),
+    }
+}
+
+fn clone_fd_error(connection: LinuxConnection) -> Option<bfuser.errno.Errno> needs { Kernel } {
+    let outcome = try connection.clone_fd()
+    match move outcome {
+        .Ok(cloned) => {
+            LinuxConnection.close(move cloned)
+            .None
+        },
+        .Err(error) => .Some(error),
+    }
+}
+
 test "connection reads complete frames across partial stream reads and buffered leftovers" {
     let state = Shared.new_mutex(FakeState {})
     defer Shared.release_mutex(move state)
@@ -363,6 +391,7 @@ test "connection reads complete frames across partial stream reads and buffered 
     push_read(state, .Chunk(combined))
     provide { Kernel.Fake(Shared.share(state)) } {
         let connection = LinuxConnection.from_external_fd_with_limit(5, 128)
+        defer LinuxConnection.close(move connection)
         let first_event = connection.read_request()?
         match first_event {
             .Request(bytes) => assert bytes == first,
@@ -378,7 +407,6 @@ test "connection reads complete frames across partial stream reads and buffered 
             .EndOfStream => (),
             _ => assert false,
         }
-        connection.close()
     }
     let calls = fake_calls(state)
     assert calls.len() == 3
@@ -400,12 +428,12 @@ test "connection accumulates a header split across reads" {
     push_read(state, .Chunk(copied_bytes(frame.view_range(40, frame.len()))))
     provide { Kernel.Fake(Shared.share(state)) } {
         let connection = LinuxConnection.from_external_fd_with_limit(6, 128)
+        defer LinuxConnection.close(move connection)
         let event = connection.read_request()?
         match event {
             .Request(bytes) => assert bytes == frame,
             _ => assert false,
         }
-        connection.close()
     }
     assert fake_calls(state).len() == 4
 }
@@ -423,6 +451,7 @@ test "connection retries transient read errors and reports EOF and disconnect" {
     push_read(state, .Err(bfuser.errno.Errno.ECONNABORTED.code()))
     provide { Kernel.Fake(Shared.share(state)) } {
         let connection = LinuxConnection.from_external_fd_with_limit(7, 128)
+        defer LinuxConnection.close(move connection)
         let event = connection.read_request()?
         match event {
             .Request(bytes) => assert bytes == frame,
@@ -443,7 +472,6 @@ test "connection retries transient read errors and reports EOF and disconnect" {
             .Disconnected => (),
             _ => assert false,
         }
-        connection.close()
     }
     assert fake_calls(state).len() == 8
 }
@@ -458,6 +486,7 @@ test "connection maps fatal read errors and rejects malformed or oversized frame
     push_read(state, .Eof)
     provide { Kernel.Fake(Shared.share(state)) } {
         let connection = LinuxConnection.from_external_fd_with_limit(8, 64)
+        defer LinuxConnection.close(move connection)
         let denied = try connection.read_request()
         assert denied.err() == .Some(bfuser.errno.Errno.EACCES)
         let short = try connection.read_request()
@@ -466,7 +495,6 @@ test "connection maps fatal read errors and rejects malformed or oversized frame
         assert large.err() == .Some(bfuser.errno.Errno.EIO)
         let truncated = try connection.read_request()
         assert truncated.err() == .Some(bfuser.errno.Errno.EIO)
-        connection.close()
     }
 }
 
@@ -475,6 +503,7 @@ test "connection writes protocol reply frames with one vectored call and maps wr
     defer Shared.release_mutex(move state)
     provide { Kernel.Fake(Shared.share(state)) } {
         let connection = LinuxConnection.from_external_fd_with_limit(9, 128)
+        defer LinuxConnection.close(move connection)
         let segments: Vec<Vec<u8>> = [[0x68, 0x65], [0x6c, 0x6c, 0x6f]]
         let frame = bfuser.protocol.encode_response(
             bfuser.values.RequestId { value: 7 },
@@ -502,7 +531,6 @@ test "connection writes protocol reply frames with one vectored call and maps wr
         assert writes[0].segments[0] == header
         assert writes[0].segments[1] == first_payload
         assert writes[0].segments[2] == second_payload
-        connection.close()
     }
 }
 
@@ -518,13 +546,13 @@ test "connection liveness retries EINTR and distinguishes POLLERR from a live de
     push_poll(state, .Err(std.os.EBADF))
     provide { Kernel.Fake(Shared.share(state)) } {
         let connection = LinuxConnection.from_external_fd_with_limit(11, 128)
+        defer LinuxConnection.close(move connection)
         assert connection.is_alive()
         assert !connection.is_alive()
         assert !connection.is_alive()
         assert connection.is_alive()
         assert connection.is_alive()
         assert !connection.is_alive()
-        connection.close()
     }
     let calls = fake_calls(state)
     assert calls.len() == 8
@@ -542,18 +570,16 @@ test "connection clone uses FUSE_DEV_IOC_CLONE and closes a failed clone" {
     defer Shared.release_mutex(move state)
     provide { Kernel.Fake(Shared.share(state)) } {
         let original = LinuxConnection.from_external_fd_with_limit(10, 128)
+        defer LinuxConnection.close(move original)
         let cloned = original.clone_fd()?
         assert cloned.raw_fd() == 11
         cloned.close()
 
         Shared.with_mutex(state, { mut s => s.ioctl_clone_errno = bfuser.errno.Errno.EINVAL.code() })
-        let failed = try original.clone_fd()
-        assert failed.err() == .Some(bfuser.errno.Errno.EINVAL)
+        assert clone_fd_error(original) == .Some(bfuser.errno.Errno.EINVAL)
 
         Shared.with_mutex(state, { mut s => { s.ioctl_clone_errno = 0; s.open_script.push(bfuser.errno.Errno.ENOENT.code()) } })
-        let unavailable = try original.clone_fd()
-        assert unavailable.err() == .Some(bfuser.errno.Errno.ENOENT)
-        original.close()
+        assert clone_fd_error(original) == .Some(bfuser.errno.Errno.ENOENT)
     }
     let calls = fake_calls(state)
     assert calls.len() == 8
@@ -573,6 +599,7 @@ test "external fd connection owns its descriptor and never unmounts" {
     push_read(state, .Eof)
     provide { Kernel.Fake(Shared.share(state)) } {
         let connection = LinuxConnection.from_external_fd_with_limit(42, 128)
+        defer LinuxConnection.close(move connection)
         let event = connection.read_request()?
         match event {
             .EndOfStream => (),
@@ -581,7 +608,6 @@ test "external fd connection owns its descriptor and never unmounts" {
         let header: [u8] = [1]
         let _ = connection.write_reply([header])?
         assert connection.is_alive()
-        connection.close()
     }
     let calls = fake_calls(state)
     assert calls.len() == 3
@@ -617,6 +643,7 @@ test "direct mount builds kernel options flags source and ACL" {
         let result = mount_direct("/mnt/test", config)?
         match result {
             .Mounted { connection, owner } => {
+                defer LinuxConnection.close(move connection)
                 assert connection.raw_fd() == 11
                 assert owner.mountpoint() == "/mnt/test"
                 assert owner.is_attached()
@@ -626,7 +653,6 @@ test "direct mount builds kernel options flags source and ACL" {
                 let again = owner.try_unmount(connection)?
                 assert again == .AlreadyDetached
                 assert connection.is_alive()
-                connection.close()
             },
             .Fallback(_) => assert false,
         }
@@ -658,8 +684,8 @@ test "direct mount defaults to nodev nosuid owner ACL and /dev/fuse source" {
         let result = mount_direct("/mnt/default", config)?
         match result {
             .Mounted { connection, owner } => {
+                defer LinuxConnection.close(move connection)
                 assert owner.is_attached()
-                connection.close()
             },
             .Fallback(_) => assert false,
         }
@@ -687,8 +713,8 @@ test "direct mount subtype supplies source and root-and-owner mounts allow_other
         let result = mount_direct("/mnt/sub", config)?
         match result {
             .Mounted { connection, owner } => {
+                defer LinuxConnection.close(move connection)
                 assert owner.mountpoint() == "/mnt/sub"
-                connection.close()
             },
             .Fallback(_) => assert false,
         }
@@ -711,23 +737,24 @@ test "mount validation and AutoUnmount fallback happen before syscalls" {
         let conflict_options: Vec<MountOption> = []
         conflict_options.push(.Suid)
         conflict_options.push(.NoSuid)
-        let conflict = try mount_direct("/mnt", fake_config(conflict_options, .Owner))
-        assert conflict.err() == .Some(bfuser.errno.Errno.EINVAL)
+        assert mount_error("/mnt", fake_config(conflict_options, .Owner)) == .Some(bfuser.errno.Errno.EINVAL)
 
         let value_options: Vec<MountOption> = []
         value_options.push(.Subtype("bad,value"))
-        let invalid = try mount_direct("/mnt", fake_config(value_options, .Owner))
-        assert invalid.err() == .Some(bfuser.errno.Errno.EINVAL)
+        assert mount_error("/mnt", fake_config(value_options, .Owner)) == .Some(bfuser.errno.Errno.EINVAL)
 
-        let nul = try mount_direct("/mnt\0bad", fake_config([], .Owner))
-        assert nul.err() == .Some(bfuser.errno.Errno.EINVAL)
+        assert mount_error("/mnt\0bad", fake_config([], .Owner)) == .Some(bfuser.errno.Errno.EINVAL)
 
         let auto_options: Vec<MountOption> = []
         auto_options.push(.AutoUnmount)
         let automatic = mount_direct("/mnt", fake_config(auto_options, .Owner))?
         match automatic {
             .Fallback(reason) => assert reason == .AutoUnmount,
-            _ => assert false,
+            .Mounted { connection, owner } => {
+                let _ = owner
+                LinuxConnection.close(move connection)
+                assert false
+            },
         }
     }
     assert fake_calls(state).len() == 0
@@ -738,8 +765,7 @@ test "direct mount failure paths close opened descriptors" {
     defer Shared.release_mutex(move open_state)
     push_open(open_state, bfuser.errno.Errno.ENOENT.code())
     provide { Kernel.Fake(Shared.share(open_state)) } {
-        let result = try mount_direct("/missing", fake_config([], .Owner))
-        assert result.err() == .Some(bfuser.errno.Errno.ENOENT)
+        assert mount_error("/missing", fake_config([], .Owner)) == .Some(bfuser.errno.Errno.ENOENT)
     }
     let open_calls = fake_calls(open_state)
     assert open_calls.len() == 1
@@ -748,8 +774,7 @@ test "direct mount failure paths close opened descriptors" {
     let stat_state = Shared.new_mutex(FakeState { fstat_errno: bfuser.errno.Errno.EACCES.code() })
     defer Shared.release_mutex(move stat_state)
     provide { Kernel.Fake(Shared.share(stat_state)) } {
-        let result = try mount_direct("/mnt", fake_config([], .Owner))
-        assert result.err() == .Some(bfuser.errno.Errno.EACCES)
+        assert mount_error("/mnt", fake_config([], .Owner)) == .Some(bfuser.errno.Errno.EACCES)
     }
     let stat_calls = fake_calls(stat_state)
     assert stat_calls.len() == 3
@@ -760,8 +785,7 @@ test "direct mount failure paths close opened descriptors" {
     push_open(device_state, 0)
     push_open(device_state, bfuser.errno.Errno.EACCES.code())
     provide { Kernel.Fake(Shared.share(device_state)) } {
-        let result = try mount_direct("/mnt", fake_config([], .Owner))
-        assert result.err() == .Some(bfuser.errno.Errno.EACCES)
+        assert mount_error("/mnt", fake_config([], .Owner)) == .Some(bfuser.errno.Errno.EACCES)
     }
     let device_calls = fake_calls(device_state)
     assert device_calls.len() == 4
@@ -771,8 +795,7 @@ test "direct mount failure paths close opened descriptors" {
     let conflict_state = Shared.new_mutex(FakeState { next_fd: 1 })
     defer Shared.release_mutex(move conflict_state)
     provide { Kernel.Fake(Shared.share(conflict_state)) } {
-        let result = try mount_direct("/mnt", fake_config([], .Owner))
-        assert result.err() == .Some(bfuser.errno.Errno.EIO)
+        assert mount_error("/mnt", fake_config([], .Owner)) == .Some(bfuser.errno.Errno.EIO)
     }
     let conflict_calls = fake_calls(conflict_state)
     assert conflict_calls.len() == 5
@@ -787,7 +810,11 @@ test "direct mount EPERM falls back and other mount errors close the device" {
         let result = mount_direct("/mnt/denied", fake_config([], .Owner))?
         match result {
             .Fallback(reason) => assert reason == .PermissionDenied,
-            _ => assert false,
+            .Mounted { connection, owner } => {
+                let _ = owner
+                LinuxConnection.close(move connection)
+                assert false
+            },
         }
     }
     let denied_calls = fake_calls(denied_state)
@@ -804,8 +831,7 @@ test "direct mount EPERM falls back and other mount errors close the device" {
     let broken_state = Shared.new_mutex(FakeState { mount_errno: bfuser.errno.Errno.EIO.code() })
     defer Shared.release_mutex(move broken_state)
     provide { Kernel.Fake(Shared.share(broken_state)) } {
-        let result = try mount_direct("/mnt/broken", fake_config([], .Owner))
-        assert result.err() == .Some(bfuser.errno.Errno.EIO)
+        assert mount_error("/mnt/broken", fake_config([], .Owner)) == .Some(bfuser.errno.Errno.EIO)
     }
     let broken_calls = fake_calls(broken_state)
     assert broken_calls.len() == 6
@@ -820,12 +846,12 @@ test "unmount skips the syscall when the connection is dead" {
         let result = mount_direct("/mnt/dead", fake_config([], .Owner))?
         match result {
             .Mounted { connection, owner } => {
+                defer LinuxConnection.close(move connection)
                 let outcome = owner.try_unmount(connection)?
                 assert outcome == .ConnectionGone
                 assert !owner.is_attached()
                 let again = owner.try_unmount(connection)?
                 assert again == .AlreadyDetached
-                connection.close()
             },
             .Fallback(_) => assert false,
         }
@@ -851,13 +877,13 @@ test "unmount EPERM requires a helper and leaves the mount retryable" {
         let result = mount_direct("/mnt/helper", fake_config([], .Owner))?
         match result {
             .Mounted { connection, owner } => {
+                defer LinuxConnection.close(move connection)
                 let first = owner.try_unmount(connection)?
                 assert first == .HelperRequired
                 assert owner.is_attached()
                 let second = owner.try_unmount(connection)?
                 assert second == .Detached
                 assert !owner.is_attached()
-                connection.close()
             },
             .Fallback(_) => assert false,
         }
@@ -878,12 +904,12 @@ test "unmount other errors preserve attachment for a later retry" {
         let result = mount_direct("/mnt/retry", fake_config([], .Owner))?
         match result {
             .Mounted { connection, owner } => {
+                defer LinuxConnection.close(move connection)
                 let first = try owner.try_unmount(connection)
                 assert first.err() == .Some(bfuser.errno.Errno.EBUSY)
                 assert owner.is_attached()
                 let second = owner.try_unmount(connection)?
                 assert second == .Detached
-                connection.close()
             },
             .Fallback(_) => assert false,
         }
@@ -901,11 +927,11 @@ test "helper unmount can mark the direct mount owner detached" {
         let result = mount_direct("/mnt/record", fake_config([], .Owner))?
         match result {
             .Mounted { connection, owner } => {
+                defer LinuxConnection.close(move connection)
                 owner.record_detached()
                 assert !owner.is_attached()
                 let outcome = owner.try_unmount(connection)?
                 assert outcome == .AlreadyDetached
-                connection.close()
             },
             .Fallback(_) => assert false,
         }
@@ -928,6 +954,7 @@ test "connection request frames decode through the protocol codec" {
     push_read(state, .Chunk(request))
     provide { Kernel.Fake(Shared.share(state)) } {
         let connection = LinuxConnection.from_external_fd_with_limit(13, 128)
+        defer LinuxConnection.close(move connection)
         let event = connection.read_request()?
         let .Request(bytes) = event else {
             assert false
@@ -941,7 +968,6 @@ test "connection request frames decode through the protocol codec" {
             return
         };
         assert name == [0x66, 0x6f, 0x6f]
-        connection.close()
     }
 }
 

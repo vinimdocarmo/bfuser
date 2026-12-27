@@ -36,6 +36,7 @@ test "privileged Linux direct mount smoke test mounts and detaches" {
         match result {
             .Fallback(_) => return,
             .Mounted { connection, owner } => {
+                defer LinuxConnection.close(move connection)
                 let mounts = std.sys.Fs.read_text("/proc/self/mounts") ?? ""
                 assert mounts.contains(mountpoint)
                 let detached = owner.try_unmount(connection)?
@@ -43,7 +44,6 @@ test "privileged Linux direct mount smoke test mounts and detaches" {
                 assert !owner.is_attached()
                 let after = std.sys.Fs.read_text("/proc/self/mounts") ?? ""
                 assert !after.contains(mountpoint)
-                connection.close()
             },
         }
     }

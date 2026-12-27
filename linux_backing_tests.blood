@@ -29,6 +29,7 @@ enum BackingCloseStep {
 struct BackingFakeState {
     open_calls: Vec<BackingOpenCall> = [],
     close_calls: Vec<BackingCloseCall> = [],
+    closed_fds: Vec<i32> = [],
     open_script: Vec<BackingOpenStep> = [],
     close_script: Vec<BackingCloseStep> = [],
     open_index: u64 = 0,
@@ -44,7 +45,7 @@ priv layer Kernel.BackingFake(move state: Shared<Mutex<BackingFakeState>>): Kern
     }
 
     fn close(fd: i32) -> () fails { std.os.Errno } {
-        let _ = fd
+        Shared.with_mutex(state, { mut s => s.closed_fds.push(fd) })
         ()
     }
 
@@ -169,6 +170,10 @@ fn backing_open_calls(state: view Shared<Mutex<BackingFakeState>>) -> Vec<Backin
 
 fn backing_close_calls(state: view Shared<Mutex<BackingFakeState>>) -> Vec<BackingCloseCall> {
     Shared.with_mutex(state, { s => s.close_calls.clone() })
+}
+
+fn backing_closed_fds(state: view Shared<Mutex<BackingFakeState>>) -> Vec<i32> {
+    Shared.with_mutex(state, { s => s.closed_fds.clone() })
 }
 
 fn backing_attr() -> bfuser.values.FileAttr {
@@ -302,6 +307,7 @@ test "managed backing IDs close through the live channel and skip after it close
     push_close_step(live_state, .Succeed)
     provide { Kernel.BackingFake(Shared.share(live_state)) } {
         let connection = LinuxConnection.from_external_fd_with_limit(10, 128)
+        defer LinuxConnection.close(move connection)
         let channel = connection.backing_channel()
         defer BackingChannel.close(move channel)
         assert channel.is_alive()
@@ -309,7 +315,6 @@ test "managed backing IDs close through the live channel and skip after it close
         assert backing.raw() == 9
         assert backing.wire() == bfuser.filesystem.BackingId { raw: 9 }
         backing.close()
-        connection.close()
     }
     let live_opens = backing_open_calls(live_state)
     assert live_opens.len() == 1
@@ -327,6 +332,7 @@ test "managed backing IDs close through the live channel and skip after it close
         let backing = BackingId.create(channel, 22) catch {
             error => {
                 channel.close()
+                LinuxConnection.close(move connection)
                 fail error
             },
         }
@@ -337,6 +343,96 @@ test "managed backing IDs close through the live channel and skip after it close
     }
     assert backing_open_calls(dead_state).len() == 1
     assert backing_close_calls(dead_state).is_empty()
+}
+
+test "managed ID retained across connection close skips the stale descriptor ioctl" {
+    let state = Shared.new_mutex(BackingFakeState {})
+    defer Shared.release_mutex(move state)
+    push_open_step(state, .Return(0x31))
+    provide { Kernel.BackingFake(Shared.share(state)) } {
+        let connection = LinuxConnection.from_external_fd_with_limit(80, 128)
+        let channel = connection.backing_channel()
+        let backing = BackingId.create(channel, 90) catch {
+            error => {
+                channel.close()
+                LinuxConnection.close(move connection)
+                fail error
+            },
+        }
+        channel.close()
+        LinuxConnection.close(move connection)
+        backing.close()
+    }
+    assert backing_close_calls(state).is_empty()
+    let closed = backing_closed_fds(state)
+    assert closed.len() == 1
+    assert closed[0] == 80
+}
+
+test "retained channel keeps the connection descriptor open across close" {
+    let state = Shared.new_mutex(BackingFakeState {})
+    defer Shared.release_mutex(move state)
+    push_open_step(state, .Return(0x41))
+    push_close_step(state, .Succeed)
+    provide { Kernel.BackingFake(Shared.share(state)) } {
+        let connection = LinuxConnection.from_external_fd_with_limit(81, 128)
+        let channel = connection.backing_channel()
+        let backing = BackingId.create(channel, 91) catch {
+            error => {
+                channel.close()
+                LinuxConnection.close(move connection)
+                fail error
+            },
+        }
+        LinuxConnection.close(move connection)
+        assert channel.is_alive()
+        assert channel.raw_fd() == 81
+        assert backing_closed_fds(state).is_empty()
+        backing.close()
+        assert backing_closed_fds(state).is_empty()
+        channel.close()
+        let closed = backing_closed_fds(state)
+        assert closed.len() == 1
+        assert closed[0] == 81
+    }
+    let closes = backing_close_calls(state)
+    assert closes.len() == 1
+    assert closes[0] == BackingCloseCall { device_fd: 81, backing_id: 0x41 }
+}
+
+test "multiple connection channels share one lifetime and delay descriptor close" {
+    let state = Shared.new_mutex(BackingFakeState {})
+    defer Shared.release_mutex(move state)
+    push_open_step(state, .Return(0x51))
+    push_close_step(state, .Succeed)
+    provide { Kernel.BackingFake(Shared.share(state)) } {
+        let connection = LinuxConnection.from_external_fd_with_limit(82, 128)
+        let first = connection.backing_channel()
+        let second = connection.backing_channel()
+        assert first.raw_fd() == 82
+        assert second.raw_fd() == 82
+        let backing = BackingId.create(first, 92) catch {
+            error => {
+                first.close()
+                second.close()
+                LinuxConnection.close(move connection)
+                fail error
+            },
+        }
+        LinuxConnection.close(move connection)
+        assert backing_closed_fds(state).is_empty()
+        first.close()
+        assert backing_closed_fds(state).is_empty()
+        backing.close()
+        assert backing_closed_fds(state).is_empty()
+        second.close()
+        let closed = backing_closed_fds(state)
+        assert closed.len() == 1
+        assert closed[0] == 82
+    }
+    let closes = backing_close_calls(state)
+    assert closes.len() == 1
+    assert closes[0] == BackingCloseCall { device_fd: 82, backing_id: 0x51 }
 }
 
 test "shared channel handles keep managed closes alive until the last handle closes" {

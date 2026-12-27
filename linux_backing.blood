@@ -56,30 +56,34 @@ pub fn BackingEligibility.is_eligible(eligibility: BackingEligibility) -> bool {
     eligibility == .Eligible
 }
 
-/// Shared liveness state for one Linux connection's backing registrations. The connection
-/// owns the strong channel; managed IDs retain only an observer reference, so a closed
-/// connection causes subsequent managed closes to skip the ioctl.
+/// Shared lifetime state for one Linux connection. The connection owns one strong handle;
+/// `BackingChannel.share` adds strong handles that keep the descriptor open, while managed
+/// IDs retain only an observer reference (upstream `Weak<DevFuse>`). All descriptor closes
+/// and backing ioctls run under this state's mutex so close cannot race an ioctl on a reused
+/// descriptor.
 @derive(Copy)
 struct BackingChannelState {
     priv fd: i32,
     priv owners: u64,
 }
 
-/// A connection's backing liveness handle. `LinuxConnection` supplies one and passes it to
-/// managed IDs through `BackingId.create` or `BackingId.wrap_raw`. Additional strong handles
-/// can be shared; closing the last strong handle marks the connection dead.
+/// A connection's backing liveness handle. `LinuxConnection` owns one strong handle and
+/// `LinuxConnection.backing_channel()` shares that same lifetime. Closing the last strong
+/// handle closes the owned device descriptor.
 pub linear struct BackingChannel {
     priv state: Shared<Mutex<BackingChannelState>>,
 }
 
+/// Take ownership of `device_fd` as a standalone channel. The last close releases the
+/// descriptor through `Kernel.close`.
 pub fn BackingChannel.new(device_fd: i32) -> BackingChannel {
     BackingChannel {
         state: Shared.new_mutex(BackingChannelState { fd: device_fd, owners: 1 }),
     }
 }
 
-/// Add a strong handle that keeps the connection's backing channel alive until it is
-/// closed. Mirrors upstream `Channel` cloning over an `Arc<DevFuse>`.
+/// Add a strong handle over the same connection lifetime. The descriptor stays open until
+/// every strong handle closes.
 pub fn BackingChannel.share(channel: BackingChannel) -> BackingChannel {
     Shared.with_mutex(channel.state, { mut s => { s.owners += 1 } })
     BackingChannel { state: channel.state.share() }
@@ -89,24 +93,41 @@ pub fn BackingChannel.is_alive(channel: BackingChannel) -> bool {
     Shared.with_mutex(channel.state, { s => s.owners > 0 })
 }
 
-/// Releases one strong handle. The channel is dead only after the last strong handle
-/// closes; managed ID observers keep their shared state alive until they are consumed.
-pub fn BackingChannel.close(move channel: BackingChannel) -> () {
+/// The owned descriptor, or `-1` after the last strong handle closed it.
+pub fn BackingChannel.raw_fd(channel: BackingChannel) -> i32 {
+    Shared.with_mutex(channel.state, { s => s.fd })
+}
+
+fn close_descriptor_quiet(fd: i32) needs { Kernel } {
+    let closed: bool = try {
+        Kernel.close(fd)?
+        true
+    } catch {
+        std.os.Errno { code } => {
+            let _ = code
+            false
+        }
+    };
+    let _ = closed
+    ()
+}
+
+/// Releases one strong handle under the lifetime lock. Closing the last strong handle
+/// closes the owned descriptor before releasing the lock, so managed open or close cannot
+/// observe or use a stale descriptor number.
+pub fn BackingChannel.close(move channel: BackingChannel) -> () needs { Kernel } {
     let BackingChannel { state } = move channel
     Shared.with_mutex(state, { mut s => {
         if s.owners > 0 {
             s.owners -= 1
+            if s.owners == 0 {
+                let fd = s.fd
+                s.fd = -1
+                close_descriptor_quiet(fd)
+            }
         }
     } })
     Shared.release_mutex(move state)
-}
-
-fn live_fd(state: Shared<Mutex<BackingChannelState>>) -> Option<i32> {
-    Shared.with_mutex(state, { s => if s.owners > 0 { .Some(s.fd) } else { .None } })
-}
-
-fn channel_live_fd(channel: BackingChannel) -> Option<i32> {
-    live_fd(channel.state)
 }
 
 fn observer(
@@ -117,6 +138,30 @@ fn observer(
 
 fn backing_mapped(error: std.os.Errno) -> bfuser.errno.Errno {
     bfuser.errno.Errno.from_i32(error.code)
+}
+
+fn backing_open_locked(
+    fuse_dev_fd: i32,
+    backing_fd: i32,
+) -> Result<u32, bfuser.errno.Errno> needs { Kernel } {
+    try BackingId.create_raw(fuse_dev_fd, backing_fd)
+}
+
+fn backing_close_quiet(
+    fuse_dev_fd: i32,
+    backing_id: u32,
+) -> () needs { Kernel } {
+    let closed: bool = try {
+        BackingId.close_raw(fuse_dev_fd, backing_id)?
+        true
+    } catch {
+        error => {
+            let _ = error
+            false
+        },
+    };
+    let _ = closed
+    ()
 }
 
 /// A managed backing registration tied to one connection. Blood has no destructor, so a
@@ -162,15 +207,23 @@ pub fn BackingId.close_raw(
 /// Register `backing_fd` on a connection's `channel` and return a managed ID. The kernel
 /// refuses registration unless passthrough was negotiated and the connection is eligible;
 /// failures such as `EPERM`, `EINVAL`, `EBADF`, `ELOOP`, and `EOPNOTSUPP` are preserved.
+/// The lifetime lock is held through the ioctl so a concurrent last channel close cannot
+/// close or recycle the descriptor first.
 pub fn BackingId.create(
     channel: BackingChannel,
     backing_fd: i32,
 ) -> BackingId needs { Kernel } fails { bfuser.errno.Errno } {
-    let device_fd = match channel_live_fd(channel) {
-        .Some(fd) => fd,
-        .None => fail bfuser.errno.Errno.ENODEV,
-    };
-    let raw = BackingId.create_raw(device_fd, backing_fd)?
+    let outcome: Result<u32, bfuser.errno.Errno> = Shared.with_mutex(channel.state, { s => {
+        if s.owners == 0 {
+            .Err(bfuser.errno.Errno.ENODEV)
+        } else {
+            backing_open_locked(s.fd, backing_fd)
+        }
+    } })
+    let raw = match outcome {
+        .Ok(id) => id,
+        .Err(error) => fail error,
+    }
     BackingId { raw, state: observer(channel) }
 }
 
@@ -201,24 +254,17 @@ pub fn BackingId.into_raw(move backing: BackingId) -> u32 {
 }
 
 /// Consume this managed ID, sending `FUSE_DEV_IOC_BACKING_CLOSE` only if its connection
-/// still exists. Kernel close errors are ignored, matching upstream `Drop` behavior.
+/// still exists. Kernel close errors are ignored, matching upstream `Drop` behavior. The
+/// lifetime lock is held through the ioctl so the last channel close cannot close and
+/// recycle the descriptor mid-call; once the lock is released the descriptor is either
+/// still open or marked closed before a close could run.
 pub fn BackingId.close(move backing: BackingId) -> () needs { Kernel } {
     let BackingId { raw, state } = move backing
-    match live_fd(state) {
-        .Some(device_fd) => {
-            let closed: bool = try {
-                Kernel.ioctl_backing_close(device_fd, raw)?
-                true
-            } catch {
-                std.os.Errno { code } => {
-                    let _ = code
-                    false
-                }
-            };
-            let _ = closed
-        },
-        .None => (),
-    }
+    Shared.with_mutex(state, { s => {
+        if s.owners > 0 {
+            backing_close_quiet(s.fd, raw)
+        }
+    } })
     Shared.release_mutex(move state)
 }
 
