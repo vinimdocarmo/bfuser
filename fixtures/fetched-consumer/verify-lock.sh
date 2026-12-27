@@ -4,7 +4,7 @@
 set -euo pipefail
 
 CANONICAL_URL="https://github.com/vinimdocarmo/bfuser.git"
-CAPS_LINE="[.Env, .Fs, .Process, .Stdio]"
+CAPS_LINE="[.Clock, .Env, .Fs, .Process, .Scheduler, .Stdio]"
 DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
 
 usage() {

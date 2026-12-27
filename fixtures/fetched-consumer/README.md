@@ -37,11 +37,13 @@ resolves a tag pin independently with `git ls-remote`, then uses a fresh
 byte-identical and that `pkg info` reports the locked version, commit prefix,
 and hash.
 
-The consumer manifest grants only the capabilities its call path reaches:
-`.Env`, `.Fs`, `.Process`, and `.Stdio`, plus `allow_ffi: true` and an empty
-`ffi: Ffi {}` for root-provided `std.os.Libc`. Its root `provide` lists the
-documented public production services and `SyncFilesystem.Adapter`, and points
-at the consumer's own `Filesystem.Consumer` layer.
+The consumer grants `.Clock`, `.Env`, `.Fs`, `.Process`, `.Scheduler`, and
+`.Stdio` to bfuser. Blood checks the fetched package's background helpers and
+examples as well as definitions called by this fixture. The manifest also sets
+`allow_ffi: true` and an empty `ffi: Ffi {}` for root-provided `std.os.Libc`.
+Its root `provide` lists the documented public production services and
+`SyncFilesystem.Adapter`, and points at the consumer's own `Filesystem.Consumer`
+layer.
 
 ## Portable smoke
 
