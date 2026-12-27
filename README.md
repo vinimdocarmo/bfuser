@@ -7,8 +7,11 @@ The pure protocol codec adds Linux FUSE ABI 7.47 request, reply, notification, a
 negotiation records without OS calls. Mounting and serving requests are tracked in
 [the Linux parity issue](https://github.com/vinimdocarmo/bfuser/issues/1).
 
-Run `blood check` and `blood test` from the package root. The tests do not need a FUSE
-device or mount privileges.
+Run `blood check` and `blood test --skip-tag live` from the package root for the mount-free
+suite; it does not need a FUSE device or mount privileges. Tests tagged `live` exercise real
+mounts and helper handoffs on GNU/Linux with `/dev/fuse`; select them explicitly with
+`blood test --tag live` (use `--skip-tag live-unprivileged` as root, or
+`--tag live-unprivileged` as a non-root user with a helper).
 
 ## Documentation
 

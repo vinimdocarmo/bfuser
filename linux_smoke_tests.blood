@@ -1,9 +1,8 @@
 namespace bfuser.linux
 
+@tag("live")
+@target(os: "linux")
 test "privileged Linux direct mount smoke test mounts and detaches" {
-    if !std.os.linux() {
-        return
-    }
     provide { std.sys.Host, std.os.Libc, MountSyscalls.Native, NativeWritevSys, Kernel.Libc } {
         let dir = std.test.TempDir.with_prefix("bfuser-smoke")?
         defer std.test.TempDir.close_quiet(move dir)
@@ -20,21 +19,12 @@ test "privileged Linux direct mount smoke test mounts and detaches" {
         let init = init_options(config)?
         assert init.page_size > 0
 
-        let result = try {
-            mount_direct(mountpoint, config)?
-        } catch {
-            err => {
-                if err == bfuser.errno.Errno.ENOENT
-                    || err == bfuser.errno.Errno.EACCES
-                    || err == bfuser.errno.Errno.EPERM
-                    || err == bfuser.errno.Errno.ENODEV {
-                    return
-                }
-                fail err
-            },
-        };
+        let result = mount_direct(mountpoint, config)?
         match result {
-            .Fallback(_) => return,
+            .Fallback(_) => {
+                assert false
+                return
+            },
             .Mounted { connection, owner } => {
                 defer LinuxConnection.close(move connection)
                 let mounts = std.sys.Fs.read_text("/proc/self/mounts") ?? ""

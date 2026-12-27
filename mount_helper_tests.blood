@@ -182,10 +182,12 @@ test "captured helper output stays bounded without blocking on a full pipe" {
     provide { Native, std.sys.SystemFs, std.sys.SystemEnv, std.mem.Arena } {
         let dir = std.r#test.TempDir.with_prefix("bfuser-mount-helper")?
         defer std.r#test.TempDir.close_quiet(move dir)
+        // Concurrent writers exercise legal cross-stream interleaving without a
+        // pipeline that can emit a SIGPIPE diagnostic on inherited signal masks.
         let script = write_script(
             std.r#test.TempDir.path(dir),
             "large.sh",
-            "yes o | head -c 70000\nyes e | head -c 70000 >&2\nexit 4\n",
+            "awk 'BEGIN { for (i = 0; i < 70000; i++) printf \"o\" }' &\nawk 'BEGIN { for (i = 0; i < 70000; i++) printf \"e\" }' >&2 &\nwait\nexit 4\n",
         )?
         let started = start_captured_helper(c"/bin/sh", c"", script)?
         close_fd(started.receive_sock)
@@ -195,8 +197,12 @@ test "captured helper output stays bounded without blocking on a full pipe" {
         assert output.stderr_truncated
         assert output.stdout.len() == 65536
         assert output.stderr.len() == 65536
-        assert output.stdout[0] == 111
-        assert output.stderr[0] == 101
+        for i in 0..output.stdout.len() {
+            assert output.stdout[i] == 111
+        }
+        for i in 0..output.stderr.len() {
+            assert output.stderr[i] == 101
+        }
     }
 }
 
