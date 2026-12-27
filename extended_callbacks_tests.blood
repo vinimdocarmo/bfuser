@@ -1,0 +1,1389 @@
+namespace bfuser.session
+
+priv fn ext_id(value: u64) -> bfuser.values.RequestId {
+    bfuser.values.RequestId { value }
+}
+
+priv fn ext_ino(value: u64) -> bfuser.values.INodeNo {
+    bfuser.values.INodeNo { value }
+}
+
+priv fn ext_req(id: u64) -> bfuser.filesystem.RequestContext {
+    bfuser.filesystem.RequestContext {
+        id: ext_id(id),
+        uid: .Some(1000),
+        gid: .Some(1001),
+        pid: 42,
+    }
+}
+
+priv fn ext_req_for(uid: u32, pid: u32) -> bfuser.filesystem.RequestContext {
+    bfuser.filesystem.RequestContext {
+        id: ext_id(900),
+        uid: .Some(uid),
+        gid: .Some(2000),
+        pid,
+    }
+}
+
+priv fn ext_frame(opcode: u32, unique: u64, nodeid: u64, payload: [u8]) -> Vec<u8> {
+    ext_frame_for(opcode, unique, nodeid, 1000, 1001, 42, payload)
+}
+
+priv fn ext_frame_for(
+    opcode: u32,
+    unique: u64,
+    nodeid: u64,
+    uid: u32,
+    gid: u32,
+    pid: u32,
+    payload: [u8],
+) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(40 + payload.len())
+    out.push_u32_le((40 + payload.len()).to_u32())
+    out.push_u32_le(opcode)
+    out.push_u64_le(unique)
+    out.push_u64_le(nodeid)
+    out.push_u32_le(uid)
+    out.push_u32_le(gid)
+    out.push_u32_le(pid)
+    out.push_u16_le(0)
+    out.push_u16_le(0)
+    out.push_bytes(payload)
+    out.into_vec()
+}
+
+priv fn ext_init_frame(unique: u64, offered: bfuser.flags.InitFlags) -> Vec<u8> {
+    let payload = std.bytes.Bytes.with_capacity(16)
+    payload.push_u32_le(7)
+    payload.push_u32_le(47)
+    payload.push_u32_le(0x20000)
+    payload.push_u32_le((offered.bits & 0xffff_ffff).to_u32())
+    ext_frame(26, unique, 0, payload.into_vec())
+}
+
+priv fn ext_options() -> bfuser.protocol.InitOptions {
+    bfuser.protocol.InitOptions {
+        default_permissions: false,
+        acl: .Owner,
+        page_size: 4096,
+    }
+}
+
+priv fn ext_names() -> Vec<Vec<u8>> {
+    [
+        [117, 115, 101, 114, 46, 97],
+        [117, 115, 101, 114, 46, 98],
+    ]
+}
+
+priv fn ext_setxattr_payload(
+    name: [u8],
+    value: [u8],
+    size: u32,
+    flags: i32,
+    extended: bool,
+    ext_bits: u32,
+) -> Vec<u8> {
+    let payload = std.bytes.Bytes.new()
+    payload.push_u32_le(size)
+    payload.push_u32_le(flags.to_u32())
+    if extended {
+        payload.push_u32_le(ext_bits)
+        payload.push_u32_le(0)
+    }
+    payload.push_bytes(name)
+    payload.push_byte(0)
+    payload.push_bytes(value)
+    payload.into_vec()
+}
+
+priv fn ext_lock_payload(fh: u64, owner: u64, start: u64, end: u64, raw_type: u32, pid: u32, flags: u32) -> Vec<u8> {
+    let payload = std.bytes.Bytes.with_capacity(48)
+    payload.push_u64_le(fh)
+    payload.push_u64_le(owner)
+    payload.push_u64_le(start)
+    payload.push_u64_le(end)
+    payload.push_u32_le(raw_type)
+    payload.push_u32_le(pid)
+    payload.push_u32_le(flags)
+    payload.push_u32_le(0)
+    payload.into_vec()
+}
+
+priv fn ext_ioctl_payload(
+    fh: u64,
+    flags: u32,
+    cmd: u32,
+    in_size: u32,
+    out_size: u32,
+    data: [u8],
+) -> Vec<u8> {
+    let payload = std.bytes.Bytes.with_capacity(32 + data.len())
+    payload.push_u64_le(fh)
+    payload.push_u32_le(flags)
+    payload.push_u32_le(cmd)
+    payload.push_u64_le(0)
+    payload.push_u32_le(in_size)
+    payload.push_u32_le(out_size)
+    payload.push_bytes(data)
+    payload.into_vec()
+}
+
+priv fn ext_poll_payload(fh: u64, kh: u64, flags: u32, events: u32) -> Vec<u8> {
+    let payload = std.bytes.Bytes.with_capacity(24)
+    payload.push_u64_le(fh)
+    payload.push_u64_le(kh)
+    payload.push_u32_le(flags)
+    payload.push_u32_le(events)
+    payload.into_vec()
+}
+
+test "sync extended callbacks keep upstream ENOSYS defaults and statfs units" {
+    let outbox = ReplyOutbox.new()
+    defer outbox.release()
+    let req = ext_req(1)
+    let ino = bfuser.values.INodeNo.ROOT
+    let handle = bfuser.values.FileHandle { value: 9 }
+    let owner = bfuser.values.LockOwner { value: 10 }
+    provide { SyncFilesystem.Default } {
+        let access: Reply<()> = outbox.reply(ext_id(1))
+        SyncFilesystem.access(req, ino, bfuser.flags.AccessFlags.R_OK, move access)
+        let set: Reply<()> = outbox.reply(ext_id(2))
+        SyncFilesystem.setxattr(req, ino, [117], [1], bfuser.flags.XattrFlags.empty(), false, move set)
+        let get: Reply<bfuser.filesystem.XattrReply> = outbox.reply(ext_id(3))
+        SyncFilesystem.getxattr(req, ino, [117], 0, move get)
+        let list: Reply<bfuser.filesystem.XattrReply> = outbox.reply(ext_id(4))
+        SyncFilesystem.listxattr(req, ino, 0, move list)
+        let remove: Reply<()> = outbox.reply(ext_id(5))
+        SyncFilesystem.removexattr(req, ino, [117], move remove)
+        let getlk: Reply<bfuser.filesystem.LockReply> = outbox.reply(ext_id(6))
+        SyncFilesystem.getlk(req, ino, handle, owner, bfuser.filesystem.LockRange { start: 0, end: 10 }, .Read, move getlk)
+        let setlk: Reply<()> = outbox.reply(ext_id(7))
+        SyncFilesystem.setlk(req, ino, handle, bfuser.filesystem.SetLock {
+            owner,
+            range: bfuser.filesystem.LockRange { start: 0, end: 10 },
+            lock_type: .Write,
+            pid: 11,
+            wait: false,
+        }, move setlk)
+        let flock: Reply<()> = outbox.reply(ext_id(8))
+        SyncFilesystem.flock(req, ino, handle, owner, .Write, 11, true, move flock)
+        let bmap: Reply<bfuser.filesystem.BlockReply> = outbox.reply(ext_id(9))
+        SyncFilesystem.bmap(req, ino, 4096, 0, move bmap)
+        let ioctl: Reply<bfuser.filesystem.IoctlReply> = outbox.reply(ext_id(10))
+        SyncFilesystem.ioctl(req, ino, handle, bfuser.flags.IoctlFlags.empty(), 7, [1], 8, move ioctl)
+        let poll: Reply<bfuser.flags.PollEvents> = outbox.reply(ext_id(11))
+        SyncFilesystem.poll(req, ino, handle, bfuser.flags.PollEvents.POLLIN, .None, move poll)
+        let syncfs: Reply<()> = outbox.reply(ext_id(12))
+        SyncFilesystem.syncfs(req, ino, move syncfs)
+    }
+    let messages = outbox.take()
+    assert messages.len() == 12
+    for message in move messages {
+        let .Error(error) = message.outcome else {
+            assert false
+            return
+        }
+        assert error == bfuser.errno.Errno.ENOSYS
+    }
+
+    let stats_box = ReplyOutbox.new()
+    defer stats_box.release()
+    provide { SyncFilesystem.Default } {
+        let stats: Reply<bfuser.filesystem.StatfsReply> = stats_box.reply(ext_id(13))
+        SyncFilesystem.statfs(req, ino, move stats)
+    }
+    let stats_messages = stats_box.take()
+    assert stats_messages.len() == 1
+    let .Statfs(stats) = stats_messages[0].outcome else {
+        assert false
+        return
+    }
+    assert stats.blocks == 0
+    assert stats.blocks_free == 0
+    assert stats.blocks_available == 0
+    assert stats.files == 0
+    assert stats.files_free == 0
+    assert stats.block_size == 512
+    assert stats.name_limit == 255
+    assert stats.fragment_size == 0
+}
+
+priv layer ExtSyncSetLkOnly: SyncFilesystem {
+    fn setlk(
+        req: bfuser.filesystem.RequestContext,
+        ino: bfuser.values.INodeNo,
+        handle: bfuser.values.FileHandle,
+        lock: bfuser.filesystem.SetLock,
+        move reply: Reply<()>,
+    ) -> () {
+        assert req == ext_req(21)
+        assert ino == bfuser.values.INodeNo.ROOT
+        assert handle.value == 5
+        assert lock.owner.value == 6
+        assert lock.range.start == 0
+        assert lock.range.end == std.i64.MAX.to_u64()
+        assert lock.lock_type == .Read
+        assert lock.pid == 77
+        assert lock.wait
+        let _ = reply.complete(())
+    }
+}
+
+test "sync flock default forwards the whole-file range to setlk" {
+    let outbox = ReplyOutbox.new()
+    defer outbox.release()
+    provide { ExtSyncSetLkOnly } {
+        let reply: Reply<()> = outbox.reply(ext_id(21))
+        SyncFilesystem.flock(
+            ext_req(21),
+            bfuser.values.INodeNo.ROOT,
+            bfuser.values.FileHandle { value: 5 },
+            bfuser.values.LockOwner { value: 6 },
+            .Read,
+            77,
+            true,
+            move reply,
+        )
+    }
+    let messages = outbox.take()
+    assert messages.len() == 1
+    let .Empty = messages[0].outcome else {
+        assert false
+        return
+    }
+}
+
+priv layer ExtXattrFs: bfuser.filesystem.Filesystem {
+    fn statfs(_req: bfuser.filesystem.RequestContext, _ino: bfuser.values.INodeNo) -> bfuser.filesystem.StatfsReply fails { bfuser.errno.Errno } {
+        bfuser.filesystem.StatfsReply {
+            blocks: 10,
+            blocks_free: 8,
+            blocks_available: 6,
+            files: 5,
+            files_free: 4,
+            block_size: 4096,
+            name_limit: 255,
+            fragment_size: 1024,
+        }
+    }
+
+    fn access(
+        _req: bfuser.filesystem.RequestContext,
+        _ino: bfuser.values.INodeNo,
+        mask: bfuser.flags.AccessFlags,
+    ) -> () fails { bfuser.errno.Errno } {
+        if mask == bfuser.flags.AccessFlags.R_OK.union(bfuser.flags.AccessFlags.X_OK) {
+            ()
+        } else {
+            fail bfuser.errno.Errno.EACCES
+        }
+    }
+
+    fn setxattr(
+        _req: bfuser.filesystem.RequestContext,
+        _ino: bfuser.values.INodeNo,
+        name: [u8],
+        value: [u8],
+        flags: bfuser.flags.XattrFlags,
+        kill_sgid: bool,
+    ) -> () fails { bfuser.errno.Errno } {
+        assert name.len() == 6
+        assert name[0] == 117 && name[5] == 97
+        assert value.len() == 3
+        assert value[0] == 0 && value[1] == 255 && value[2] == 7
+        assert flags == bfuser.flags.XattrFlags.XATTR_REPLACE
+        assert kill_sgid
+        ()
+    }
+
+    fn getxattr(
+        _req: bfuser.filesystem.RequestContext,
+        _ino: bfuser.values.INodeNo,
+        name: [u8],
+        size: u32,
+    ) -> bfuser.filesystem.XattrReply fails { bfuser.errno.Errno } {
+        if name.len() == 4 && name[0] == 109 {
+            fail bfuser.errno.Errno.NO_XATTR
+        }
+        let value: Vec<u8> = [1, 2, 3, 4]
+        bfuser.filesystem.XattrReply.from_bytes(move value, size)?
+    }
+
+    fn listxattr(
+        _req: bfuser.filesystem.RequestContext,
+        _ino: bfuser.values.INodeNo,
+        size: u32,
+    ) -> bfuser.filesystem.XattrReply fails { bfuser.errno.Errno } {
+        let names = ext_names()
+        bfuser.filesystem.XattrReply.from_names(move names, size)?
+    }
+
+    fn removexattr(
+        _req: bfuser.filesystem.RequestContext,
+        _ino: bfuser.values.INodeNo,
+        name: [u8],
+    ) -> () fails { bfuser.errno.Errno } {
+        if name.len() == 1 && name[0] == 109 {
+            fail bfuser.errno.Errno.NO_XATTR
+        }
+        ()
+    }
+}
+
+test "sync adapter forwards statfs access and xattr callbacks" {
+    let outbox = ReplyOutbox.new()
+    defer outbox.release()
+    let ino = bfuser.values.INodeNo.ROOT
+    provide { ExtXattrFs, SyncFilesystem.Adapter } {
+        let stats: Reply<bfuser.filesystem.StatfsReply> = outbox.reply(ext_id(1))
+        SyncFilesystem.statfs(ext_req(1), ino, move stats)
+        let access_ok: Reply<()> = outbox.reply(ext_id(2))
+        SyncFilesystem.access(
+            ext_req(2),
+            ino,
+            bfuser.flags.AccessFlags.R_OK.union(bfuser.flags.AccessFlags.X_OK),
+            move access_ok,
+        )
+        let access_no: Reply<()> = outbox.reply(ext_id(3))
+        SyncFilesystem.access(ext_req(3), ino, bfuser.flags.AccessFlags.W_OK, move access_no)
+        let set: Reply<()> = outbox.reply(ext_id(4))
+        SyncFilesystem.setxattr(
+            ext_req(4),
+            ino,
+            [117, 115, 101, 114, 46, 97],
+            [0, 255, 7],
+            bfuser.flags.XattrFlags.XATTR_REPLACE,
+            true,
+            move set,
+        )
+        let size: Reply<bfuser.filesystem.XattrReply> = outbox.reply(ext_id(5))
+        SyncFilesystem.getxattr(ext_req(5), ino, [117], 0, move size)
+        let exact: Reply<bfuser.filesystem.XattrReply> = outbox.reply(ext_id(6))
+        SyncFilesystem.getxattr(ext_req(6), ino, [117], 4, move exact)
+        let short: Reply<bfuser.filesystem.XattrReply> = outbox.reply(ext_id(7))
+        SyncFilesystem.getxattr(ext_req(7), ino, [117], 3, move short)
+        let missing: Reply<bfuser.filesystem.XattrReply> = outbox.reply(ext_id(8))
+        SyncFilesystem.getxattr(ext_req(8), ino, [109, 105, 115, 115], 0, move missing)
+        let list_size: Reply<bfuser.filesystem.XattrReply> = outbox.reply(ext_id(9))
+        SyncFilesystem.listxattr(ext_req(9), ino, 0, move list_size)
+        let list_exact: Reply<bfuser.filesystem.XattrReply> = outbox.reply(ext_id(10))
+        SyncFilesystem.listxattr(ext_req(10), ino, 14, move list_exact)
+        let list_short: Reply<bfuser.filesystem.XattrReply> = outbox.reply(ext_id(11))
+        SyncFilesystem.listxattr(ext_req(11), ino, 13, move list_short)
+        let remove_ok: Reply<()> = outbox.reply(ext_id(12))
+        SyncFilesystem.removexattr(ext_req(12), ino, [117], move remove_ok)
+        let remove_missing: Reply<()> = outbox.reply(ext_id(13))
+        SyncFilesystem.removexattr(ext_req(13), ino, [109], move remove_missing)
+    }
+    let messages = outbox.take()
+    assert messages.len() == 13
+    let .Statfs(stats) = messages[0].outcome else {
+        assert false
+        return
+    }
+    assert stats.blocks == 10
+    assert stats.blocks_free == 8
+    assert stats.blocks_available == 6
+    assert stats.files == 5
+    assert stats.files_free == 4
+    assert stats.block_size == 4096
+    assert stats.name_limit == 255
+    assert stats.fragment_size == 1024
+    let .Empty = messages[1].outcome else {
+        assert false
+        return
+    }
+    let .Error(access_error) = messages[2].outcome else {
+        assert false
+        return
+    }
+    assert access_error == bfuser.errno.Errno.EACCES
+    let .Empty = messages[3].outcome else {
+        assert false
+        return
+    }
+    let .Xattr(get_size) = messages[4].outcome else {
+        assert false
+        return
+    }
+    let .Size(get_size_value) = get_size else {
+        assert false
+        return
+    }
+    assert get_size_value == 4
+    let .Xattr(get_data) = messages[5].outcome else {
+        assert false
+        return
+    }
+    let .Data(get_bytes) = get_data else {
+        assert false
+        return
+    }
+    assert get_bytes == [1, 2, 3, 4]
+    let .Error(get_short) = messages[6].outcome else {
+        assert false
+        return
+    }
+    assert get_short == bfuser.errno.Errno.ERANGE
+    let .Error(get_missing) = messages[7].outcome else {
+        assert false
+        return
+    }
+    assert get_missing == bfuser.errno.Errno.NO_XATTR
+    let .Xattr(list_size_reply) = messages[8].outcome else {
+        assert false
+        return
+    }
+    let .Size(list_len) = list_size_reply else {
+        assert false
+        return
+    }
+    assert list_len == 14
+    let .Xattr(list_data_reply) = messages[9].outcome else {
+        assert false
+        return
+    }
+    let .Data(list_data) = list_data_reply else {
+        assert false
+        return
+    }
+    assert list_data == [117, 115, 101, 114, 46, 97, 0, 117, 115, 101, 114, 46, 98, 0]
+    let .Error(list_short_error) = messages[10].outcome else {
+        assert false
+        return
+    }
+    assert list_short_error == bfuser.errno.Errno.ERANGE
+    let .Empty = messages[11].outcome else {
+        assert false
+        return
+    }
+    let .Error(remove_missing_error) = messages[12].outcome else {
+        assert false
+        return
+    }
+    assert remove_missing_error == bfuser.errno.Errno.NO_XATTR
+}
+
+priv layer ExtOpsFs: bfuser.filesystem.Filesystem {
+    fn getlk(
+        _req: bfuser.filesystem.RequestContext,
+        ino: bfuser.values.INodeNo,
+        handle: bfuser.values.FileHandle,
+        owner: bfuser.values.LockOwner,
+        range: bfuser.filesystem.LockRange,
+        lock_type: bfuser.flags.LockType,
+    ) -> bfuser.filesystem.LockReply fails { bfuser.errno.Errno } {
+        assert ino.value == 9
+        assert handle.value == 3
+        assert owner.value == 4
+        assert range.start == 10
+        assert range.end == 20
+        assert lock_type == .Read
+        bfuser.filesystem.LockReply {
+            start: 100,
+            end: 200,
+            lock_type: .Write,
+            pid: 55,
+        }
+    }
+
+    fn setlk(
+        _req: bfuser.filesystem.RequestContext,
+        ino: bfuser.values.INodeNo,
+        handle: bfuser.values.FileHandle,
+        lock: bfuser.filesystem.SetLock,
+    ) -> () fails { bfuser.errno.Errno } {
+        assert ino.value == 9
+        assert handle.value == 3
+        assert lock.owner.value == 4
+        if lock.lock_type is .Unlock {
+            assert lock.range.start == 0
+            assert lock.range.end == 5
+            assert lock.pid == 0
+            assert !lock.wait
+            ()
+        } else {
+            assert lock.lock_type is .Write
+            assert lock.range.start == 10
+            assert lock.range.end == 20
+            assert lock.pid == 44
+            assert lock.wait
+            fail bfuser.errno.Errno.EAGAIN
+        }
+    }
+
+    fn flock(
+        _req: bfuser.filesystem.RequestContext,
+        ino: bfuser.values.INodeNo,
+        handle: bfuser.values.FileHandle,
+        owner: bfuser.values.LockOwner,
+        lock_type: bfuser.flags.LockType,
+        pid: u32,
+        wait: bool,
+    ) -> () fails { bfuser.errno.Errno } {
+        assert ino.value == 9
+        assert handle.value == 3
+        assert owner.value == 4
+        assert lock_type == .Read
+        assert pid == 66
+        assert wait
+        fail bfuser.errno.Errno.EWOULDBLOCK
+    }
+
+    fn bmap(
+        _req: bfuser.filesystem.RequestContext,
+        ino: bfuser.values.INodeNo,
+        block_size: u32,
+        index: u64,
+    ) -> bfuser.filesystem.BlockReply fails { bfuser.errno.Errno } {
+        assert ino.value == 9
+        assert block_size == 4096
+        assert index == 0xffff_ffff_ffff_ffff
+        bfuser.filesystem.BlockReply { block: 0x42 }
+    }
+
+    fn ioctl(
+        _req: bfuser.filesystem.RequestContext,
+        ino: bfuser.values.INodeNo,
+        handle: bfuser.values.FileHandle,
+        flags: bfuser.flags.IoctlFlags,
+        cmd: u32,
+        input: [u8],
+        out_size: u32,
+    ) -> bfuser.filesystem.IoctlReply fails { bfuser.errno.Errno } {
+        assert ino.value == 9
+        assert handle.value == 3
+        assert flags == bfuser.flags.IoctlFlags.FUSE_IOCTL_COMPAT.union(bfuser.flags.IoctlFlags.FUSE_IOCTL_DIR)
+        assert input == [0xde, 0xad]
+        assert out_size == 8
+        if cmd == 0x1234 {
+            bfuser.filesystem.IoctlReply { result: 5, data: [0xaa, 0xbb] }
+        } else {
+            fail bfuser.errno.Errno.ENOTTY
+        }
+    }
+
+    fn poll(
+        _req: bfuser.filesystem.RequestContext,
+        ino: bfuser.values.INodeNo,
+        handle: bfuser.values.FileHandle,
+        events: bfuser.flags.PollEvents,
+        wake_handle: Option<bfuser.filesystem.PollHandle>,
+    ) -> bfuser.flags.PollEvents fails { bfuser.errno.Errno } {
+        assert ino.value == 9
+        assert handle.value == 3
+        if events == bfuser.flags.PollEvents.POLLIN.union(bfuser.flags.PollEvents.POLLOUT) {
+            let .Some(handle) = wake_handle else {
+                fail bfuser.errno.Errno.EINVAL
+            }
+            assert handle.value == 0x4321
+            bfuser.flags.PollEvents.POLLIN.union(bfuser.flags.PollEvents.POLLHUP)
+        } else {
+            assert events == bfuser.flags.PollEvents.POLLOUT
+            assert wake_handle.is_none()
+            bfuser.flags.PollEvents.POLLOUT
+        }
+    }
+
+    fn syncfs(
+        req: bfuser.filesystem.RequestContext,
+        ino: bfuser.values.INodeNo,
+    ) -> () fails { bfuser.errno.Errno } {
+        assert ino == bfuser.values.INodeNo.ROOT
+        if req.pid == 99 {
+            fail bfuser.errno.Errno.EIO
+        }
+        assert req.uid == .Some(1234)
+        ()
+    }
+}
+
+test "sync adapter forwards lock bmap ioctl poll and syncfs callbacks" {
+    let outbox = ReplyOutbox.new()
+    defer outbox.release()
+    let ino = ext_ino(9)
+    let root = bfuser.values.INodeNo.ROOT
+    let handle = bfuser.values.FileHandle { value: 3 }
+    let owner = bfuser.values.LockOwner { value: 4 }
+    provide { ExtOpsFs, SyncFilesystem.Adapter } {
+        let getlk: Reply<bfuser.filesystem.LockReply> = outbox.reply(ext_id(1))
+        SyncFilesystem.getlk(ext_req(1), ino, handle, owner, bfuser.filesystem.LockRange { start: 10, end: 20 }, .Read, move getlk)
+        let setlk: Reply<()> = outbox.reply(ext_id(2))
+        SyncFilesystem.setlk(ext_req(2), ino, handle, bfuser.filesystem.SetLock {
+            owner,
+            range: bfuser.filesystem.LockRange { start: 10, end: 20 },
+            lock_type: .Write,
+            pid: 44,
+            wait: true,
+        }, move setlk)
+        let unlock: Reply<()> = outbox.reply(ext_id(3))
+        SyncFilesystem.setlk(ext_req(3), ino, handle, bfuser.filesystem.SetLock {
+            owner,
+            range: bfuser.filesystem.LockRange { start: 0, end: 5 },
+            lock_type: .Unlock,
+            pid: 0,
+            wait: false,
+        }, move unlock)
+        let flock: Reply<()> = outbox.reply(ext_id(4))
+        SyncFilesystem.flock(ext_req(4), ino, handle, owner, .Read, 66, true, move flock)
+        let bmap: Reply<bfuser.filesystem.BlockReply> = outbox.reply(ext_id(5))
+        SyncFilesystem.bmap(ext_req(5), ino, 4096, 0xffff_ffff_ffff_ffff, move bmap)
+        let ioctl: Reply<bfuser.filesystem.IoctlReply> = outbox.reply(ext_id(6))
+        SyncFilesystem.ioctl(
+            ext_req(6),
+            ino,
+            handle,
+            bfuser.flags.IoctlFlags.FUSE_IOCTL_COMPAT.union(bfuser.flags.IoctlFlags.FUSE_IOCTL_DIR),
+            0x1234,
+            [0xde, 0xad],
+            8,
+            move ioctl,
+        )
+        let ioctl_error: Reply<bfuser.filesystem.IoctlReply> = outbox.reply(ext_id(7))
+        SyncFilesystem.ioctl(
+            ext_req(7),
+            ino,
+            handle,
+            bfuser.flags.IoctlFlags.FUSE_IOCTL_COMPAT.union(bfuser.flags.IoctlFlags.FUSE_IOCTL_DIR),
+            9,
+            [0xde, 0xad],
+            8,
+            move ioctl_error,
+        )
+        let poll_wake: Reply<bfuser.flags.PollEvents> = outbox.reply(ext_id(8))
+        SyncFilesystem.poll(
+            ext_req(8),
+            ino,
+            handle,
+            bfuser.flags.PollEvents.POLLIN.union(bfuser.flags.PollEvents.POLLOUT),
+            .Some(bfuser.filesystem.PollHandle { value: 0x4321 }),
+            move poll_wake,
+        )
+        let poll_plain: Reply<bfuser.flags.PollEvents> = outbox.reply(ext_id(9))
+        SyncFilesystem.poll(
+            ext_req(9),
+            ino,
+            handle,
+            bfuser.flags.PollEvents.POLLOUT,
+            .None,
+            move poll_plain,
+        )
+        let syncfs: Reply<()> = outbox.reply(ext_id(10))
+        SyncFilesystem.syncfs(ext_req_for(1234, 42), root, move syncfs)
+        let syncfs_error: Reply<()> = outbox.reply(ext_id(11))
+        SyncFilesystem.syncfs(ext_req_for(1234, 99), root, move syncfs_error)
+    }
+    let messages = outbox.take()
+    assert messages.len() == 11
+    let .Lock(lock) = messages[0].outcome else {
+        assert false
+        return
+    }
+    assert lock.start == 100
+    assert lock.end == 200
+    assert lock.lock_type == .Write
+    assert lock.pid == 55
+    let .Error(write_error) = messages[1].outcome else {
+        assert false
+        return
+    }
+    assert write_error == bfuser.errno.Errno.EAGAIN
+    let .Empty = messages[2].outcome else {
+        assert false
+        return
+    }
+    let .Error(flock_error) = messages[3].outcome else {
+        assert false
+        return
+    }
+    assert flock_error == bfuser.errno.Errno.EWOULDBLOCK
+    let .Block(block) = messages[4].outcome else {
+        assert false
+        return
+    }
+    assert block.block == 0x42
+    let .Ioctl(done) = messages[5].outcome else {
+        assert false
+        return
+    }
+    assert done.result == 5
+    assert done.data == [0xaa, 0xbb]
+    let .Error(ioctl_error) = messages[6].outcome else {
+        assert false
+        return
+    }
+    assert ioctl_error == bfuser.errno.Errno.ENOTTY
+    let .Poll(wake_events) = messages[7].outcome else {
+        assert false
+        return
+    }
+    assert wake_events == bfuser.flags.PollEvents.POLLIN.union(bfuser.flags.PollEvents.POLLHUP)
+    let .Poll(plain_events) = messages[8].outcome else {
+        assert false
+        return
+    }
+    assert plain_events == bfuser.flags.PollEvents.POLLOUT
+    let .Empty = messages[9].outcome else {
+        assert false
+        return
+    }
+    let .Error(syncfs_failure) = messages[10].outcome else {
+        assert false
+        return
+    }
+    assert syncfs_failure == bfuser.errno.Errno.EIO
+}
+
+priv layer ExtFoundationSetLkOnly: bfuser.filesystem.Filesystem {
+    fn setlk(
+        _req: bfuser.filesystem.RequestContext,
+        ino: bfuser.values.INodeNo,
+        handle: bfuser.values.FileHandle,
+        lock: bfuser.filesystem.SetLock,
+    ) -> () fails { bfuser.errno.Errno } {
+        assert ino == bfuser.values.INodeNo.ROOT
+        assert handle.value == 5
+        assert lock.owner.value == 6
+        assert lock.range.start == 0
+        assert lock.range.end == std.i64.MAX.to_u64()
+        assert lock.lock_type == .Read
+        assert lock.pid == 77
+        assert lock.wait
+        ()
+    }
+}
+
+test "sync adapter flock falls back through the foundation default" {
+    let outbox = ReplyOutbox.new()
+    defer outbox.release()
+    provide { ExtFoundationSetLkOnly, SyncFilesystem.Adapter } {
+        let reply: Reply<()> = outbox.reply(ext_id(21))
+        SyncFilesystem.flock(
+            ext_req(21),
+            bfuser.values.INodeNo.ROOT,
+            bfuser.values.FileHandle { value: 5 },
+            bfuser.values.LockOwner { value: 6 },
+            .Read,
+            77,
+            true,
+            move reply,
+        )
+    }
+    let messages = outbox.take()
+    assert messages.len() == 1
+    let .Empty = messages[0].outcome else {
+        assert false
+        return
+    }
+}
+
+test "xattr names encode as a nul separated list under the size contract" {
+    let size = bfuser.filesystem.XattrReply.from_names(ext_names(), 0)?
+    let .Size(len) = size else {
+        assert false
+        return
+    }
+    assert len == 14
+    let data = bfuser.filesystem.XattrReply.from_names(ext_names(), 14)?
+    let .Data(bytes) = data else {
+        assert false
+        return
+    }
+    assert bytes == [117, 115, 101, 114, 46, 97, 0, 117, 115, 101, 114, 46, 98, 0]
+    let small = try bfuser.filesystem.XattrReply.from_names(ext_names(), 13)
+    assert small.err() == .Some(bfuser.errno.Errno.ERANGE)
+    let empty_names: Vec<Vec<u8>> = []
+    let empty = bfuser.filesystem.XattrReply.from_names(empty_names, 0)?
+    let .Size(empty_len) = empty else {
+        assert false
+        return
+    }
+    assert empty_len == 0
+}
+
+test "protocol bounds reject malformed xattr lock and extended requests" {
+    let none = bfuser.flags.InitFlags.empty()
+    let ext = bfuser.flags.InitFlags.FUSE_SETXATTR_EXT
+
+    let mismatch = ext_setxattr_payload([117], [1, 2, 3], 4, 0, false, 0)
+    assert (try bfuser.protocol.parse_request(ext_frame(21, 1, 5, mismatch), none)).err() ==
+        .Some(bfuser.protocol.RequestError.InsufficientData)
+
+    let extended = ext_setxattr_payload([117, 115, 101, 114, 46, 97], [86, 65, 76], 3, 0x11, true, 1)
+    assert (try bfuser.protocol.parse_request(ext_frame(21, 1, 5, extended.clone()), none)).err() ==
+        .Some(bfuser.protocol.RequestError.InsufficientData)
+    let parsed_ext = bfuser.protocol.parse_request(ext_frame(21, 1, 5, extended), ext)?
+    let .SetXAttr { name: ext_name, value: ext_value, flags: ext_user_flags, ext_flags: parsed_flags, kill_sgid } = parsed_ext.operation else {
+        assert false
+        return
+    }
+    assert ext_name == [117, 115, 101, 114, 46, 97]
+    assert ext_value == [86, 65, 76]
+    assert ext_user_flags.bits == 0x11
+    assert parsed_flags.bits == 1
+    assert kill_sgid
+
+    let truncated_ext = std.bytes.Bytes.new()
+    truncated_ext.push_u32_le(0)
+    truncated_ext.push_u32_le(0)
+    truncated_ext.push_u32_le(1)
+    assert (try bfuser.protocol.parse_request(ext_frame(21, 1, 5, truncated_ext.into_vec()), ext)).err() ==
+        .Some(bfuser.protocol.RequestError.InsufficientData)
+
+    let nul_value = ext_setxattr_payload([117], [0, 255, 0], 3, 0, false, 0)
+    let parsed_nul = bfuser.protocol.parse_request(ext_frame(21, 1, 5, nul_value), none)?
+    let .SetXAttr { value: nul_bytes, .. } = parsed_nul.operation else {
+        assert false
+        return
+    }
+    assert nul_bytes == [0, 255, 0]
+
+    let get_no_name = std.bytes.Bytes.new()
+    get_no_name.push_u32_le(4)
+    get_no_name.push_u32_le(0)
+    assert (try bfuser.protocol.parse_request(ext_frame(22, 1, 5, get_no_name.into_vec()), none)).err() ==
+        .Some(bfuser.protocol.RequestError.InsufficientData)
+    let get_no_nul = std.bytes.Bytes.new()
+    get_no_nul.push_u32_le(4)
+    get_no_nul.push_u32_le(0)
+    get_no_nul.push_bytes([117])
+    assert (try bfuser.protocol.parse_request(ext_frame(22, 1, 5, get_no_nul.into_vec()), none)).err() ==
+        .Some(bfuser.protocol.RequestError.InsufficientData)
+    let list_short = std.bytes.Bytes.new()
+    list_short.push_u32_le(0)
+    assert (try bfuser.protocol.parse_request(ext_frame(23, 1, 5, list_short.into_vec()), none)).err() ==
+        .Some(bfuser.protocol.RequestError.InsufficientData)
+    assert (try bfuser.protocol.parse_request(ext_frame(24, 1, 5, [117]), none)).err() ==
+        .Some(bfuser.protocol.RequestError.InsufficientData)
+
+    let lock_short = ext_lock_payload(7, 8, 10, 20, 1, 9, 0)
+    assert (try bfuser.protocol.parse_request(ext_frame(31, 1, 5, lock_short[0..36].to_vec()), none)).err() ==
+        .Some(bfuser.protocol.RequestError.InsufficientData)
+    let bad_lock = ext_lock_payload(7, 8, 10, 20, 7, 9, 0)
+    assert (try bfuser.protocol.parse_request(ext_frame(31, 1, 5, bad_lock), none)).err() ==
+        .Some(bfuser.protocol.RequestError.InvalidLockType)
+    let bad_setlk = ext_lock_payload(7, 8, 10, 20, 7, 9, 0)
+    let bad_setlk_result = try bfuser.protocol.parse_request(ext_frame(32, 1, 5, bad_setlk), none)
+    assert bad_setlk_result.err() == .Some(bfuser.protocol.RequestError.InvalidLockType)
+    assert bfuser.protocol.RequestError.errno(.InvalidLockType) == bfuser.errno.Errno.EINVAL
+
+    let access_short = std.bytes.Bytes.new()
+    access_short.push_u32_le(5)
+    assert (try bfuser.protocol.parse_request(ext_frame(34, 1, 5, access_short.into_vec()), none)).err() ==
+        .Some(bfuser.protocol.RequestError.InsufficientData)
+    let access_unknown = std.bytes.Bytes.new()
+    access_unknown.push_u32_le(0x105)
+    access_unknown.push_u32_le(0)
+    let parsed_access = bfuser.protocol.parse_request(ext_frame(34, 1, 5, access_unknown.into_vec()), none)?
+    let .Access { mask } = parsed_access.operation else {
+        assert false
+        return
+    }
+    assert mask.bits == 0x105
+
+    let bmap_short = std.bytes.Bytes.new()
+    bmap_short.push_u64_le(0x1234)
+    assert (try bfuser.protocol.parse_request(ext_frame(37, 1, 5, bmap_short.into_vec()), none)).err() ==
+        .Some(bfuser.protocol.RequestError.InsufficientData)
+
+    let ioctl_short_header = std.bytes.Bytes.with_capacity(28)
+    ioctl_short_header.push_u64_le(1)
+    ioctl_short_header.push_u32_le(0)
+    ioctl_short_header.push_u32_le(9)
+    ioctl_short_header.push_u64_le(0)
+    ioctl_short_header.push_u32_le(0)
+    assert (try bfuser.protocol.parse_request(ext_frame(39, 1, 5, ioctl_short_header.into_vec()), none)).err() ==
+        .Some(bfuser.protocol.RequestError.InsufficientData)
+    let ioctl_short_input = ext_ioctl_payload(1, 0, 9, 4, 8, [0xde, 0xad, 0xbe])
+    assert (try bfuser.protocol.parse_request(ext_frame(39, 1, 5, ioctl_short_input), none)).err() ==
+        .Some(bfuser.protocol.RequestError.InsufficientData)
+    let ioctl_extra = ext_ioctl_payload(1, 0, 9, 2, 8, [0xde, 0xad, 0xbe])
+    let parsed_ioctl = bfuser.protocol.parse_request(ext_frame(39, 1, 5, ioctl_extra), none)?
+    let .IoCtl { input, out_size, .. } = parsed_ioctl.operation else {
+        assert false
+        return
+    }
+    assert input == [0xde, 0xad]
+    assert out_size == 8
+
+    let poll_short = ext_poll_payload(1, 0x4321, 1, 5)
+    assert (try bfuser.protocol.parse_request(ext_frame(40, 1, 5, poll_short[0..20].to_vec()), none)).err() ==
+        .Some(bfuser.protocol.RequestError.InsufficientData)
+    let parsed_poll = bfuser.protocol.parse_request(ext_frame(40, 1, 5, ext_poll_payload(1, 0x4321, 1, 5)), none)?
+    let .Poll { wake_handle: woke, .. } = parsed_poll.operation else {
+        assert false
+        return
+    }
+    assert woke == .Some(bfuser.filesystem.PollHandle { value: 0x4321 })
+    let parsed_poll_plain = bfuser.protocol.parse_request(ext_frame(40, 1, 5, ext_poll_payload(1, 0x4321, 0, 4)), none)?
+    let .Poll { wake_handle: plain, .. } = parsed_poll_plain.operation else {
+        assert false
+        return
+    }
+    assert plain.is_none()
+
+    assert (try bfuser.protocol.parse_request(ext_frame(50, 1, 5, []), none)).err() ==
+        .Some(bfuser.protocol.RequestError.InsufficientData)
+    let short_syncfs = std.bytes.Bytes.with_capacity(4)
+    short_syncfs.push_u32_le(0)
+    assert (try bfuser.protocol.parse_request(ext_frame(50, 1, 5, short_syncfs.into_vec()), none)).err() ==
+        .Some(bfuser.protocol.RequestError.InsufficientData)
+    let syncfs_payload = std.bytes.Bytes.with_capacity(8)
+    syncfs_payload.push_u64_le(0)
+    let parsed_syncfs = bfuser.protocol.parse_request(ext_frame(50, 1, 5, syncfs_payload.into_vec()), none)?
+    let .SyncFs = parsed_syncfs.operation else {
+        assert false
+        return
+    }
+}
+
+priv layer ExtPolicyFs: SyncFilesystem {
+    fn setxattr(
+        _req: bfuser.filesystem.RequestContext,
+        ino: bfuser.values.INodeNo,
+        name: [u8],
+        value: [u8],
+        flags: bfuser.flags.XattrFlags,
+        kill_sgid: bool,
+        move reply: Reply<()>,
+    ) -> () {
+        assert ino.value == 5
+        assert name.len() == 23
+        assert name[0] == 115 && name[22] == 115
+        assert value == [1, 2, 3]
+        assert flags == bfuser.flags.XattrFlags.XATTR_CREATE
+        assert kill_sgid
+        let _ = reply.complete(())
+    }
+
+    fn ioctl(
+        _req: bfuser.filesystem.RequestContext,
+        ino: bfuser.values.INodeNo,
+        handle: bfuser.values.FileHandle,
+        flags: bfuser.flags.IoctlFlags,
+        cmd: u32,
+        input: [u8],
+        out_size: u32,
+        move reply: Reply<bfuser.filesystem.IoctlReply>,
+    ) -> () {
+        assert ino.value == 5
+        assert handle.value == 4
+        assert flags == bfuser.flags.IoctlFlags.FUSE_IOCTL_COMPAT.union(bfuser.flags.IoctlFlags.FUSE_IOCTL_DIR)
+        assert cmd == 0x1234
+        assert input == [0xde, 0xad]
+        assert out_size == 8
+        let _ = reply.complete(bfuser.filesystem.IoctlReply { result: 7, data: [0xaa] })
+    }
+
+    fn poll(
+        _req: bfuser.filesystem.RequestContext,
+        ino: bfuser.values.INodeNo,
+        handle: bfuser.values.FileHandle,
+        events: bfuser.flags.PollEvents,
+        wake_handle: Option<bfuser.filesystem.PollHandle>,
+        move reply: Reply<bfuser.flags.PollEvents>,
+    ) -> () {
+        assert ino.value == 5
+        assert handle.value == 4
+        if events.bits == 5 {
+            let .Some(wake) = wake_handle else {
+                let _ = reply.error(bfuser.errno.Errno.EINVAL)
+                return
+            }
+            assert wake.value == 0x4321
+            let _ = reply.complete(bfuser.flags.PollEvents.POLLIN.union(bfuser.flags.PollEvents.POLLHUP))
+        } else {
+            assert wake_handle.is_none()
+            assert events.bits == 4
+            let _ = reply.complete(bfuser.flags.PollEvents.POLLOUT)
+        }
+    }
+
+    fn syncfs(
+        req: bfuser.filesystem.RequestContext,
+        ino: bfuser.values.INodeNo,
+        move reply: Reply<()>,
+    ) -> () {
+        assert ino == bfuser.values.INodeNo.ROOT
+        assert req.uid == .Some(1234)
+        assert req.pid == 42
+        let _ = reply.complete(())
+    }
+}
+
+test "dispatch enforces setxattr ext flags and ioctl restrictions before callbacks" {
+    let outbox = ReplyOutbox.new()
+    defer outbox.release()
+    let ext = bfuser.flags.InitFlags.FUSE_SETXATTR_EXT
+    let valid_set = ext_setxattr_payload(
+        [115, 121, 115, 116, 101, 109, 46, 112, 111, 115, 105, 120, 95, 97, 99, 108, 95, 97, 99, 99, 101, 115, 115],
+        [1, 2, 3],
+        3,
+        1,
+        true,
+        1,
+    )
+    let unknown_set = ext_setxattr_payload([120], [9], 1, 0, true, 3)
+    let restricted_ioctl = ext_ioctl_payload(4, 0x11, 0x1234, 2, 8, [0xde, 0xad, 0xbe])
+    let unrestricted_ioctl = ext_ioctl_payload(4, 0x2, 0x1234, 2, 8, [0xde, 0xad, 0xbe])
+    provide { ExtPolicyFs } {
+        let request = bfuser.protocol.parse_request(ext_frame(21, 1, 5, valid_set), ext)?
+        dispatch_operation(request.header, request.context, move request.operation, outbox, 4096)
+        let rejected = bfuser.protocol.parse_request(ext_frame(21, 2, 5, unknown_set), ext)?
+        dispatch_operation(rejected.header, rejected.context, move rejected.operation, outbox, 4096)
+        let ioctl = bfuser.protocol.parse_request(ext_frame(39, 3, 5, restricted_ioctl), ext)?
+        dispatch_operation(ioctl.header, ioctl.context, move ioctl.operation, outbox, 4096)
+        let denied = bfuser.protocol.parse_request(ext_frame(39, 4, 5, unrestricted_ioctl), ext)?
+        dispatch_operation(denied.header, denied.context, move denied.operation, outbox, 4096)
+        let poll_wake = bfuser.protocol.parse_request(ext_frame(40, 5, 5, ext_poll_payload(4, 0x4321, 1, 5)), ext)?
+        dispatch_operation(poll_wake.header, poll_wake.context, move poll_wake.operation, outbox, 4096)
+        let poll_plain = bfuser.protocol.parse_request(ext_frame(40, 6, 5, ext_poll_payload(4, 0, 0, 4)), ext)?
+        dispatch_operation(poll_plain.header, poll_plain.context, move poll_plain.operation, outbox, 4096)
+        let syncfs_payload = std.bytes.Bytes.with_capacity(8)
+        syncfs_payload.push_u64_le(0)
+        let sync = bfuser.protocol.parse_request(
+            ext_frame_for(50, 7, 1, 1234, 2000, 42, syncfs_payload.into_vec()),
+            ext,
+        )?
+        dispatch_operation(sync.header, sync.context, move sync.operation, outbox, 4096)
+    }
+    let messages = outbox.take()
+    assert messages.len() == 7
+    let .Empty = messages[0].outcome else {
+        assert false
+        return
+    }
+    let .Error(set_denied) = messages[1].outcome else {
+        assert false
+        return
+    }
+    assert set_denied == bfuser.errno.Errno.ENOTSUP
+    let .Ioctl(ioctl) = messages[2].outcome else {
+        assert false
+        return
+    }
+    assert ioctl.result == 7
+    assert ioctl.data == [0xaa]
+    let .Error(ioctl_denied) = messages[3].outcome else {
+        assert false
+        return
+    }
+    assert ioctl_denied == bfuser.errno.Errno.ENOSYS
+    let .Poll(woke_events) = messages[4].outcome else {
+        assert false
+        return
+    }
+    assert woke_events == bfuser.flags.PollEvents.POLLIN.union(bfuser.flags.PollEvents.POLLHUP)
+    let .Poll(plain_events) = messages[5].outcome else {
+        assert false
+        return
+    }
+    assert plain_events == bfuser.flags.PollEvents.POLLOUT
+    let .Empty = messages[6].outcome else {
+        assert false
+        return
+    }
+}
+
+priv layer ExtDispatchFs: SyncFilesystem {
+    fn statfs(
+        _req: bfuser.filesystem.RequestContext,
+        ino: bfuser.values.INodeNo,
+        move reply: Reply<bfuser.filesystem.StatfsReply>,
+    ) -> () {
+        assert ino.value == 8
+        let _ = reply.complete(bfuser.filesystem.StatfsReply {
+            blocks: 3,
+            blocks_free: 2,
+            blocks_available: 1,
+            files: 7,
+            files_free: 6,
+            block_size: 4096,
+            name_limit: 255,
+            fragment_size: 2048,
+        })
+    }
+
+    fn access(
+        _req: bfuser.filesystem.RequestContext,
+        ino: bfuser.values.INodeNo,
+        mask: bfuser.flags.AccessFlags,
+        move reply: Reply<()>,
+    ) -> () {
+        assert ino.value == 8
+        if mask.bits == 5 {
+            let _ = reply.complete(())
+        } else {
+            let _ = reply.error(bfuser.errno.Errno.EACCES)
+        }
+    }
+
+    fn getlk(
+        _req: bfuser.filesystem.RequestContext,
+        ino: bfuser.values.INodeNo,
+        handle: bfuser.values.FileHandle,
+        owner: bfuser.values.LockOwner,
+        range: bfuser.filesystem.LockRange,
+        lock_type: bfuser.flags.LockType,
+        move reply: Reply<bfuser.filesystem.LockReply>,
+    ) -> () {
+        assert ino.value == 8
+        assert handle.value == 3
+        assert owner.value == 4
+        assert range.start == 10
+        assert range.end == 20
+        assert lock_type == .Read
+        let _ = reply.complete(bfuser.filesystem.LockReply {
+            start: 100,
+            end: 200,
+            lock_type: .Write,
+            pid: 55,
+        })
+    }
+
+    fn setlk(
+        _req: bfuser.filesystem.RequestContext,
+        ino: bfuser.values.INodeNo,
+        handle: bfuser.values.FileHandle,
+        lock: bfuser.filesystem.SetLock,
+        move reply: Reply<()>,
+    ) -> () {
+        assert ino.value == 8
+        assert handle.value == 3
+        assert lock.owner.value == 4
+        assert lock.range.start == 10
+        assert lock.range.end == 20
+        assert lock.lock_type == .Unlock
+        assert lock.pid == 0
+        assert !lock.wait
+        if lock.pid == 44 {
+            let _ = reply.error(bfuser.errno.Errno.EAGAIN)
+        } else {
+            let _ = reply.complete(())
+        }
+    }
+
+    fn flock(
+        _req: bfuser.filesystem.RequestContext,
+        ino: bfuser.values.INodeNo,
+        handle: bfuser.values.FileHandle,
+        owner: bfuser.values.LockOwner,
+        lock_type: bfuser.flags.LockType,
+        pid: u32,
+        wait: bool,
+        move reply: Reply<()>,
+    ) -> () {
+        assert ino.value == 8
+        assert handle.value == 3
+        assert owner.value == 4
+        assert lock_type == .Read
+        assert pid == 66
+        assert wait
+        let _ = reply.complete(())
+    }
+
+    fn bmap(
+        _req: bfuser.filesystem.RequestContext,
+        ino: bfuser.values.INodeNo,
+        block_size: u32,
+        index: u64,
+        move reply: Reply<bfuser.filesystem.BlockReply>,
+    ) -> () {
+        assert ino.value == 8
+        assert block_size == 4096
+        assert index == 0x1234
+        let _ = reply.complete(bfuser.filesystem.BlockReply { block: 0x42 })
+    }
+}
+
+test "dispatch delivers statfs access lock and bmap callback arguments" {
+    let outbox = ReplyOutbox.new()
+    defer outbox.release()
+    let none = bfuser.flags.InitFlags.empty()
+    let get_lock = ext_lock_payload(3, 4, 10, 20, 0, 0, 0)
+    let set_lock = ext_lock_payload(3, 4, 10, 20, 2, 0, 0)
+    let flock_lock = ext_lock_payload(3, 4, 0, 5, 0, 66, bfuser.protocol.FUSE_LK_FLOCK)
+    let access_payload = std.bytes.Bytes.with_capacity(8)
+    access_payload.push_u32_le(5)
+    access_payload.push_u32_le(0)
+    let bmap_payload = std.bytes.Bytes.with_capacity(16)
+    bmap_payload.push_u64_le(0x1234)
+    bmap_payload.push_u32_le(4096)
+    bmap_payload.push_u32_le(0)
+    provide { ExtDispatchFs } {
+        let stats = bfuser.protocol.parse_request(ext_frame(17, 1, 8, []), none)?
+        dispatch_operation(stats.header, stats.context, move stats.operation, outbox, 4096)
+        let access = bfuser.protocol.parse_request(ext_frame(34, 2, 8, access_payload.view_of()), none)?
+        dispatch_operation(access.header, access.context, move access.operation, outbox, 4096)
+        let get = bfuser.protocol.parse_request(ext_frame(31, 3, 8, get_lock), none)?
+        dispatch_operation(get.header, get.context, move get.operation, outbox, 4096)
+        let set = bfuser.protocol.parse_request(ext_frame(32, 4, 8, set_lock), none)?
+        dispatch_operation(set.header, set.context, move set.operation, outbox, 4096)
+        let flock = bfuser.protocol.parse_request(ext_frame(33, 5, 8, flock_lock), none)?
+        dispatch_operation(flock.header, flock.context, move flock.operation, outbox, 4096)
+        let bmap = bfuser.protocol.parse_request(ext_frame(37, 6, 8, bmap_payload.view_of()), none)?
+        dispatch_operation(bmap.header, bmap.context, move bmap.operation, outbox, 4096)
+    }
+    let messages = outbox.take()
+    assert messages.len() == 6
+    let .Statfs(stats) = messages[0].outcome else {
+        assert false
+        return
+    }
+    assert stats.blocks == 3
+    assert stats.blocks_free == 2
+    assert stats.blocks_available == 1
+    assert stats.files == 7
+    assert stats.files_free == 6
+    assert stats.block_size == 4096
+    assert stats.name_limit == 255
+    assert stats.fragment_size == 2048
+    let .Empty = messages[1].outcome else {
+        assert false
+        return
+    }
+    let .Lock(lock) = messages[2].outcome else {
+        assert false
+        return
+    }
+    assert lock.start == 100
+    assert lock.end == 200
+    assert lock.lock_type == .Write
+    assert lock.pid == 55
+    let .Empty = messages[3].outcome else {
+        assert false
+        return
+    }
+    let .Empty = messages[4].outcome else {
+        assert false
+        return
+    }
+    let .Block(block) = messages[5].outcome else {
+        assert false
+        return
+    }
+    assert block.block == 0x42
+}
+
+test "session run reports malformed extended request errors with protocol errno" {
+    let link = MemoryConnection.new()
+    defer link.release()
+    link.push(ext_init_frame(700, bfuser.filesystem.DEFAULT_INIT_FLAGS))
+    link.push(ext_frame(21, 701, 5, ext_setxattr_payload([117], [1, 2, 3], 4, 0, false, 0)))
+    link.push(ext_frame(31, 702, 5, ext_lock_payload(7, 8, 10, 20, 7, 9, 0)))
+    link.push(ext_frame(50, 703, 1, []))
+    link.close()
+    let session = Session.new(70)
+    defer session.release()
+    let outcome = provide { Connection.Memory(link.state()), SyncFilesystem.Default, std.sys.Stdio.Null } {
+        Session.run(session, ext_options())?
+    }
+    assert outcome.destroyed
+    let sent = link.sent_frames()
+    assert sent.len() == 4
+    assert sent[0].unique == ext_id(700) && sent[0].error == 0
+    assert sent[1].unique == ext_id(701) && sent[1].error == -38
+    assert sent[2].unique == ext_id(702) && sent[2].error == -22
+    assert sent[3].unique == ext_id(703) && sent[3].error == -38
+}
+
+test "extended negotiation keeps locks acl setxattr and syncfs opt-in" {
+    let base = bfuser.filesystem.DEFAULT_INIT_FLAGS
+    let config = bfuser.filesystem.KernelConfig.from_init(
+        bfuser.values.Version { major: 7, minor: 47 },
+        base,
+        0x20000,
+        false,
+        .Owner,
+        4096,
+    )
+    assert config.requested.contains(bfuser.flags.InitFlags.FUSE_SETXATTR_EXT)
+    assert config.negotiated().contains(bfuser.flags.InitFlags.FUSE_SETXATTR_EXT)
+    assert !config.requested.contains(bfuser.flags.InitFlags.FUSE_POSIX_LOCKS)
+    assert !config.requested.contains(bfuser.flags.InitFlags.FUSE_FLOCK_LOCKS)
+    assert !config.requested.contains(bfuser.flags.InitFlags.FUSE_POSIX_ACL)
+    assert !config.requested.contains(bfuser.flags.InitFlags.FUSE_HAS_SYNCFS)
+
+    let no_ext = bfuser.filesystem.KernelConfig.from_init(
+        bfuser.values.Version { major: 7, minor: 47 },
+        bfuser.flags.InitFlags.empty(),
+        0x20000,
+        false,
+        .Owner,
+        4096,
+    )
+    assert no_ext.requested.contains(bfuser.flags.InitFlags.FUSE_SETXATTR_EXT)
+    assert !no_ext.negotiated().contains(bfuser.flags.InitFlags.FUSE_SETXATTR_EXT)
+    assert !no_ext.reply_flags().contains(bfuser.flags.InitFlags.FUSE_SETXATTR_EXT)
+
+    let offered = base
+        .union(bfuser.flags.InitFlags.FUSE_POSIX_LOCKS)
+        .union(bfuser.flags.InitFlags.FUSE_FLOCK_LOCKS)
+        .union(bfuser.flags.InitFlags.FUSE_POSIX_ACL)
+        .union(bfuser.flags.InitFlags.FUSE_HAS_SYNCFS)
+    let opt_in = bfuser.filesystem.KernelConfig.from_init(
+        bfuser.values.Version { major: 7, minor: 47 },
+        offered,
+        0x20000,
+        false,
+        .Owner,
+        4096,
+    )
+    assert !opt_in.requested.contains(bfuser.flags.InitFlags.FUSE_POSIX_LOCKS)
+    assert !opt_in.requested.contains(bfuser.flags.InitFlags.FUSE_FLOCK_LOCKS)
+    assert !opt_in.requested.contains(bfuser.flags.InitFlags.FUSE_POSIX_ACL)
+    assert !opt_in.requested.contains(bfuser.flags.InitFlags.FUSE_HAS_SYNCFS)
+    assert (try opt_in.add_capabilities(bfuser.flags.InitFlags.FUSE_POSIX_LOCKS)).ok() == .Some(())
+    assert opt_in.requested.contains(bfuser.flags.InitFlags.FUSE_POSIX_LOCKS)
+    assert !opt_in.requested.contains(bfuser.flags.InitFlags.FUSE_FLOCK_LOCKS)
+    assert (try opt_in.add_capabilities(bfuser.flags.InitFlags.FUSE_FLOCK_LOCKS)).ok() == .Some(())
+    assert opt_in.requested.contains(bfuser.flags.InitFlags.FUSE_FLOCK_LOCKS)
+    assert (try opt_in.add_capabilities(bfuser.flags.InitFlags.FUSE_POSIX_ACL)).ok() == .Some(())
+    assert opt_in.requested.contains(bfuser.flags.InitFlags.FUSE_POSIX_ACL)
+    assert (try opt_in.add_capabilities(bfuser.flags.InitFlags.FUSE_HAS_SYNCFS)).ok() == .Some(())
+    assert opt_in.requested.contains(bfuser.flags.InitFlags.FUSE_HAS_SYNCFS)
+    opt_in.remove_capabilities(bfuser.flags.InitFlags.FUSE_POSIX_LOCKS)
+    assert !opt_in.requested.contains(bfuser.flags.InitFlags.FUSE_POSIX_LOCKS)
+    assert opt_in.requested.contains(bfuser.flags.InitFlags.FUSE_FLOCK_LOCKS)
+    opt_in.remove_capabilities(bfuser.flags.InitFlags.FUSE_FLOCK_LOCKS)
+    assert !opt_in.requested.contains(bfuser.flags.InitFlags.FUSE_FLOCK_LOCKS)
+    assert opt_in.requested.contains(bfuser.flags.InitFlags.FUSE_POSIX_ACL)
+    opt_in.remove_capabilities(bfuser.flags.InitFlags.FUSE_POSIX_ACL)
+    assert !opt_in.requested.contains(bfuser.flags.InitFlags.FUSE_POSIX_ACL)
+    opt_in.remove_capabilities(bfuser.flags.InitFlags.FUSE_HAS_SYNCFS)
+    assert !opt_in.requested.contains(bfuser.flags.InitFlags.FUSE_HAS_SYNCFS)
+
+    let without_syncfs = bfuser.filesystem.KernelConfig.from_init(
+        bfuser.values.Version { major: 7, minor: 47 },
+        base
+            .union(bfuser.flags.InitFlags.FUSE_POSIX_LOCKS)
+            .union(bfuser.flags.InitFlags.FUSE_FLOCK_LOCKS)
+            .union(bfuser.flags.InitFlags.FUSE_POSIX_ACL),
+        0x20000,
+        false,
+        .Owner,
+        4096,
+    )
+    let refused = try without_syncfs.add_capabilities(bfuser.flags.InitFlags.FUSE_HAS_SYNCFS)
+    assert refused.err() == .Some(bfuser.filesystem.CapabilitiesError {
+        refused: bfuser.flags.InitFlags.FUSE_HAS_SYNCFS,
+    })
+    assert !without_syncfs.requested.contains(bfuser.flags.InitFlags.FUSE_HAS_SYNCFS)
+    assert (try without_syncfs.add_capabilities(bfuser.flags.InitFlags.FUSE_POSIX_LOCKS)).ok() == .Some(())
+    assert without_syncfs.requested.contains(bfuser.flags.InitFlags.FUSE_POSIX_LOCKS)
+    assert !without_syncfs.requested.contains(bfuser.flags.InitFlags.FUSE_FLOCK_LOCKS)
+
+    let withheld = bfuser.filesystem.KernelConfig.from_init(
+        bfuser.values.Version { major: 7, minor: 47 },
+        base,
+        0x20000,
+        false,
+        .Owner,
+        4096,
+    )
+    assert (try withheld.add_capabilities(bfuser.flags.InitFlags.FUSE_POSIX_LOCKS)).err() ==
+        .Some(bfuser.filesystem.CapabilitiesError { refused: bfuser.flags.InitFlags.FUSE_POSIX_LOCKS })
+    assert !withheld.requested.contains(bfuser.flags.InitFlags.FUSE_POSIX_LOCKS)
+}
