@@ -180,10 +180,14 @@ impl ReplyPayload for bfuser.values.Version {
 /// worker; the session drains this queue and hands each message to the protocol encoder.
 pub linear struct ReplyOutbox {
     priv messages: std.sync.Shared<std.sync.Mutex<Vec<ReplyMessage>>>,
+    priv pending: std.sync.Shared<std.sync.Mutex<u64>>,
 }
 
 pub fn ReplyOutbox.new() -> ReplyOutbox {
-    ReplyOutbox { messages: std.sync.Shared.new_mutex(Vec.new<ReplyMessage>()) }
+    ReplyOutbox {
+        messages: std.sync.Shared.new_mutex(Vec.new<ReplyMessage>()),
+        pending: std.sync.Shared.new_mutex(0u64),
+    }
 }
 
 /// Bind a fresh reply token to a request. The token must be completed, failed, or
@@ -193,10 +197,12 @@ pub fn ReplyOutbox.reply<T>(outbox: ReplyOutbox, id: bfuser.values.RequestId) ->
 }
 
 pub fn ReplyOutbox.reply_with_meta<T>(outbox: ReplyOutbox, id: bfuser.values.RequestId, meta: ReplyMeta) -> Reply<T> {
+    std.sync.Shared.with_mutex(outbox.pending, { mut count => count += 1 })
     Reply<T> {
         id,
         state: std.sync.Shared.new_mutex(ReplyState { answered: false }),
         messages: outbox.messages.share(),
+        pending: outbox.pending.share(),
         meta,
         marker: ReplyMarker<T> { _unused: () },
     }
@@ -211,6 +217,11 @@ pub fn ReplyOutbox.take(outbox: ReplyOutbox) -> Vec<ReplyMessage> {
 
 pub fn ReplyOutbox.pending_count(outbox: ReplyOutbox) -> u64 {
     std.sync.Shared.with_mutex(outbox.messages, { queue => queue.len() })
+}
+
+/// Number of reply tokens created but not yet completed or abandoned.
+pub fn ReplyOutbox.pending_replies(outbox: ReplyOutbox) -> u64 {
+    std.sync.Shared.with_mutex(outbox.pending, { count => count })
 }
 
 /// Whether a completed message for `id` is waiting to be flushed. A reply-taking handler
@@ -228,8 +239,9 @@ pub fn ReplyOutbox.has_message(outbox: ReplyOutbox, id: bfuser.values.RequestId)
 }
 
 pub fn ReplyOutbox.release(move outbox: ReplyOutbox) {
-    let ReplyOutbox { messages } = move outbox
+    let ReplyOutbox { messages, pending } = move outbox
     std.sync.Shared.release_mutex(move messages)
+    std.sync.Shared.release_mutex(move pending)
 }
 
 /// A typed, request-bound reply token. Completion is once-only even if a wrapper tries
@@ -238,6 +250,7 @@ pub linear struct Reply<T> {
     priv id: bfuser.values.RequestId,
     priv state: std.sync.Shared<std.sync.Mutex<ReplyState>>,
     priv messages: std.sync.Shared<std.sync.Mutex<Vec<ReplyMessage>>>,
+    priv pending: std.sync.Shared<std.sync.Mutex<u64>>,
     priv meta: ReplyMeta,
     priv marker: ReplyMarker<T>,
 }
@@ -264,7 +277,7 @@ pub fn Reply.complete_outcome<T>(move reply: Reply<T>, move outcome: ReplyOutcom
 }
 
 priv fn Reply.finish<T>(move reply: Reply<T>, move outcome: ReplyOutcome) -> bool {
-    let Reply { id, state, messages, meta, marker } = move reply
+    let Reply { id, state, messages, pending, meta, marker } = move reply
     let ReplyMarker { _unused } = marker
     let _ = _unused
     let first = std.sync.Shared.with_mutex(state, { mut current =>
@@ -285,7 +298,11 @@ priv fn Reply.finish<T>(move reply: Reply<T>, move outcome: ReplyOutcome) -> boo
             })
         })
     }
+    std.sync.Shared.with_mutex(pending, { mut count =>
+        if count > 0u64 { count -= 1u64 }
+    })
     std.sync.Shared.release_mutex(move state)
     std.sync.Shared.release_mutex(move messages)
+    std.sync.Shared.release_mutex(move pending)
     first
 }

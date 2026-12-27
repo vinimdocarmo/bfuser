@@ -1,5 +1,9 @@
 namespace bfuser.session
 
+/// Maximum timed-receive wait while a deferred reply token is outstanding and no earlier
+/// interrupt retry is due. Bounds flush latency without busy looping.
+pub const SESSION_REPLY_POLL_NS: u64 = 10_000_000
+
 /// A request to change kernel state outside a filesystem reply.
 /// A session sends it on the connection that owns its handles and inode numbers.
 pub enum Notification {
@@ -659,8 +663,57 @@ priv fn receive_or_fail() -> Incoming needs { Connection } fails { SessionFailur
     }
 }
 
+priv enum WaitOutcome {
+    Incoming(Incoming),
+    Timeout,
+    Failed(SessionFailure),
+}
+
+priv fn wait_for_incoming(timeout_ns: Option<u64>) -> WaitOutcome needs { Connection } {
+    if timeout_ns is .Some(limit) {
+        let received: Result<ReceiveResult, bfuser.errno.Errno> = try Connection.receive_timeout(limit)
+        match move received {
+            .Ok(.Incoming(incoming)) => .Incoming(move incoming),
+            .Ok(.Timeout) => .Timeout,
+            .Err(error) => .Failed(SessionFailure.Connection(error)),
+        }
+    } else {
+        let received: Result<Incoming, bfuser.errno.Errno> = try Connection.receive()
+        match move received {
+            .Ok(incoming) => .Incoming(move incoming),
+            .Err(error) => .Failed(SessionFailure.Connection(error)),
+        }
+    }
+}
+
+/// Choose the next timed-receive wait. An earlier interrupt retry sets the deadline; an
+/// outstanding reply token bounds the wait by the reply poll interval so a completion from
+/// another session worker can be flushed without another request arriving.
+priv fn next_wait_timeout(session: Session, now_ns: u64) -> Option<u64> {
+    let pending = session.replies.pending_replies()
+    let queued = session.replies.pending_count()
+    if pending == 0u64 && queued > 0u64 {
+        return .Some(0u64)
+    }
+    let reply_pending = pending > 0u64 || queued > 0u64
+    let next_retry = session.interrupts.next_retry_at(now_ns)
+    match next_retry {
+        .Some(at) => {
+            let due_ns = if at > now_ns { at - now_ns } else { 0u64 }
+            if reply_pending {
+                .Some(std.num.min(due_ns, SESSION_REPLY_POLL_NS))
+            } else {
+                .Some(due_ns)
+            }
+        },
+        .None => if reply_pending { .Some(SESSION_REPLY_POLL_NS) } else { .None },
+    }
+}
+
 /// Run INIT, then serve decoded requests from the connection until the connection closes or
 /// a destroy request ends the session. The connection seam keeps this independent of mounts.
+/// Post-INIT receive and protocol failures still run the one-shot destroy/finish cleanup
+/// before the failure is returned.
 pub fn Session.run(
     session: Session,
     options: bfuser.protocol.InitOptions,
@@ -682,37 +735,53 @@ pub fn Session.run(
         }
     }
     let serving = true
+    let failure: Option<SessionFailure> = .None
     while serving {
-        let _ = Session.poll_interrupts(session, std.perf.now_ns())
-        let incoming = receive_or_fail()?
-        match incoming {
-            .EndOfStream | .Disconnected => serving = false,
-            .Request(frame) => {
-                let negotiated = Session.negotiated(session)
-                let flags = match negotiated {
-                    .Some(value) => value.negotiated,
-                    .None => bfuser.flags.InitFlags.empty(),
-                }
-                let parsed: Result<bfuser.protocol.Request, bfuser.protocol.RequestError> =
-                    try bfuser.protocol.parse_request(frame, flags)
-                match parsed {
-                    .Ok(request) => {
-                        let result = Session.dispatch(session, move request, std.perf.now_ns())
-                        let _ = Session.flush_replies(session)
-                        if result is .Destroyed {
-                            serving = false
+        let _ = Session.flush_replies(session)
+        let now_ns = std.perf.now_ns()
+        let _ = Session.poll_interrupts(session, now_ns)
+        let _ = Session.flush_replies(session)
+        let timeout = next_wait_timeout(session, std.perf.now_ns())
+        match wait_for_incoming(timeout) {
+            .Timeout => continue,
+            .Failed(error) => {
+                failure = .Some(error)
+                serving = false
+            },
+            .Incoming(incoming) => {
+                match incoming {
+                    .EndOfStream | .Disconnected => serving = false,
+                    .Request(frame) => {
+                        let negotiated = Session.negotiated(session)
+                        let flags = match negotiated {
+                            .Some(value) => value.negotiated,
+                            .None => bfuser.flags.InitFlags.empty(),
                         }
-                    },
-                    .Err(error) => {
-                        let code = bfuser.protocol.RequestError.errno(error)
-                        let header_decoded: Result<bfuser.protocol.RequestHeader, bfuser.protocol.RequestError> =
-                            try bfuser.protocol.RequestHeader.decode(frame)
-                        match header_decoded {
-                            .Ok(header) => {
-                                Session.queue_error(session, header.unique, code)
+                        let parsed: Result<bfuser.protocol.Request, bfuser.protocol.RequestError> =
+                            try bfuser.protocol.parse_request(frame, flags)
+                        match parsed {
+                            .Ok(request) => {
+                                let result = Session.dispatch(session, move request, std.perf.now_ns())
                                 let _ = Session.flush_replies(session)
+                                if result is .Destroyed {
+                                    serving = false
+                                }
                             },
-                            .Err(_) => fail SessionFailure.Protocol,
+                            .Err(error) => {
+                                let code = bfuser.protocol.RequestError.errno(error)
+                                let header_decoded: Result<bfuser.protocol.RequestHeader, bfuser.protocol.RequestError> =
+                                    try bfuser.protocol.RequestHeader.decode(frame)
+                                match header_decoded {
+                                    .Ok(header) => {
+                                        Session.queue_error(session, header.unique, code)
+                                        let _ = Session.flush_replies(session)
+                                    },
+                                    .Err(_) => {
+                                        failure = .Some(SessionFailure.Protocol)
+                                        serving = false
+                                    },
+                                }
+                            },
                         }
                     },
                 }
@@ -723,12 +792,17 @@ pub fn Session.run(
     let _ = Session.run_destroy(session)
     Session.finish(session)
     let _ = Session.flush_replies(session)
-    let negotiated = Session.negotiated(session)
-    let destroyed = std.sync.Shared.with_mutex(session.state, { state => state.destroy_done })
-    SessionOutcome {
-        session_id: session.id,
-        negotiated,
-        destroyed,
+    match move failure {
+        .Some(error) => fail error.clone(),
+        .None => {
+            let negotiated = Session.negotiated(session)
+            let destroyed = std.sync.Shared.with_mutex(session.state, { state => state.destroy_done })
+            SessionOutcome {
+                session_id: session.id,
+                negotiated,
+                destroyed,
+            }
+        },
     }
 }
 

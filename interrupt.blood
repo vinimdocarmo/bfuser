@@ -312,6 +312,30 @@ pub fn InterruptTracker.next_due(tracker: InterruptTracker, now_ns: u64) -> Opti
     })
 }
 
+/// Earliest scheduled retry time among tracked interrupts, if any. The serve loop uses
+/// this to choose a timed-receive deadline instead of blocking past a due retry.
+pub fn InterruptTracker.next_retry_at(tracker: InterruptTracker, now_ns: u64) -> Option<u64> {
+    let _ = now_ns
+    std.sync.Shared.with_mutex(tracker.state, { state =>
+        if state.unsupported || state.off || state.ended {
+            return .None
+        }
+        let best: Option<u64> = .None
+        let best_at = u64.MAX
+        for i in 0..state.tracked.len() {
+            if state.tracked[i].interrupt is .Some(pending) {
+                if pending.retry_at is .Some(at) {
+                    if at < best_at {
+                        best_at = at
+                        best = .Some(at)
+                    }
+                }
+            }
+        }
+        best
+    })
+}
+
 /// Record the filesystem's answer to a passed-on interrupt and decide what follows.
 pub fn InterruptTracker.complete_interrupt(tracker: InterruptTracker, notice: InterruptNotice, result: InterruptResult, now_ns: u64) -> InterruptFollowup {
     std.sync.Shared.with_mutex(tracker.state, { mut state =>
