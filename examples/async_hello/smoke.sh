@@ -113,7 +113,14 @@ if [ "$clone_fd" -eq 1 ] && [ "$n_threads" -gt 1 ]; then
 else
     expected_fuse_fds=1
 fi
-fuse_fds="$(ls -l "/proc/$SERVER_PID/fd" 2>/dev/null | grep -c ' /dev/fuse$' || true)"
+fuse_fds=0
+for attempt in $(seq 1 100); do
+    fuse_fds="$(ls -l "/proc/$SERVER_PID/fd" 2>/dev/null | grep -c ' /dev/fuse$' || true)"
+    if [ "$fuse_fds" -eq "$expected_fuse_fds" ] || ! kill -0 "$SERVER_PID" 2>/dev/null; then
+        break
+    fi
+    sleep 0.02
+done
 if [ "$fuse_fds" -ne "$expected_fuse_fds" ]; then
     echo "smoke: expected $expected_fuse_fds /dev/fuse descriptor(s), found $fuse_fds" >&2
     ls -l "/proc/$SERVER_PID/fd" >&2 || true
