@@ -13,7 +13,7 @@ The target is GNU/Linux on x86-64 and arm64. The API can be compiled and tested 
 | `bfuser.notifier` | Linux notification capability and ABI gates, `ENOENT` policy, `PollNotifier`, and the callback transport seam over `protocol.encode_notification`. |
 | `bfuser.values`, `bfuser.flags`, `bfuser.errno` | IDs, inode metadata, native serialization, flag domains, and positive Linux error codes. |
 | `bfuser.session` | Notification inputs. [#4][session] adds dispatch, mount-independent connection handling, reply lifetimes, interrupts, and teardown. |
-| `bfuser.linux` | Linux mount configuration, connection adapter, mount ownership, direct-mount fallback, mount-helper discovery and lifecycle, unmount, and backing-ID registration with its ioctl seam. `mount` returns `Mounted { connection, owner }`; `MountOwner.unmount` stays usable after the connection is handed to a session. |
+| `bfuser.linux` | Linux mount configuration, `LinuxConnection`, `LinuxTransport` and `Connection.Linux`, mount ownership, direct-to-helper fallback, and backing registration. `mount` returns `Mounted { connection, owner }`. |
 | `bfuser.mount_helper` | Narrow native handoff boundary: Unix socket pair, child-only `_FUSE_COMMFD` inheritance, `SCM_RIGHTS` descriptor receipt, captured helper output, wait, and reap. FUSE framing and filesystem logic stay in Blood. |
 
 The protocol layer has no OS or session dependencies. `parse_request` turns complete request
@@ -38,7 +38,9 @@ offered capabilities and offered ABI through `Notifier.new` or `Notifier.from_co
 cloneable. Every operation encodes with `bfuser.protocol.encode_notification` and sends one
 complete frame through its inline `send: [u8] -> Result<(), std.sys.IoError>` callback. That
 callback is the transport seam left for [#4][session] and [#5][linux] to bind to the session's
-connection; the notifier owns no connection or mount state. `PollNotifier` pairs a
+connection; the notifier owns no connection or mount state. It is not wired to
+`Connection.Linux` here: the byte callback already flattens the encoded `ReplyFrame`, and a
+second frame-based callback would be a competing transport seam. `PollNotifier` pairs a
 `PollHandle` with a notifier clone, exposes `handle()`, and consumes itself on `notify`.
 Operations return `NotifierError`: `Unsupported` maps to `ENOTSUP`, `Encode` preserves record
 limit failures, and `Transport` preserves transport I/O errors. Invalidation-style records
@@ -80,6 +82,18 @@ for reply handlers that may outlive the connection handle, release every strong 
 teardown, and pass the channel to open/create handlers so they can call `BackingId.create`
 or `wrap_raw` and build passthrough `OpenReply`/`CreateReply` values. That reply integration
 and the live privileged passthrough run are not part of this branch.
+
+`bfuser.linux.LinuxTransport` wraps one owned `LinuxConnection` for the session's
+shareable `Connection` seam as `Connection.Linux`. `receive` maps `ReadEvent` directly to
+`Incoming` (`Request`, `EndOfStream`, `Disconnected`) and propagates fatal read errno values
+unchanged. `send` hands the complete vectored `ReplyFrame` to `LinuxConnection.write_frame`
+so payload parts are not flattened, maps write errno values unchanged, and reports a short
+write as `EIO`. The connection remains the descriptor owner: session end never closes it,
+`close` closes it once through `LinuxConnection.close`, and `take_connection` hands the
+same ownership back without closing. This pure transport adapter does not construct a
+`Session`; after the #4 session owner-ACL work is integrated, the future Linux mount/start
+entrypoint must supply the process effective UID (`geteuid`, not `getuid`) to the session
+before serving so the default `SessionAcl.Owner` and `RootAndOwner` checks have an owner UID.
 
 `bfuser.filesystem.Filesystem` is a Blood service. A filesystem layer can override a
 subset of its methods, including methods that need host capabilities. Use

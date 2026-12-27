@@ -124,8 +124,9 @@ the root:
 - Grant only the capabilities that the landed bfuser manifest declares. Do not
   copy the probe's `caps: []` before checking that manifest.
 - Root-provide each exported `extern service` that bfuser requires. The Linux
-  package exports `bfuser.linux.NativeMountSyscalls` and
-  `bfuser.mount_helper.Native`; production wiring also provides
+  package exports `bfuser.linux.NativeMountSyscalls`,
+  `bfuser.linux.NativeWritevSys`, and `bfuser.mount_helper.Native`;
+  production wiring also provides
   `bfuser.linux.MountSyscalls.Native`, `bfuser.linux.Kernel.Libc`,
   `bfuser.linux.MountHelperHost.Live`, `std.os.Libc`, and `std.sys.Host`.
 - `bfuser.linux.mount` and `MountHelperHost.Live` need `.Fs`, `.Env`, and
@@ -137,7 +138,7 @@ the root:
   receiving `/dev/fuse` through `SCM_RIGHTS`. Blood builds `c_sources` from the
   fetched package during the normal build. The package currently declares the
   helper symbols under `bfuser_mount_helper_*`, builds
-  `native/mount_helper.c`, and does not link libfuse.
+  `native/mount_helper.c` and `native/linux_writev.c`, and does not link libfuse.
 
 The final bfuser package path, version, capability list in the package
 manifest, and frozen consumer entry points remain gates until the package

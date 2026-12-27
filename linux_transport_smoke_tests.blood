@@ -1,0 +1,81 @@
+namespace bfuser.linux
+
+test "real Linux transport performs a sync INIT exchange over /dev/fuse" {
+    if !std.os.linux() {
+        return
+    }
+    provide { std.sys.Host, std.os.Libc, MountSyscalls.Native, NativeWritevSys, Kernel.Libc } {
+        let dir = std.test.TempDir.with_prefix("bfuser-transport-smoke")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let mountpoint = dir.path().clone()
+        let mount_options: Vec<MountOption> = []
+        mount_options.push(.FsName("bfuser-transport-smoke"))
+        mount_options.push(.DefaultPermissions)
+        let config = Config {
+            mount_options,
+            acl: .Owner,
+            n_threads: .None,
+            clone_fd: false,
+        }
+        let init = init_options(config)?
+        assert init.acl == .Owner
+        assert init.default_permissions
+        assert init.page_size > 0
+
+        let result = try {
+            mount_direct(mountpoint, config)?
+        } catch {
+            err => {
+                if err == bfuser.errno.Errno.ENOENT
+                    || err == bfuser.errno.Errno.EACCES
+                    || err == bfuser.errno.Errno.EPERM
+                    || err == bfuser.errno.Errno.ENODEV {
+                    return
+                }
+                fail err
+            },
+        };
+        match result {
+            .Fallback(_) => return,
+            .Mounted { connection, owner } => {
+                let transport = LinuxTransport.new(connection)
+                let session = bfuser.session.Session.new(70)
+                defer bfuser.session.Session.release(session)
+                let exchange: Result<bool, bfuser.errno.Errno> = provide {
+                    bfuser.session.Connection.Linux(transport.state()),
+                    bfuser.session.SyncFilesystem.Default,
+                    std.sys.Stdio.Null,
+                } {
+                    let incoming: Result<bfuser.session.Incoming, bfuser.errno.Errno> =
+                        try bfuser.session.Connection.receive()
+                    match incoming {
+                        .Ok(.Request(frame)) => {
+                            let step: Result<bfuser.session.HandshakeStep, bfuser.session.SessionFailure> =
+                                try bfuser.session.Session.handshake_frame(session, frame, init)
+                            match step {
+                                .Ok(.Ready) => {
+                                    let report = bfuser.session.Session.flush_replies(session)
+                                    .Ok(report.sent == 1 && bfuser.session.Session.is_ready(session))
+                                },
+                                .Ok(.Retry) => .Ok(false),
+                                .Err(_) => .Ok(false),
+                            }
+                        },
+                        .Ok(_) => .Ok(false),
+                        .Err(error) => .Err(error),
+                    }
+                }
+                let taken = LinuxTransport.take_connection(move transport)
+                let .Some(connection) = taken else {
+                    assert false
+                    return
+                };
+                defer LinuxConnection.close(move connection)
+                let detached = owner.try_unmount(connection)?
+                assert detached == .Detached
+                assert !owner.is_attached()
+                assert exchange?
+            },
+        }
+    }
+}
