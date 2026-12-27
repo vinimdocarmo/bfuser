@@ -136,7 +136,7 @@ priv fn decode_snapshot(text: str, direct_io: bool) -> (SimpleState, bool) fails
             cleaned = true
         }
         if live {
-            if stored.kind != .Directory && stored.kind != .RegularFile {
+            if stored.kind != .Directory && stored.kind != .RegularFile && stored.kind != .Symlink {
                 fail SimpleStoreError.Corrupt("inode ${stored.ino} has an unsupported file type")
             }
             let name: Vec<u8> = std.enc.base64_decode_vec(stored.name, .Standard) catch {
@@ -145,11 +145,24 @@ priv fn decode_snapshot(text: str, direct_io: bool) -> (SimpleState, bool) fails
             let data: Vec<u8> = std.enc.base64_decode_vec(stored.data, .Standard) catch {
                 std.Malformed { .. } => fail SimpleStoreError.Corrupt("inode ${stored.ino} has invalid content encoding"),
             };
-            if stored.kind == .RegularFile && stored.size != data.len() {
+            if (stored.kind == .RegularFile || stored.kind == .Symlink) && stored.size != data.len() {
                 fail SimpleStoreError.Corrupt("inode ${stored.ino} content length does not match its size")
             }
             if stored.kind == .Directory && data.len() != 0 {
                 fail SimpleStoreError.Corrupt("inode ${stored.ino} directory carries file contents")
+            }
+            if stored.kind == .Symlink && data.len() == 0 {
+                fail SimpleStoreError.Corrupt("inode ${stored.ino} symlink target is empty")
+            }
+            if stored.kind == .Symlink && data.len() > MAX_SYMLINK_TARGET {
+                fail SimpleStoreError.Corrupt("inode ${stored.ino} symlink target is too long")
+            }
+            if stored.kind == .Symlink {
+                for i in 0..data.len() {
+                    if data[i] == 0 {
+                        fail SimpleStoreError.Corrupt("inode ${stored.ino} symlink target contains NUL")
+                    }
+                }
             }
             if stored.ino != 1 {
                 if name.len() == 0 || name.len() > MAX_NAME_LENGTH {
@@ -396,6 +409,10 @@ pub layer Filesystem.PersistentSimple(
         Shared.with_mutex(state, { s => getattr(s, ino)? })
     }
 
+    fn readlink(_req: bfuser.filesystem.RequestContext, ino: bfuser.values.INodeNo) -> bfuser.filesystem.DataReply fails { bfuser.errno.Errno } {
+        Shared.with_mutex(state, { s => readlink(s, ino)? })
+    }
+
     fn setattr(req: bfuser.filesystem.RequestContext, ino: bfuser.values.INodeNo, handle: Option<bfuser.values.FileHandle>, changes: bfuser.values.SetAttr, kill_suid_gid: bool) -> bfuser.filesystem.AttrReply fails { bfuser.errno.Errno } {
         Shared.with_mutex(state, { mut s => {
             let next = clone_state(s)
@@ -422,6 +439,15 @@ pub layer Filesystem.PersistentSimple(
         Shared.with_mutex(state, { mut s => {
             let next = clone_state(s)
             let reply = mkdir(mut next, req, creation, name)?
+            commit_candidate(mut s, move next, data_dir)?
+            reply
+        } })
+    }
+
+    fn symlink(req: bfuser.filesystem.RequestContext, parent: bfuser.values.INodeNo, name: [u8], target: [u8], owner: bfuser.values.Owner, security_contexts: [bfuser.filesystem.SecurityContext]) -> bfuser.filesystem.EntryReply fails { bfuser.errno.Errno } {
+        Shared.with_mutex(state, { mut s => {
+            let next = clone_state(s)
+            let reply = symlink(mut next, req, parent, name, target, owner, security_contexts)?
             commit_candidate(mut s, move next, data_dir)?
             reply
         } })

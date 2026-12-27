@@ -374,6 +374,141 @@ test "simple permissions, setattr, and direct-io flag keep caller and option eff
     }
 }
 
+test "simple symlink and readlink keep raw names, targets, and metadata" {
+    let state = Shared.new_mutex(SimpleState.new())
+    defer Shared.release_mutex(move state)
+    provide { Filesystem.Simple(Shared.share(state)) } {
+        let req = owner_request()
+        let other = other_request()
+        let root = bfuser.values.INodeNo.ROOT
+        let raw_name = std.bytes.Bytes.new()
+        raw_name.push_bytes([0x6c, 0xff])
+        let name = raw_name.into_vec()
+        let raw_target = std.bytes.Bytes.new()
+        raw_target.push_bytes([0x2f, 0xfe, 0x2e, 0xff])
+        let target = raw_target.into_vec()
+        let labels: Vec<bfuser.filesystem.SecurityContext> = []
+        let created = bfuser.filesystem.Filesystem.symlink(req, root, name.view_of(), target.view_of(), owner(), labels)?
+        let ino = created.attr.ino
+        assert ino == bfuser.values.INodeNo { value: 2 }
+        assert created.attr.kind == .Symlink
+        assert created.attr.perm.bits == 0o777
+        assert created.attr.uid == OWNER_UID
+        assert created.attr.gid == OWNER_GID
+        assert created.attr.nlink == 1
+        assert created.attr.size == target.len()
+        assert created.attr.blocks == 1
+        assert created.attr.blksize == 512
+        assert created.attr.atime == created.attr.mtime
+        assert created.attr.atime == created.attr.ctime
+        assert created.attr.mtime.seconds > 0
+        assert created.entry_ttl.seconds == TTL.seconds
+
+        let looked = bfuser.filesystem.Filesystem.lookup(req, root, name.view_of())?
+        assert looked.attr.ino == ino
+        assert looked.attr.kind == .Symlink
+        assert looked.attr.size == target.len()
+        let read = bfuser.examples.support.read_bytes(bfuser.filesystem.Filesystem.readlink(req, ino)?)
+        assert read == target
+        let listing = bfuser.filesystem.Filesystem.readdir(req, dir_at(root, 0), 4096)?
+        assert listing.entries.len() == 2
+        assert listing.entries[1].name == name
+        assert listing.entries[1].kind == .Symlink
+
+        let flags = bfuser.flags.OpenFlags { bits: 2 }
+        assert (try bfuser.filesystem.Filesystem.open(req, ino, flags, false)).err() == .Some(bfuser.errno.Errno.EINVAL)
+        let resize = bfuser.values.SetAttr { size: .Some(0) }
+        assert (try bfuser.filesystem.Filesystem.setattr(req, ino, .None, resize, false)).err() == .Some(bfuser.errno.Errno.EINVAL)
+        assert (try bfuser.filesystem.Filesystem.readlink(req, root)).err() == .Some(bfuser.errno.Errno.EINVAL)
+        let regular = bfuser.filesystem.Filesystem.create(req, creation(root, 0o644, 0), std.bytes.of_str("regular"), flags, false)?
+        assert (try bfuser.filesystem.Filesystem.readlink(req, regular.entry.attr.ino)).err() == .Some(bfuser.errno.Errno.EINVAL)
+        assert (try bfuser.filesystem.Filesystem.symlink(req, regular.entry.attr.ino, std.bytes.of_str("nope"), target.view_of(), owner(), labels)).err() == .Some(bfuser.errno.Errno.ENOTDIR)
+        assert (try bfuser.filesystem.Filesystem.symlink(req, root, name.view_of(), target.view_of(), owner(), labels)).err() == .Some(bfuser.errno.Errno.EEXIST)
+        assert (try bfuser.filesystem.Filesystem.symlink(req, root, std.bytes.of_str("."), target.view_of(), owner(), labels)).err() == .Some(bfuser.errno.Errno.EINVAL)
+        assert (try bfuser.filesystem.Filesystem.symlink(req, root, std.bytes.of_str(""), target.view_of(), owner(), labels)).err() == .Some(bfuser.errno.Errno.EINVAL)
+        let long_name = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        assert (try bfuser.filesystem.Filesystem.symlink(req, root, std.bytes.of_str(long_name), target.view_of(), owner(), labels)).err() == .Some(bfuser.errno.Errno.ENAMETOOLONG)
+        let empty_target: Vec<u8> = []
+        assert (try bfuser.filesystem.Filesystem.symlink(req, root, std.bytes.of_str("empty-target"), empty_target.view_of(), owner(), labels)).err() == .Some(bfuser.errno.Errno.ENOENT)
+        let long_target: Vec<u8> = Vec.filled(4096, 0x61)
+        assert (try bfuser.filesystem.Filesystem.symlink(req, root, std.bytes.of_str("long-target"), long_target.view_of(), owner(), labels)).err() == .Some(bfuser.errno.Errno.ENAMETOOLONG)
+        let nul_target = std.bytes.Bytes.new()
+        nul_target.push_bytes([0x61, 0, 0x62])
+        let nul_bytes = nul_target.into_vec()
+        assert (try bfuser.filesystem.Filesystem.symlink(req, root, std.bytes.of_str("nul-target"), nul_bytes.view_of(), owner(), labels)).err() == .Some(bfuser.errno.Errno.EINVAL)
+
+        let private = bfuser.filesystem.Filesystem.mkdir(req, creation(root, 0o700, 0), std.bytes.of_str("private"))?
+        assert (try bfuser.filesystem.Filesystem.symlink(other, private.attr.ino, std.bytes.of_str("blocked"), target.view_of(), owner(), labels)).err() == .Some(bfuser.errno.Errno.EACCES)
+        let group_dir = bfuser.filesystem.Filesystem.mkdir(req, creation(root, 0o755, 0), std.bytes.of_str("group"))?
+        let sgid = bfuser.values.SetAttr {
+            mode: .Some(bfuser.flags.Mode.permissions_of(0o2755)),
+            gid: .Some(2001),
+        }
+        bfuser.filesystem.Filesystem.setattr(root_request(), group_dir.attr.ino, .None, sgid, false)?
+        let inherited = bfuser.filesystem.Filesystem.symlink(req, group_dir.attr.ino, std.bytes.of_str("inherited"), target.view_of(), owner(), labels)?
+        assert inherited.attr.uid == OWNER_UID
+        assert inherited.attr.gid == 2001
+        assert inherited.attr.perm.bits == 0o777
+    }
+}
+
+test "simple rename and unlink keep symbolic links distinct from directories" {
+    let state = Shared.new_mutex(SimpleState.new())
+    defer Shared.release_mutex(move state)
+    provide { Filesystem.Simple(Shared.share(state)) } {
+        let req = owner_request()
+        let root = bfuser.values.INodeNo.ROOT
+        let flags = bfuser.flags.OpenFlags { bits: 2 }
+        let empty_flags = bfuser.flags.OpenFlags { bits: 0 }
+        let empty_rename = bfuser.flags.RenameFlags.empty()
+        let labels: Vec<bfuser.filesystem.SecurityContext> = []
+        let target_a = std.bytes.of_str("target-a")
+        let target_b = std.bytes.of_str("target-b")
+        let a = bfuser.filesystem.Filesystem.symlink(req, root, std.bytes.of_str("a-link"), target_a.view_of(), owner(), labels)?
+        let a_ino = a.attr.ino
+        let b = bfuser.filesystem.Filesystem.symlink(req, root, std.bytes.of_str("b-link"), target_b.view_of(), owner(), labels)?
+        let b_ino = b.attr.ino
+
+        bfuser.filesystem.Filesystem.rename(req, root, std.bytes.of_str("a-link"), root, std.bytes.of_str("moved-link"), empty_rename, .None)?
+        assert (try bfuser.filesystem.Filesystem.lookup(req, root, std.bytes.of_str("a-link"))).err() == .Some(bfuser.errno.Errno.ENOENT)
+        let moved = bfuser.filesystem.Filesystem.lookup(req, root, std.bytes.of_str("moved-link"))?
+        assert moved.attr.ino == a_ino
+        assert moved.attr.kind == .Symlink
+        assert bfuser.examples.support.read_bytes(bfuser.filesystem.Filesystem.readlink(req, a_ino)?) == target_a
+
+        bfuser.filesystem.Filesystem.rename(req, root, std.bytes.of_str("moved-link"), root, std.bytes.of_str("b-link"), empty_rename, .None)?
+        let replaced = bfuser.filesystem.Filesystem.lookup(req, root, std.bytes.of_str("b-link"))?
+        assert replaced.attr.ino == a_ino
+        assert (try bfuser.filesystem.Filesystem.getattr(req, b_ino, .None)).err() == .Some(bfuser.errno.Errno.ENOENT)
+        assert (try bfuser.filesystem.Filesystem.readlink(req, b_ino)).err() == .Some(bfuser.errno.Errno.ENOENT)
+
+        let regular = bfuser.filesystem.Filesystem.create(req, creation(root, 0o644, 0), std.bytes.of_str("regular"), flags, false)?
+        let regular_ino = regular.entry.attr.ino
+        let regular_handle = regular.opened.handle
+        bfuser.filesystem.Filesystem.rename(req, root, std.bytes.of_str("b-link"), root, std.bytes.of_str("regular"), empty_rename, .None)?
+        let over_regular = bfuser.filesystem.Filesystem.lookup(req, root, std.bytes.of_str("regular"))?
+        assert over_regular.attr.ino == a_ino
+        assert over_regular.attr.kind == .Symlink
+        assert bfuser.examples.support.read_bytes(bfuser.filesystem.Filesystem.readlink(req, a_ino)?) == target_a
+        assert (bfuser.filesystem.Filesystem.getattr(req, regular_ino, .None)?).attr.nlink == 0
+        bfuser.filesystem.Filesystem.release(req, regular_ino, regular_handle, empty_flags, .None, false)?
+        assert (try bfuser.filesystem.Filesystem.getattr(req, regular_ino, .None)).err() == .Some(bfuser.errno.Errno.ENOENT)
+
+        let dir = bfuser.filesystem.Filesystem.mkdir(req, creation(root, 0o755, 0), std.bytes.of_str("dir"))?
+        assert (try bfuser.filesystem.Filesystem.rename(req, root, std.bytes.of_str("regular"), root, std.bytes.of_str("dir"), empty_rename, .None)).err() == .Some(bfuser.errno.Errno.EISDIR)
+        let dir_link = bfuser.filesystem.Filesystem.symlink(req, root, std.bytes.of_str("dir-link"), target_a.view_of(), owner(), labels)?
+        assert (try bfuser.filesystem.Filesystem.rename(req, root, std.bytes.of_str("dir"), root, std.bytes.of_str("dir-link"), empty_rename, .None)).err() == .Some(bfuser.errno.Errno.ENOTDIR)
+        assert (try bfuser.filesystem.Filesystem.rmdir(req, root, std.bytes.of_str("dir-link"))).err() == .Some(bfuser.errno.Errno.ENOTDIR)
+        assert (try bfuser.filesystem.Filesystem.unlink(req, root, std.bytes.of_str("dir"))).err() == .Some(bfuser.errno.Errno.EISDIR)
+
+        bfuser.filesystem.Filesystem.unlink(req, root, std.bytes.of_str("dir-link"))?
+        assert (try bfuser.filesystem.Filesystem.lookup(req, root, std.bytes.of_str("dir-link"))).err() == .Some(bfuser.errno.Errno.ENOENT)
+        assert (try bfuser.filesystem.Filesystem.readlink(req, dir_link.attr.ino)).err() == .Some(bfuser.errno.Errno.ENOENT)
+        assert (try bfuser.filesystem.Filesystem.getattr(req, dir_link.attr.ino, .None)).err() == .Some(bfuser.errno.Errno.ENOENT)
+        assert dir.attr.ino != a_ino
+    }
+}
+
 test "simple leaves unsupported Linux effects and extended callbacks explicit" {
     let state = Shared.new_mutex(SimpleState.new())
     defer Shared.release_mutex(move state)
@@ -381,10 +516,7 @@ test "simple leaves unsupported Linux effects and extended callbacks explicit" {
         let req = owner_request()
         let root = bfuser.values.INodeNo.ROOT
         let name = std.bytes.of_str("x")
-        let target = std.bytes.of_str("/tmp")
-        let labels: Vec<bfuser.filesystem.SecurityContext> = []
         assert (try bfuser.filesystem.Filesystem.link(req, root, root, name)).err() == .Some(bfuser.errno.Errno.EPERM)
-        assert (try bfuser.filesystem.Filesystem.symlink(req, root, name, target, owner(), labels)).err() == .Some(bfuser.errno.Errno.EPERM)
         assert (try bfuser.filesystem.Filesystem.ioctl(req, root, bfuser.values.FileHandle.STATELESS, bfuser.flags.IoctlFlags.empty(), 1, [], 0)).err() == .Some(bfuser.errno.Errno.ENOSYS)
         assert (try bfuser.filesystem.Filesystem.poll(req, root, bfuser.values.FileHandle.STATELESS, bfuser.flags.PollEvents.POLLIN, .None)).err() == .Some(bfuser.errno.Errno.ENOSYS)
         assert (try bfuser.filesystem.Filesystem.getxattr(req, root, name, 0)).err() == .Some(bfuser.errno.Errno.ENOSYS)
