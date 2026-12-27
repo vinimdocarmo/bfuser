@@ -1,9 +1,9 @@
 # Environments and evidence
 
 Targets, environment metadata, coverage axes, the upstream test basis, and the
-pending test lanes for the parity matrix. Six Linux evidence records exist at
-this baseline: four local arm64 records (deterministic, backing passthrough,
-hello/null/simple smoke, and notifier entry invalidation) and two hosted Live
+pending test lanes for the parity matrix. Seven Linux evidence records exist at
+this baseline: five local arm64 records (deterministic, backing passthrough,
+basic smoke, effect smoke, and notifier entry invalidation) and two hosted Live
 Linux CI target records (linux-x64 and linux-arm64). The hosted mount-free run
 [52107453516](https://github.com/vinimdocarmo/bfuser/actions/runs/52107453516)
 also passed on both native targets at revision `04a75d4`; its scoped outcome is
@@ -69,8 +69,8 @@ the value. A run covers one or more values and records them in its metadata.
 | Connection source | Owned mount, external fd | Mount-free socket or fd tests and live external connection run | pending [session, mount, live] |
 | Backing | Backing open and close, passthrough | Live run with ABI 7.40 or later, root in the initial user namespace, and `CAP_SYS_ADMIN` | partial: P-arm64 direct passthrough recorded; hosted x64/arm64 root-live aggregate includes the backing test but the artifact omits negotiated ABI/flags; live async pending [backing, live] |
 | Interrupts | Sync `EINTR` and `EAGAIN` retry, sync `ENOSYS` disable, async interruptible cancellation | Deterministic frames and live blocked-request runs | partial: deterministic frame/tracker cases recorded; live and async pending [session, runner, live] |
-| Notifications | Poll, entry invalidation, inode invalidation, store, delete, entry expiry, epoch, prune, resend | Deterministic encoding and gate tests plus live effect runs on capable ABIs | partial: deterministic encoding and gate cases recorded; PR-42 live sync cached-entry invalidation refresh recorded on local arm64 and hosted x64/arm64 aggregate; other notification live effects and live async pending [notifier, runner, live] |
-| Linux operations | Statx, tmpfile, security contexts, idmapped mounts, xattrs and ACLs, locks, bmap, ioctl, poll, fallocate, lseek, copy_file_range, syncfs | Per-callback rows and live runs on a capable kernel and ABI | partial: deterministic codec/session cells recorded; smoke and live aggregate only; feature-specific live runs pending [callbacks, live] |
+| Notifications | Poll, entry invalidation, inode invalidation, store, delete, entry expiry, epoch, prune, resend | Deterministic encoding and gate tests plus live effect runs on capable ABIs | partial: arm64 live poll/invalidate/store/expiry in [E-arm64-20261227-b](evidence/E-arm64-20261227-b.md), plus connection-bound entry invalidation in [L-sync-arm64-20261227-a](evidence/L-sync-arm64-20261227-a.md) and hosted root-live aggregates; remaining kernel effects and live async pending [notifier, runner, live] |
+| Linux operations | Statx, tmpfile, security contexts, idmapped mounts, xattrs and ACLs, locks, bmap, ioctl, poll, fallocate, lseek, copy_file_range, syncfs | Per-callback rows and live runs on a capable kernel and ABI | partial: deterministic codec/session cells recorded; arm64 live restricted-ioctl and poll examples recorded in [E-arm64-20261227-b](evidence/E-arm64-20261227-b.md); other live operations and x86-64 pending [callbacks, live] |
 | Serialization | Seven upstream Serde types as Blood-native JSON | Mount-free round trips on both targets and fetched-dependency build | partial: arm64 mount-free round trips recorded; x64 and fetched-dependency build pending [api, runner, fetched] |
 | Session-thread async | All operation families without `interrupt` and with slice `forget` | Live async runs matching each live sync row | partial: local arm64 and hosted x64/arm64 hello/simple session-thread async smoke recorded; full live async coverage pending [session, mount, live] |
 
@@ -129,10 +129,10 @@ as universal claims.
 | --- | --- | --- | --- | --- |
 | `B-x64`, `B-arm64` | Blood build and API check for the package and public types | `linux-x64`, `linux-arm64` | Every change | pending [api, runner] |
 | `D-x64`, `D-arm64` | Deterministic protocol tests through a socket pair or in-memory connection | `linux-x64`, `linux-arm64` | Every change | partial: [hosted mount-free run 52107453516](https://github.com/vinimdocarmo/bfuser/actions/runs/52107453516) passed `blood check`, `blood lint` (advice only), and 304 mount-free tests on each target at `04a75d4`; D-arm64 record maps a local run to individual rows, and row-level mapping from hosted logs remains pending |
-| `L-sync-x64`, `L-sync-arm64` | Real mounts with a synchronous `Filesystem` across the coverage axes except backing passthrough (P lanes) | `linux-x64`, `linux-arm64` | Live environment run | partial: hosted live run 52107453646 records root live aggregate and hello/null/simple smoke on both targets; local arm64 PR-42 refresh recorded; other notification effects, axes, and full coverage pending [codec, session, callbacks, notifier, mount, helper, live] |
+| `L-sync-x64`, `L-sync-arm64` | Real mounts with a synchronous `Filesystem` across the coverage axes except backing passthrough (P lanes) | `linux-x64`, `linux-arm64` | Live environment run | partial: hosted root live aggregate and hello/null/simple smoke on both targets; local arm64 entry invalidation and effect examples recorded; remaining axes pending |
 | `L-async-x64`, `L-async-arm64` | Real mounts with `AsyncFilesystem` on session threads across the coverage axes except backing passthrough (P lanes) | `linux-x64`, `linux-arm64` | Live environment run | partial: hosted x64/arm64 hello/simple session-thread async smoke recorded; full live async coverage pending [codec, session, callbacks, notifier, mount, helper, live] |
 | `P-x64`, `P-arm64` | Backing passthrough live checks | `linux-x64`, `linux-arm64` | Live environment run | partial: P-arm64 local direct privileged run recorded; hosted x64/arm64 root-live aggregate includes the backing test but omits negotiated ABI/flags; separate P-x64 local/direct and live async pending [backing, mount, live] |
-| `E-x64`, `E-arm64` | Ported example workflows | `linux-x64`, `linux-arm64` | Live environment run | partial: hosted x64/arm64 and local arm64 hello/null/simple supported smoke recorded; remaining example workflows pending [examples, live] |
+| `E-x64`, `E-arm64` | Ported example workflows | `linux-x64`, `linux-arm64` | Live environment run | partial: hosted x64/arm64 hello/null/simple smoke and local arm64 basic and effect smoke recorded; remaining example workflows pending [examples, live] |
 | `F-x64`, `F-arm64` | GitHub-fetched consumer build and checks | `linux-x64`, `linux-arm64` | Release pin | pending [fetched]: fixture added at `fixtures/fetched-consumer/`; canonical tag/commit locks and anonymous evidence remain pending because the canonical repository is private and has no release tag; no hosted live or mount-free run exercised the canonical consumer |
 
 The native privileged `/dev/fuse` workflow
@@ -148,7 +148,7 @@ remain unknown. See [`docs/ci.md`](../ci.md).
 
 ## Evidence ledger
 
-Six evidence records exist at this baseline. Future records live under
+Seven evidence records exist at this baseline. Future records live under
 `docs/parity/evidence/` and use the template in
 [the evidence guide](evidence/README.md). Add one ledger row for each recorded
 run and link it from the changed matrix cells.
@@ -161,6 +161,7 @@ run and link it from the changed matrix cells.
 | L-sync-arm64-20261227-a | L-sync-arm64 | linux-arm64 | Ubuntu 20.04.6, glibc 2.31, Linux 7.0.14-linuxkit privileged Docker container, Blood 0.0.23, direct `/dev/fuse`, FUSE ABI 7.45 | PR-42 live synchronous cached-entry invalidation refresh compared cached kernel stat with post-notification lookup | pass | [L-sync-arm64-20261227-a](evidence/L-sync-arm64-20261227-a.md) |
 | L-sync-x64-20261227-a | L-sync-x64 (also E-x64) | linux-x64 | Ubuntu 24.04.5 hosted runner, glibc 2.39, Linux 7.0.0-1020-azure x86_64, Blood 0.0.23, root `/dev/fuse`, fusermount3 3.14.0, ABI unknown | Hosted Live Linux CI run 52107453646: aggregate 7/7 root live tests and nine hello/null/simple smoke commands | pass | [L-sync-x64-20261227-a](evidence/L-sync-x64-20261227-a.md) |
 | L-sync-arm64-20261227-b | L-sync-arm64 (also E-arm64) | linux-arm64 | Ubuntu 24.04.5 hosted runner, glibc 2.39, Linux 7.0.0-1020-azure aarch64, Blood 0.0.23, root `/dev/fuse`, fusermount3 3.14.0, ABI unknown | Hosted Live Linux CI run 52107453646: aggregate 7/7 root live tests and nine hello/null/simple smoke commands | pass | [L-sync-arm64-20261227-b](evidence/L-sync-arm64-20261227-b.md) |
+| E-arm64-20261227-b | E-arm64 | linux-arm64 | Ubuntu 20.04.6, glibc 2.31, Linux 7.0.14-linuxkit privileged Docker container, Blood 0.0.23, direct `/dev/fuse` and `fusermount3` | Live smoke for runnable effect examples: ioctl, poll + poll_client, notify_inval_inode, notify_inval_entry | pass | [E-arm64-20261227-b](evidence/E-arm64-20261227-b.md) |
 
 [reference]: https://github.com/cberner/fuser/tree/b5b0f1d681914755582087bfe8b86bf754ff6509
 [issue-12]: https://github.com/vinimdocarmo/bfuser/issues/12

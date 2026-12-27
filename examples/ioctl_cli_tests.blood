@@ -1,0 +1,76 @@
+namespace bfuser.examples.ioctl_cli
+
+priv fn args_of(values: [str]) -> Vec<str> {
+    let args: Vec<str> = []
+    for value in values {
+        args.push(value.clone())
+    }
+    args
+}
+
+test "ioctl CLI parses common mount flags" {
+    let args = args_of([
+        "--mount-point",
+        "/mnt/ioctl",
+        "--auto-unmount",
+        "--allow-root",
+        "--n-threads",
+        "1",
+        "-o",
+        "noatime",
+        "--option=fsname=ignored",
+    ])
+    let parsed = parse(args.view_of())
+    let .Serve(serve) = move parsed else {
+        assert false
+        return
+    };
+    assert serve.mountpoint == "/mnt/ioctl"
+    assert serve.auto_unmount
+    assert serve.allow_root
+    assert serve.options.len() == 2
+    assert serve.options[0] == "noatime"
+    assert serve.options[1] == "fsname=ignored"
+
+    let positional = parse(args_of(["/mnt/one"]).view_of())
+    let .Serve(one) = move positional else {
+        assert false
+        return
+    };
+    assert one.mountpoint == "/mnt/one"
+
+    let equals = parse(args_of(["--mount-point=/mnt/two", "--n-threads=1"]).view_of())
+    let .Serve(two) = move equals else {
+        assert false
+        return
+    };
+    assert two.mountpoint == "/mnt/two"
+    assert two.options.len() == 0
+}
+
+test "ioctl CLI reports help and rejects bad or unsupported options" {
+    match parse(args_of(["--help"]).view_of()) {
+        .Help => (),
+        _ => assert false,
+    }
+    match parse(args_of([]).view_of()) {
+        .Error(message) => assert message == "missing mount point",
+        _ => assert false,
+    }
+    match parse(args_of(["/mnt/one", "/mnt/two"]).view_of()) {
+        .Error(message) => assert message == "mount point given more than once",
+        _ => assert false,
+    }
+    match parse(args_of(["/mnt", "--n-threads", "2"]).view_of()) {
+        .Error(message) => assert message == "--n-threads supports only one worker",
+        _ => assert false,
+    }
+    match parse(args_of(["/mnt", "--clone-fd"]).view_of()) {
+        .Error(message) => assert message.starts_with("--clone-fd is not supported"),
+        _ => assert false,
+    }
+    match parse(args_of(["/mnt", "--bogus"]).view_of()) {
+        .Error(message) => assert message == "unsupported option: --bogus",
+        _ => assert false,
+    }
+}

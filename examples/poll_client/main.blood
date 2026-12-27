@@ -1,0 +1,159 @@
+namespace bfuser_example_poll_client
+
+priv const NUM_FILES: u64 = 16
+priv const POLLIN: i16 = 1
+
+/// Linux `struct pollfd` (8 bytes): descriptor, requested events, returned events.
+@derive(Copy)
+@repr(C)
+pub struct NativePollFd {
+    pub fd: i32,
+    pub events: i16,
+    pub revents: i16,
+}
+
+/// Narrow direct binding for Linux `poll(2)` with a mutable descriptor array.
+pub shareable extern service NativePoll {
+    fn poll(
+        @ptr mut fds: [NativePollFd],
+        nfds: u64,
+        timeout_ms: i32,
+    ) -> i32 fails { std.os.Errno } = "poll";
+}
+
+priv fn close_fd(fd: i32) needs { std.os.Libc } {
+    let owned = std.os.from_raw(fd)
+    let result: Result<(), std.os.Errno> = try { std.os.close(move owned)? }
+    let _ = result
+}
+
+priv fn close_all(opened: [i32]) needs { std.os.Libc } {
+    for fd in opened {
+        close_fd(fd)
+    }
+}
+
+priv fn open_nonblocking(name: str) -> i32 needs { std.os.Libc } fails { std.os.Errno } {
+    let fd = std.os.Libc.open(name, std.os.O_RDONLY, 0)?
+    let flags = std.os.Libc.fcntl(fd, std.os.F_GETFL, 0)?
+    let _ = std.os.Libc.fcntl(fd, std.os.F_SETFL, flags | std.os.O_NONBLOCK)?
+    fd
+}
+
+priv fn run_client() -> () needs {
+    std.os.Libc,
+    NativePoll,
+    std.sys.Stdio,
+} fails { std.os.Errno, std.sys.IoError } {
+    let opened: Vec<i32> = []
+    for index in 0..NUM_FILES {
+        let name = bfuser.examples.poll_client.selector(index)
+        let attempt: Result<i32, std.os.Errno> = try { open_nonblocking(name)? }
+        let fd = match move attempt {
+            .Ok(fd) => fd,
+            .Err(error) => {
+                close_all(opened.view_of())
+                fail error
+            },
+        };
+        opened.push(fd)
+    }
+    let fds: Vec<NativePollFd> = []
+    for index in 0..NUM_FILES {
+        fds.push(NativePollFd { fd: opened[index], events: POLLIN, revents: 0 })
+    }
+    let readbuf: Vec<u8> = []
+    readbuf.resize_u8(4096, 0)
+    for _ in 0..16 {
+        for index in 0..NUM_FILES {
+            fds[index].revents = 0
+        }
+        let polled: Result<i32, std.os.Errno> = try {
+            NativePoll.poll(mut fds.view_of_mut(), NUM_FILES, -1)?
+        }
+        let ready = match move polled {
+            .Ok(ready) => ready,
+            .Err(error) => {
+                close_all(opened.view_of())
+                fail error
+            },
+        };
+        let counts: [Option<u64>; 16] = [
+            .None, .None, .None, .None,
+            .None, .None, .None, .None,
+            .None, .None, .None, .None,
+            .None, .None, .None, .None,
+        ]
+        if ready > 0 {
+            for index in 0..NUM_FILES {
+                if fds[index].revents & POLLIN != 0 {
+                    let count: Result<i64, std.os.Errno> = try {
+                        std.os.Libc.read(fds[index].fd, mut readbuf.view_of_mut())?
+                    }
+                    match move count {
+                        .Ok(bytes) => {
+                            counts[index] = .Some(bytes.to_u64())
+                        },
+                        .Err(error) => {
+                            close_all(opened.view_of())
+                            fail error
+                        },
+                    }
+                }
+            }
+        }
+        let line = bfuser.examples.poll_client.format_line(counts)
+        let written: Result<(), std.sys.IoError> = try {
+            std.sys.Stdio.write_out(std.bytes.of_str(line))?
+        }
+        match move written {
+            .Ok(_) => (),
+            .Err(error) => {
+                close_all(opened.view_of())
+                fail error
+            },
+        }
+    }
+    close_all(opened.view_of())
+}
+
+pub fn main() -> u8 {
+    provide {
+        std.sys.Host,
+        std.os.Libc,
+        NativePoll,
+    } {
+        let raw_args = std.os.args()
+        let index = 0u64
+        while index < raw_args.len() {
+            let arg = raw_args[index]
+            if arg == "-h" || arg == "--help" {
+                bfuser.examples.launcher.print_stdout(
+                    "usage: bfuser-example-poll-client (run inside a mounted poll example directory)",
+                )
+                return 0
+            }
+            std.sys.Stdio.eprintln("bfuser-example-poll-client: unexpected argument: $arg")
+            return 2
+        }
+        if !std.os.linux() {
+            std.sys.Stdio.eprintln("bfuser-example-poll-client: requires Linux")
+            return 1
+        }
+        try {
+            run_client()?
+            0
+        } catch {
+            std.os.Errno { code } => {
+                std.sys.Stdio.eprintln(
+                    "bfuser-example-poll-client: operation failed with errno $code",
+                )
+                1
+            },
+            std.sys.IoError { .. } => {
+                std.sys.Stdio.eprintln("bfuser-example-poll-client: I/O failed")
+                1
+            },
+        }
+    }
+}

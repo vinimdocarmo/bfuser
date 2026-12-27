@@ -1,0 +1,75 @@
+namespace bfuser.examples.notify_inval_entry_cli
+
+priv fn args_of(values: [str]) -> Vec<str> {
+    let args: Vec<str> = []
+    for value in values {
+        args.push(value.clone())
+    }
+    args
+}
+
+test "notify_inval_entry CLI parses timeout, update flags, and common options" {
+    let parsed = parse(args_of([
+        "--mount-point",
+        "/mnt/clock",
+        "--auto-unmount",
+        "--allow-root",
+        "--n-threads",
+        "1",
+        "-o",
+        "noatime",
+        "-t",
+        "2.5",
+        "-u",
+        "0.25",
+        "--no-notify",
+        "--only-expire",
+    ]).view_of())
+    let .Serve(serve) = move parsed else {
+        assert false
+        return
+    };
+    assert serve.mountpoint == "/mnt/clock"
+    assert serve.auto_unmount
+    assert serve.allow_root
+    assert serve.options.len() == 1
+    assert serve.options[0] == "noatime"
+    assert serve.timeout.seconds == 2
+    assert serve.timeout.nanoseconds == std.time.Nano(500_000_000)
+    assert serve.update_interval_ns == 250_000_000u64
+    assert serve.no_notify
+    assert serve.only_expire
+
+    let defaults = parse(args_of(["/mnt/one"]).view_of())
+    let .Serve(plain) = move defaults else {
+        assert false
+        return
+    };
+    assert plain.timeout.seconds == 5
+    assert plain.timeout.nanoseconds == std.time.Nano(0)
+    assert plain.update_interval_ns == 1_000_000_000u64
+    assert !plain.no_notify && !plain.only_expire
+}
+
+test "notify_inval_entry CLI rejects invalid values and unknown options" {
+    match parse(args_of([]).view_of()) {
+        .Error(message) => assert message == "missing mount point",
+        _ => assert false,
+    }
+    match parse(args_of(["/mnt", "--timeout", "-1"]).view_of()) {
+        .Error(message) => assert message == "--timeout requires nonnegative seconds",
+        _ => assert false,
+    }
+    match parse(args_of(["/mnt", "--update-interval", "bad"]).view_of()) {
+        .Error(message) => assert message == "--update-interval requires nonnegative seconds",
+        _ => assert false,
+    }
+    match parse(args_of(["/mnt", "--n-threads", "2"]).view_of()) {
+        .Error(message) => assert message == "--n-threads supports only one worker",
+        _ => assert false,
+    }
+    match parse(args_of(["--help"]).view_of()) {
+        .Help => (),
+        _ => assert false,
+    }
+}
