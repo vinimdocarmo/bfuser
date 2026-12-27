@@ -50,12 +50,13 @@ priv fn config_from(args: view bfuser.examples.simple_cli.SimpleArgs) -> bfuser.
     }
 }
 
-priv fn load_state(args: view bfuser.examples.simple_cli.SimpleArgs) -> (bfuser.examples.simple.SimpleState, Option<std.sys.Fs.Lock>) needs { std.sys.Fs } fails { bfuser.examples.simple.SimpleStoreError } {
+priv fn load_state(args: view bfuser.examples.simple_cli.SimpleArgs) -> (bfuser.examples.simple.SimpleState, Option<std.sys.Fs.Lock>) needs { std.sys.Fs, std.sys.Clock } fails { bfuser.examples.simple.SimpleStoreError } {
     match args.data_dir {
         .None => {
             let state = bfuser.examples.simple.SimpleState.new_with(args.direct_io)
             let state = bfuser.examples.simple.SimpleState.configure_mount_features(state, args.idmap, args.posix_acl)
             let state = bfuser.examples.simple.SimpleState.configure_suid_support(state, args.suid)
+            let state = bfuser.examples.simple.SimpleState.configure_wall_clock(state)
             (state, .None)
         },
         .Some(data_dir) => {
@@ -63,6 +64,7 @@ priv fn load_state(args: view bfuser.examples.simple_cli.SimpleArgs) -> (bfuser.
             let (state, lock) = opened
             let state = bfuser.examples.simple.SimpleState.configure_mount_features(state, args.idmap, args.posix_acl)
             let state = bfuser.examples.simple.SimpleState.configure_suid_support(state, args.suid)
+            let state = bfuser.examples.simple.SimpleState.configure_wall_clock(state)
             (state, .Some(move lock))
         },
     }
@@ -78,6 +80,7 @@ priv fn serve_run(move args: bfuser.examples.simple_cli.SimpleArgs, move stop: s
     bfuser.linux.MountHelperHost,
     bfuser.linux.ProcessIdentity,
     bfuser.session.SyncFilesystem,
+    std.os.Libc,
     std.sys.Fs,
     std.sys.Stdio,
     std.tasks.Tasks,
@@ -126,6 +129,8 @@ priv fn serve_sync(move args: bfuser.examples.simple_cli.SimpleArgs) -> u8 needs
     bfuser.linux.Kernel,
     bfuser.linux.MountHelperHost,
     bfuser.linux.ProcessIdentity,
+    std.os.Libc,
+    std.sys.Clock,
     std.sys.Fs,
     std.sys.Stdio,
     std.tasks.Tasks,
@@ -170,6 +175,8 @@ priv fn serve_async(move args: bfuser.examples.simple_cli.SimpleArgs) -> u8 need
     bfuser.linux.Kernel,
     bfuser.linux.MountHelperHost,
     bfuser.linux.ProcessIdentity,
+    std.os.Libc,
+    std.sys.Clock,
     std.sys.Fs,
     std.sys.Stdio,
     std.tasks.Tasks,

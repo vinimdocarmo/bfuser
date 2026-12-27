@@ -10,6 +10,8 @@ priv const STORE_LOG_COMPACT_BYTES: u64 = 128 * 1024 * 1024
 priv const STORE_SMALL_MAX_NODES: u64 = 32
 priv const STORE_SMALL_MAX_DATA: u64 = 4096
 priv const STORE_SMALL_MAX_ENTRIES: u64 = 64
+priv const STORE_LOCK_RETRY_ATTEMPTS: u64 = 100
+priv const STORE_LOCK_RETRY_DELAY_MS: u64 = 20
 
 /// Why a persistent simple backing directory could not be opened.
 pub enum SimpleStoreError {
@@ -307,6 +309,7 @@ priv fn compact_log(mut state: SimpleState, data_dir: str) -> () needs { std.sys
     };
     match move saved {
         .Ok(_) => {
+            state.store_dirty = false
             let truncated: Result<(), std.sys.IoError> = try {
                 truncate_log(data_dir)?
             };
@@ -852,6 +855,20 @@ priv fn load_locked(data_dir: str, direct_io: bool) -> SimpleState needs { std.s
     state
 }
 
+priv fn acquire_store_lock(path: str) -> Option<std.sys.Fs.Lock> needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    for attempt in 0..STORE_LOCK_RETRY_ATTEMPTS {
+        let lock = std.sys.Fs.try_lock_path(path, .Exclusive)?
+        let .Some(held) = lock else {
+            if attempt + 1 < STORE_LOCK_RETRY_ATTEMPTS {
+                std.time.sleep(std.time.millis(STORE_LOCK_RETRY_DELAY_MS.to_i64()))
+            }
+            continue
+        };
+        return .Some(held)
+    }
+    .None
+}
+
 /// Open the backing directory `data_dir`, acquire its process-held exclusive OS lock, and recover
 /// the persistent disk-backed tree, or initialize a fresh root when no snapshot exists. Regular
 /// file and symlink bytes live in `data_dir/contents/<ino>`; legacy inline version 1/2 snapshots
@@ -863,7 +880,7 @@ priv fn load_locked(data_dir: str, direct_io: bool) -> SimpleState needs { std.s
 /// is checked against its metadata size, and a snapshot that cannot be parsed is refused instead
 /// of overwritten. After a crash, unlinked inodes without persisted handles stay dead and their
 /// content files are collected.
-pub fn SimpleState.load_persistent(data_dir: str, direct_io: bool) -> (SimpleState, std.sys.Fs.Lock) needs { std.sys.Fs } fails { SimpleStoreError } {
+pub fn SimpleState.load_persistent(data_dir: str, direct_io: bool) -> (SimpleState, std.sys.Fs.Lock) needs { std.sys.Fs, std.sys.Clock } fails { SimpleStoreError } {
     if data_dir.len() == 0 {
         fail SimpleStoreError.Corrupt("data directory path is empty")
     }
@@ -876,7 +893,7 @@ pub fn SimpleState.load_persistent(data_dir: str, direct_io: bool) -> (SimpleSta
     }
     let path = state_path(data_dir)
     let acquired: Result<Option<std.sys.Fs.Lock>, std.sys.IoError> = try {
-        std.sys.Fs.try_lock_path(path, .Exclusive)?
+        acquire_store_lock(path)?
     };
     let lock_opt = match move acquired {
         .Ok(value) => value,
@@ -917,6 +934,157 @@ priv fn persistent_copy_file_range(mut state: SimpleState, data_dir: str, req: b
     bfuser.filesystem.CopyReply { count: copied }
 }
 
+priv fn content_os_seek(fd: std.os.Fd, offset: u64, whence: bfuser.flags.Whence) -> Option<u64> needs { std.os.Libc } fails { bfuser.errno.Errno } {
+    let raw: Result<u64, std.os.Errno> = try {
+        std.os.Fd.lseek(fd, offset.to_i64(), whence.to_linux())?
+    };
+    match move raw {
+        .Ok(value) => .Some(value),
+        .Err(std.os.Errno { code }) => {
+            if code == bfuser.errno.Errno.ENXIO.code() {
+                .None
+            } else {
+                fail bfuser.errno.Errno.from_i32(code)
+            }
+        },
+    }
+}
+
+priv fn content_scan_blocks(fd: std.os.Fd, scan_start: u64, scan_end: u64, size: u64, want_data: bool, query_offset: u64) -> Option<u64> needs { std.sys.Fs } fails { bfuser.errno.Errno } {
+    let block_size = BLOCK_SIZE.to_u64()
+    let begin = (scan_start / block_size) * block_size
+    let end = if scan_end > size { size } else { scan_end }
+    let at = begin
+    while at < end {
+        let remaining = end - at
+        let chunk = if remaining > CONTENT_ZERO_CHUNK { CONTENT_ZERO_CHUNK } else { remaining }
+        let read_result: Result<Vec<u8>, std.sys.IoError> = try {
+            std.sys.Fs.read_exact_at(fd, at, chunk)?
+        };
+        let bytes = match move read_result {
+            .Ok(value) => value,
+            .Err(_) => fail bfuser.errno.Errno.EIO,
+        };
+        let off = 0u64
+        while off < bytes.len() {
+            let block_start = at + off
+            let limit = if block_start >= size {
+                0u64
+            } else {
+                let remaining_in_file = size - block_start
+                if remaining_in_file > block_size { block_size } else { remaining_in_file }
+            }
+            let has_data = false
+            let i = 0u64
+            while i < limit && off + i < bytes.len() {
+                if bytes[off + i] != 0 {
+                    has_data = true
+                    break
+                }
+                i += 1
+            }
+            if has_data == want_data {
+                if query_offset >= block_start && query_offset < block_start + block_size && query_offset < size {
+                    return .Some(query_offset)
+                }
+                return .Some(block_start)
+            }
+            off += block_size
+        }
+        at += chunk
+    }
+    .None
+}
+
+priv fn content_next_data(fd: std.os.Fd, size: u64, start: u64) -> Option<u64> needs { std.sys.Fs, std.os.Libc } fails { bfuser.errno.Errno } {
+    let pos = start
+    while pos < size {
+        let data_start = match content_os_seek(fd, pos, .Data)? {
+            .Some(value) => value,
+            .None => return .None,
+        };
+        if data_start >= size {
+            return .None
+        }
+        let hole_start = match content_os_seek(fd, data_start, .Hole)? {
+            .Some(value) => value,
+            .None => size,
+        };
+        let extent_end = if hole_start > data_start {
+            if hole_start > size { size } else { hole_start }
+        } else {
+            size
+        };
+        let found_data = content_scan_blocks(fd, data_start, extent_end, size, true, pos)?
+        if found_data is .Some(offset) {
+            return .Some(offset)
+        }
+        if extent_end > pos {
+            pos = extent_end
+        } else {
+            pos += 1
+        }
+    }
+    .None
+}
+
+priv fn content_next_hole(fd: std.os.Fd, size: u64, start: u64) -> Option<u64> needs { std.sys.Fs, std.os.Libc } fails { bfuser.errno.Errno } {
+    let data_start = match content_os_seek(fd, start, .Data)? {
+        .Some(value) => value,
+        .None => return .Some(start),
+    };
+    if data_start > start || data_start >= size {
+        return .Some(start)
+    }
+    let hole_end = match content_os_seek(fd, start, .Hole)? {
+        .Some(value) => value,
+        .None => size,
+    };
+    let extent_end = if hole_end > size { size } else { hole_end };
+    let found_hole = content_scan_blocks(fd, start, extent_end, size, false, start)?
+    if found_hole is .Some(offset) {
+        return .Some(offset)
+    }
+    if extent_end < size {
+        .Some(extent_end)
+    } else {
+        .None
+    }
+}
+
+priv fn persistent_lseek(state: view SimpleState, file: bfuser.filesystem.FilePosition, whence: bfuser.flags.Whence) -> bfuser.filesystem.SeekReply needs { std.sys.Fs, std.os.Libc } fails { bfuser.errno.Errno } {
+    let .Some(opened) = handle_lookup(state, file.handle, file.ino) else {
+        fail bfuser.errno.Errno.EBADF
+    }
+    if opened.directory {
+        fail bfuser.errno.Errno.EISDIR
+    }
+    let index = require_node(state, file.ino)?
+    if state.nodes[index].kind != .RegularFile {
+        fail bfuser.errno.Errno.EINVAL
+    }
+    let size = state.nodes[index].size
+    if file.offset >= size {
+        fail bfuser.errno.Errno.ENXIO
+    }
+    let opened_fd: Result<std.os.Fd, std.sys.IoError> = try {
+        std.sys.Fs.open(content_path(state, file.ino.value), .ReadNonBlockNoFollow)?
+    };
+    let fd = match move opened_fd {
+        .Ok(value) => value,
+        .Err(_) => fail bfuser.errno.Errno.EIO,
+    };
+    defer std.sys.Fs.close_quiet(move fd)
+    let next_offset: Option<u64> = match whence {
+        .Data => content_next_data(fd, size, file.offset)?,
+        .Hole => content_next_hole(fd, size, file.offset)?,
+    };
+    match next_offset {
+        .Some(offset) => bfuser.filesystem.SeekReply { offset },
+        .None => if whence is .Hole { bfuser.filesystem.SeekReply { offset: size } } else { fail bfuser.errno.Errno.ENXIO },
+    }
+}
+
 /// The simple filesystem over a shared in-memory tree with durable persistence beneath `data_dir`.
 /// Mutating callbacks validate without touching live state, append a compact effect record to the
 /// write log, apply it to memory only after the log write succeeds, and compact to an atomic base
@@ -925,7 +1093,7 @@ priv fn persistent_copy_file_range(mut state: SimpleState, data_dir: str, req: b
 pub layer Filesystem.PersistentSimple(
     move state: Shared<Mutex<SimpleState>>,
     move data_dir: str,
-): bfuser.filesystem.Filesystem needs { std.sys.Fs } {
+): bfuser.filesystem.Filesystem needs { std.sys.Fs, std.os.Libc } {
     fn init(_req: bfuser.filesystem.RequestContext, mut config: bfuser.filesystem.KernelConfig) -> () fails { bfuser.filesystem.InitError } {
         let features = Shared.with_mutex(state, { s => (s.idmapped, s.posix_acl, s.suid_support) })
         let (idmapped, posix_acl, suid_support) = features
@@ -939,7 +1107,7 @@ pub layer Filesystem.PersistentSimple(
 
     fn destroy() -> () {
         Shared.with_mutex(state, { mut s => {
-            if s.store_log_end > 0 {
+            if s.store_log_end > 0 || s.store_dirty {
                 compact_log(mut s, data_dir)
             }
         } })
@@ -1033,12 +1201,12 @@ pub layer Filesystem.PersistentSimple(
     }
 
     fn read(_req: bfuser.filesystem.RequestContext, file: bfuser.filesystem.FilePosition, size: u32, _flags: bfuser.flags.OpenFlags, _lock_owner: Option<bfuser.values.LockOwner>) -> bfuser.filesystem.DataReply fails { bfuser.errno.Errno } {
-        Shared.with_mutex(state, { s => read(s, file, size)? })
+        Shared.with_mutex(state, { mut s => read(mut s, file, size)? })
     }
 
-    fn write(_req: bfuser.filesystem.RequestContext, file: bfuser.filesystem.FilePosition, data: [u8], write_flags: bfuser.flags.WriteFlags, _flags: bfuser.flags.OpenFlags, _lock_owner: Option<bfuser.values.LockOwner>) -> bfuser.filesystem.WriteReply fails { bfuser.errno.Errno } {
+    fn write(req: bfuser.filesystem.RequestContext, file: bfuser.filesystem.FilePosition, data: [u8], write_flags: bfuser.flags.WriteFlags, _flags: bfuser.flags.OpenFlags, _lock_owner: Option<bfuser.values.LockOwner>) -> bfuser.filesystem.WriteReply fails { bfuser.errno.Errno } {
         Shared.with_mutex(state, { mut s => {
-            let record = prepare_write(s, file, data, write_flags)?
+            let record = prepare_write(s, req, file, data, write_flags)?
             let count = data.len().to_u32()
             persist_and_apply(mut s, data_dir, move record)?
             bfuser.filesystem.WriteReply { count }
@@ -1086,7 +1254,7 @@ pub layer Filesystem.PersistentSimple(
     }
 
     fn lseek(_req: bfuser.filesystem.RequestContext, file: bfuser.filesystem.FilePosition, whence: bfuser.flags.Whence) -> bfuser.filesystem.SeekReply fails { bfuser.errno.Errno } {
-        Shared.with_mutex(state, { s => lseek(s, file, whence)? })
+        Shared.with_mutex(state, { s => persistent_lseek(s, file, whence)? })
     }
 
     fn fallocate(req: bfuser.filesystem.RequestContext, file: bfuser.filesystem.FilePosition, length: u64, mode: bfuser.flags.FallocateFlags) -> () fails { bfuser.errno.Errno } {
