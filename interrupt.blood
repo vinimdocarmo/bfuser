@@ -94,6 +94,11 @@ pub fn InterruptTracker.new() -> InterruptTracker {
     }
 }
 
+/// Additional tracker handle over the same request/interrupt state for another session worker.
+pub fn InterruptTracker.share(tracker: InterruptTracker) -> InterruptTracker {
+    InterruptTracker { state: tracker.state.share() }
+}
+
 pub fn InterruptTracker.release(move tracker: InterruptTracker) {
     let InterruptTracker { state } = move tracker
     std.sync.Shared.release_mutex(move state)

@@ -659,3 +659,258 @@ test "session-thread adapter preserves INIT failures and their wire errno" {
     assert sent.len() == 1
     assert sent[0].unique == as_id(800) && sent[0].error == -1
 }
+
+@derive(Copy)
+priv struct AsIsolationState {
+    begun1: bool = false,
+    begun2: bool = false,
+    cancel_issued: bool = false,
+    done1: bool = false,
+    done2: bool = false,
+}
+
+@timeout(ms: 5000)
+test "session interrupt state is isolated per worker job and cancel reaches the target worker" {
+    let control = SessionInterrupt.new_state()
+    defer SessionInterrupt.release_state(move control)
+    let state = std.sync.Shared.new_mutex(AsIsolationState {})
+    defer std.sync.Shared.release_mutex(move state)
+    provide { SessionInterrupt.Live(control.share()), std.tasks.PoolTasks } {
+        scope {
+            let worker1 = fork {
+                SessionInterrupt.begin(as_id(900))
+                std.sync.Shared.with_mutex(state, { mut s => s.begun1 = true })
+                while !std.sync.Shared.with_mutex(state, { s => s.cancel_issued }) {
+                    let pause = std.sync.WaitFlag.new()
+                    let _ = pause.wait_timeout(1_000_000u64)
+                    pause.close()
+                }
+                assert SessionInterrupt.is_cancelled()
+                let checked: Result<(), bfuser.errno.Errno> = try SessionInterrupt.check()
+                assert checked.is_err()
+                SessionInterrupt.finish(as_id(900))
+                std.sync.Shared.with_mutex(state, { mut s => s.done1 = true })
+            }
+            let worker2 = fork {
+                SessionInterrupt.begin(as_id(901))
+                std.sync.Shared.with_mutex(state, { mut s => s.begun2 = true })
+                while !std.sync.Shared.with_mutex(state, { s => s.cancel_issued }) {
+                    let pause = std.sync.WaitFlag.new()
+                    let _ = pause.wait_timeout(1_000_000u64)
+                    pause.close()
+                }
+                assert !SessionInterrupt.is_cancelled()
+                let checked: Result<(), bfuser.errno.Errno> = try SessionInterrupt.check()
+                assert checked.is_ok()
+                SessionInterrupt.finish(as_id(901))
+                std.sync.Shared.with_mutex(state, { mut s => s.done2 = true })
+            }
+            while !std.sync.Shared.with_mutex(state, { s => s.begun1 && s.begun2 }) {
+                let pause = std.sync.WaitFlag.new()
+                let _ = pause.wait_timeout(1_000_000u64)
+                pause.close()
+            }
+            assert SessionInterrupt.cancel(as_id(900))
+            std.sync.Shared.with_mutex(state, { mut s => s.cancel_issued = true })
+            std.tasks.Task.join_ok(move worker1)
+            std.tasks.Task.join_ok(move worker2)
+            assert std.sync.Shared.with_mutex(state, { s => s.done1 && s.done2 })
+        }
+    }
+}
+
+@derive(Copy)
+priv struct AsCancelAllState {
+    begun1: bool = false,
+    begun2: bool = false,
+    release: bool = false,
+    done1: bool = false,
+    done2: bool = false,
+}
+
+@timeout(ms: 5000)
+test "session interrupt cancel_all marks every active worker job" {
+    let control = SessionInterrupt.new_state()
+    defer SessionInterrupt.release_state(move control)
+    let state = std.sync.Shared.new_mutex(AsCancelAllState {})
+    defer std.sync.Shared.release_mutex(move state)
+    provide { SessionInterrupt.Live(control.share()), std.tasks.PoolTasks } {
+        scope {
+            let worker1 = fork {
+                SessionInterrupt.begin(as_id(910))
+                std.sync.Shared.with_mutex(state, { mut s => s.begun1 = true })
+                while !std.sync.Shared.with_mutex(state, { s => s.release }) {
+                    let pause = std.sync.WaitFlag.new()
+                    let _ = pause.wait_timeout(1_000_000u64)
+                    pause.close()
+                }
+                assert SessionInterrupt.is_cancelled()
+                SessionInterrupt.finish(as_id(910))
+                std.sync.Shared.with_mutex(state, { mut s => s.done1 = true })
+            }
+            let worker2 = fork {
+                SessionInterrupt.begin(as_id(911))
+                std.sync.Shared.with_mutex(state, { mut s => s.begun2 = true })
+                while !std.sync.Shared.with_mutex(state, { s => s.release }) {
+                    let pause = std.sync.WaitFlag.new()
+                    let _ = pause.wait_timeout(1_000_000u64)
+                    pause.close()
+                }
+                assert SessionInterrupt.is_cancelled()
+                SessionInterrupt.finish(as_id(911))
+                std.sync.Shared.with_mutex(state, { mut s => s.done2 = true })
+            }
+            while !std.sync.Shared.with_mutex(state, { s => s.begun1 && s.begun2 }) {
+                let pause = std.sync.WaitFlag.new()
+                let _ = pause.wait_timeout(1_000_000u64)
+                pause.close()
+            }
+            SessionInterrupt.cancel_all()
+            std.sync.Shared.with_mutex(state, { mut s => s.release = true })
+            std.tasks.Task.join_ok(move worker1)
+            std.tasks.Task.join_ok(move worker2)
+            assert std.sync.Shared.with_mutex(state, { s => s.done1 && s.done2 })
+        }
+    }
+}
+
+priv fn as_wait_tick() {
+    let pause = std.sync.WaitFlag.new()
+    let _ = pause.wait_timeout(1_000_000u64)
+    pause.close()
+}
+
+priv fn as_interrupt_frame(unique: u64, target: u64) -> Vec<u8> {
+    let payload = std.bytes.Bytes.with_capacity(8)
+    payload.push_u64_le(target)
+    as_frame(36, unique, 0, payload.into_vec())
+}
+
+@derive(Copy)
+priv struct AsMultiState {
+    init_calls: u64 = 0,
+    lookup_calls: u64 = 0,
+    lookups_started: u64 = 0,
+    cleanup_calls: u64 = 0,
+    lookup_successes: u64 = 0,
+    destroy_calls: u64 = 0,
+    release: bool = false,
+}
+
+priv layer AsMultiFs(
+    move state: std.sync.Shared<std.sync.Mutex<AsMultiState>>,
+): bfuser.filesystem.Filesystem needs { SessionInterrupt } {
+    fn init(req: bfuser.filesystem.RequestContext, mut config: bfuser.filesystem.KernelConfig) -> () fails { bfuser.filesystem.InitError } {
+        let _ = (req, config)
+        std.sync.Shared.with_mutex(state, { mut s => s.init_calls += 1u64 })
+    }
+
+    fn destroy() -> () {
+        std.sync.Shared.with_mutex(state, { mut s => s.destroy_calls += 1u64 })
+    }
+
+    fn lookup(
+        req: bfuser.filesystem.RequestContext,
+        parent: bfuser.values.INodeNo,
+        name: [u8],
+    ) -> bfuser.filesystem.EntryReply fails { bfuser.errno.Errno } {
+        let _ = (parent, name)
+        std.sync.Shared.with_mutex(state, { mut s =>
+            s.lookup_calls += 1u64
+            s.lookups_started += 1u64
+        })
+        let deadline = std.perf.now_ns() + 2_000_000_000u64
+        let cancelled = false
+        let released = false
+        while std.perf.now_ns() < deadline {
+            let checked: Result<(), bfuser.errno.Errno> = try { SessionInterrupt.check()? }
+            if checked.is_err() {
+                cancelled = true
+                break
+            }
+            if std.sync.Shared.with_mutex(state, { s => s.release }) {
+                released = true
+                break
+            }
+            as_wait_tick()
+        }
+        if cancelled {
+            std.sync.Shared.with_mutex(state, { mut s => s.cleanup_calls += 1u64 })
+            let _ = req
+            fail bfuser.errno.Errno.EINTR
+        }
+        if released {
+            std.sync.Shared.with_mutex(state, { mut s => s.lookup_successes += 1u64 })
+            let _ = req
+            return as_entry(2u64)
+        }
+        let _ = req
+        fail bfuser.errno.Errno.EIO
+    }
+}
+
+@timeout(ms: 5000)
+test "multi-worker async session-thread adapter isolates cancellation per worker" {
+    let control = SessionInterrupt.new_state()
+    defer SessionInterrupt.release_state(move control)
+    let state = std.sync.Shared.new_mutex(AsMultiState {})
+    defer std.sync.Shared.release_mutex(move state)
+    let link = MemoryConnection.new()
+    defer link.release()
+    link.hold_open(true)
+    link.push(as_init_frame(1100, as_offered().bits))
+    let session = Session.new_with_owner(95, 1000)
+    let background = provide {
+        Connection.Memory(link.state()),
+        AsMultiFs(state.share()),
+        SessionInterrupt.Live(control.share()),
+        SyncFilesystem.SessionThread,
+        std.sys.Stdio.Null,
+        std.tasks.PoolTasks,
+    } {
+        Session.with_background_workers(session, as_options(), 3u64, |session_control| {
+            let ready = SessionControl.is_ready(session_control)
+            link.push(as_lookup_frame(1101, 1, [97]))
+            link.push(as_lookup_frame(1102, 1, [98]))
+            while std.sync.Shared.with_mutex(state, { s => s.lookups_started }) < 2u64 {
+                as_wait_tick()
+            }
+            link.push(as_interrupt_frame(1103, 1101))
+            while std.sync.Shared.with_mutex(state, { s => s.cleanup_calls }) == 0u64 {
+                as_wait_tick()
+            }
+            std.sync.Shared.with_mutex(state, { mut s => s.release = true })
+            while link.sent_count() < 3u64 {
+                as_wait_tick()
+            }
+            session_control.stop()
+            ready
+        })?
+    }
+    assert background.value
+    let outcome_result = background.outcome
+    let .Ok(outcome) = outcome_result else { assert false; return }
+    assert outcome.session_id == 95
+    assert outcome.destroyed
+    let sent = link.sent_frames()
+    assert sent.len() == 3
+    assert sent[0].unique == as_id(1100) && sent[0].error == 0
+    let saw_cancelled = false
+    let saw_success = false
+    for i in 1..3u64 {
+        if sent[i].unique == as_id(1101) && sent[i].error == -4 {
+            saw_cancelled = true
+        }
+        if sent[i].unique == as_id(1102) && sent[i].error == 0 {
+            saw_success = true
+        }
+    }
+    assert saw_cancelled
+    assert saw_success
+    let snapshot = std.sync.Shared.with_mutex(state, { s => s })
+    assert snapshot.init_calls == 1
+    assert snapshot.lookup_calls == 2
+    assert snapshot.cleanup_calls == 1
+    assert snapshot.lookup_successes == 1
+    assert snapshot.destroy_calls == 1
+}

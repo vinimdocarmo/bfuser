@@ -150,13 +150,25 @@ read state lock, so it can run while the worker is blocked reading. It returns
 `MountOwner.unmount` fallback, stops and joins the worker once, unmounts only if still
 attached, and closes the connection once. `BackgroundServeResult` and
 `BackgroundMountResult` return the body value, session outcome, and unmount outcome.
-Remaining gaps are explicit: real `n_threads > 1` shared-FD or cloned-FD workers are not
-implemented or claimed (Blood scoped tasks share only `Shareable` service state, and the
-Linux transport currently holds its state mutex across a blocking read, which would
-serialize concurrent workers and block concurrent replies); detached background handles
-do not exist in Blood 0.0.23, so the API stays scope-bound; helper fallback during an
-in-body background unmount is deferred to final cleanup; and a non-timed legacy
-`Connection` cannot observe an idle stop request.
+`Session.with_background_workers` runs several scoped sync session workers over one
+session state, reply outbox, and interrupt tracker. INIT still runs once synchronously
+before the workers start; callbacks may execute concurrently on the scoped tasks, replies
+may complete or flush from any worker or deferred caller, and interrupt tracking is shared
+across workers. Each worker decrements the shared worker count on exit; while a destroy
+request waits for active callbacks, idle workers keep receiving interrupts, and the last
+worker runs the one-shot destroy/finish/flush. `SessionInterrupt.Live` keys its active
+request and cancellation state by `std.tasks.job_id()` per worker task, so concurrent async
+session-thread workers cannot overwrite each other's current request; `cancel` and
+`cancel_all` still scan every worker's active entries, and `finish` removes only the
+calling task's entry.
+
+Remaining gaps are explicit: the Linux entrypoints still accept only the single-worker
+configuration and reject `n_threads > 1` and `clone_fd` with `ENOTSUP`; real shared-FD or
+cloned-FD descriptor wiring and the transport send/read lock split are not implemented or
+claimed here. Blood scoped tasks still require shareable service state at multi-worker call
+sites; detached background handles do not exist in Blood 0.0.23, so the API stays
+scope-bound; helper fallback during an in-body background unmount is deferred to final
+cleanup; and a non-timed legacy `Connection` cannot observe an idle stop request.
 
 `bfuser.filesystem.Filesystem` is a Blood service. A filesystem layer can override a
 subset of its methods, including methods that need host capabilities. Use

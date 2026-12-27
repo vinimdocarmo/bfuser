@@ -1,8 +1,11 @@
 namespace bfuser.session
 
 /// Per-request cooperative interruption state shared by the session-thread adapter and
-/// author callbacks. A session thread runs one handler at a time; cancellation only takes
-/// effect where the handler explicitly checks it or calls `interruptible`.
+/// author callbacks. A session worker task runs one handler at a time; each worker task's
+/// active request and current id are keyed by `std.tasks.job_id()` so concurrent session
+/// workers cannot overwrite each other's cancellation state. Cancellation only takes effect
+/// where the handler explicitly checks it or calls `interruptible`, and `cancel`/`cancel_all`
+/// reach every worker task's active entries.
 @derive(Copy)
 priv struct ActiveRequest {
     id: bfuser.values.RequestId,
@@ -10,13 +13,18 @@ priv struct ActiveRequest {
     cancelled: bool = false,
 }
 
+priv struct WorkerInterruptState {
+    worker: u64,
+    active: Vec<ActiveRequest>,
+    current: Option<bfuser.values.RequestId>,
+}
+
 pub struct SessionThreadState {
-    priv active: Vec<ActiveRequest>,
-    priv current: Option<bfuser.values.RequestId>,
+    priv workers: Vec<WorkerInterruptState>,
 }
 
 pub fn SessionInterrupt.new_state() -> std.sync.Shared<std.sync.Mutex<SessionThreadState>> {
-    std.sync.Shared.new_mutex(SessionThreadState { active: [], current: .None })
+    std.sync.Shared.new_mutex(SessionThreadState { workers: [] })
 }
 
 pub fn SessionInterrupt.release_state(move state: std.sync.Shared<std.sync.Mutex<SessionThreadState>>) {
@@ -45,7 +53,16 @@ pub service SessionInterrupt {
     fn check() -> () fails { bfuser.errno.Errno };
 }
 
-priv fn state_is_cancelled(s: SessionThreadState) -> bool {
+priv fn find_worker(workers: Vec<WorkerInterruptState>, worker: u64) -> Option<u64> {
+    for i in 0..workers.len() {
+        if workers[i].worker == worker {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn worker_is_cancelled(s: WorkerInterruptState) -> bool {
     let current = match s.current {
         .Some(current) => current,
         .None => return false,
@@ -60,64 +77,120 @@ priv fn state_is_cancelled(s: SessionThreadState) -> bool {
 
 pub layer SessionInterrupt.Live(move state: std.sync.Shared<std.sync.Mutex<SessionThreadState>>): SessionInterrupt {
     fn begin(id: bfuser.values.RequestId) -> () {
+        let worker = std.tasks.job_id()
         std.sync.Shared.with_mutex(state, { mut s =>
-            s.active.push(ActiveRequest { id, cancellable: true })
-            s.current = .Some(id)
+            match find_worker(s.workers, worker) {
+                .Some(index) => {
+                    s.workers[index].active.push(ActiveRequest { id, cancellable: true })
+                    s.workers[index].current = .Some(id)
+                },
+                .None => {
+                    let active: Vec<ActiveRequest> = [ActiveRequest { id, cancellable: true }]
+                    s.workers.push(WorkerInterruptState {
+                        worker,
+                        active,
+                        current: .Some(id),
+                    })
+                },
+            }
         })
     }
 
     fn begin_uninterruptible(id: bfuser.values.RequestId) -> () {
+        let worker = std.tasks.job_id()
         std.sync.Shared.with_mutex(state, { mut s =>
-            s.active.push(ActiveRequest { id, cancellable: false })
-            s.current = .Some(id)
+            match find_worker(s.workers, worker) {
+                .Some(index) => {
+                    s.workers[index].active.push(ActiveRequest { id, cancellable: false })
+                    s.workers[index].current = .Some(id)
+                },
+                .None => {
+                    let active: Vec<ActiveRequest> = [ActiveRequest { id, cancellable: false }]
+                    s.workers.push(WorkerInterruptState {
+                        worker,
+                        active,
+                        current: .Some(id),
+                    })
+                },
+            }
         })
     }
 
     fn finish(id: bfuser.values.RequestId) -> () {
+        let worker = std.tasks.job_id()
         std.sync.Shared.with_mutex(state, { mut s =>
-            for i in 0..s.active.len() {
-                if s.active[i].id == id {
-                    let removed = s.active.remove(i) ?? ActiveRequest { id, cancellable: false }
+            let index = match find_worker(s.workers, worker) {
+                .Some(index) => index,
+                .None => return,
+            }
+            for i in 0..s.workers[index].active.len() {
+                if s.workers[index].active[i].id == id {
+                    let removed = s.workers[index].active.remove(i) ?? ActiveRequest { id, cancellable: false }
                     let _ = removed
                     break
                 }
             }
-            if s.current is .Some(current) && current == id {
-                s.current = .None
+            if s.workers[index].current is .Some(current) && current == id {
+                s.workers[index].current = .None
+            }
+            if s.workers[index].active.len() == 0 {
+                let removed = s.workers.remove(index) ?? WorkerInterruptState {
+                    worker: 0,
+                    active: [],
+                    current: .None,
+                }
+                let _ = removed
             }
         })
     }
 
     fn cancel(id: bfuser.values.RequestId) -> bool {
         std.sync.Shared.with_mutex(state, { mut s =>
-            for i in 0..s.active.len() {
-                if s.active[i].id == id {
-                    if s.active[i].cancellable {
-                        s.active[i].cancelled = true
+            let found = false
+            for w in 0..s.workers.len() {
+                for i in 0..s.workers[w].active.len() {
+                    if s.workers[w].active[i].id == id {
+                        found = true
+                        if s.workers[w].active[i].cancellable {
+                            s.workers[w].active[i].cancelled = true
+                        }
                     }
-                    return true
                 }
             }
-            false
+            found
         })
     }
 
     fn cancel_all() -> () {
         std.sync.Shared.with_mutex(state, { mut s =>
-            for i in 0..s.active.len() {
-                if s.active[i].cancellable {
-                    s.active[i].cancelled = true
+            for w in 0..s.workers.len() {
+                for i in 0..s.workers[w].active.len() {
+                    if s.workers[w].active[i].cancellable {
+                        s.workers[w].active[i].cancelled = true
+                    }
                 }
             }
         })
     }
 
     fn is_cancelled() -> bool {
-        std.sync.Shared.with_mutex(state, { s => state_is_cancelled(s) })
+        let worker = std.tasks.job_id()
+        std.sync.Shared.with_mutex(state, { s =>
+            match find_worker(s.workers, worker) {
+                .Some(index) => worker_is_cancelled(s.workers[index]),
+                .None => false,
+            }
+        })
     }
 
     fn check() -> () fails { bfuser.errno.Errno } {
-        let cancelled = std.sync.Shared.with_mutex(state, { s => state_is_cancelled(s) })
+        let worker = std.tasks.job_id()
+        let cancelled = std.sync.Shared.with_mutex(state, { s =>
+            match find_worker(s.workers, worker) {
+                .Some(index) => worker_is_cancelled(s.workers[index]),
+                .None => false,
+            }
+        })
         if cancelled {
             fail bfuser.errno.Errno.EINTR
         }

@@ -1262,3 +1262,413 @@ test "scoped background destroy request answers once and stop after it stays cle
     assert sent.len() == 2
     assert frame_unique(sent[1]) == 741 && frame_error(sent[1]) == 0
 }
+
+priv fn multi_wait_tick() {
+    let pause = std.sync.WaitFlag.new()
+    let _ = pause.wait_timeout(1_000_000u64)
+    pause.close()
+}
+
+@derive(Copy)
+priv struct MultiBarrierState {
+    init_calls: u64 = 0,
+    lookup_calls: u64 = 0,
+    active_lookups: u64 = 0,
+    max_active_lookups: u64 = 0,
+    concurrent: bool = false,
+    destroy_calls: u64 = 0,
+}
+
+priv layer MultiBarrierFs(
+    move state: std.sync.Shared<std.sync.Mutex<MultiBarrierState>>,
+): SyncFilesystem {
+    fn init(req: bfuser.filesystem.RequestContext, mut config: bfuser.filesystem.KernelConfig) -> () fails { bfuser.filesystem.InitError } {
+        let _ = (req, config)
+        std.sync.Shared.with_mutex(state, { mut s => s.init_calls += 1u64 })
+    }
+
+    fn destroy() -> () {
+        std.sync.Shared.with_mutex(state, { mut s => s.destroy_calls += 1u64 })
+    }
+
+    fn lookup(
+        req: bfuser.filesystem.RequestContext,
+        parent: bfuser.values.INodeNo,
+        name: [u8],
+        move reply: Reply<bfuser.filesystem.EntryReply>,
+    ) -> () {
+        let _ = (parent, name)
+        std.sync.Shared.with_mutex(state, { mut s =>
+            s.lookup_calls += 1u64
+            s.active_lookups += 1u64
+            if s.active_lookups > s.max_active_lookups {
+                s.max_active_lookups = s.active_lookups
+            }
+            if s.active_lookups >= 2u64 {
+                s.concurrent = true
+            }
+        })
+        let deadline = std.perf.now_ns() + 2_000_000_000u64
+        while std.perf.now_ns() < deadline {
+            let overlapped = std.sync.Shared.with_mutex(state, { s => s.concurrent })
+            if overlapped {
+                break
+            }
+            multi_wait_tick()
+        }
+        std.sync.Shared.with_mutex(state, { mut s =>
+            if s.active_lookups > 0u64 {
+                s.active_lookups -= 1u64
+            }
+        })
+        let _ = reply.complete(entry_reply(req.id.value + 2u64))
+    }
+}
+
+@timeout(ms: 5000)
+test "multi-worker background serves concurrent callbacks with one INIT and one destroy" {
+    let state = std.sync.Shared.new_mutex(MultiBarrierState {})
+    defer std.sync.Shared.release_mutex(move state)
+    let link = MemoryConnection.new()
+    defer link.release()
+    link.hold_open(true)
+    link.push(init_frame(800, 7, 47, offered_flags().bits))
+    let session = Session.new_with_owner(90, 1000)
+    let background = provide {
+        Connection.Memory(link.state()),
+        MultiBarrierFs(state.share()),
+        std.sys.Stdio.Null,
+        std.tasks.PoolTasks,
+    } {
+        Session.with_background_workers(session, options(), 2u64, |control| {
+            let ready = SessionControl.is_ready(control)
+            link.push(lookup_frame(801, 1, [97]))
+            link.push(lookup_frame(802, 1, [98]))
+            while link.sent_count() < 3u64 {
+                multi_wait_tick()
+            }
+            control.stop()
+            ready
+        })?
+    }
+    assert background.value
+    let outcome_result = background.outcome
+    let .Ok(outcome) = outcome_result else { assert false; return }
+    assert outcome.session_id == 90
+    assert outcome.destroyed
+    let sent = link.sent_frames()
+    assert sent.len() == 3
+    assert frame_unique(sent[0]) == 800 && frame_error(sent[0]) == 0
+    let first_reply = frame_unique(sent[1])
+    let second_reply = frame_unique(sent[2])
+    assert (first_reply == 801 && second_reply == 802)
+        || (first_reply == 802 && second_reply == 801)
+    assert frame_error(sent[1]) == 0 && frame_error(sent[2]) == 0
+    let snapshot = std.sync.Shared.with_mutex(state, { s => s })
+    assert snapshot.init_calls == 1
+    assert snapshot.lookup_calls == 2
+    assert snapshot.max_active_lookups >= 2u64
+    assert snapshot.concurrent
+    assert snapshot.destroy_calls == 1
+}
+
+@derive(Copy)
+priv struct MultiInterruptState {
+    init_calls: u64 = 0,
+    lookup_calls: u64 = 0,
+    lookup_started: bool = false,
+    interrupt_calls: u64 = 0,
+    interrupt_target: Option<u64> = .None,
+    reply_calls: u64 = 0,
+    destroy_calls: u64 = 0,
+}
+
+priv layer MultiInterruptFs(
+    move state: std.sync.Shared<std.sync.Mutex<MultiInterruptState>>,
+): SyncFilesystem {
+    fn init(req: bfuser.filesystem.RequestContext, mut config: bfuser.filesystem.KernelConfig) -> () fails { bfuser.filesystem.InitError } {
+        let _ = (req, config)
+        std.sync.Shared.with_mutex(state, { mut s => s.init_calls += 1u64 })
+    }
+
+    fn destroy() -> () {
+        std.sync.Shared.with_mutex(state, { mut s => s.destroy_calls += 1u64 })
+    }
+
+    fn interrupt(req: bfuser.filesystem.RequestContext, target: bfuser.values.RequestId) -> () fails { bfuser.errno.Errno } {
+        let _ = req
+        std.sync.Shared.with_mutex(state, { mut s =>
+            s.interrupt_calls += 1u64
+            s.interrupt_target = .Some(target.value)
+        })
+    }
+
+    fn lookup(
+        req: bfuser.filesystem.RequestContext,
+        parent: bfuser.values.INodeNo,
+        name: [u8],
+        move reply: Reply<bfuser.filesystem.EntryReply>,
+    ) -> () {
+        let _ = (parent, name)
+        std.sync.Shared.with_mutex(state, { mut s =>
+            s.lookup_calls += 1u64
+            s.lookup_started = true
+        })
+        let deadline = std.perf.now_ns() + 2_000_000_000u64
+        let interrupted = false
+        while std.perf.now_ns() < deadline {
+            let target = std.sync.Shared.with_mutex(state, { s => s.interrupt_target })
+            match target {
+                .Some(value) => if value == req.id.value {
+                    interrupted = true
+                    break
+                },
+                .None => (),
+            }
+            multi_wait_tick()
+        }
+        if interrupted {
+            let _ = reply.error(bfuser.errno.Errno.EINTR)
+        } else {
+            let _ = reply.error(bfuser.errno.Errno.EIO)
+        }
+        std.sync.Shared.with_mutex(state, { mut s => s.reply_calls += 1u64 })
+    }
+}
+
+@timeout(ms: 5000)
+test "multi-worker background shares interrupt and reply tracking while a callback is active" {
+    let state = std.sync.Shared.new_mutex(MultiInterruptState {})
+    defer std.sync.Shared.release_mutex(move state)
+    let link = MemoryConnection.new()
+    defer link.release()
+    link.hold_open(true)
+    link.push(init_frame(810, 7, 47, offered_flags().bits))
+    let session = Session.new_with_owner(91, 1000)
+    let background = provide {
+        Connection.Memory(link.state()),
+        MultiInterruptFs(state.share()),
+        std.sys.Stdio.Null,
+        std.tasks.PoolTasks,
+    } {
+        Session.with_background_workers(session, options(), 2u64, |control| {
+            let ready = SessionControl.is_ready(control)
+            link.push(lookup_frame(811, 1, [97]))
+            while !std.sync.Shared.with_mutex(state, { s => s.lookup_started }) {
+                multi_wait_tick()
+            }
+            link.push(interrupt_frame(812, 811))
+            while link.sent_count() < 2u64 {
+                multi_wait_tick()
+            }
+            control.stop()
+            ready
+        })?
+    }
+    assert background.value
+    let outcome_result = background.outcome
+    let .Ok(outcome) = outcome_result else { assert false; return }
+    assert outcome.session_id == 91
+    assert outcome.destroyed
+    let sent = link.sent_frames()
+    assert sent.len() == 2
+    assert frame_unique(sent[0]) == 810 && frame_error(sent[0]) == 0
+    assert frame_unique(sent[1]) == 811 && frame_error(sent[1]) == -4
+    let snapshot = std.sync.Shared.with_mutex(state, { s => s })
+    assert snapshot.init_calls == 1
+    assert snapshot.lookup_calls == 1
+    assert snapshot.interrupt_calls == 1
+    assert snapshot.interrupt_target == .Some(811u64)
+    assert snapshot.reply_calls == 1
+    assert snapshot.destroy_calls == 1
+}
+
+priv layer MultiDeferFs(
+    move state: std.sync.Shared<std.sync.Mutex<FsState>>,
+    held: std.sync.Shared<std.sync.Mutex<Vec<Reply<bfuser.filesystem.EntryReply>>>>,
+): SyncFilesystem {
+    fn init(req: bfuser.filesystem.RequestContext, mut config: bfuser.filesystem.KernelConfig) -> () fails { bfuser.filesystem.InitError } {
+        let _ = (req, config)
+        std.sync.Shared.with_mutex(state, { mut s =>
+            s.events.push(1)
+            s.init_requested = config.requested.bits
+        })
+    }
+
+    fn destroy() -> () {
+        std.sync.Shared.with_mutex(state, { mut s =>
+            s.events.push(9)
+            s.destroy_calls += 1u64
+        })
+    }
+
+    fn lookup(
+        req: bfuser.filesystem.RequestContext,
+        parent: bfuser.values.INodeNo,
+        name: [u8],
+        move reply: Reply<bfuser.filesystem.EntryReply>,
+    ) -> () {
+        let _ = (req, parent, name)
+        std.sync.Shared.with_mutex(state, { mut s =>
+            s.events.push(2)
+            s.lookup_calls += 1u64
+        })
+        std.sync.Shared.with_mutex(held, { mut items => items.push_linear(move reply) })
+    }
+}
+
+@timeout(ms: 5000)
+test "multi-worker background flushes a deferred reply completed on the caller thread" {
+    let state = new_fs_state()
+    defer release_defer_state(move state)
+    let held = std.sync.Shared.new_mutex(Vec.new_linear<Reply<bfuser.filesystem.EntryReply>>())
+    defer release_held(move held)
+    let link = MemoryConnection.new()
+    defer link.release()
+    link.hold_open(true)
+    link.push(init_frame(820, 7, 47, offered_flags().bits))
+    let session = Session.new_with_owner(92, 1000)
+    let background = provide {
+        Connection.Memory(link.state()),
+        MultiDeferFs(state.share(), held),
+        std.sys.Stdio.Null,
+        std.tasks.PoolTasks,
+    } {
+        Session.with_background_workers(session, options(), 2u64, |control| {
+            let ready = SessionControl.is_ready(control)
+            link.push(lookup_frame(821, 1, [97]))
+            while held_count(held) == 0u64 {
+                multi_wait_tick()
+            }
+            let deferred = take_held(held)
+            let completed = match deferred {
+                .Some(reply) => reply.complete(entry_reply(3)),
+                .None => false,
+            }
+            while link.sent_count() < 2u64 {
+                multi_wait_tick()
+            }
+            control.stop()
+            if ready && completed { 1u64 } else { 0u64 }
+        })?
+    }
+    assert background.value == 1u64
+    let outcome_result = background.outcome
+    let .Ok(outcome) = outcome_result else { assert false; return }
+    assert outcome.session_id == 92
+    assert outcome.destroyed
+    let sent = link.sent_frames()
+    assert sent.len() == 2
+    assert frame_unique(sent[0]) == 820 && frame_error(sent[0]) == 0
+    assert frame_unique(sent[1]) == 821 && frame_error(sent[1]) == 0
+    let snapshot = fs_snapshot(state)
+    assert snapshot.events == [1, 2, 9]
+    assert snapshot.lookup_calls == 1
+    assert snapshot.destroy_calls == 1
+}
+
+@derive(Copy)
+priv struct MultiDestroyState {
+    init_calls: u64 = 0,
+    lookup_calls: u64 = 0,
+    lookup_started: bool = false,
+    lookup_finished: bool = false,
+    release: bool = false,
+    destroy_calls: u64 = 0,
+}
+
+priv layer MultiDestroyFs(
+    move state: std.sync.Shared<std.sync.Mutex<MultiDestroyState>>,
+): SyncFilesystem {
+    fn init(req: bfuser.filesystem.RequestContext, mut config: bfuser.filesystem.KernelConfig) -> () fails { bfuser.filesystem.InitError } {
+        let _ = (req, config)
+        std.sync.Shared.with_mutex(state, { mut s => s.init_calls += 1u64 })
+    }
+
+    fn destroy() -> () {
+        std.sync.Shared.with_mutex(state, { mut s => s.destroy_calls += 1u64 })
+    }
+
+    fn lookup(
+        req: bfuser.filesystem.RequestContext,
+        parent: bfuser.values.INodeNo,
+        name: [u8],
+        move reply: Reply<bfuser.filesystem.EntryReply>,
+    ) -> () {
+        let _ = (parent, name)
+        std.sync.Shared.with_mutex(state, { mut s =>
+            s.lookup_calls += 1u64
+            s.lookup_started = true
+        })
+        let deadline = std.perf.now_ns() + 2_000_000_000u64
+        while std.perf.now_ns() < deadline {
+            if std.sync.Shared.with_mutex(state, { s => s.release }) {
+                break
+            }
+            multi_wait_tick()
+        }
+        let _ = reply.complete(entry_reply(req.id.value + 2u64))
+        std.sync.Shared.with_mutex(state, { mut s => s.lookup_finished = true })
+    }
+}
+
+@timeout(ms: 5000)
+test "multi-worker destroy waits for an active callback and runs once" {
+    let state = std.sync.Shared.new_mutex(MultiDestroyState {})
+    defer std.sync.Shared.release_mutex(move state)
+    let link = MemoryConnection.new()
+    defer link.release()
+    link.hold_open(true)
+    link.push(init_frame(830, 7, 47, offered_flags().bits))
+    let session = Session.new_with_owner(93, 1000)
+    let background = provide {
+        Connection.Memory(link.state()),
+        MultiDestroyFs(state.share()),
+        std.sys.Stdio.Null,
+        std.tasks.PoolTasks,
+    } {
+        Session.with_background_workers(session, options(), 2u64, |control| {
+            let ready = SessionControl.is_ready(control)
+            link.push(lookup_frame(831, 1, [97]))
+            while !std.sync.Shared.with_mutex(state, { s => s.lookup_started }) {
+                multi_wait_tick()
+            }
+            link.push(destroy_frame(832))
+            while SessionControl.is_ready(control) {
+                multi_wait_tick()
+            }
+            let waited = !std.sync.Shared.with_mutex(state, { s => s.lookup_finished })
+            std.sync.Shared.with_mutex(state, { mut s => s.release = true })
+            while link.sent_count() < 3u64 {
+                multi_wait_tick()
+            }
+            control.stop()
+            if ready && waited { 1u64 } else { 0u64 }
+        })?
+    }
+    assert background.value == 1u64
+    let outcome_result = background.outcome
+    let .Ok(outcome) = outcome_result else { assert false; return }
+    assert outcome.session_id == 93
+    assert outcome.destroyed
+    let sent = link.sent_frames()
+    assert sent.len() == 3
+    assert frame_unique(sent[0]) == 830 && frame_error(sent[0]) == 0
+    let seen_lookup = false
+    let seen_destroy = false
+    for i in 1..3u64 {
+        if frame_unique(sent[i]) == 831 && frame_error(sent[i]) == 0 {
+            seen_lookup = true
+        }
+        if frame_unique(sent[i]) == 832 && frame_error(sent[i]) == 0 {
+            seen_destroy = true
+        }
+    }
+    assert seen_lookup
+    assert seen_destroy
+    let snapshot = std.sync.Shared.with_mutex(state, { s => s })
+    assert snapshot.init_calls == 1
+    assert snapshot.lookup_calls == 1
+    assert snapshot.lookup_finished
+    assert snapshot.destroy_calls == 1
+}
