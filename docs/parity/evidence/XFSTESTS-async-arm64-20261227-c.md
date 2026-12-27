@@ -139,7 +139,7 @@ Idmapped-phase details (8 tests, `-g idmapped -e generic/645`):
 
 ACL-phase details (15 tests, `-g acl`):
 
-- Passed (11): `generic/053` (0 s), `099` (1 s), `105` (0 s), `237` (0 s), `307` (1 s), `319` (0 s), `375` (0 s), `389` (1 s), `444` (0 s), `529` (0 s), `697` (0 s).
+- Passed (11): `generic/053` (0 s), `099` (0 s), `105` (0 s), `237` (0 s), `307` (2 s), `319` (0 s), `375` (0 s), `389` (0 s), `444` (0 s), `529` (0 s), `697` (1 s).
 - Failed (1): `generic/318` (`setfacl: .../acl/scratchdir/file1: Permission denied`; ACL ownership/user-namespace mismatch).
 - Not run (3): `generic/026` (`fuse.fuser does not define maximum ACL count`), `generic/077` and `generic/449` (`Filesystem fuse.fuser not supported in _scratch_mkfs_sized`).
 
@@ -149,7 +149,7 @@ ACL-phase details (15 tests, `-g acl`):
 - Permission/ownership semantics remain mismatched: 9 main-phase failures (`generic/125`, `126`, `193`, `314`, `317`, `680`, `683`, `684`, `685`) plus ACL `generic/318`; idmapped `generic/689` and `generic/698` also show permission mismatches.
 - Functional mismatches remain: SEEK_DATA/SEEK_HOLE (`generic/285`), statx btime (`generic/528`), fscaps (`generic/633` in main and idmapped), and POSIX ACL/setgid creation (`generic/697` in main and idmapped, `generic/698`).
 - idmapped-phase failures: `generic/633`, `644`, `689`, `696`, `697`, `698` (the phase mounts and runs now, but 6 of 8 fail).
-- No OOM or timeout occurred in this run; main completed in 590 s against the 1800 s bound (`memory.peak` 2.30 GB, `oom_kill` 0). These failures are real fixture/behavior failures, not a parity pass.
+- No OOM or timeout occurred in this run; the main phase finished 584 s after start (`check.log` 16:49:15Z), and the full three-phase run took 590 s against the 1800 s bound (`memory.peak` 2.30 GB, `oom_kill` 0). These failures are real fixture/behavior failures, not a parity pass.
 
 ## Artifacts
 

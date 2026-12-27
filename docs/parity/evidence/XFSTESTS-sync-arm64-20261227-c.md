@@ -150,7 +150,7 @@ ACL-phase details (15 tests, `-g acl`):
 - Permission/ownership semantics remain mismatched: 9 main-phase failures (`generic/125`, `126`, `193`, `314`, `317`, `680`, `683`, `684`, `685`) plus ACL `generic/318`; idmapped `generic/689` and `generic/698` also show permission mismatches.
 - Functional mismatches remain: SEEK_DATA/SEEK_HOLE (`generic/285`), statx btime (`generic/528`), fscaps (`generic/633` in main and idmapped), and POSIX ACL/setgid creation (`generic/697` in main and idmapped, `generic/698`).
 - idmapped-phase failures: `generic/633`, `644`, `689`, `696`, `697`, `698` (the phase mounts and runs now, but 6 of 8 fail).
-- No OOM or timeout occurred in this run; main completed in 566 s against the 1800 s bound. These failures are real fixture/behavior failures, not a parity pass.
+- No OOM or timeout occurred in this run; the main phase finished 561 s after start (`check.log` 16:39:11Z), and the full three-phase run took 566 s against the 1800 s bound. These failures are real fixture/behavior failures, not a parity pass.
 
 ## Artifacts
 
