@@ -238,50 +238,49 @@ priv layer MetadataAnswers: bfuser.filesystem.Filesystem {
     }
 }
 
-test "metadata callbacks dispatch typed replies with handles, times, statx, and raw targets" {
-    let outbox = ReplyOutbox.new()
-    defer outbox.release()
-    provide { MetadataAnswers, SyncFilesystem.Adapter } {
-        let lookup = std.bytes.Bytes.new()
-        lookup.push_bytes([0xff, 0x66, 0])
-        mn_dispatch_frame(mn_frame(1, 101, 5, lookup.view_of()), bfuser.flags.InitFlags.empty(), outbox)?
+priv fn mn_dispatch_metadata(outbox: ReplyOutbox) -> () needs { SyncFilesystem } fails { bfuser.protocol.RequestError } {
+    let lookup = std.bytes.Bytes.new()
+    lookup.push_bytes([0xff, 0x66, 0])
+    mn_dispatch_frame(mn_frame(1, 101, 5, lookup.view_of()), bfuser.flags.InitFlags.empty(), outbox)?
 
-        let getattr = std.bytes.Bytes.new()
-        getattr.push_u32_le(1)
-        getattr.push_u32_le(0)
-        getattr.push_u64_le(33)
-        mn_dispatch_frame(mn_frame(3, 102, 5, getattr.view_of()), bfuser.flags.InitFlags.empty(), outbox)?
+    let getattr = std.bytes.Bytes.new()
+    getattr.push_u32_le(1)
+    getattr.push_u32_le(0)
+    getattr.push_u64_le(33)
+    mn_dispatch_frame(mn_frame(3, 102, 5, getattr.view_of()), bfuser.flags.InitFlags.empty(), outbox)?
 
-        let setattr = std.bytes.Bytes.new()
-        setattr.push_u32_le(1 | 2 | 4 | 8 | 16 | 32 | 64 | 256 | 1024 | 2048)
-        setattr.push_u32_le(0)
-        setattr.push_u64_le(44)
-        setattr.push_u64_le(4096)
-        setattr.push_u64_le(0)
-        let minus_two: i64 = -2
-        setattr.push_u64_le(minus_two.to_u64())
-        setattr.push_u64_le(0)
-        setattr.push_u64_le(77)
-        setattr.push_u32_le(800_000_000)
-        setattr.push_u32_le(0)
-        setattr.push_u32_le(99)
-        setattr.push_u32_le(0o640)
-        setattr.push_u32_le(0)
-        setattr.push_u32_le(2001)
-        setattr.push_u32_le(2002)
-        setattr.push_u32_le(0)
-        mn_dispatch_frame(mn_frame(4, 103, 5, setattr.view_of()), bfuser.flags.InitFlags.empty(), outbox)?
+    let setattr = std.bytes.Bytes.new()
+    setattr.push_u32_le(1 | 2 | 4 | 8 | 16 | 32 | 64 | 256 | 1024 | 2048)
+    setattr.push_u32_le(0)
+    setattr.push_u64_le(44)
+    setattr.push_u64_le(4096)
+    setattr.push_u64_le(0)
+    let minus_two: i64 = -2
+    setattr.push_u64_le(minus_two.to_u64())
+    setattr.push_u64_le(0)
+    setattr.push_u64_le(77)
+    setattr.push_u32_le(800_000_000)
+    setattr.push_u32_le(0)
+    setattr.push_u32_le(99)
+    setattr.push_u32_le(0o640)
+    setattr.push_u32_le(0)
+    setattr.push_u32_le(2001)
+    setattr.push_u32_le(2002)
+    setattr.push_u32_le(0)
+    mn_dispatch_frame(mn_frame(4, 103, 5, setattr.view_of()), bfuser.flags.InitFlags.empty(), outbox)?
 
-        let statx = std.bytes.Bytes.new()
-        statx.push_u32_le(1)
-        statx.push_u32_le(0)
-        statx.push_u64_le(55)
-        statx.push_u32_le(0)
-        statx.push_u32_le(0x0fff)
-        mn_dispatch_frame(mn_frame(52, 104, 5, statx.view_of()), bfuser.flags.InitFlags.empty(), outbox)?
+    let statx = std.bytes.Bytes.new()
+    statx.push_u32_le(1)
+    statx.push_u32_le(0)
+    statx.push_u64_le(55)
+    statx.push_u32_le(0)
+    statx.push_u32_le(0x0fff)
+    mn_dispatch_frame(mn_frame(52, 104, 5, statx.view_of()), bfuser.flags.InitFlags.empty(), outbox)?
 
-        mn_dispatch_frame(mn_frame(5, 105, 5, []), bfuser.flags.InitFlags.empty(), outbox)?
-    }
+    mn_dispatch_frame(mn_frame(5, 105, 5, []), bfuser.flags.InitFlags.empty(), outbox)?
+}
+
+priv fn mn_check_metadata(outbox: ReplyOutbox) {
     let messages = outbox.take()
     assert messages.len() == 5
     let .Entry(entry) = messages[0].outcome else {
@@ -315,6 +314,26 @@ test "metadata callbacks dispatch typed replies with handles, times, statx, and 
         return
     }
     assert bytes == [0x2f, 0xfe, 0x00, 0xff]
+}
+
+test "metadata callbacks dispatch typed replies with handles, times, statx, and raw targets" {
+    let outbox = ReplyOutbox.new()
+    defer outbox.release()
+    provide { MetadataAnswers, SyncFilesystem.Adapter } {
+        mn_dispatch_metadata(outbox)?
+    }
+    mn_check_metadata(outbox)
+}
+
+test "metadata callbacks match between sync adapter and session-thread adapter" {
+    let control = SessionInterrupt.new_state()
+    defer SessionInterrupt.release_state(move control)
+    let outbox = ReplyOutbox.new()
+    defer outbox.release()
+    provide { MetadataAnswers, SessionInterrupt.Live(control.share()), SyncFilesystem.SessionThread } {
+        mn_dispatch_metadata(outbox)?
+    }
+    mn_check_metadata(outbox)
 }
 
 priv layer IdMapSymLink: bfuser.filesystem.Filesystem {
@@ -546,91 +565,90 @@ priv layer NamespaceAnswers: bfuser.filesystem.Filesystem {
     }
 }
 
-test "namespace callbacks dispatch raw bytes, creation fields, rename flags, and create replies" {
-    let outbox = ReplyOutbox.new()
-    defer outbox.release()
+priv fn mn_dispatch_namespace(outbox: ReplyOutbox) -> () needs { SyncFilesystem } fails { bfuser.protocol.RequestError } {
     let extension = mn_creation_extension()
-    provide { NamespaceAnswers, SyncFilesystem.Adapter } {
-        let mknod = std.bytes.Bytes.new()
-        mknod.push_u32_le(0o020600)
-        mknod.push_u32_le(0x103)
-        mknod.push_u32_le(0o022)
-        mknod.push_u32_le(0)
-        mknod.push_bytes([0x61, 0xff, 0])
-        let mknod_frame = mn_extension_frame(8, 201, 5, mknod.view_of(), extension.view_of())
-        mn_dispatch_frame(mknod_frame, bfuser.flags.InitFlags.empty(), outbox)?
+    let mknod = std.bytes.Bytes.new()
+    mknod.push_u32_le(0o020600)
+    mknod.push_u32_le(0x103)
+    mknod.push_u32_le(0o022)
+    mknod.push_u32_le(0)
+    mknod.push_bytes([0x61, 0xff, 0])
+    let mknod_frame = mn_extension_frame(8, 201, 5, mknod.view_of(), extension.view_of())
+    mn_dispatch_frame(mknod_frame, bfuser.flags.InitFlags.empty(), outbox)?
 
-        let mkdir = std.bytes.Bytes.new()
-        mkdir.push_u32_le(0o755)
-        mkdir.push_u32_le(0o027)
-        mkdir.push_bytes([0x64, 0xff, 0])
-        let mkdir_frame = mn_extension_frame(9, 202, 5, mkdir.view_of(), extension.view_of())
-        mn_dispatch_frame(mkdir_frame, bfuser.flags.InitFlags.empty(), outbox)?
+    let mkdir = std.bytes.Bytes.new()
+    mkdir.push_u32_le(0o755)
+    mkdir.push_u32_le(0o027)
+    mkdir.push_bytes([0x64, 0xff, 0])
+    let mkdir_frame = mn_extension_frame(9, 202, 5, mkdir.view_of(), extension.view_of())
+    mn_dispatch_frame(mkdir_frame, bfuser.flags.InitFlags.empty(), outbox)?
 
-        let symlink = std.bytes.Bytes.new()
-        symlink.push_bytes([0x6c, 0xff, 0])
-        symlink.push_bytes([0x74, 0xfe, 0])
-        let symlink_frame = mn_extension_frame(6, 203, 5, symlink.view_of(), extension.view_of())
-        mn_dispatch_frame(symlink_frame, bfuser.flags.InitFlags.empty(), outbox)?
+    let symlink = std.bytes.Bytes.new()
+    symlink.push_bytes([0x6c, 0xff, 0])
+    symlink.push_bytes([0x74, 0xfe, 0])
+    let symlink_frame = mn_extension_frame(6, 203, 5, symlink.view_of(), extension.view_of())
+    mn_dispatch_frame(symlink_frame, bfuser.flags.InitFlags.empty(), outbox)?
 
-        mn_dispatch_frame(mn_frame(10, 204, 5, [0x61, 0xfe, 0]), bfuser.flags.InitFlags.empty(), outbox)?
-        mn_dispatch_frame(mn_frame(11, 205, 5, [0x62, 0xff, 0]), bfuser.flags.InitFlags.empty(), outbox)?
+    mn_dispatch_frame(mn_frame(10, 204, 5, [0x61, 0xfe, 0]), bfuser.flags.InitFlags.empty(), outbox)?
+    mn_dispatch_frame(mn_frame(11, 205, 5, [0x62, 0xff, 0]), bfuser.flags.InitFlags.empty(), outbox)?
 
-        let rename = std.bytes.Bytes.new()
-        rename.push_u64_le(9)
-        rename.push_bytes([0x61, 0xff, 0])
-        rename.push_bytes([0x62, 0xfe, 0])
-        mn_dispatch_frame(mn_frame(12, 206, 5, rename.view_of()), bfuser.flags.InitFlags.empty(), outbox)?
+    let rename = std.bytes.Bytes.new()
+    rename.push_u64_le(9)
+    rename.push_bytes([0x61, 0xff, 0])
+    rename.push_bytes([0x62, 0xfe, 0])
+    mn_dispatch_frame(mn_frame(12, 206, 5, rename.view_of()), bfuser.flags.InitFlags.empty(), outbox)?
 
-        let rename2_noreplace = std.bytes.Bytes.new()
-        rename2_noreplace.push_u64_le(9)
-        rename2_noreplace.push_u32_le(1)
-        rename2_noreplace.push_u32_le(0)
-        rename2_noreplace.push_bytes([0x61, 0xff, 0])
-        rename2_noreplace.push_bytes([0x62, 0xfe, 0])
-        let noreplace_frame = mn_extension_frame(45, 207, 5, rename2_noreplace.view_of(), [])
-        mn_dispatch_frame(noreplace_frame, bfuser.flags.InitFlags.empty(), outbox)?
+    let rename2_noreplace = std.bytes.Bytes.new()
+    rename2_noreplace.push_u64_le(9)
+    rename2_noreplace.push_u32_le(1)
+    rename2_noreplace.push_u32_le(0)
+    rename2_noreplace.push_bytes([0x61, 0xff, 0])
+    rename2_noreplace.push_bytes([0x62, 0xfe, 0])
+    let noreplace_frame = mn_extension_frame(45, 207, 5, rename2_noreplace.view_of(), [])
+    mn_dispatch_frame(noreplace_frame, bfuser.flags.InitFlags.empty(), outbox)?
 
-        let rename2_whiteout = std.bytes.Bytes.new()
-        rename2_whiteout.push_u64_le(9)
-        rename2_whiteout.push_u32_le(4)
-        rename2_whiteout.push_u32_le(0)
-        rename2_whiteout.push_bytes([0x61, 0xff, 0])
-        rename2_whiteout.push_bytes([0x62, 0xfe, 0])
-        let whiteout_frame = mn_extension_frame(45, 208, 5, rename2_whiteout.view_of(), extension.view_of())
-        mn_dispatch_frame(whiteout_frame, bfuser.flags.InitFlags.empty(), outbox)?
+    let rename2_whiteout = std.bytes.Bytes.new()
+    rename2_whiteout.push_u64_le(9)
+    rename2_whiteout.push_u32_le(4)
+    rename2_whiteout.push_u32_le(0)
+    rename2_whiteout.push_bytes([0x61, 0xff, 0])
+    rename2_whiteout.push_bytes([0x62, 0xfe, 0])
+    let whiteout_frame = mn_extension_frame(45, 208, 5, rename2_whiteout.view_of(), extension.view_of())
+    mn_dispatch_frame(whiteout_frame, bfuser.flags.InitFlags.empty(), outbox)?
 
-        let rename2_unknown = std.bytes.Bytes.new()
-        rename2_unknown.push_u64_le(9)
-        rename2_unknown.push_u32_le(0x80)
-        rename2_unknown.push_u32_le(0)
-        rename2_unknown.push_bytes([0x61, 0xff, 0])
-        rename2_unknown.push_bytes([0x62, 0xfe, 0])
-        mn_dispatch_frame(mn_frame(45, 210, 5, rename2_unknown.view_of()), bfuser.flags.InitFlags.empty(), outbox)?
+    let rename2_unknown = std.bytes.Bytes.new()
+    rename2_unknown.push_u64_le(9)
+    rename2_unknown.push_u32_le(0x80)
+    rename2_unknown.push_u32_le(0)
+    rename2_unknown.push_bytes([0x61, 0xff, 0])
+    rename2_unknown.push_bytes([0x62, 0xfe, 0])
+    mn_dispatch_frame(mn_frame(45, 210, 5, rename2_unknown.view_of()), bfuser.flags.InitFlags.empty(), outbox)?
 
-        let link = std.bytes.Bytes.new()
-        link.push_u64_le(7)
-        link.push_bytes([0x6c, 0xff, 0])
-        mn_dispatch_frame(mn_frame(13, 211, 5, link.view_of()), bfuser.flags.InitFlags.empty(), outbox)?
+    let link = std.bytes.Bytes.new()
+    link.push_u64_le(7)
+    link.push_bytes([0x6c, 0xff, 0])
+    mn_dispatch_frame(mn_frame(13, 211, 5, link.view_of()), bfuser.flags.InitFlags.empty(), outbox)?
 
-        let create = std.bytes.Bytes.new()
-        create.push_u32_le(0x801)
-        create.push_u32_le(0o644)
-        create.push_u32_le(0o022)
-        create.push_u32_le(1)
-        create.push_bytes([0x63, 0xff, 0])
-        let create_frame = mn_extension_frame(35, 212, 5, create.view_of(), extension.view_of())
-        mn_dispatch_frame(create_frame, bfuser.flags.InitFlags.empty(), outbox)?
+    let create = std.bytes.Bytes.new()
+    create.push_u32_le(0x801)
+    create.push_u32_le(0o644)
+    create.push_u32_le(0o022)
+    create.push_u32_le(1)
+    create.push_bytes([0x63, 0xff, 0])
+    let create_frame = mn_extension_frame(35, 212, 5, create.view_of(), extension.view_of())
+    mn_dispatch_frame(create_frame, bfuser.flags.InitFlags.empty(), outbox)?
 
-        let tmpfile = std.bytes.Bytes.new()
-        tmpfile.push_u32_le(0x802)
-        tmpfile.push_u32_le(0o600)
-        tmpfile.push_u32_le(0)
-        tmpfile.push_u32_le(1)
-        tmpfile.push_bytes([0x2f, 0])
-        let tmpfile_frame = mn_extension_frame(51, 213, 5, tmpfile.view_of(), extension.view_of())
-        mn_dispatch_frame(tmpfile_frame, bfuser.flags.InitFlags.empty(), outbox)?
-    }
+    let tmpfile = std.bytes.Bytes.new()
+    tmpfile.push_u32_le(0x802)
+    tmpfile.push_u32_le(0o600)
+    tmpfile.push_u32_le(0)
+    tmpfile.push_u32_le(1)
+    tmpfile.push_bytes([0x2f, 0])
+    let tmpfile_frame = mn_extension_frame(51, 213, 5, tmpfile.view_of(), extension.view_of())
+    mn_dispatch_frame(tmpfile_frame, bfuser.flags.InitFlags.empty(), outbox)?
+}
+
+priv fn mn_check_namespace(outbox: ReplyOutbox) {
     let messages = outbox.take()
     assert messages.len() == 12
     let .Entry(mknod) = messages[0].outcome else {
@@ -697,6 +715,26 @@ test "namespace callbacks dispatch raw bytes, creation fields, rename flags, and
     assert tmpfile.entry.attr.ino.value == 24
     assert tmpfile.opened.handle == mn_handle(0x55)
     assert tmpfile.opened.mode() == bfuser.filesystem.OpenMode.Ordinary(bfuser.flags.FopenFlags.empty())
+}
+
+test "namespace callbacks dispatch raw bytes, creation fields, rename flags, and create replies" {
+    let outbox = ReplyOutbox.new()
+    defer outbox.release()
+    provide { NamespaceAnswers, SyncFilesystem.Adapter } {
+        mn_dispatch_namespace(outbox)?
+    }
+    mn_check_namespace(outbox)
+}
+
+test "namespace callbacks match between sync adapter and session-thread adapter" {
+    let control = SessionInterrupt.new_state()
+    defer SessionInterrupt.release_state(move control)
+    let outbox = ReplyOutbox.new()
+    defer outbox.release()
+    provide { NamespaceAnswers, SessionInterrupt.Live(control.share()), SyncFilesystem.SessionThread } {
+        mn_dispatch_namespace(outbox)?
+    }
+    mn_check_namespace(outbox)
 }
 
 priv fn mn_default_frames() -> Vec<Vec<u8>> {
