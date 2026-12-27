@@ -90,6 +90,52 @@ mount_fstype_for() {
     ' "$file"
 }
 
+# Print every mountpoint at or below base from mountinfo, including bind
+# mounts. Return 0 when inspection succeeded (possibly with no matches), and 2
+# when mountinfo cannot be inspected or parsed. Callers must fail closed on 2.
+mountpoints_under() {
+    local base=$1 file=${2:-$LIVE_MOUNTINFO} rc
+    [ -n "$base" ] || return 2
+    [ -r "$file" ] || return 2
+    awk -v base="$base" '
+        function unescape(s) {
+            gsub(/\\040/, " ", s)
+            gsub(/\\011/, "\t", s)
+            gsub(/\\012/, "\n", s)
+            gsub(/\\134/, "\\", s)
+            return s
+        }
+        BEGIN {
+            invalid = 0
+        }
+        {
+            sep = 0
+            for (i = 1; i <= NF; i++) {
+                if ($i == "-") {
+                    sep = i
+                    break
+                }
+            }
+            if (sep == 0 || NF < sep + 1 || $5 == "") {
+                invalid = 1
+                next
+            }
+            mnt = unescape($5)
+            if (mnt == base || index(mnt, base "/") == 1) {
+                print mnt
+            }
+        }
+        END {
+            if (invalid) {
+                exit 2
+            }
+        }
+    ' "$file"
+    rc=$?
+    [ "$rc" -eq 0 ] && return 0
+    return 2
+}
+
 # Validate and print the canonical path of an already-provided disposable
 # FUSE mount. Refuses arbitrary directories and non-FUSE mounts.
 verify_fuse_mount() {
@@ -306,6 +352,22 @@ refuse_results_inside() {
             die "results directory must be outside the $label: $results"
             ;;
     esac
+}
+
+# Require a user-selected results directory that contains no prior files.
+# A nonexistent path or an existing empty directory is accepted; anything
+# else is refused so old logs and Not run records cannot mix with this run.
+require_fresh_results_dir() {
+    local dir=$1 first
+    case "$dir" in
+        *$'\n'*) die "results directory must not contain a newline" ;;
+    esac
+    if [ -e "$dir" ] || [ -L "$dir" ]; then
+        [ ! -L "$dir" ] || die "results directory must not be a symlink: $dir"
+        [ -d "$dir" ] || die "results path exists and is not a directory: $dir"
+        first=$(find "$dir" -mindepth 1 -maxdepth 1 -print -quit 2>/dev/null) || die "could not inspect results directory: $dir"
+        [ -z "$first" ] || die "results directory is not empty; choose a fresh directory: $dir"
+    fi
 }
 
 emit_metadata() {

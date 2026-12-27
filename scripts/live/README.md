@@ -71,9 +71,12 @@ Requirements and guards:
   modifications and have the built `pjdfstest` binary.
 - Actual runs require Linux, uid 0, and the commands used by the upstream
   suite (`prove`, `bc`, `openssl`, `dd`).
-- Results must be outside the mount. The run writes `metadata.txt`,
-  `pjdfs.log`, and `exit_status`; the log is the upstream TAP output. No
-  exclusions are added for Linux and no passing summary is invented.
+- Results must be outside the mount and fresh: either a nonexistent path or an
+  existing empty directory. A non-empty results directory is refused so old
+  logs and `Not run` records cannot be replaced or mixed. The run writes
+  `metadata.txt`, `pjdfs.log`, and `exit_status`. A `tee` failure or missing
+  log makes the run fail rather than report a pass. No exclusions are added
+  for Linux and no passing summary is invented.
 
 ### `run-xfstests.sh`
 
@@ -114,20 +117,32 @@ Requirements and guards:
 - Actual runs require Linux, uid 0, `/dev/fuse`, the pinned suite built with
   `check`, `include/builddefs`, and generated group lists, plus a writable
   `/code/logs` directory because the pinned upstream scripts hardcode it.
+- Results must be fresh: either a nonexistent path or an existing empty
+  directory. Non-empty results directories are refused, so repeated runs
+  cannot replace or mix prior logs or `Not run` records.
 - The runner stages a copy of the suite under the disposable run directory,
   resets only `/code/logs/xfstests_mount.log`, and runs the three upstream
-  phases with the options above and the pinned exclusions file. It copies each
-  phase's full `results` tree (including `Not run` records), phase logs, mount
-  logs, the exclusions snapshot, `metadata.txt`, and `exit_status` into the
-  results directory. Cleanup unmounts only known fixture mountpoints under the
-  run directory and refuses to remove a still-mounted tree.
+  phases using the pinned suite's `RESULT_BASE` support. Each phase gets its
+  own empty results directory under the run tree, so phase results cannot
+  contain earlier phase output. It copies each phase's full results tree
+  (including `Not run` records), phase logs, mount logs, the exclusions
+  snapshot, `metadata.txt`, and `exit_status` into the fresh results directory.
+  A `tee` failure, missing log, missing results tree, or failed copy makes the
+  run fail rather than report a pass.
+- Cleanup unmounts only the configured fixture mountpoints, then inspects
+  mountinfo for every mountpoint equal to or below the whole run tree,
+  including bind mounts. If any mount remains, or if mountinfo cannot be
+  inspected or parsed, the run tree is left in place with a warning and no
+  recursive delete occurs.
 
 ## Verification without live execution
 
 `tests/live/run-tests.sh` runs syntax checks, pure guard tests, exclusion
-provenance checks, and mock-command orchestration tests. Mock commands replace
-`prove`, `check`, `git`, `uname`, `id`, `mountpoint`, and `umount`, so the
-tests never execute real suite cases or touch a real mount.
+provenance checks, mock-command orchestration tests, fresh-results isolation
+regressions, tee/copy failure regressions, and cleanup mountinfo regressions.
+Mock commands replace `prove`, `check`, `git`, `uname`, `id`, `mountpoint`,
+`umount`, `tee`, and `cp`, so the tests never execute real suite cases or
+touch a real mount.
 
 ## Remaining work
 

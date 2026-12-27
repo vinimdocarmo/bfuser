@@ -88,6 +88,7 @@ MOUNT_CANONICAL=$(verify_fuse_mount "$MOUNT") || exit 1
 MOUNT_FSTYPE=$(mount_fstype_for "$MOUNT_CANONICAL") || exit 1
 verify_pjdfstest_suite "$SUITE_DIR"
 refuse_results_inside "$RESULTS_DIR" "$MOUNT_CANONICAL" "mounted filesystem"
+require_fresh_results_dir "$RESULTS_DIR"
 
 for cmd in prove bc openssl dd; do
     require_command "$cmd"
@@ -117,6 +118,7 @@ require_root
 
 mkdir -p "$RESULTS_DIR" || die "could not create results directory: $RESULTS_DIR"
 refuse_results_inside "$RESULTS_DIR" "$MOUNT_CANONICAL" "mounted filesystem"
+require_fresh_results_dir "$RESULTS_DIR"
 
 emit_metadata "$RESULTS_DIR/metadata.txt" \
     "suite=pjdfstest" \
@@ -132,14 +134,26 @@ emit_metadata "$RESULTS_DIR/metadata.txt" \
     "mount_fstype=$MOUNT_FSTYPE" \
     "mount_mode=${MOUNT_MODE:-unknown}" \
     "filters_and_exclusions=none (upstream Linux pjdfs.sh runs prove -rf over all tests)" \
-    "command=$RUN_COMMAND"
+    "command=$RUN_COMMAND" || die "could not write metadata into $RESULTS_DIR"
 
 (
     cd "$MOUNT_CANONICAL" || exit 1
     set +e
     prove -rf "$SUITE_DIR/tests" 2>&1 | tee "$RESULTS_DIR/pjdfs.log"
-    exit "${PIPESTATUS[0]}"
+    statuses=("${PIPESTATUS[@]}")
+    prove_status=${statuses[0]}
+    tee_status=${statuses[1]}
+    if [ "$tee_status" -ne 0 ]; then
+        exit "$tee_status"
+    fi
+    exit "$prove_status"
 )
 status=$?
-printf '%s\n' "$status" > "$RESULTS_DIR/exit_status"
+if [ ! -s "$RESULTS_DIR/pjdfs.log" ]; then
+    warn "pjdfstest log is missing or empty: $RESULTS_DIR/pjdfs.log"
+    if [ "$status" -eq 0 ]; then
+        status=1
+    fi
+fi
+printf '%s\n' "$status" > "$RESULTS_DIR/exit_status" || die "could not write exit status into $RESULTS_DIR"
 exit "$status"
