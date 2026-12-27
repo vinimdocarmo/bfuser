@@ -1,0 +1,249 @@
+namespace bfuser.filesystem
+
+/// An entry did not fit in a bounded directory reply. The entry was not added.
+@derive(Copy, Eq)
+pub struct ListFull {}
+
+/// Owned bytes of a write request for deferred or session-thread work. The kernel's
+/// request buffer can be reused once the synchronous callback returns.
+pub struct WriteData {
+    priv bytes: Vec<u8>,
+}
+
+pub fn WriteData.new(move bytes: Vec<u8>) -> WriteData {
+    WriteData { bytes }
+}
+
+pub fn WriteData.copy_of(data: [u8]) -> WriteData {
+    WriteData { bytes: data.to_vec() }
+}
+
+pub fn WriteData.len(data: WriteData) -> u64 {
+    data.bytes.len()
+}
+
+pub fn WriteData.is_empty(data: WriteData) -> bool {
+    data.bytes.is_empty()
+}
+
+pub fn WriteData.to_vec(data: WriteData) -> Vec<u8> {
+    data.bytes.clone()
+}
+
+pub fn WriteData.into_bytes(move data: WriteData) -> Vec<u8> {
+    let WriteData { bytes } = move data
+    bytes
+}
+
+/// Owned bytes answered by a read callback. A response may hold more than the kernel asked
+/// for; only the requested prefix belongs in the reply.
+pub struct ReadResponse {
+    priv bytes: Vec<u8>,
+}
+
+pub fn ReadResponse.new(move bytes: Vec<u8>) -> ReadResponse {
+    ReadResponse { bytes }
+}
+
+pub fn ReadResponse.copy_of(data: [u8]) -> ReadResponse {
+    ReadResponse { bytes: data.to_vec() }
+}
+
+pub fn ReadResponse.from_write(move data: WriteData) -> ReadResponse {
+    ReadResponse { bytes: data.into_bytes() }
+}
+
+pub fn ReadResponse.len(response: ReadResponse) -> u64 {
+    response.bytes.len()
+}
+
+pub fn ReadResponse.to_vec(response: ReadResponse) -> Vec<u8> {
+    response.bytes.clone()
+}
+
+pub fn ReadResponse.into_bytes(move response: ReadResponse) -> Vec<u8> {
+    let ReadResponse { bytes } = move response
+    bytes
+}
+
+/// The bytes an async adapter would send for a read of `size`, applying the upstream
+/// clamp just as the synchronous `DataReply` encoder receives them.
+pub fn ReadResponse.data_for(response: ReadResponse, size: u32) -> Vec<u8> {
+    let limit = std.num.min(response.bytes.len(), size.to_u64())
+    response.bytes[0..limit].to_vec()
+}
+
+/// Turn a read response into the shared `DataReply` payload bounded to the request size.
+pub fn ReadResponse.into_data_reply(move response: ReadResponse, size: u32) -> DataReply {
+    let ReadResponse { bytes } = move response
+    let limit = std.num.min(bytes.len(), size.to_u64())
+    let bounded = if limit == bytes.len() { bytes } else { bytes.slice(0, limit) }
+    DataReply.Bytes(move bounded)
+}
+
+/// Serialized bytes before a plain directory entry's name, and alignment unit.
+pub const DIRECTORY_ENTRY_HEADER_SIZE: u64 = 24
+/// Serialized bytes before a directory-plus entry's name: fuse_entry_out + fuse_dirent.
+pub const DIRECTORY_PLUS_ENTRY_HEADER_SIZE: u64 = 152
+
+pub fn DirectoryEntry.serialized_len(entry: DirectoryEntry) -> u64 {
+    align8(DIRECTORY_ENTRY_HEADER_SIZE + entry.name.len())
+}
+
+pub fn DirectoryPlusEntry.serialized_len(entry: DirectoryPlusEntry) -> u64 {
+    match entry {
+        .WithoutAttr(item) => align8(DIRECTORY_PLUS_ENTRY_HEADER_SIZE + item.name.len()),
+        .WithAttr { name, .. } => align8(DIRECTORY_PLUS_ENTRY_HEADER_SIZE + name.len()),
+    }
+}
+
+priv fn align8(value: u64) -> u64 {
+    ((value + 7) / 8) * 8
+}
+
+/// Builds a byte-bounded plain directory reply. An entry that would exceed the requested
+/// reply size is rejected with `ListFull` and leaves the capacity unchanged.
+pub struct DirectoryBuilder {
+    priv capacity: u64,
+    priv used: u64,
+    priv entries: Vec<DirectoryEntry>,
+}
+
+pub fn DirectoryBuilder.new(size: u32) -> DirectoryBuilder {
+    DirectoryBuilder {
+        capacity: size.to_u64(),
+        used: 0,
+        entries: [],
+    }
+}
+
+pub fn DirectoryBuilder.remaining_capacity(builder: DirectoryBuilder) -> u64 {
+    builder.capacity - builder.used
+}
+
+pub fn DirectoryBuilder.add(
+    mut builder: DirectoryBuilder,
+    ino: bfuser.values.INodeNo,
+    kind: bfuser.values.FileType,
+    name: [u8],
+    next_cookie: DirectoryCookie,
+) -> Result<(), ListFull> {
+    let entry = DirectoryEntry {
+        ino,
+        kind,
+        name: name.to_vec(),
+        next_cookie,
+    }
+    let len = entry.serialized_len()
+    if len > builder.capacity - builder.used {
+        return .Err(ListFull {})
+    }
+    builder.used += len
+    builder.entries.push(move entry)
+    .Ok(())
+}
+
+pub fn DirectoryBuilder.build(move builder: DirectoryBuilder) -> DirectoryReply {
+    let DirectoryBuilder { capacity, used, entries } = move builder
+    let _ = (capacity, used)
+    DirectoryReply { entries }
+}
+
+/// Builds a byte-bounded directory-plus reply. Attributed entries other than `.` and `..`
+/// count as lookups once accepted; unattributed entries never do.
+pub struct DirectoryPlusBuilder {
+    priv capacity: u64,
+    priv used: u64,
+    priv entries: Vec<DirectoryPlusEntry>,
+    priv lookups: u64,
+}
+
+pub fn DirectoryPlusBuilder.new(size: u32) -> DirectoryPlusBuilder {
+    DirectoryPlusBuilder {
+        capacity: size.to_u64(),
+        used: 0,
+        entries: [],
+        lookups: 0,
+    }
+}
+
+pub fn DirectoryPlusBuilder.remaining_capacity(builder: DirectoryPlusBuilder) -> u64 {
+    builder.capacity - builder.used
+}
+
+pub fn DirectoryPlusBuilder.add(
+    mut builder: DirectoryPlusBuilder,
+    name: [u8],
+    next_cookie: DirectoryCookie,
+    move entry: EntryReply,
+) -> Result<(), ListFull> {
+    let len = align8(DIRECTORY_PLUS_ENTRY_HEADER_SIZE + name.len())
+    if len > builder.capacity - builder.used {
+        return .Err(ListFull {})
+    }
+    let counts_lookup = directory_name_counts_lookup(name)
+    builder.used += len
+    if counts_lookup {
+        builder.lookups += 1
+    }
+    builder.entries.push(.WithAttr {
+        name: name.to_vec(),
+        next_cookie,
+        entry: move entry,
+    })
+    .Ok(())
+}
+
+pub fn DirectoryPlusBuilder.add_without_attr(
+    mut builder: DirectoryPlusBuilder,
+    ino: bfuser.values.INodeNo,
+    kind: bfuser.values.FileType,
+    name: [u8],
+    next_cookie: DirectoryCookie,
+) -> Result<(), ListFull> {
+    let len = align8(DIRECTORY_PLUS_ENTRY_HEADER_SIZE + name.len())
+    if len > builder.capacity - builder.used {
+        return .Err(ListFull {})
+    }
+    builder.used += len
+    builder.entries.push(.WithoutAttr(DirectoryEntry {
+        ino,
+        kind,
+        name: name.to_vec(),
+        next_cookie,
+    }))
+    .Ok(())
+}
+
+/// Lookups accepted by this builder. Apply them only after the callback can no longer
+/// fail, because a failed callback sends no entries and therefore counts none.
+pub fn DirectoryPlusBuilder.lookup_count(builder: DirectoryPlusBuilder) -> u64 {
+    builder.lookups
+}
+
+pub fn DirectoryPlusBuilder.build(move builder: DirectoryPlusBuilder) -> DirectoryPlusReply {
+    let DirectoryPlusBuilder { capacity, used, entries, lookups } = move builder
+    let _ = (capacity, used, lookups)
+    DirectoryPlusReply { entries }
+}
+
+priv fn directory_name_counts_lookup(name: [u8]) -> bool {
+    if name.len() == 1 && name[0] == '.' {
+        return false
+    }
+    if name.len() == 2 && name[0] == '.' && name[1] == '.' {
+        return false
+    }
+    true
+}
+
+/// The largest copy a non-wide FUSE_COPY_FILE_RANGE reply can report, in whole pages.
+pub fn max_32_bit_copy_len(page_size: u32) -> u64 {
+    let page = if page_size == 0 { 4096u32 } else { page_size }
+    std.u32.MAX.to_u64() & ~(page.to_u64() - 1u64)
+}
+
+/// Apply the pinned request-length policy: old copy replies are 32-bit, new ones 64-bit.
+pub fn effective_copy_len(length: u64, wide: bool, page_size: u32) -> u64 {
+    if wide { length } else { std.num.min(length, max_32_bit_copy_len(page_size)) }
+}

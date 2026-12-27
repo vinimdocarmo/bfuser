@@ -1314,7 +1314,7 @@ priv fn encode_directory_payload(reply: bfuser.filesystem.DirectoryReply, size: 
     for entry in reply.entries {
         let name_len = entry.name.len()
         if name_len > std.u32.MAX.to_u64() { fail EncodeError.NameTooLong }
-        let entry_len = align8(24 + name_len)
+        let entry_len = entry.serialized_len()
         if out.len() + entry_len > limit { break }
         push_dirent(mut out, entry.ino, entry.next_cookie, entry.kind, entry.name)
         out.push_bytes(entry.name)
@@ -1331,7 +1331,7 @@ priv fn encode_directory_plus_payload(reply: bfuser.filesystem.DirectoryPlusRepl
             .WithoutAttr(entry) => {
                 let name_len = entry.name.len()
                 if name_len > std.u32.MAX.to_u64() { fail EncodeError.NameTooLong }
-                let entry_len = align8(152 + name_len)
+                let entry_len = item.serialized_len()
                 if out.len() + entry_len > limit { break }
                 push_zero_bytes(mut out, 128)
                 push_dirent(mut out, entry.ino, entry.next_cookie, entry.kind, entry.name)
@@ -1341,7 +1341,7 @@ priv fn encode_directory_plus_payload(reply: bfuser.filesystem.DirectoryPlusRepl
             .WithAttr { name, next_cookie, entry } => {
                 let name_len = name.len()
                 if name_len > std.u32.MAX.to_u64() { fail EncodeError.NameTooLong }
-                let entry_len = align8(152 + name_len)
+                let entry_len = item.serialized_len()
                 if out.len() + entry_len > limit { break }
                 push_entry_out(mut out, entry)
                 push_dirent(mut out, entry.attr.ino, next_cookie, entry.attr.kind, name)
