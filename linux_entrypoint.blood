@@ -64,6 +64,33 @@ priv fn validate_single_worker(config: view Config) -> () fails { ServeError } {
     ()
 }
 
+priv fn validate_background_workers(config: view Config) -> u64 fails { ServeError } {
+    if config.clone_fd {
+        fail ServeError.UnsupportedConfig(bfuser.errno.Errno.ENOTSUP)
+    }
+    match config.n_threads {
+        .None => 1u64,
+        .Some(count) => {
+            if count == 0u64 {
+                fail ServeError.UnsupportedConfig(bfuser.errno.Errno.ENOTSUP)
+            }
+            count
+        },
+    }
+}
+
+priv fn background_options(
+    config: view Config,
+) -> (bfuser.protocol.InitOptions, u64) needs { Kernel } fails { ServeError } {
+    let workers = validate_background_workers(config)?
+    let options: Result<bfuser.protocol.InitOptions, bfuser.errno.Errno> =
+        try { init_options(config)? }
+    match options {
+        .Ok(options) => (options, workers),
+        .Err(error) => fail ServeError.InitOptions(error),
+    }
+}
+
 priv fn serving_options(
     config: view Config,
 ) -> bfuser.protocol.InitOptions needs { Kernel } fails { ServeError } {
@@ -318,9 +345,11 @@ priv fn serve_device_fd_background_impl<T: ?Discard>(
 } fails { ServeError } {
     let connection = LinuxConnection.from_external_fd(fd)
     let transport = LinuxTransport.new(move connection)
-    let options: Result<bfuser.protocol.InitOptions, ServeError> = try { serving_options(config)? }
+    let options: Result<(bfuser.protocol.InitOptions, u64), ServeError> =
+        try { background_options(config)? }
     let primary: Result<BackgroundServeResult<T>, ServeError> = match options {
-        .Ok(options) => {
+        .Ok(selected) => {
+            let (options, workers) = selected
             let session = bfuser.session.Session.new_with_owner(
                 session_id,
                 ProcessIdentity.effective_uid(),
@@ -331,7 +360,12 @@ priv fn serve_device_fd_background_impl<T: ?Discard>(
                 bfuser.session.SessionFailure,
             > = try {
                 provide { bfuser.session.Connection.Linux(connection_state) } {
-                    bfuser.session.Session.with_background(session, options, body)?
+                    bfuser.session.Session.with_background_workers(
+                        session,
+                        options,
+                        workers,
+                        body,
+                    )?
                 }
             }
             match move result {
@@ -376,9 +410,11 @@ pub fn serve_mounted_background<T: ?Discard>(
         owner: std.sync.Shared.new_mutex(owner),
         fd,
     }
-    let options: Result<bfuser.protocol.InitOptions, ServeError> = try { serving_options(config)? }
+    let options: Result<(bfuser.protocol.InitOptions, u64), ServeError> =
+        try { background_options(config)? }
     let primary: Result<bfuser.session.BackgroundResult<T>, ServeError> = match options {
-        .Ok(options) => {
+        .Ok(selected) => {
+            let (options, workers) = selected
             let session = bfuser.session.Session.new_with_owner(
                 session_id,
                 ProcessIdentity.effective_uid(),
@@ -389,9 +425,10 @@ pub fn serve_mounted_background<T: ?Discard>(
                 bfuser.session.SessionFailure,
             > = try {
                 provide { bfuser.session.Connection.Linux(connection_state) } {
-                    bfuser.session.Session.with_background_context(
+                    bfuser.session.Session.with_background_workers_context(
                         session,
                         options,
+                        workers,
                         mount_control,
                         body,
                     )?
@@ -452,7 +489,7 @@ pub fn mount_and_serve_background<T: ?Discard>(
     std.sys.Stdio,
     std.tasks.Tasks,
 } fails { ServeError } {
-    validate_single_worker(config)?
+    let _workers = validate_background_workers(config)?
     let mounted: Result<Mounted, bfuser.errno.Errno> = try { mount(mountpoint, config)? }
     let mounted = match move mounted {
         .Ok(mounted) => mounted,

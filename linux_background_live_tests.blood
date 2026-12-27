@@ -1,12 +1,13 @@
 namespace bfuser.linux
 
 priv const BG_LIVE_NAME: str = "live.txt"
+priv const BG_LIVE_SECOND_NAME: str = "second.txt"
 priv const BG_LIVE_CONTENT: str = "background-live\n"
 priv const BG_LIVE_TTL: bfuser.filesystem.CacheTime = bfuser.filesystem.CacheTime { seconds: 0 }
 priv const BG_LIVE_ROOT: bfuser.values.INodeNo = bfuser.values.INodeNo.ROOT
 priv const BG_LIVE_FILE: bfuser.values.INodeNo = bfuser.values.INodeNo { value: 2 }
+priv const BG_LIVE_SECOND: bfuser.values.INodeNo = bfuser.values.INodeNo { value: 3 }
 
-@derive(Copy)
 priv struct BackgroundLiveState {
     init_calls: u64 = 0,
     lookup_calls: u64 = 0,
@@ -14,6 +15,10 @@ priv struct BackgroundLiveState {
     open_calls: u64 = 0,
     read_calls: u64 = 0,
     destroy_calls: u64 = 0,
+    barrier: bool = false,
+    active_reads: u64 = 0,
+    max_active_reads: u64 = 0,
+    concurrent: bool = false,
 }
 
 priv struct BackgroundLiveBody {
@@ -21,6 +26,24 @@ priv struct BackgroundLiveBody {
     unmount: UnmountOutcome,
     stopped: bool,
     still_mounted: bool,
+}
+
+priv struct BackgroundLiveTexts {
+    first: str,
+    second: str,
+}
+
+priv struct BackgroundMultiLiveBody {
+    texts: BackgroundLiveTexts,
+    unmount: UnmountOutcome,
+    stopped: bool,
+    still_mounted: bool,
+}
+
+priv fn bg_live_tick() {
+    let pause = std.sync.WaitFlag.new()
+    let _ = pause.wait_timeout(1_000_000u64)
+    pause.close()
 }
 
 priv fn bg_live_bytes_eq(data: [u8], text: str) -> bool {
@@ -65,9 +88,9 @@ priv fn bg_live_root_attr() -> bfuser.values.FileAttr {
     bg_live_attr(BG_LIVE_ROOT, 0, .Directory, 0o755, 2)
 }
 
-priv fn bg_live_file_attr() -> bfuser.values.FileAttr {
+priv fn bg_live_file_attr_for(ino: bfuser.values.INodeNo) -> bfuser.values.FileAttr {
     bg_live_attr(
-        BG_LIVE_FILE,
+        ino,
         BG_LIVE_CONTENT.len(),
         .RegularFile,
         0o644,
@@ -75,13 +98,21 @@ priv fn bg_live_file_attr() -> bfuser.values.FileAttr {
     )
 }
 
-priv fn bg_live_entry_reply() -> bfuser.filesystem.EntryReply {
+priv fn bg_live_file_attr() -> bfuser.values.FileAttr {
+    bg_live_file_attr_for(BG_LIVE_FILE)
+}
+
+priv fn bg_live_entry_reply_for(ino: bfuser.values.INodeNo) -> bfuser.filesystem.EntryReply {
     bfuser.filesystem.EntryReply {
-        attr: bg_live_file_attr(),
+        attr: bg_live_file_attr_for(ino),
         generation: bfuser.values.Generation { value: 0 },
         entry_ttl: BG_LIVE_TTL,
         attr_ttl: BG_LIVE_TTL,
     }
+}
+
+priv fn bg_live_entry_reply() -> bfuser.filesystem.EntryReply {
+    bg_live_entry_reply_for(BG_LIVE_FILE)
 }
 
 priv fn bg_live_attr_reply(move attr: bfuser.values.FileAttr) -> bfuser.filesystem.AttrReply {
@@ -108,11 +139,19 @@ priv layer BackgroundLiveFs(
         parent: bfuser.values.INodeNo,
         name: [u8],
     ) -> bfuser.filesystem.EntryReply fails { bfuser.errno.Errno } {
-        if parent != BG_LIVE_ROOT || !bg_live_bytes_eq(name, BG_LIVE_NAME) {
+        if parent != BG_LIVE_ROOT {
+            fail bfuser.errno.Errno.ENOENT
+        }
+        let ino: bfuser.values.INodeNo = BG_LIVE_FILE
+        if bg_live_bytes_eq(name, BG_LIVE_NAME) {
+            ino = BG_LIVE_FILE
+        } else if bg_live_bytes_eq(name, BG_LIVE_SECOND_NAME) {
+            ino = BG_LIVE_SECOND
+        } else {
             fail bfuser.errno.Errno.ENOENT
         }
         Shared.with_mutex(state, { mut s => s.lookup_calls += 1u64 })
-        bg_live_entry_reply()
+        bg_live_entry_reply_for(ino)
     }
 
     fn getattr(
@@ -125,8 +164,8 @@ priv layer BackgroundLiveFs(
             let root_attr = bg_live_root_attr()
             return bg_live_attr_reply(move root_attr)
         }
-        if ino == BG_LIVE_FILE {
-            let file_attr = bg_live_file_attr()
+        if ino == BG_LIVE_FILE || ino == BG_LIVE_SECOND {
+            let file_attr = bg_live_file_attr_for(ino)
             return bg_live_attr_reply(move file_attr)
         }
         fail bfuser.errno.Errno.ENOENT
@@ -138,7 +177,7 @@ priv layer BackgroundLiveFs(
         _flags: bfuser.flags.OpenFlags,
         _kill_suid_gid: bool,
     ) -> bfuser.filesystem.OpenReply fails { bfuser.errno.Errno } {
-        if ino != BG_LIVE_FILE {
+        if ino != BG_LIVE_FILE && ino != BG_LIVE_SECOND {
             fail bfuser.errno.Errno.ENOENT
         }
         Shared.with_mutex(state, { mut s => s.open_calls += 1u64 })
@@ -155,10 +194,37 @@ priv layer BackgroundLiveFs(
         _flags: bfuser.flags.OpenFlags,
         _lock_owner: Option<bfuser.values.LockOwner>,
     ) -> bfuser.filesystem.DataReply fails { bfuser.errno.Errno } {
-        if file.ino != BG_LIVE_FILE {
+        if file.ino != BG_LIVE_FILE && file.ino != BG_LIVE_SECOND {
             fail bfuser.errno.Errno.ENOENT
         }
-        Shared.with_mutex(state, { mut s => s.read_calls += 1u64 })
+        let barrier = Shared.with_mutex(state, { mut s =>
+            s.read_calls += 1u64
+            if s.barrier {
+                s.active_reads += 1u64
+                if s.active_reads > s.max_active_reads {
+                    s.max_active_reads = s.active_reads
+                }
+                if s.active_reads >= 2u64 {
+                    s.concurrent = true
+                }
+            }
+            s.barrier
+        })
+        if barrier {
+            let deadline = std.perf.now_ns() + 2_000_000_000u64
+            while std.perf.now_ns() < deadline {
+                let overlapped = Shared.with_mutex(state, { s => s.concurrent })
+                if overlapped {
+                    break
+                }
+                bg_live_tick()
+            }
+            Shared.with_mutex(state, { mut s =>
+                if s.active_reads > 0u64 {
+                    s.active_reads -= 1u64
+                }
+            })
+        }
         let content = std.bytes.of_str(BG_LIVE_CONTENT)
         if file.offset >= content.len() || size == 0u32 {
             let empty: Vec<u8> = []
@@ -288,5 +354,108 @@ test "scoped Linux background mount reads a real file and unmounts independently
         assert snapshot.1 >= 1
         assert snapshot.4 >= 1
         assert snapshot.5 == 1
+    }
+}
+
+
+@tag("live")
+@target(os: "linux")
+@timeout(ms: 20000)
+test "scoped Linux background shared-FD workers serve concurrent requests and unmount independently" {
+    let state = Shared.new_mutex(BackgroundLiveState {})
+    defer Shared.release_mutex(move state)
+    provide {
+        std.sys.Host,
+        std.os.Libc,
+        MountSyscalls.Native,
+        NativeWritevSys,
+        Kernel.Libc,
+        bfuser.mount_helper.Native,
+        MountHelperHost.Live,
+        NativeProcessIdentity,
+        ProcessIdentity.Native,
+        BackgroundLiveFs(state.share()),
+        bfuser.session.SyncFilesystem.Adapter,
+        std.tasks.PoolTasks,
+    } {
+        let dir = std.test.TempDir.with_prefix("bfuser-bg-workers")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let mountpoint = std.sys.Fs.resolve(dir.path().clone())?
+        let options: Vec<MountOption> = []
+        options.push(.FsName("bfuser-bg-workers"))
+        options.push(.DefaultPermissions)
+        let config = Config {
+            mount_options: options,
+            acl: .Owner,
+            n_threads: .Some(2u64),
+            clone_fd: false,
+        }
+        let result = mount_and_serve_background(
+            mountpoint,
+            config,
+            302,
+            |session_control, mount_control| {
+                Shared.with_mutex(state, { mut s => s.barrier = true })
+                let path1 = std.path.join(mountpoint, BG_LIVE_NAME)
+                let path2 = std.path.join(mountpoint, BG_LIVE_SECOND_NAME)
+                let texts: BackgroundLiveTexts = scope {
+                    let reader1 = fork { std.sys.Fs.read_text(path1) ?? "" }
+                    let reader2 = fork { std.sys.Fs.read_text(path2) ?? "" }
+                    let first = std.tasks.Task.join_ok(move reader1)
+                    let second = std.tasks.Task.join_ok(move reader2)
+                    BackgroundLiveTexts { first, second }
+                }
+                let unmount = LinuxMountControl.unmount(mount_control) ?? .HelperRequired
+                let deadline = std.perf.now_ns() + 5_000_000_000u64
+                let stopped = false
+                while std.perf.now_ns() < deadline {
+                    if !bfuser.session.SessionControl.is_ready(session_control) {
+                        stopped = true
+                        break
+                    }
+                    bg_live_tick()
+                }
+                let mounts = std.sys.Fs.read_text("/proc/self/mounts") ?? ""
+                let still_mounted = mounts.contains(mountpoint)
+                BackgroundMultiLiveBody { texts, unmount, stopped, still_mounted }
+            },
+        )?
+        let session_result = result.session
+        let .Ok(outcome) = session_result else {
+            assert false
+            return
+        };
+        assert outcome.session_id == 302
+        assert outcome.destroyed
+        let unmount_result = result.unmount
+        let .Ok(cleanup_unmount) = unmount_result else {
+            assert false
+            return
+        };
+        assert cleanup_unmount == .AlreadyDetached
+        let BackgroundMultiLiveBody { texts, unmount, stopped, still_mounted } = move result.value
+        assert texts.first == BG_LIVE_CONTENT
+        assert texts.second == BG_LIVE_CONTENT
+        assert unmount == .Detached
+        assert stopped
+        assert !still_mounted
+        let mounts = std.sys.Fs.read_text("/proc/self/mounts") ?? ""
+        assert !mounts.contains(mountpoint)
+        let snapshot = Shared.with_mutex(state, { s =>
+            (
+                s.init_calls,
+                s.lookup_calls,
+                s.read_calls,
+                s.destroy_calls,
+                s.max_active_reads,
+                s.concurrent,
+            )
+        })
+        assert snapshot.0 == 1
+        assert snapshot.1 >= 2
+        assert snapshot.2 >= 2
+        assert snapshot.3 == 1
+        assert snapshot.4 >= 2
+        assert snapshot.5
     }
 }
