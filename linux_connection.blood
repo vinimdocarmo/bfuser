@@ -216,6 +216,7 @@ pub fn LinuxConnection.read_request_timeout(
     }
     let first_poll = true
     let made_progress = false
+    let retry_poll = false
     loop {
         let buffered = connection.take_buffered_request()?
         match move buffered {
@@ -227,7 +228,7 @@ pub fn LinuxConnection.read_request_timeout(
         let poll_ms: i32 = if first_poll {
             poll_timeout_ms(timeout_ns)
         } else if timeout_ns == 0u64 {
-            if !made_progress {
+            if !made_progress && !retry_poll {
                 return .None
             }
             0
@@ -238,11 +239,15 @@ pub fn LinuxConnection.read_request_timeout(
         };
         first_poll = false
         made_progress = false
+        retry_poll = false
+        let poll_interrupted = false
+        let poll_started_ns = std.perf.now_ns()
         let events: Option<i16> = try {
             .Some(Kernel.poll_read(fd, poll_ms)?)
         } catch {
             std.os.Errno { code } => {
                 if code == std.os.EINTR {
+                    poll_interrupted = true
                     .None
                 } else {
                     fail bfuser.errno.Errno.from_i32(code)
@@ -250,12 +255,26 @@ pub fn LinuxConnection.read_request_timeout(
             }
         };
         let .Some(revents) = events else {
-            if timeout_ns == 0u64 || std.perf.now_ns() >= deadline_ns {
+            if timeout_ns == 0u64 {
+                if !poll_interrupted {
+                    return .None
+                }
+                retry_poll = true
+                continue
+            }
+            if std.perf.now_ns() >= deadline_ns {
                 return .None
             }
             continue
         };
         if revents == 0 {
+            let after_ns = std.perf.now_ns()
+            if timeout_ns > 0u64 && after_ns < deadline_ns {
+                let requested_ns = poll_ms.to_u64() * 1_000_000u64
+                if timeout_ns > requested_ns && after_ns - poll_started_ns >= requested_ns / 2u64 {
+                    continue
+                }
+            }
             return .None
         }
         if (revents & POLLNVAL) != 0 {
@@ -265,11 +284,15 @@ pub fn LinuxConnection.read_request_timeout(
             fail bfuser.errno.Errno.EIO
         }
 
+        let read_interrupted = false
         let read_count: Option<u64> = try {
             .Some(Kernel.read(fd, mut connection.scratch.view_of_mut())?)
         } catch {
             std.os.Errno { code } => {
                 if code == std.os.ENOENT || code == std.os.EINTR || code == std.os.EAGAIN {
+                    if code == std.os.EINTR {
+                        read_interrupted = true
+                    }
                     .None
                 } else if code == bfuser.errno.Errno.ENODEV.code() || code == bfuser.errno.Errno.ECONNABORTED.code() {
                     return .Some(.Disconnected)
@@ -279,7 +302,14 @@ pub fn LinuxConnection.read_request_timeout(
             }
         };
         let .Some(count) = read_count else {
-            if timeout_ns == 0u64 || std.perf.now_ns() >= deadline_ns {
+            if timeout_ns == 0u64 {
+                if !read_interrupted {
+                    return .None
+                }
+                retry_poll = true
+                continue
+            }
+            if std.perf.now_ns() >= deadline_ns {
                 return .None
             }
             continue

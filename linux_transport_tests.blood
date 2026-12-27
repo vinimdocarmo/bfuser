@@ -519,6 +519,43 @@ test "Linux transport timed receive finishes a ready partial frame with zero tim
     assert Shared.with_mutex(state, { s => s.read_fds.len() }) == 2
 }
 
+test "Linux transport timed receive retries zero-timeout EINTR" {
+    let state = Shared.new_mutex(TransportFakeState {})
+    defer Shared.release_mutex(move state)
+    let poll_frame = transport_request_frame([5, 5])
+    transport_push_poll(state, .Err(std.os.EINTR))
+    transport_push_poll(state, .Events(std.os.POLLIN))
+    transport_push_read(state, .Chunk(poll_frame.clone()))
+    let read_frame = transport_request_frame([6, 6])
+    transport_push_poll(state, .Events(std.os.POLLIN))
+    transport_push_read(state, .Err(std.os.EINTR))
+    transport_push_poll(state, .Events(std.os.POLLIN))
+    transport_push_read(state, .Chunk(read_frame.clone()))
+    provide { Kernel.TransportFake(Shared.share(state)) } {
+        let transport = LinuxTransport.new(LinuxConnection.from_external_fd_with_limit(55, 128))
+        let layer_state = transport.state()
+        defer LinuxTransport.close(move transport)
+        provide { bfuser.session.Connection.Linux(layer_state) } {
+            let first = bfuser.session.Connection.receive_timeout(0u64)?
+            match first {
+                .Incoming(.Request(bytes)) => assert bytes == poll_frame,
+                _ => assert false,
+            }
+            let second = bfuser.session.Connection.receive_timeout(0u64)?
+            match second {
+                .Incoming(.Request(bytes)) => assert bytes == read_frame,
+                _ => assert false,
+            }
+        }
+    }
+    let polls = transport_polls(state)
+    assert polls.len() == 4
+    for poll in polls {
+        assert poll.timeout_ms == 0
+    }
+    assert Shared.with_mutex(state, { s => s.read_fds.len() }) == 3
+}
+
 test "Linux transport timed receive maps poll errors EINTR and revents" {
     let state = Shared.new_mutex(TransportFakeState {})
     defer Shared.release_mutex(move state)
