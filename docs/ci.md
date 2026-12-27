@@ -28,10 +28,11 @@ Runner labels and private-repository behavior follow the official
 Both images provide the Blood Linux host floor: glibc 2.39 (requires 2.27 or
 later) and Clang 16.0.6, 17.0.6, and 18.1.3 (requires 16 or later). The prebuilt
 Blood compiler requires x86-64-v3 on `linux-x64`; arm64 generated code defaults
-to Armv8.2-A with dot product and LSE. The workflow keeps the default CPU mode,
-asserts `uname -s`, `uname -m`, `blood --version`, `clang --version`, and the
-linked glibc version before running the package commands, and fails rather than
-falling back to emulation if the host cannot run the pinned compiler.
+to Armv8.2-A with dot product and LSE. The workflow keeps the default CPU mode
+and asserts `uname -s`, `uname -m`, and `blood --version` before running the
+package commands. It also prints `clang --version` and the linked glibc version.
+If the host cannot run the pinned compiler, the workflow fails rather than
+falling back to emulation.
 
 This repository is private and has GitHub Actions enabled. No self-hosted runners
 are currently configured. Standard GitHub-hosted arm64 usage requires no runner
