@@ -1,0 +1,147 @@
+namespace bfuser.mount_helper
+
+const F_GETFD: i32 = 1
+const HELPER_SCRIPT: str = "fd=$${_FUSE_COMMFD#_FUSE_COMMFD=}\nprintf x >&\"$$fd\"\nexit 7\n"
+const SILENT_SCRIPT: str = "exit 5\n"
+
+priv fn write_script(
+    dir_path: str,
+    name: str,
+    body: str,
+) -> std.ffi.CStr needs { std.sys.Fs, std.mem.Arena } fails { std.sys.IoError, std.Malformed } {
+    let path: str = std.path.join(dir_path, name)
+    std.sys.write_text(path, body)?
+    std.ffi.CStr.from_str(path)?
+}
+
+test "mount helper native calls reject invalid arguments without side effects" {
+    provide { Native } {
+        let bad_spawn: i32 = try {
+            let _ = spawn_helper(c"", c"", c"/tmp", -1)?;
+            0
+        } catch {
+            std.os.Errno { code } => code,
+        };
+        assert bad_spawn == std.os.EINVAL
+        let bad_recv: i32 = try {
+            let _ = receive_fuse_fd(-1)?;
+            0
+        } catch {
+            std.os.Errno { code } => code,
+        };
+        assert bad_recv == std.os.EBADF
+        let bad_wait: i32 = try {
+            let _ = wait_helper(0)?;
+            0
+        } catch {
+            std.os.Errno { code } => code,
+        };
+        assert bad_wait == std.os.EINVAL
+
+        let pair = create_socket_pair()?
+        let missing_spawn: i32 = try {
+            let _ = spawn_helper(c"/bfuser-no-such-helper", c"", c"/tmp", pair.child)?;
+            0
+        } catch {
+            std.os.Errno { code } => code,
+        };
+        close_fd(pair.child)
+        close_fd(pair.receive)
+        assert missing_spawn == std.os.ENOENT
+    }
+}
+
+test "socket pair sets close-on-exec on both ends" {
+    provide { Native } {
+        let pair = create_socket_pair()?
+        let child_flags: i32 = Native.fcntl(pair.child, F_GETFD, 0)?
+        let receive_flags: i32 = Native.fcntl(pair.receive, F_GETFD, 0)?
+        assert (child_flags & std.os.FD_CLOEXEC) != 0
+        assert (receive_flags & std.os.FD_CLOEXEC) != 0
+        close_fd(pair.child)
+        close_fd(pair.receive)
+    }
+}
+
+test "spawned helper inherits only the handoff socket with _FUSE_COMMFD" {
+    provide { Native, std.sys.SystemFs, std.sys.SystemEnv, std.mem.Arena } {
+        let dir = std.r#test.TempDir.with_prefix("bfuser-mount-helper")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let script = write_script(std.r#test.TempDir.path(dir), "send.sh", HELPER_SCRIPT)?
+        let pair = create_socket_pair()?
+        let pid: i32 = 0
+        let spawn_error: Option<std.os.Errno> = try {
+            pid = spawn_helper(c"/bin/sh", c"errexit", script, pair.child)?
+            .None
+        } catch {
+            e => .Some(move e),
+        };
+        if spawn_error is .Some(e) {
+            close_fd(pair.child)
+            close_fd(pair.receive)
+            fail e;
+        };
+        let child_flags: i32 = Native.fcntl(pair.child, F_GETFD, 0)?
+        assert (child_flags & std.os.FD_CLOEXEC) != 0
+        close_fd(pair.child)
+        let buf: Vec<u8> = [0]
+        let n = Native.read(pair.receive, mut buf)?
+        close_fd(pair.receive)
+        let status = wait_helper(pid)?
+        assert n == 1
+        assert buf[0] == 120
+        assert status == 7
+    }
+}
+
+test "receive rejects a helper message without SCM_RIGHTS" {
+    provide { Native, std.sys.SystemFs, std.sys.SystemEnv, std.mem.Arena } {
+        let dir = std.r#test.TempDir.with_prefix("bfuser-mount-helper")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let script = write_script(std.r#test.TempDir.path(dir), "send.sh", HELPER_SCRIPT)?
+        let pair = create_socket_pair()?
+        let pid = spawn_helper(c"/bin/sh", c"errexit", script, pair.child)?
+        close_fd(pair.child)
+        let recv_code: i32 = try {
+            let _ = receive_fuse_fd(pair.receive)?
+            0
+        } catch {
+            std.os.Errno { code } => code,
+        };
+        close_fd(pair.receive)
+        let status = wait_helper(pid)?
+        let expected_badmsg: i32 = if std.os.target() is .MacOs { 94 } else { 74 }
+        assert recv_code == expected_badmsg
+        assert status == 7
+    }
+}
+
+test "receive reports a closed helper socket as connection reset" {
+    provide { Native } {
+        let pair = create_socket_pair()?
+        close_fd(pair.child)
+        let recv_code: i32 = try {
+            let _ = receive_fuse_fd(pair.receive)?
+            0
+        } catch {
+            std.os.Errno { code } => code,
+        };
+        close_fd(pair.receive)
+        assert recv_code == std.os.ECONNRESET
+    }
+}
+
+test "handshake fails cleanly when the helper exits without sending a descriptor" {
+    provide { Native, std.sys.SystemFs, std.sys.SystemEnv, std.mem.Arena } {
+        let dir = std.r#test.TempDir.with_prefix("bfuser-mount-helper")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let script = write_script(std.r#test.TempDir.path(dir), "silent.sh", SILENT_SCRIPT)?
+        let handshake_code: i32 = try {
+            let _ = handshake(c"/bin/sh", c"errexit", script)?
+            0
+        } catch {
+            std.os.Errno { code } => code,
+        };
+        assert handshake_code == std.os.ECONNRESET
+    }
+}
