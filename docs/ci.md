@@ -143,13 +143,30 @@ pins `actions/upload-artifact` to the `v4.6.2` commit SHA.
 ## Scope and pending evidence
 
 `blood test` discovers `*_tests.blood` files, so executable protocol and session
-tests run in the mount-free workflow. One local Linux arm64 mount-free run is
-recorded in [D-arm64-20261227-a](parity/evidence/D-arm64-20261227-a.md) for
-deterministic protocol cells only. The live workflow is prepared for the
-supported root live tests and hello/null/simple smoke slice, but no hosted live
-run has been recorded yet; x86-64 live evidence, full live async coverage, the
-pinned POSIX suites, and parity row outcomes remain pending. Neither workflow
-marks a parity row as passing.
+tests run in the mount-free workflow. Hosted mount-free run
+[52107453516](https://github.com/vinimdocarmo/bfuser/actions/runs/52107453516)
+passed on both native targets at revision `04a75d4`: `blood check` was ok,
+`blood lint` completed with one `advice lint[unmarked_copy]` message (advice
+only), and 304 mount-free tests passed per target (`skipped=0`). That run does
+not map individual rows in the parity matrix; one local Linux arm64 mount-free
+run is recorded in [D-arm64-20261227-a](parity/evidence/D-arm64-20261227-a.md)
+for deterministic protocol cells only.
+
+The first hosted [Live Linux CI run
+52107453646](https://github.com/vinimdocarmo/bfuser/actions/runs/52107453646)
+passed on both hosted `linux-x64` and `linux-arm64` at `04a75d4`: the root
+live-tagged aggregate was 7/7 with no skips, and all nine hello/null/simple
+smoke commands exited 0. Its per-target records are
+[L-sync-x64-20261227-a](parity/evidence/L-sync-x64-20261227-a.md) and
+[L-sync-arm64-20261227-b](parity/evidence/L-sync-arm64-20261227-b.md). The
+artifacts record kernel, runner, libc, privilege, `/dev/fuse`, helper, and
+per-case outcomes, but not FUSE ABI or negotiated capability flags, which
+remain unknown. The root live command excluded `live-unprivileged`, so
+unprivileged mode remains pending. Pinned pjdfstest and fuse-xfstests were
+reported separately as `not-run-fixture-incompatible` and remain pending; the
+canonical fetched consumer was not exercised. Full live async coverage,
+feature-specific live rows, and parity row outcomes remain pending. Neither
+workflow marks a parity row as passing.
 
 The live workflow's run metadata and per-case results are attached to each run
 as artifacts. A hosted live run becomes evidence only after its run record is
