@@ -153,6 +153,16 @@ and forget never sends a reply. Tokio runtime modes are outside the contract.
 | Kernel poll wakeup, entry and inode invalidation, store, delete, expiry, epoch, prune, and resend | `bfuser.session.Notification` has a variant for each. `bfuser.notifier` implements the capability and ABI gates, `ENOENT` policy, `PollNotifier`, and the callback transport seam over `protocol.encode_notification`. [#4][session] and [#5][linux] still bind session and connection handles to that seam and own resent-ID dispatch policy. |
 | Linux backing-file registration and passthrough | `OpenReply.passthrough` takes a wire `bfuser.filesystem.BackingId`, also usable in `CreateReply`. `bfuser.linux.BackingId` implements raw and managed registration lifetime, `BackingChannel` liveness, reuse helpers, the ioctl seam, and `BackingEligibility`. `OpenReply.ordinary` returns `EINVAL` if given the passthrough flag. Session reply wiring and live passthrough evidence remain pending. |
 
+## Consumer root authority
+
+The production Linux direct syscall stack is root-provided. A separate consumer that
+fetches `bfuser` from Git needs `allow_ffi: true` on its `bfuser` dependency and
+`ffi: Ffi {}` in its own manifest, then root-provides `std.os.Libc`,
+`bfuser.linux.NativeMountSyscalls`, `bfuser.linux.MountSyscalls.Native`,
+`bfuser.linux.NativeWritevSys`, and `bfuser.linux.Kernel.Libc`. `NativeWritevSys`
+is the exported narrow `writev(2)` bridge; `Kernel.Libc` still requires that root
+authority and does not bypass the consumer FFI check.
+
 ## Backend availability
 
 There is no live backend in the foundation. The planned GNU/Linux `/dev/fuse`

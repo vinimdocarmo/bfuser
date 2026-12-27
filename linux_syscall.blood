@@ -81,15 +81,19 @@ pub service MountSyscalls {
 /// `Kernel.writev` call before any backing buffer can be released.
 @derive(Copy)
 @repr(C)
-priv struct NativeSlice {
-    data: u64,
-    len: u64,
+pub struct NativeSlice {
+    priv data: u64,
+    priv len: u64,
 }
 
 /// Narrow C bridge for Blood v0.0.23. `slice_ref` exposes the existing backing
 /// pointer of a `[u8]` slice; `writev` passes the descriptor array to one real
 /// `writev(2)` syscall without copying or flattening payload bytes.
-priv shareable extern service NativeWritevSys {
+///
+/// This is an exported native service, so a separate consumer that root-provides
+/// `Kernel.Libc` with `allow_ffi: true` must root-provide `NativeWritevSys` as well.
+/// It is intentionally narrow: it carries only slice descriptors and the writev call.
+pub shareable extern service NativeWritevSys {
     fn slice_ref(data: [u8]) -> NativeSlice = "bfuser_slice_ref";
     fn writev(fd: i32, iov: [NativeSlice]) -> i64 fails { std.os.Errno } = "bfuser_writev";
 }
@@ -124,6 +128,9 @@ pub fn backing_close_ioctl_value(backing_id: u32) -> std.os.SockValue {
 
 /// Device I/O, liveness, and ioctls use `std.os.Libc`. Vectored writes use
 /// `NativeWritevSys`; mount, unmount, and process IDs use `MountSyscalls`.
+/// A consumer root-provides this layer with
+/// `MountSyscalls.Native`, `NativeWritevSys`, `std.os.Libc`, and the native mount tokens
+/// with `allow_ffi: true` on its dependency.
 pub layer Kernel.Libc: Kernel needs { std.os.Libc, MountSyscalls, NativeWritevSys } {
     fn open(path: str, flags: i32, mode: u32) -> i32 fails { std.os.Errno } {
         std.os.Libc.open(path, flags, mode)?
