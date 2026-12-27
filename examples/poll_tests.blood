@@ -99,7 +99,12 @@ test "poll readiness and producer wakeups send encoded poll notification frames"
 
         let notifier = bfuser.notifier.Notifier.new(bfuser.flags.InitFlags.empty(), .None)
         let sent: Vec<Vec<u8>> = []
-        produce(state, notifier, { bytes => { sent.push(bytes.to_vec()); .Ok(()) } })?
+        produce(state, notifier, {
+            bytes => {
+                sent.push(bytes.to_vec())
+                .Ok(())
+            }
+        })?
         assert sent.len() == 1
         let expected = bfuser.protocol.encode_notification(.Poll(first_wake))?.to_bytes()
         assert sent[0] == expected
@@ -115,7 +120,12 @@ test "poll readiness and producer wakeups send encoded poll notification frames"
         let one_handle = opened_one.handle
         let second_wake = bfuser.filesystem.PollHandle { value: 0x5678 }
         assert bfuser.filesystem.Filesystem.poll(REQUEST, bfuser.values.INodeNo { value: 3 }, one_handle, bfuser.flags.PollEvents.POLLIN, .Some(second_wake))? == bfuser.flags.PollEvents.empty()
-        produce(state, notifier, { bytes => { sent.push(bytes.to_vec()); .Ok(()) } })?
+        produce(state, notifier, {
+            bytes => {
+                sent.push(bytes.to_vec())
+                .Ok(())
+            }
+        })?
         assert sent.len() == 2
         assert sent[1] == bfuser.protocol.encode_notification(.Poll(second_wake))?.to_bytes()
         let ready_one = bfuser.filesystem.Filesystem.poll(REQUEST, bfuser.values.INodeNo { value: 3 }, one_handle, bfuser.flags.PollEvents.POLLIN, .None)?

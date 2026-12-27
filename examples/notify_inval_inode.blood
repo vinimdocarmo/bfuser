@@ -111,7 +111,7 @@ priv fn lookup(
     parent: bfuser.values.INodeNo,
     name: [u8],
 ) -> bfuser.filesystem.EntryReply fails { bfuser.errno.Errno } {
-    if parent.value != 1 || !bytes_eq_text(name, "current_time") {
+    if parent.value != bfuser.values.INodeNo.ROOT.value || !bytes_eq_text(name, "current_time") {
         fail bfuser.errno.Errno.ENOENT
     }
     state.lookup_count += 1
@@ -134,7 +134,7 @@ priv fn getattr(
     ino: bfuser.values.INodeNo,
 ) -> bfuser.filesystem.AttrReply fails { bfuser.errno.Errno } {
     let now = timestamp(state)
-    if ino.value == 1 {
+    if ino.value == bfuser.values.INodeNo.ROOT.value {
         return attr_reply(root_attr(now))
     }
     if ino.value == FILE_INO.value {
@@ -146,7 +146,7 @@ priv fn getattr(
 priv fn readdir(
     dir: bfuser.filesystem.DirectoryPosition,
 ) -> bfuser.filesystem.DirectoryReply fails { bfuser.errno.Errno } {
-    if dir.ino.value != 1 {
+    if dir.ino.value != bfuser.values.INodeNo.ROOT.value {
         fail bfuser.errno.Errno.ENOTDIR
     }
     let entries: Vec<bfuser.filesystem.DirectoryEntry> = []
@@ -165,7 +165,7 @@ priv fn open(
     ino: bfuser.values.INodeNo,
     flags: bfuser.flags.OpenFlags,
 ) -> bfuser.filesystem.OpenReply fails { bfuser.errno.Errno } {
-    if ino.value == 1 {
+    if ino.value == bfuser.values.INodeNo.ROOT.value {
         fail bfuser.errno.Errno.EISDIR
     }
     if flags.acc_mode() != .ReadOnly {

@@ -88,14 +88,24 @@ test "notify_inval_inode update emits invalidation and store frames through the 
     provide { Filesystem.InodeClock(Shared.share(state)) } {
         let notifier = bfuser.notifier.Notifier.new(bfuser.flags.InitFlags.empty(), .None)
         let sent: Vec<Vec<u8>> = []
-        update_clock(state, 200, .Invalidate, notifier, { bytes => { sent.push(bytes.to_vec()); .Ok(()) } })?
+        update_clock(state, 200, .Invalidate, notifier, {
+            bytes => {
+                sent.push(bytes.to_vec())
+                .Ok(())
+            }
+        })?
         assert sent.len() == 0
         let after_unlooked = bfuser.examples.support.read_bytes(bfuser.filesystem.Filesystem.read(REQUEST, file_at(0), 4096, READ_FLAGS, .None)?)
         assert after_unlooked == std.bytes.of_str("The current time is 200\n")
 
         let _ = bfuser.filesystem.Filesystem.lookup(REQUEST, ROOT, std.bytes.of_str("current_time"))?
         let old_len = std.bytes.of_str("The current time is 200\n").len()
-        update_clock(state, 300, .Invalidate, notifier, { bytes => { sent.push(bytes.to_vec()); .Ok(()) } })?
+        update_clock(state, 300, .Invalidate, notifier, {
+            bytes => {
+                sent.push(bytes.to_vec())
+                .Ok(())
+            }
+        })?
         assert sent.len() == 1
         assert sent[0] == bfuser.protocol.encode_notification(.InvalidateInode {
             ino: FILE,
@@ -105,7 +115,12 @@ test "notify_inval_inode update emits invalidation and store frames through the 
         let after_invalidate = bfuser.examples.support.read_bytes(bfuser.filesystem.Filesystem.read(REQUEST, file_at(0), 4096, READ_FLAGS, .None)?)
         assert after_invalidate == std.bytes.of_str("The current time is 300\n")
 
-        update_clock(state, 400, .Store, notifier, { bytes => { sent.push(bytes.to_vec()); .Ok(()) } })?
+        update_clock(state, 400, .Store, notifier, {
+            bytes => {
+                sent.push(bytes.to_vec())
+                .Ok(())
+            }
+        })?
         assert sent.len() == 2
         assert sent[1] == bfuser.protocol.encode_notification(.Store {
             ino: FILE,
@@ -115,13 +130,23 @@ test "notify_inval_inode update emits invalidation and store frames through the 
         let after_store = bfuser.examples.support.read_bytes(bfuser.filesystem.Filesystem.read(REQUEST, file_at(0), 4096, READ_FLAGS, .None)?)
         assert after_store == std.bytes.of_str("The current time is 400\n")
 
-        update_clock(state, 500, .Disabled, notifier, { bytes => { sent.push(bytes.to_vec()); .Ok(()) } })?
+        update_clock(state, 500, .Disabled, notifier, {
+            bytes => {
+                sent.push(bytes.to_vec())
+                .Ok(())
+            }
+        })?
         assert sent.len() == 2
         let after_disabled = bfuser.examples.support.read_bytes(bfuser.filesystem.Filesystem.read(REQUEST, file_at(0), 4096, READ_FLAGS, .None)?)
         assert after_disabled == std.bytes.of_str("The current time is 500\n")
 
         bfuser.filesystem.Filesystem.forget(REQUEST, bfuser.filesystem.Forget { ino: FILE, lookups: 1 })
-        update_clock(state, 600, .Invalidate, notifier, { bytes => { sent.push(bytes.to_vec()); .Ok(()) } })?
+        update_clock(state, 600, .Invalidate, notifier, {
+            bytes => {
+                sent.push(bytes.to_vec())
+                .Ok(())
+            }
+        })?
         assert sent.len() == 2
         let after_forget = bfuser.examples.support.read_bytes(bfuser.filesystem.Filesystem.read(REQUEST, file_at(0), 4096, READ_FLAGS, .None)?)
         assert after_forget == std.bytes.of_str("The current time is 600\n")
