@@ -7,20 +7,28 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
 
 usage() {
     cat <<'EOF'
-Usage: prepare-suites.sh --cache DIR
+Usage: prepare-suites.sh --cache DIR [--suite all|pjdfstest|xfstests]
 
 Fetch exact pinned revisions of pjdfstest and fuse-xfstests into DIR and
 build them. Re-running verifies existing checkouts instead of moving them.
-This script never mounts a filesystem and never runs suite cases.
+--suite pjdfstest builds only the pinned pjdfstest checkout and never clones
+or builds fuse-xfstests. This script never mounts a filesystem and never runs
+suite cases.
 EOF
 }
 
 CACHE_DIR=""
+SUITE="all"
 while [ $# -gt 0 ]; do
     case "$1" in
         --cache)
             [ $# -ge 2 ] || die "--cache requires a directory"
             CACHE_DIR=$2
+            shift 2
+            ;;
+        --suite)
+            [ $# -ge 2 ] || die "--suite requires a value"
+            SUITE=$2
             shift 2
             ;;
         -h|--help)
@@ -37,6 +45,10 @@ done
 case "$CACHE_DIR" in
     /*) ;;
     *) die "--cache must be an absolute path: $CACHE_DIR" ;;
+esac
+case "$SUITE" in
+    all|pjdfstest|xfstests) ;;
+    *) die "--suite must be all, pjdfstest, or xfstests: $SUITE" ;;
 esac
 
 require_command git
@@ -62,27 +74,35 @@ fetch_pinned() {
 PJDFSTEST_DIR="$CACHE_DIR/pjdfstest"
 XFSTESTS_DIR="$CACHE_DIR/fuse-xfstests"
 
-fetch_pinned "$PJDFSTEST_DIR" "$PJDFSTEST_REPO" "$PJDFSTEST_REVISION" pjdfstest
-if [ ! -x "$PJDFSTEST_DIR/pjdfstest" ]; then
-    require_command autoreconf
-    (
-        cd "$PJDFSTEST_DIR" || exit 1
-        autoreconf -ifs && ./configure && make pjdfstest
-    ) || die "failed to build pjdfstest at $PJDFSTEST_DIR"
+if [ "$SUITE" = "all" ] || [ "$SUITE" = "pjdfstest" ]; then
+    fetch_pinned "$PJDFSTEST_DIR" "$PJDFSTEST_REPO" "$PJDFSTEST_REVISION" pjdfstest
+    if [ ! -x "$PJDFSTEST_DIR/pjdfstest" ]; then
+        require_command autoreconf
+        (
+            cd "$PJDFSTEST_DIR" || exit 1
+            autoreconf -ifs && ./configure && make pjdfstest
+        ) || die "failed to build pjdfstest at $PJDFSTEST_DIR"
+    fi
+    verify_pjdfstest_suite "$PJDFSTEST_DIR"
 fi
-verify_pjdfstest_suite "$PJDFSTEST_DIR"
 
-fetch_pinned "$XFSTESTS_DIR" "$XFSTESTS_REPO" "$XFSTESTS_REVISION" fuse-xfstests
-if [ ! -x "$XFSTESTS_DIR/check" ] || [ ! -f "$XFSTESTS_DIR/include/builddefs" ] || [ ! -f "$XFSTESTS_DIR/tests/generic/group.list" ]; then
-    (
-        cd "$XFSTESTS_DIR" || exit 1
-        make
-    ) || die "failed to build fuse-xfstests at $XFSTESTS_DIR"
+if [ "$SUITE" = "all" ] || [ "$SUITE" = "xfstests" ]; then
+    fetch_pinned "$XFSTESTS_DIR" "$XFSTESTS_REPO" "$XFSTESTS_REVISION" fuse-xfstests
+    if [ ! -x "$XFSTESTS_DIR/check" ] || [ ! -f "$XFSTESTS_DIR/include/builddefs" ] || [ ! -f "$XFSTESTS_DIR/tests/generic/group.list" ]; then
+        (
+            cd "$XFSTESTS_DIR" || exit 1
+            make
+        ) || die "failed to build fuse-xfstests at $XFSTESTS_DIR"
+    fi
+    verify_xfstests_suite "$XFSTESTS_DIR"
 fi
-verify_xfstests_suite "$XFSTESTS_DIR"
 
-printf 'pjdfstest_revision=%s\n' "$PJDFSTEST_REVISION"
-printf 'pjdfstest_dir=%s\n' "$PJDFSTEST_DIR"
-printf 'xfstests_ref=%s\n' "$XFSTESTS_REF"
-printf 'xfstests_revision=%s\n' "$XFSTESTS_REVISION"
-printf 'xfstests_dir=%s\n' "$XFSTESTS_DIR"
+if [ "$SUITE" = "all" ] || [ "$SUITE" = "pjdfstest" ]; then
+    printf 'pjdfstest_revision=%s\n' "$PJDFSTEST_REVISION"
+    printf 'pjdfstest_dir=%s\n' "$PJDFSTEST_DIR"
+fi
+if [ "$SUITE" = "all" ] || [ "$SUITE" = "xfstests" ]; then
+    printf 'xfstests_ref=%s\n' "$XFSTESTS_REF"
+    printf 'xfstests_revision=%s\n' "$XFSTESTS_REVISION"
+    printf 'xfstests_dir=%s\n' "$XFSTESTS_DIR"
+fi

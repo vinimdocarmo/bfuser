@@ -175,5 +175,7 @@ Local arm64 pinned pjdfstest sync and session-thread async runs pass all 2,732
 assertions without upstream exclusions; see the
 [`PJDFS-sync`](../../docs/parity/evidence/PJDFS-sync-arm64-20261227-b.md) and
 [`PJDFS-async`](../../docs/parity/evidence/PJDFS-async-arm64-20261227-b.md)
-records. Full x86-64 live-suite evidence, `xfstests` compatibility, and
-canonical consumer evidence remain in #14.
+records. The hosted live CI workflow binds both pjdfstest variants in a
+separate step; its hosted pjdfstest evidence is still pending. Full x86-64
+live-suite evidence, `xfstests` compatibility, and canonical consumer evidence
+remain in #14.

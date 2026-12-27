@@ -1,28 +1,29 @@
 # Live POSIX suite preparation
 
 Prepared runners, checks, and the native `/dev/fuse` live CI lane for issue
-#14. Pinned suites are not bound into CI. A local Linux arm64 pjdfstest baseline
-at revision `1658f60` recorded sync and session-thread `--async` failures pending
-fixture compatibility (205 files, 2,732 assertions, 2,464 passed, 268 failed per
-variant): see
-[`PJDFS-sync-arm64-20261227-a`](../../docs/parity/evidence/PJDFS-sync-arm64-20261227-a.md)
+#14. The pinned `pjdfstest` suite is now bound into the hosted live CI lane as a
+separate required step for both `sync` and `async-session-thread` variants; its
+local Linux arm64 fixture passes all 205 files / 2,732 assertions with
+`examples/simple --data-dir --suid --dev --auto-unmount` (see
+[`PJDFS-sync-arm64-20261227-b`](../../docs/parity/evidence/PJDFS-sync-arm64-20261227-b.md)
 and
-[`PJDFS-async-arm64-20261227-a`](../../docs/parity/evidence/PJDFS-async-arm64-20261227-a.md).
-Those are not parity passes. The separate hosted live CI lane ran the root live
-tests, unprivileged helper case, and all example smoke commands; its latest
-per-target evidence is recorded in
+[`PJDFS-async-arm64-20261227-b`](../../docs/parity/evidence/PJDFS-async-arm64-20261227-b.md)).
+A hosted pjdfstest run and evidence record are still pending. `fuse-xfstests`
+remains unbound pending its fixture compatibility. The hosted live CI lane
+also runs the root live tests, unprivileged helper case, host suite, and all
+example smoke commands; its latest per-target evidence is recorded in
 [`L-sync-x64-20261227-c`](../../docs/parity/evidence/L-sync-x64-20261227-c.md)
 and
 [`L-sync-arm64-20261227-e`](../../docs/parity/evidence/L-sync-arm64-20261227-e.md)
 (run 52118219591 at `6ceefa1`: 46 root-lane rows plus unprivileged helper row,
 47 total, 0 not-applicable, passthrough probe supported). Notifier tests printed
-the scoped ABI diagnostics. Pinned POSIX suites remain pending.
+the scoped ABI diagnostics. The separate pjdfstest CI step was added after
+that run and awaits the next hosted live run.
 
-Blocked POSIX work remains until the bfuser examples and a mount fixture exist:
-bind one of the compatible fixture commands to the bfuser example filesystem,
-add Linux x86-64 and arm64 suite jobs for `/dev/fuse` with the required
-privileges/helpers, run both variants plus the idmapped and ACL groups, and
-feed the per-case results into the parity matrix owned by #13.
+Blocked `fuse-xfstests` work remains until the bfuser examples support the
+remaining fixture flags and idmapped/ACL groups on Linux x86-64 and arm64 with
+`/dev/fuse` and the required privileges/helpers, feeding per-case results into
+the parity matrix owned by #13.
 
 ## Pinned upstream inputs
 
@@ -33,7 +34,9 @@ feed the per-case results into the parity matrix owned by #13.
 | `fleetfs/fuse-xfstests` | ref `fleetfs-xfs-v2026.03.20`, commit `2fde5edbff502197ec41d90c4b97dc0d961854f0` | xfstests runner and filters |
 
 `prepare-suites.sh` fetches those exact commits and builds them in an explicit
-cache directory. It does not run suite cases.
+cache directory. `--suite pjdfstest` builds only the pinned pjdfstest checkout
+and never clones or builds `fuse-xfstests`; the default `--suite all` keeps the
+combined preparation path. It does not run suite cases.
 
 The upstream scripts and their Linux assumptions:
 
@@ -92,6 +95,29 @@ Requirements and guards:
   `metadata.txt`, `pjdfs.log`, and `exit_status`. A `tee` failure or missing
   log makes the run fail rather than report a pass. No exclusions are added
   for Linux and no passing summary is invented.
+
+### `run-live-pjdfstest.sh`
+
+```sh
+scripts/live/run-live-pjdfstest.sh \
+  --log-dir /tmp/pjdfstest-ci \
+  --suite-dir /path/to/prepared/pjdfstest
+```
+
+Run as root on GNU/Linux with `/dev/fuse`, a mount helper, Blood, the pinned
+built pjdfstest checkout, and the suite runtime commands (`prove`, `bc`,
+`openssl`, `dd`). It builds `examples/simple` once and runs both required
+variants (`sync` and `async-session-thread`), each with a fresh disposable
+`--data-dir` and mount launched with `--suid --dev --auto-unmount` (plus
+`--async` for session-thread). Each variant runs `run-pjdfstest.sh` with no
+exclusions, requires `Result: PASS` with no skipped/failed output and matching
+`Files=`/`ok` file counts, unmounts and cleans up on success or failure, and
+writes separate `pjdfstest-metadata.txt`, `pjdfstest-results.tsv`, per-variant
+`results-*` logs, and build/server logs under `--log-dir`. Missing prerequisites
+record both variants `not-verified` and exit non-zero; actual suite, launcher,
+cleanup, or build failures record `fail`; skipped output never passes. The
+hosted live workflow prepares only pjdfstest with
+`prepare-suites.sh --suite pjdfstest`, so `fuse-xfstests` is not built.
 
 ### `run-xfstests.sh`
 
@@ -202,8 +228,10 @@ touch a real mount.
   kernels; per-backing-test ABI/flags were not printed. Historical failed arm64
   run 52109430119 is kept in those records as a resolved release-race test
   result.
-- Re-run pjdfstest after the fixture compatibility fixes, and run pinned xfstests
-  on disposable Linux x86-64 and arm64 environments with `/dev/fuse`. Record
-  kernel, ABI, privilege, mount mode, suite revisions, exclusions, and per-case
-  outcomes in #13's matrix. Bind those suites into CI only after the fixture
-  contract is met; they are not part of `run-live-ci.sh` today.
+- The pjdfstest prepare/run steps are bound to `.github/workflows/live-linux.yml`
+  for hosted x86-64 and arm64, but the first hosted pjdfstest run and evidence
+  record are still pending. Record kernel, ABI, privilege, mount mode, suite
+  revisions, exclusions, and per-case outcomes in #13's matrix. Run pinned
+  xfstests on disposable Linux x86-64 and arm64 environments with `/dev/fuse`
+  and bind it into CI only after its fixture contract is met; it is not part of
+  this lane today.

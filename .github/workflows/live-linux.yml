@@ -261,6 +261,79 @@ jobs:
                 --case acl-all-helper
             ' bash "${LIVE_LOG_DIR}/host-active"
 
+      - name: Ensure pjdfstest prerequisites
+        id: pjdfstest_prereqs
+        if: ${{ !cancelled() }}
+        continue-on-error: true
+        shell: bash
+        run: |
+          set -euo pipefail
+          missing=""
+          for cmd in git make autoconf automake autoreconf prove bc openssl dd gcc; do
+            if ! command -v "$cmd" >/dev/null 2>&1; then
+              missing="$missing $cmd"
+            fi
+          done
+          if [ -n "$missing" ]; then
+            echo "installing pjdfstest prerequisites:$missing"
+            sudo -n apt-get update
+            sudo -n env DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+              autoconf automake bc build-essential git openssl perl
+          fi
+          for cmd in git make autoconf automake autoreconf prove bc openssl dd gcc; do
+            command -v "$cmd" >/dev/null 2>&1 || { echo "missing prerequisite: $cmd" >&2; exit 1; }
+          done
+
+      - name: Prepare pinned pjdfstest suite
+        id: prepare_pjdfstest
+        if: ${{ !cancelled() }}
+        continue-on-error: true
+        shell: bash
+        env:
+          LIVE_LOG_DIR: ${{ runner.temp }}/bfuser-live-ci
+          PJDFSTEST_CACHE: ${{ runner.temp }}/bfuser-live-suites
+        run: |
+          set -euo pipefail
+          log_dir="$LIVE_LOG_DIR/pjdfstest"
+          mkdir -p "$log_dir"
+          bash scripts/live/prepare-suites.sh --cache "$PJDFSTEST_CACHE" --suite pjdfstest 2>&1 | tee "$log_dir/prepare.log"
+
+      - name: Run pinned pjdfstest sync and async variants
+        id: pjdfstest
+        if: ${{ !cancelled() }}
+        continue-on-error: true
+        shell: bash
+        env:
+          EXPECTED_MACHINE: ${{ matrix.machine }}
+          EXPECTED_TARGET: ${{ matrix.target }}
+          EXPECTED_BLOOD_VERSION: ${{ env.BLOOD_VERSION }}
+          RUNNER_LABEL: ${{ matrix.runner }}
+          LIVE_LOG_DIR: ${{ runner.temp }}/bfuser-live-ci
+          PJDFSTEST_CACHE: ${{ runner.temp }}/bfuser-live-suites
+        run: |
+          set -euo pipefail
+          sudo -n env \
+            PATH="$PATH" \
+            HOME="$HOME" \
+            EXPECTED_MACHINE="$EXPECTED_MACHINE" \
+            EXPECTED_TARGET="$EXPECTED_TARGET" \
+            EXPECTED_BLOOD_VERSION="$EXPECTED_BLOOD_VERSION" \
+            RUNNER_LABEL="$RUNNER_LABEL" \
+            GITHUB_RUN_ID="${GITHUB_RUN_ID:-local}" \
+            GITHUB_RUN_ATTEMPT="${GITHUB_RUN_ATTEMPT:-0}" \
+            GITHUB_WORKFLOW="${GITHUB_WORKFLOW:-local}" \
+            GITHUB_JOB="${GITHUB_JOB:-local}" \
+            GITHUB_SHA="${GITHUB_SHA:-}" \
+            RUNNER_NAME="${RUNNER_NAME:-unknown}" \
+            RUNNER_OS="${RUNNER_OS:-unknown}" \
+            RUNNER_ARCH="${RUNNER_ARCH:-unknown}" \
+            RUNNER_ENVIRONMENT="${RUNNER_ENVIRONMENT:-unknown}" \
+            ImageOS="${ImageOS:-unknown}" \
+            ImageVersion="${ImageVersion:-unknown}" \
+            bash scripts/live/run-live-pjdfstest.sh \
+              --log-dir "$LIVE_LOG_DIR/pjdfstest" \
+              --suite-dir "$PJDFSTEST_CACHE/pjdfstest"
+
       - name: Publish live CI metadata
         if: always()
         shell: bash
@@ -288,6 +361,11 @@ jobs:
             cat "$LIVE_LOG_DIR/host-active/host-metadata.txt" 2>/dev/null || printf 'host config-active metadata unavailable\n'
             printf "\`\`\`\\n\\n## Host suite config-active results\\n\\n\`\`\`text\\n"
             cat "$LIVE_LOG_DIR/host-active/host-results.tsv" 2>/dev/null || printf 'host config-active results unavailable\n'
+            printf "\`\`\`\\n"
+            printf "## Pinned pjdfstest metadata\\n\\n\`\`\`text\\n"
+            cat "$LIVE_LOG_DIR/pjdfstest/pjdfstest-metadata.txt" 2>/dev/null || printf 'pjdfstest metadata unavailable\n'
+            printf "\`\`\`\\n\\n## Pinned pjdfstest results\\n\\n\`\`\`text\\n"
+            cat "$LIVE_LOG_DIR/pjdfstest/pjdfstest-results.tsv" 2>/dev/null || printf 'pjdfstest results unavailable\n'
             printf "\`\`\`\\n"
             printf "\\n## Pinned POSIX suites (separate status)\\n\\n\`\`\`text\\n"
             cat "$LIVE_LOG_DIR/posix-suites.txt" 2>/dev/null || printf 'status unavailable\n'
@@ -318,6 +396,14 @@ jobs:
           path: ${{ runner.temp }}/bfuser-live-ci/host-active
           if-no-files-found: warn
 
+      - name: Upload pjdfstest metadata and results
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: pjdfstest-${{ matrix.target }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/bfuser-live-ci/pjdfstest
+          if-no-files-found: warn
+
       - name: Enforce live lane outcomes
         if: always()
         shell: bash
@@ -327,12 +413,19 @@ jobs:
           HOST_USERS_OUTCOME: ${{ steps.host_users.outcome }}
           HOST_ABSENT_OUTCOME: ${{ steps.host_absent.outcome }}
           HOST_ACTIVE_OUTCOME: ${{ steps.host_active.outcome }}
+          PJDFSTEST_PREREQS_OUTCOME: ${{ steps.pjdfstest_prereqs.outcome }}
+          PREPARE_PJDFSTEST_OUTCOME: ${{ steps.prepare_pjdfstest.outcome }}
+          PJDFSTEST_OUTCOME: ${{ steps.pjdfstest.outcome }}
         run: |
           set -euo pipefail
-          printf 'unprivileged=%s root=%s host_users=%s host_absent=%s host_active=%s\n' \
-            "$UNPRIVILEGED_OUTCOME" "$ROOT_OUTCOME" "$HOST_USERS_OUTCOME" "$HOST_ABSENT_OUTCOME" "$HOST_ACTIVE_OUTCOME"
+          printf 'unprivileged=%s root=%s host_users=%s host_absent=%s host_active=%s pjdfs_prereqs=%s pjdfs_prepare=%s pjdfs_run=%s\n' \
+            "$UNPRIVILEGED_OUTCOME" "$ROOT_OUTCOME" "$HOST_USERS_OUTCOME" "$HOST_ABSENT_OUTCOME" "$HOST_ACTIVE_OUTCOME" \
+            "$PJDFSTEST_PREREQS_OUTCOME" "$PREPARE_PJDFSTEST_OUTCOME" "$PJDFSTEST_OUTCOME"
           if [ "$UNPRIVILEGED_OUTCOME" != "success" ] || [ "$ROOT_OUTCOME" != "success" ] || \
              [ "$HOST_USERS_OUTCOME" != "success" ] || [ "$HOST_ABSENT_OUTCOME" != "success" ] || \
-             [ "$HOST_ACTIVE_OUTCOME" != "success" ]; then
+             [ "$HOST_ACTIVE_OUTCOME" != "success" ] || \
+             [ "$PJDFSTEST_PREREQS_OUTCOME" != "success" ] || \
+             [ "$PREPARE_PJDFSTEST_OUTCOME" != "success" ] || \
+             [ "$PJDFSTEST_OUTCOME" != "success" ]; then
             exit 1
           fi

@@ -221,7 +221,18 @@ cat > "$MOCKBIN/prove" <<'EOF'
 printf 'cwd=%s\n' "$PWD" >> "${MOCK_PROVE_LOG:?}"
 printf 'args=%s\n' "$*" >> "${MOCK_PROVE_LOG:?}"
 printf 'mock prove output\n'
-exit "${MOCK_PROVE_EXIT:-0}"
+if [ -n "${MOCK_PROVE_SUMMARY:-}" ]; then
+    printf '%s\n' "$MOCK_PROVE_SUMMARY"
+fi
+status="${MOCK_PROVE_EXIT:-0}"
+case "$PWD" in
+    *async*)
+        if [ -n "${MOCK_PROVE_EXIT_ASYNC:-}" ]; then
+            status="$MOCK_PROVE_EXIT_ASYNC"
+        fi
+        ;;
+esac
+exit "$status"
 EOF
 
 for cmd in bc openssl dd findmnt; do
@@ -271,6 +282,25 @@ case "${1:-}" in
             printf 'ok listed=0 picked=5 executed=5 passed=5 failed=0 skipped=0 refused=0\n'
         fi
         exit "${MOCK_BLOOD_TEST_EXIT:-0}"
+        ;;
+    build)
+        if [ "${MOCK_BLOOD_BUILD_FAIL:-0}" = "1" ]; then
+            exit "${MOCK_BLOOD_BUILD_EXIT:-3}"
+        fi
+        if [ -n "${MOCK_BLOOD_BUILD_STUB:-}" ]; then
+            out=""
+            prev=""
+            for arg in "$@"; do
+                if [ "$prev" = "-o" ]; then
+                    out=$arg
+                fi
+                prev=$arg
+            done
+            [ -n "$out" ] || exit 9
+            cat "$MOCK_BLOOD_BUILD_STUB" > "$out"
+            chmod +x "$out"
+        fi
+        exit 0
         ;;
     *)
         exit 0
@@ -372,6 +402,21 @@ mkdir "$MOCK_LOGS"
 FAKE_FUSE="$TMP_ROOT/fake-fuse"
 : > "$FAKE_FUSE"
 MOCK_ENV="MOCK_PJDFS_REV=$PJDFSTEST_REVISION MOCK_XFS_REV=$XFSTESTS_REVISION BFUSER_LIVE_DEV_FUSE=$FAKE_FUSE BFUSER_LIVE_CODE_LOGS_DIR=$MOCK_LOGS"
+
+if output=$(env MOCK_PJDFS_REV="$PJDFSTEST_REVISION" MOCK_XFS_REV="$XFSTESTS_REVISION" \
+    "$LIVE_DIR/prepare-suites.sh" --cache "$TMP_ROOT/suites" --suite pjdfstest 2>&1); then
+    assert_contains "$output" "pjdfstest_revision=$PJDFSTEST_REVISION" "prepare pjdfstest-only revision"
+    assert_contains "$output" "pjdfstest_dir=$PJDFS_SUITE" "prepare pjdfstest-only dir"
+    assert_not_contains "$output" "xfstests" "prepare pjdfstest-only skips xfstests"
+else
+    fail "prepare-suites --suite pjdfstest failed: $output"
+fi
+if output=$("$LIVE_DIR/prepare-suites.sh" --cache "$TMP_ROOT/suites" --suite bogus 2>&1); then
+    fail "prepare-suites should reject unknown --suite"
+else
+    assert_contains "$output" "--suite must be all, pjdfstest, or xfstests" "prepare suite validation"
+fi
+ok "prepare-suites --suite pjdfstest verifies only pjdfstest without xfstests"
 
 # --- pjdfstest runner ------------------------------------------------------
 
@@ -989,8 +1034,9 @@ assert_contains "$(cat "$ci_ok_logs/metadata.txt")" "fuse_helper_version=fusermo
 assert_contains "$(cat "$ci_ok_logs/metadata.txt")" "privilege=uid=0 euid=0 cap_eff=000001ffffffffff" "live CI privilege metadata"
 assert_contains "$(cat "$ci_ok_logs/metadata.txt")" "mount_permission=ok" "live CI mount probe metadata"
 assert_contains "$(cat "$ci_ok_logs/metadata.txt")" "fuse_filesystem=nodev fuse" "live CI FUSE filesystem metadata"
-assert_contains "$(cat "$ci_ok_logs/metadata.txt")" "posix_suites_status=not-run-fixture-incompatible" "live CI POSIX status separate"
-assert_contains "$(cat "$ci_ok_logs/metadata.txt")" "posix_suites_reason=examples/simple persists a Blood-native snapshot" "live CI POSIX reason current"
+assert_contains "$(cat "$ci_ok_logs/metadata.txt")" "posix_suites_status=pjdfstest-separate;fuse-xfstests-not-run" "live CI POSIX status separate"
+assert_contains "$(cat "$ci_ok_logs/metadata.txt")" "posix_suites_reason=pjdfstest bound in the separate pjdfstest CI step" "live CI POSIX reason current"
+assert_contains "$(cat "$ci_ok_logs/posix-suites.txt")" "suite=pjdfstest status=separate-pjdfstest-step" "live CI pjdfstest status separate"
 assert_contains "$(cat "$ci_ok_logs/metadata.txt")" "root_live_negotiated_output=bfuser-live-notifier entry-invalidation: negotiated=7.45" "live CI raw negotiated output metadata"
 assert_contains "$(cat "$ci_ok_logs/root-live-tests.log")" "negotiated=7.45" "live CI root log keeps live output"
 assert_contains "$(cat "$ci_ok_logs/results.tsv")" $'root-live-tests\tblood test --no-color --show-output --tag live --skip-tag live-unprivileged\tpass\t0' "live CI root test row"
@@ -1338,7 +1384,7 @@ assert_contains "$(cat "$ci_unpriv_ok_logs/unprivileged-metadata.txt")" "mount_m
 assert_contains "$(cat "$ci_unpriv_ok_logs/unprivileged-metadata.txt")" "test_selection_picked=1" "unprivileged selected count metadata"
 assert_contains "$(cat "$ci_unpriv_ok_logs/unprivileged-metadata.txt")" "test_selection_skipped=0" "unprivileged skipped count metadata"
 assert_contains "$(cat "$ci_unpriv_ok_logs/unprivileged-metadata.txt")" "test_selection_native=yes" "unprivileged native selection metadata"
-assert_contains "$(cat "$ci_unpriv_ok_logs/unprivileged-metadata.txt")" "posix_suites_status=not-run-fixture-incompatible" "unprivileged POSIX status separate"
+assert_contains "$(cat "$ci_unpriv_ok_logs/unprivileged-metadata.txt")" "posix_suites_status=pjdfstest-separate;fuse-xfstests-not-run" "unprivileged POSIX status separate"
 assert_contains "$(cat "$ci_unpriv_ok_logs/unprivileged-results.tsv")" $'unprivileged-helper-tests\tblood test --no-color --show-output --engine native --tag live-unprivileged\tpass\t0' "unprivileged result row"
 assert_contains "$(cat "$MOCK_BLOOD_LOG")" "test --no-color --show-output --engine native --tag live-unprivileged" "unprivileged test command"
 assert_no_file "$ci_unpriv_ok_logs/metadata.txt"
@@ -1467,6 +1513,252 @@ assert_contains "$(cat "$ci_unpriv_vm_logs/unprivileged-metadata.txt")" "test_se
 assert_contains "$(cat "$ci_unpriv_vm_logs/unprivileged-results.tsv")" $'unprivileged-helper-tests\tblood test --no-color --show-output --engine native --tag live-unprivileged\tfail' "unprivileged non-native result fail"
 ok "live CI unprivileged case requires a native test selection"
 
+PJDFS_HELPER_DIR="$TMP_ROOT/pjdfs-bin"
+mkdir -p "$PJDFS_HELPER_DIR"
+PJDFS_HELPER="$PJDFS_HELPER_DIR/fusermount3"
+cat > "$PJDFS_HELPER" <<'EOF'
+#!/usr/bin/env bash
+printf '%s\n' "$*" >> "${MOCK_PJDFS_HELPER_LOG:-/dev/null}"
+case "${1:-}" in
+    -h) exit 0 ;;
+    -V) printf 'fusermount3 version: 3.14.0\n'; exit 0 ;;
+    -u)
+        mnt=""
+        for arg in "$@"; do
+            mnt=$arg
+        done
+        if [ -n "${BFUSER_LIVE_MOUNTINFO:-}" ] && [ -f "${BFUSER_LIVE_MOUNTINFO}" ]; then
+            tmp="${BFUSER_LIVE_MOUNTINFO}.tmp.$$"
+            awk -v mnt="$mnt" '$5 != mnt { print }' "$BFUSER_LIVE_MOUNTINFO" > "$tmp" && mv "$tmp" "$BFUSER_LIVE_MOUNTINFO"
+        fi
+        exit 0
+        ;;
+esac
+exit 0
+EOF
+chmod +x "$PJDFS_HELPER"
+
+PJDFS_SIMPLE_STUB="$TMP_ROOT/pjdfs-simple-stub.sh"
+cat > "$PJDFS_SIMPLE_STUB" <<'EOF'
+#!/usr/bin/env bash
+set -u
+printf '%s\n' "$*" >> "${MOCK_SIMPLE_CALL_LOG:?}"
+data=""
+mnt=""
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --data-dir)
+            data=$2
+            shift 2
+            ;;
+        --mount-point)
+            mnt=$2
+            shift 2
+            ;;
+        *)
+            shift
+            ;;
+    esac
+done
+[ -z "$data" ] || mkdir -p "$data"
+[ -n "$mnt" ] || exit 2
+printf '801 1 0:80 / %s rw - fuse.fuser fuser rw\n' "$mnt" >> "${BFUSER_LIVE_MOUNTINFO:?}"
+trap 'exit 0' TERM INT
+for _ in $(seq 1 5000); do
+    if ! grep -Fq " $mnt " "${BFUSER_LIVE_MOUNTINFO}" 2>/dev/null; then
+        exit 0
+    fi
+    sleep 0.01
+done
+exit 0
+EOF
+chmod +x "$PJDFS_SIMPLE_STUB"
+
+run_live_pjdfs() {
+    local log_dir=$1 suite_dir=$2 status_file=${3:-$CI_STATUS_OK}
+    env \
+        GITHUB_SHA=testsha \
+        EXPECTED_MACHINE="${CI_EXPECTED_MACHINE:-x86_64}" \
+        EXPECTED_TARGET="${CI_EXPECTED_TARGET:-linux-x64}" \
+        EXPECTED_BLOOD_VERSION=0.0.23 \
+        RUNNER_LABEL=ubuntu-24.04 \
+        RUNNER_NAME=test-runner \
+        RUNNER_OS=Linux \
+        RUNNER_ARCH=X64 \
+        RUNNER_ENVIRONMENT=github-hosted \
+        ImageOS=ubuntu24 \
+        ImageVersion=test \
+        MOCK_PJDFS_REV="$PJDFSTEST_REVISION" \
+        MOCK_XFS_REV="$XFSTESTS_REVISION" \
+        TMPDIR="$TMP_ROOT" \
+        BFUSER_LIVE_DEV_FUSE="${PJDFS_DEV_FUSE:-/dev/null}" \
+        BFUSER_LIVE_PROC_STATUS="$status_file" \
+        BFUSER_LIVE_PROC_FILESYSTEMS="$CI_FILESYSTEMS" \
+        BFUSER_LIVE_UID_MAP="$CI_UID_MAP" \
+        BFUSER_LIVE_GID_MAP="$CI_GID_MAP" \
+        BFUSER_LIVE_FUSE_CONF="$CI_FUSE_CONF" \
+        BFUSER_LIVE_MOUNTINFO="${PJDFS_MOUNTINFO:?}" \
+        FUSERMOUNT_PATH="${PJDFS_HELPER_PATH:-$PJDFS_HELPER}" \
+        MOCK_PJDFS_HELPER_LOG="${PJDFS_HELPER_LOG:?}" \
+        MOCK_SIMPLE_CALL_LOG="${PJDFS_SIMPLE_LOG:?}" \
+        MOCK_PROVE_LOG="${PJDFS_PROVE_LOG:?}" \
+        MOCK_PROVE_EXIT="${MOCK_PROVE_EXIT:-0}" \
+        MOCK_PROVE_EXIT_ASYNC="${MOCK_PROVE_EXIT_ASYNC:-}" \
+        MOCK_PROVE_SUMMARY="${MOCK_PROVE_SUMMARY:-}" \
+        MOCK_BLOOD_BUILD_STUB="$PJDFS_SIMPLE_STUB" \
+        MOCK_BLOOD_BUILD_FAIL="${MOCK_BLOOD_BUILD_FAIL:-0}" \
+        MOCK_UID=0 \
+        bash "$LIVE_DIR/run-live-pjdfstest.sh" --log-dir "$log_dir" --suite-dir "$suite_dir"
+}
+
+CI_EXPECTED_MACHINE=x86_64
+CI_EXPECTED_TARGET=linux-x64
+PJDFS_PROVE_SUMMARY_OK=$'tests/t1.t .......... ok\nAll tests successful.\nFiles=1, Tests=2, 0 wallclock secs\nResult: PASS'
+
+pjdfs_ok_logs="$TMP_ROOT/pjdfs-ok-logs"
+PJDFS_MOUNTINFO="$TMP_ROOT/pjdfs-ok-mountinfo"
+PJDFS_HELPER_LOG="$TMP_ROOT/pjdfs-ok-helper.log"
+PJDFS_SIMPLE_LOG="$TMP_ROOT/pjdfs-ok-simple.log"
+PJDFS_PROVE_LOG="$TMP_ROOT/pjdfs-ok-prove.log"
+PJDFS_DEV_FUSE=/dev/null
+PJDFS_HELPER_PATH="$PJDFS_HELPER"
+MOCK_PROVE_EXIT=0
+MOCK_PROVE_EXIT_ASYNC=""
+MOCK_PROVE_SUMMARY="$PJDFS_PROVE_SUMMARY_OK"
+MOCK_BLOOD_BUILD_FAIL=0
+: > "$PJDFS_MOUNTINFO"
+: > "$PJDFS_HELPER_LOG"
+: > "$PJDFS_SIMPLE_LOG"
+: > "$PJDFS_PROVE_LOG"
+set +u
+output=$(run_live_pjdfs "$pjdfs_ok_logs" "$PJDFS_SUITE" "$CI_STATUS_OK" 2>&1)
+status=$?
+set -u
+assert_eq "$status" "0" "pjdfstest live runner success exit status"
+assert_contains "$(cat "$pjdfs_ok_logs/pjdfstest-metadata.txt")" "outcome=pass" "pjdfstest success outcome"
+assert_contains "$(cat "$pjdfs_ok_logs/pjdfstest-metadata.txt")" "pjdfstest_suite_check=ok" "pjdfstest suite check"
+assert_contains "$(cat "$pjdfs_ok_logs/pjdfstest-metadata.txt")" "pjdfstest_sync_files=1" "pjdfstest sync file count metadata"
+assert_contains "$(cat "$pjdfs_ok_logs/pjdfstest-metadata.txt")" "pjdfstest_async_assertions=2" "pjdfstest async assertion count metadata"
+assert_contains "$(cat "$pjdfs_ok_logs/pjdfstest-metadata.txt")" "pjdfstest_sync_cleanup_ok=yes" "pjdfstest sync cleanup metadata"
+assert_contains "$(cat "$pjdfs_ok_logs/pjdfstest-metadata.txt")" "pjdfstest_async_server_exit_status=0" "pjdfstest async server exit metadata"
+assert_contains "$(cat "$pjdfs_ok_logs/pjdfstest-metadata.txt")" "posix_suites_status=pjdfstest-bound" "pjdfstest POSIX status"
+assert_contains "$(cat "$pjdfs_ok_logs/pjdfstest-results.tsv")" $'pjdfstest-sync\trun-pjdfstest.sh --variant sync' "pjdfstest sync row command"
+assert_contains "$(cat "$pjdfs_ok_logs/pjdfstest-results.tsv")" $'pjdfstest-async-session-thread\trun-pjdfstest.sh --variant async-session-thread' "pjdfstest async row command"
+assert_eq "$(awk -F '\t' 'NR > 1 && $3 == "pass" { n++ } END { print n + 0 }' "$pjdfs_ok_logs/pjdfstest-results.tsv")" "2" "pjdfstest both variants pass rows"
+assert_file "$pjdfs_ok_logs/results-sync/pjdfs.log"
+assert_file "$pjdfs_ok_logs/results-async-session-thread/pjdfs.log"
+assert_contains "$(cat "$pjdfs_ok_logs/results-sync/metadata.txt")" "variant=sync" "pjdfstest sync results metadata"
+assert_contains "$(cat "$pjdfs_ok_logs/results-async-session-thread/metadata.txt")" "variant=async-session-thread" "pjdfstest async results metadata"
+assert_contains "$(cat "$pjdfs_ok_logs/results-sync/metadata.txt")" "mount_mode=fusermount3" "pjdfstest sync mount mode metadata"
+assert_eq "$(wc -l < "$PJDFS_SIMPLE_LOG" | tr -d ' ')" "2" "pjdfstest launches both variants"
+assert_contains "$(cat "$PJDFS_SIMPLE_LOG")" "--data-dir" "pjdfstest launcher uses disposable data dir"
+assert_contains "$(cat "$PJDFS_SIMPLE_LOG")" "--suid --dev --auto-unmount" "pjdfstest launcher mount flags"
+assert_contains "$(cat "$PJDFS_SIMPLE_LOG")" "--async --data-dir" "pjdfstest async launcher flag"
+assert_contains "$(cat "$PJDFS_HELPER_LOG")" "-u -q -z --" "pjdfstest helper unmount invoked"
+assert_eq "$(cat "$PJDFS_MOUNTINFO")" "" "pjdfstest cleanup leaves no mountinfo entry"
+leftover=$(find "$TMP_ROOT" -maxdepth 1 -type d -name 'bfuser-pjdfs-*' -print -quit)
+assert_eq "$leftover" "" "pjdfstest cleanup leaves no disposable run dirs"
+ok "live pjdfstest runner launches both variants, records metadata, and cleans up"
+
+pjdfs_missing_logs="$TMP_ROOT/pjdfs-missing-logs"
+PJDFS_MOUNTINFO="$TMP_ROOT/pjdfs-missing-mountinfo"
+PJDFS_HELPER_LOG="$TMP_ROOT/pjdfs-missing-helper.log"
+PJDFS_SIMPLE_LOG="$TMP_ROOT/pjdfs-missing-simple.log"
+PJDFS_PROVE_LOG="$TMP_ROOT/pjdfs-missing-prove.log"
+MOCK_PROVE_SUMMARY="$PJDFS_PROVE_SUMMARY_OK"
+: > "$PJDFS_MOUNTINFO"
+: > "$PJDFS_HELPER_LOG"
+: > "$PJDFS_SIMPLE_LOG"
+: > "$PJDFS_PROVE_LOG"
+set +u
+output=$(run_live_pjdfs "$pjdfs_missing_logs" "$TMP_ROOT/no-such-pjdfstest" "$CI_STATUS_OK" 2>&1)
+status=$?
+set -u
+if [ "$status" -eq 0 ]; then
+    fail "pjdfstest missing suite must fail"
+fi
+assert_contains "$(cat "$pjdfs_missing_logs/pjdfstest-metadata.txt")" "outcome=not-verified" "pjdfstest missing suite outcome"
+assert_contains "$(cat "$pjdfs_missing_logs/pjdfstest-metadata.txt")" "outcome_reason=missing prerequisite" "pjdfstest missing suite reason"
+assert_eq "$(awk -F '\t' 'NR > 1 && $3 == "not-verified" { n++ } END { print n + 0 }' "$pjdfs_missing_logs/pjdfstest-results.tsv")" "2" "pjdfstest missing suite both variants not-verified"
+assert_eq "$(awk -F '\t' 'NR > 1 && $3 == "pass" { n++ } END { print n + 0 }' "$pjdfs_missing_logs/pjdfstest-results.tsv")" "0" "pjdfstest missing suite no passes"
+assert_eq "$(wc -l < "$PJDFS_SIMPLE_LOG" | tr -d ' ')" "0" "pjdfstest missing suite does not launch simple"
+ok "live pjdfstest runner reports missing prerequisites as not-verified"
+
+pjdfs_skip_logs="$TMP_ROOT/pjdfs-skip-logs"
+PJDFS_MOUNTINFO="$TMP_ROOT/pjdfs-skip-mountinfo"
+PJDFS_HELPER_LOG="$TMP_ROOT/pjdfs-skip-helper.log"
+PJDFS_SIMPLE_LOG="$TMP_ROOT/pjdfs-skip-simple.log"
+PJDFS_PROVE_LOG="$TMP_ROOT/pjdfs-skip-prove.log"
+MOCK_PROVE_SUMMARY=$'tests/skip.t .......... skipped: unsupported\nAll tests successful.\nFiles=1, Tests=1, 0 wallclock secs\nResult: PASS'
+: > "$PJDFS_MOUNTINFO"
+: > "$PJDFS_HELPER_LOG"
+: > "$PJDFS_SIMPLE_LOG"
+: > "$PJDFS_PROVE_LOG"
+set +u
+output=$(run_live_pjdfs "$pjdfs_skip_logs" "$PJDFS_SUITE" "$CI_STATUS_OK" 2>&1)
+status=$?
+set -u
+MOCK_PROVE_SUMMARY="$PJDFS_PROVE_SUMMARY_OK"
+if [ "$status" -eq 0 ]; then
+    fail "pjdfstest skipped output must not pass"
+fi
+assert_contains "$(cat "$pjdfs_skip_logs/pjdfstest-metadata.txt")" "outcome=fail" "pjdfstest skipped outcome fail"
+assert_eq "$(awk -F '\t' 'NR > 1 && $3 == "pass" { n++ } END { print n + 0 }' "$pjdfs_skip_logs/pjdfstest-results.tsv")" "0" "pjdfstest skipped output no pass rows"
+assert_eq "$(cat "$PJDFS_MOUNTINFO")" "" "pjdfstest skipped run still cleans up mount"
+ok "live pjdfstest runner never counts skipped output as pass"
+
+pjdfs_fail_logs="$TMP_ROOT/pjdfs-fail-logs"
+PJDFS_MOUNTINFO="$TMP_ROOT/pjdfs-fail-mountinfo"
+PJDFS_HELPER_LOG="$TMP_ROOT/pjdfs-fail-helper.log"
+PJDFS_SIMPLE_LOG="$TMP_ROOT/pjdfs-fail-simple.log"
+PJDFS_PROVE_LOG="$TMP_ROOT/pjdfs-fail-prove.log"
+MOCK_PROVE_SUMMARY="$PJDFS_PROVE_SUMMARY_OK"
+MOCK_PROVE_EXIT_ASYNC=5
+: > "$PJDFS_MOUNTINFO"
+: > "$PJDFS_HELPER_LOG"
+: > "$PJDFS_SIMPLE_LOG"
+: > "$PJDFS_PROVE_LOG"
+set +u
+output=$(run_live_pjdfs "$pjdfs_fail_logs" "$PJDFS_SUITE" "$CI_STATUS_OK" 2>&1)
+status=$?
+set -u
+MOCK_PROVE_EXIT_ASYNC=""
+if [ "$status" -eq 0 ]; then
+    fail "pjdfstest async test failure must fail lane"
+fi
+assert_contains "$(cat "$pjdfs_fail_logs/pjdfstest-metadata.txt")" "outcome=fail" "pjdfstest async failure outcome"
+assert_contains "$(cat "$pjdfs_fail_logs/pjdfstest-results.tsv")" $'pjdfstest-sync\trun-pjdfstest.sh --variant sync' "pjdfstest sync still recorded"
+assert_eq "$(awk -F '\t' 'NR > 1 && $1 == "pjdfstest-sync" && $3 == "pass" { n++ } END { print n + 0 }' "$pjdfs_fail_logs/pjdfstest-results.tsv")" "1" "pjdfstest sync passes independently"
+assert_eq "$(awk -F '\t' 'NR > 1 && $1 == "pjdfstest-async-session-thread" && $3 == "fail" && $4 == "5" { n++ } END { print n + 0 }' "$pjdfs_fail_logs/pjdfstest-results.tsv")" "1" "pjdfstest async failure recorded separately"
+assert_eq "$(cat "$PJDFS_MOUNTINFO")" "" "pjdfstest async failure cleans up mount"
+leftover=$(find "$TMP_ROOT" -maxdepth 1 -type d -name 'bfuser-pjdfs-*' -print -quit)
+assert_eq "$leftover" "" "pjdfstest async failure cleans disposable run dirs"
+ok "live pjdfstest runner records per-variant failures and cleans up on failure"
+
+pjdfs_build_logs="$TMP_ROOT/pjdfs-build-logs"
+PJDFS_MOUNTINFO="$TMP_ROOT/pjdfs-build-mountinfo"
+PJDFS_HELPER_LOG="$TMP_ROOT/pjdfs-build-helper.log"
+PJDFS_SIMPLE_LOG="$TMP_ROOT/pjdfs-build-simple.log"
+PJDFS_PROVE_LOG="$TMP_ROOT/pjdfs-build-prove.log"
+MOCK_PROVE_SUMMARY="$PJDFS_PROVE_SUMMARY_OK"
+MOCK_BLOOD_BUILD_FAIL=1
+: > "$PJDFS_MOUNTINFO"
+: > "$PJDFS_HELPER_LOG"
+: > "$PJDFS_SIMPLE_LOG"
+: > "$PJDFS_PROVE_LOG"
+set +u
+output=$(run_live_pjdfs "$pjdfs_build_logs" "$PJDFS_SUITE" "$CI_STATUS_OK" 2>&1)
+status=$?
+set -u
+MOCK_BLOOD_BUILD_FAIL=0
+if [ "$status" -eq 0 ]; then
+    fail "pjdfstest simple build failure must fail"
+fi
+assert_contains "$(cat "$pjdfs_build_logs/pjdfstest-metadata.txt")" "outcome=fail" "pjdfstest build failure outcome"
+assert_eq "$(awk -F '\t' 'NR > 1 && $3 == "fail" { n++ } END { print n + 0 }' "$pjdfs_build_logs/pjdfstest-results.tsv")" "2" "pjdfstest build failure both variants fail"
+assert_eq "$(wc -l < "$PJDFS_SIMPLE_LOG" | tr -d ' ')" "0" "pjdfstest build failure does not launch simple"
+ok "live pjdfstest runner reports simple build failure as fail"
+
 WORKFLOW="$REPO_ROOT/.github/workflows/live-linux.yml"
 assert_file "$WORKFLOW"
 if grep -Eq '^[[:space:]]*pull_request:' "$WORKFLOW"; then
@@ -1532,11 +1824,30 @@ if [ -z "$users_line" ] || [ -z "$host_absent_line" ] || [ -z "$host_active_line
    [ "$users_line" -ge "$host_absent_line" ] || [ "$host_absent_line" -ge "$host_active_line" ]; then
     fail "host suite users and config-absent/config-active phases must run in order"
 fi
-ok "live workflow is dispatch/integration-branch scoped, pinned, secret-free, and preserves both lanes plus host-suite phases"
+assert_contains "$(cat "$WORKFLOW")" "Ensure pjdfstest prerequisites" "live workflow checks pjdfstest prerequisites"
+assert_contains "$(cat "$WORKFLOW")" "Prepare pinned pjdfstest suite" "live workflow prepares pinned pjdfstest"
+assert_contains "$(cat "$WORKFLOW")" "prepare-suites.sh --cache \"\$PJDFSTEST_CACHE\" --suite pjdfstest" "live workflow prepares pjdfstest only"
+assert_contains "$(cat "$WORKFLOW")" "Run pinned pjdfstest sync and async variants" "live workflow runs pjdfstest variants"
+assert_contains "$(cat "$WORKFLOW")" "run-live-pjdfstest.sh" "live workflow binds pjdfstest runner"
+assert_contains "$(cat "$WORKFLOW")" "Pinned pjdfstest metadata" "live workflow publishes pjdfstest metadata"
+assert_contains "$(cat "$WORKFLOW")" "Pinned pjdfstest results" "live workflow publishes pjdfstest results"
+assert_contains "$(cat "$WORKFLOW")" "pjdfstest-\${{ matrix.target }}" "live workflow publishes separate pjdfstest artifact"
+assert_contains "$(cat "$WORKFLOW")" "PJDFSTEST_OUTCOME" "live workflow enforces pjdfstest outcome"
+assert_contains "$(cat "$WORKFLOW")" "PREPARE_PJDFSTEST_OUTCOME" "live workflow enforces pjdfstest prepare outcome"
+assert_contains "$(cat "$WORKFLOW")" "PJDFSTEST_PREREQS_OUTCOME" "live workflow enforces pjdfstest prerequisite outcome"
+prepare_line=$(grep -n 'Prepare pinned pjdfstest suite' "$WORKFLOW" | head -n 1 | cut -d: -f1)
+pjdfs_line=$(grep -n 'Run pinned pjdfstest sync and async variants' "$WORKFLOW" | head -n 1 | cut -d: -f1)
+if [ -z "$prepare_line" ] || [ -z "$pjdfs_line" ] || [ "$prepare_line" -ge "$pjdfs_line" ]; then
+    fail "pjdfstest prepare must run before pjdfstest variants"
+fi
+if grep -q 'prepare-suites.sh.*--suite pjdfstest.*xfstests' "$WORKFLOW"; then
+    fail "pjdfstest prepare step must not build xfstests"
+fi
+ok "live workflow is dispatch/integration-branch scoped, pinned, secret-free, and preserves both lanes, host-suite phases, and pjdfstest"
 
 # --- help and preparation script checks ------------------------------------
 
-for script in "$LIVE_DIR/prepare-suites.sh" "$LIVE_DIR/run-pjdfstest.sh" "$LIVE_DIR/run-xfstests.sh" "$LIVE_DIR/run-live-ci.sh" "$LIVE_DIR/probe-fuse-passthrough.sh" "$LIVE_DIR/run-host-suite.sh"; do
+for script in "$LIVE_DIR/prepare-suites.sh" "$LIVE_DIR/run-pjdfstest.sh" "$LIVE_DIR/run-xfstests.sh" "$LIVE_DIR/run-live-ci.sh" "$LIVE_DIR/probe-fuse-passthrough.sh" "$LIVE_DIR/run-host-suite.sh" "$LIVE_DIR/run-live-pjdfstest.sh"; do
     "$script" --help >/dev/null || fail "--help failed for $script"
 done
 host_case_list=$("$LIVE_DIR/run-host-suite.sh" --list)

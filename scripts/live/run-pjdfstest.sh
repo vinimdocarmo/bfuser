@@ -86,6 +86,9 @@ VARIANT=$(validate_variant "$VARIANT") || exit 1
 API_OPTION=$(variant_api_option "$VARIANT") || exit 1
 MOUNT_CANONICAL=$(verify_fuse_mount "$MOUNT") || exit 1
 MOUNT_FSTYPE=$(mount_fstype_for "$MOUNT_CANONICAL") || exit 1
+export GIT_CONFIG_COUNT=1
+export GIT_CONFIG_KEY_0=safe.directory
+export GIT_CONFIG_VALUE_0="$SUITE_DIR"
 verify_pjdfstest_suite "$SUITE_DIR"
 refuse_results_inside "$RESULTS_DIR" "$MOUNT_CANONICAL" "mounted filesystem"
 require_fresh_results_dir "$RESULTS_DIR"
