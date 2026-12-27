@@ -1193,7 +1193,7 @@ test "simple fallocate, copy_file_range, lseek, readdirplus, and sync callbacks 
 
             assert (bfuser.filesystem.Filesystem.lseek(req, file_at(src_ino, src_handle, 0), .Data)?).offset == 0
             assert (bfuser.filesystem.Filesystem.lseek(req, file_at(src_ino, src_handle, 0), .Hole)?).offset == 6
-            assert (bfuser.filesystem.Filesystem.lseek(req, file_at(src_ino, src_handle, 6), .Hole)?).offset == 6
+            assert (try bfuser.filesystem.Filesystem.lseek(req, file_at(src_ino, src_handle, 6), .Hole)).err() == .Some(bfuser.errno.Errno.ENXIO)
             assert (try bfuser.filesystem.Filesystem.lseek(req, file_at(src_ino, src_handle, 6), .Data)).err() == .Some(bfuser.errno.Errno.ENXIO)
             assert (try bfuser.filesystem.Filesystem.lseek(req, file_at(src_ino, src_handle, 7), .Hole)).err() == .Some(bfuser.errno.Errno.ENXIO)
             assert (try bfuser.filesystem.Filesystem.lseek(req, file_at(src_ino, bfuser.values.FileHandle.STATELESS, 0), .Data)).err() == .Some(bfuser.errno.Errno.EBADF)
@@ -1478,6 +1478,47 @@ test "simple killpriv negotiation strips privileges on fallocate and copy_file_r
             bfuser.filesystem.Filesystem.release(req, src_ino, src_handle, ro, .None, false)?
             bfuser.filesystem.Filesystem.release(req, dst_ino, dst_handle, ro, .None, false)?
             bfuser.filesystem.Filesystem.release(req, ino, handle, ro, .None, false)?
+        }
+    }
+}
+
+test "simple exec opens check execute permission and privilege stripping follows caller group" {
+    provide { std.sys.MemFs } {
+        let state = Shared.new_mutex(SimpleState.configure_suid_support(SimpleState.new(), true))
+        defer Shared.release_mutex(move state)
+        provide { Filesystem.Simple(Shared.share(state)) } {
+            let offered = bfuser.filesystem.DEFAULT_INIT_FLAGS.union(bfuser.flags.InitFlags.FUSE_HANDLE_KILLPRIV_V2)
+            let config = bfuser.filesystem.KernelConfig.from_init(
+                bfuser.values.Version { major: 7, minor: 40 },
+                offered,
+                0x20000,
+                false,
+                bfuser.linux.SessionAcl.Owner,
+                4096,
+            )
+            bfuser.filesystem.Filesystem.init(owner_request(), mut config)?
+            let root = bfuser.values.INodeNo.ROOT
+            let rw = bfuser.flags.OpenFlags { bits: 2 }
+            let ro = bfuser.flags.OpenFlags { bits: 0 }
+            let created = bfuser.filesystem.Filesystem.create(owner_request(), creation(root, 0o600, 0), std.bytes.of_str("executable"), rw, false)?
+            let ino = created.entry.attr.ino
+            let handle = created.opened.handle
+            bfuser.filesystem.Filesystem.setattr(root_request(), ino, .None, bfuser.values.SetAttr { mode: .Some(bfuser.flags.Mode.permissions_of(0o001)) }, false)?
+            let exec_open = bfuser.filesystem.Filesystem.open(other_request(), ino, bfuser.flags.OpenFlags { bits: 0x20 }, false)?
+            assert (try bfuser.filesystem.Filesystem.open(other_request(), ino, ro, false)).err() == .Some(bfuser.errno.Errno.EACCES)
+            bfuser.filesystem.Filesystem.release(other_request(), ino, exec_open.handle, ro, .None, false)?
+
+            bfuser.filesystem.Filesystem.setattr(root_request(), ino, .None, bfuser.values.SetAttr { gid: .Some(2000) }, false)?
+            bfuser.filesystem.Filesystem.setattr(root_request(), ino, .None, bfuser.values.SetAttr { mode: .Some(bfuser.flags.Mode.permissions_of(0o2755)) }, false)?
+            let owner_chmod = bfuser.filesystem.Filesystem.setattr(owner_request(), ino, .None, bfuser.values.SetAttr { mode: .Some(bfuser.flags.Mode.permissions_of(0o2755)) }, false)?
+            assert owner_chmod.attr.perm.bits == 0o0755
+            bfuser.filesystem.Filesystem.setattr(root_request(), ino, .None, bfuser.values.SetAttr { mode: .Some(bfuser.flags.Mode.permissions_of(0o6666)) }, false)?
+            bfuser.filesystem.Filesystem.write(owner_request(), file_at(ino, handle, 0), std.bytes.of_str("x"), bfuser.flags.WriteFlags.FUSE_WRITE_KILL_SUIDGID, rw, .None)?
+            assert (bfuser.filesystem.Filesystem.getattr(root_request(), ino, .None)?).attr.perm.bits == 0o0666
+            bfuser.filesystem.Filesystem.setattr(root_request(), ino, .None, bfuser.values.SetAttr { mode: .Some(bfuser.flags.Mode.permissions_of(0o6666)) }, false)?
+            bfuser.filesystem.Filesystem.fallocate(owner_request(), file_at(ino, handle, 0), 1, bfuser.flags.FallocateFlags.FALLOC_FL_KEEP_SIZE)?
+            assert (bfuser.filesystem.Filesystem.getattr(root_request(), ino, .None)?).attr.perm.bits == 0o0666
+            bfuser.filesystem.Filesystem.release(owner_request(), ino, handle, ro, .None, false)?
         }
     }
 }

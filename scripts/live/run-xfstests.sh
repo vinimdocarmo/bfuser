@@ -291,13 +291,34 @@ on_exit() {
 }
 
 RUN_ROOT=$(mktemp -d "$FIXTURE_ROOT/run.XXXXXX") || die "could not create disposable run directory under $FIXTURE_ROOT"
+# xfstests runs as root but drops to qa_user and other ids for permission tests;
+# those ids must traverse the fixture root and per-phase mount directories.
+chmod 0755 "$FIXTURE_ROOT" || die "could not make disposable root traversable: $FIXTURE_ROOT"
+chmod 0755 "$RUN_ROOT" || die "could not make run directory traversable: $RUN_ROOT"
 trap on_exit EXIT
 trap 'handle_signal TERM 143' TERM
 trap 'handle_signal INT 130' INT
 trap 'handle_signal HUP 129' HUP
 
 mkdir -p "$RUN_ROOT/bin" "$RUN_ROOT/suite" || die "could not create run layout under $RUN_ROOT"
-ln -s "$FIXTURE_MOUNT_COMMAND" "$RUN_ROOT/bin/fuser" || die "could not install mount fixture as fuser"
+# The linuxkit kernel used by the disposable arm64 fixture rejects
+# security.capability getxattr on FUSE with EINVAL, so executing a mounted file
+# on a suid mount fails before the filesystem sees the request. The upstream
+# fuser mount helper defaults to passing --suid; on linuxkit omit that option
+# through a thin wrapper so the fixture runs with the example's default nosuid
+# mount. Other kernels keep the documented --suid argument unchanged.
+if [[ "$(uname -r)" == *linuxkit* ]]; then
+    FUSER_DEFAULT_SUID="omitted-linuxkit"
+else
+    FUSER_DEFAULT_SUID="upstream-default"
+fi
+{
+    printf '%s\n' '#!/usr/bin/env bash'
+    printf '%s\n' 'omit_suid=0' 'case "$(uname -r)" in' '    *linuxkit*) omit_suid=1 ;;' 'esac'
+    printf '%s\n' 'args=()' 'for arg in "$@"; do' '    if [ "$omit_suid" -eq 1 ] && [ "$arg" = "--suid" ]; then' '        continue' '    fi' '    args+=("$arg")' 'done'
+    printf 'exec %q "${args[@]}"\n' "$FIXTURE_MOUNT_COMMAND"
+} > "$RUN_ROOT/bin/fuser" || die "could not install mount fixture wrapper as fuser"
+chmod 0755 "$RUN_ROOT/bin/fuser" || die "could not make mount fixture wrapper executable"
 cp -a "$SUITE_DIR/." "$RUN_ROOT/suite/" || die "could not stage fuse-xfstests checkout into $RUN_ROOT/suite"
 [ -x "$RUN_ROOT/suite/check" ] || die "staged fuse-xfstests checkout has no executable check script"
 : > "$LIVE_CODE_LOGS_DIR/xfstests_mount.log" || die "could not reset upstream mount log in $LIVE_CODE_LOGS_DIR"
@@ -320,6 +341,7 @@ emit_metadata "$RESULTS_DIR/metadata.txt" \
     "disposable_root=$FIXTURE_ROOT" \
     "mount_command=$FIXTURE_MOUNT_COMMAND" \
     "mount_mode=$MOUNT_MODE" \
+    "fuser_default_suid=$FUSER_DEFAULT_SUID" \
     "exclusions=$EXCLUSIONS_SNAPSHOT" \
     "filters_and_exclusions=main: upstream xfstests-exclusions.txt; idmapped: -g idmapped -e generic/645; acl: -g acl" \
     "results=$RESULTS_DIR" || die "could not write metadata into $RESULTS_DIR"
@@ -342,6 +364,8 @@ run_phase() {
 
     mkdir -p "$phase_root/testdev" "$phase_root/testdir" "$phase_root/scratchdev" "$phase_root/scratchdir" \
         || die "could not create phase directories for $phase"
+    chmod 0755 "$phase_root" "$phase_root/testdev" "$phase_root/testdir" "$phase_root/scratchdev" "$phase_root/scratchdir" \
+        || die "could not make phase mount directories traversable for $phase"
     mkdir "$phase_results" || die "could not create empty results directory for phase $phase: $phase_results"
     case "$phase_root" in
         "$RUN_ROOT"/*) ;;

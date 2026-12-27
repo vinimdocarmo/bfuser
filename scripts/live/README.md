@@ -102,9 +102,11 @@ The upstream scripts and their Linux assumptions:
   that script, with their reasons in comments.
 - `fuse-xfstests@pin/common/fuser` invokes `fuser --data-dir DATA --mount-point
   MNT --suid $FUSER_EXTRA_MOUNT_OPTIONS`, and `common/rc` checks the mount with
-  `findmnt -rncv -S fuser`. The upstream scripts write mount logs to
-  `/code/logs`. `check` retains `Not run` entries and writes `.notrun` result
-  files under its results directory.
+  `findmnt -rncv -S fuser`. On linuxkit kernels the runner omits that default
+  `--suid` option because their FUSE `security.capability` getxattr rejects
+  mounted exec with `EINVAL`; other kernels keep it unchanged. The upstream
+  scripts write mount logs to `/code/logs`. `check` retains `Not run` entries
+  and writes `.notrun` result files under its results directory.
 - `fuser@pin/tests/macos_pjdfs.sh` excludes macOS limit and switch-user cases.
   Those are macOS-specific and are not applied to the Linux runner.
 
@@ -199,10 +201,13 @@ Requirements and guards:
   upstream `fuser` command contract. The runner exposes it as `fuser` on
   `PATH` and invokes it as:
   `fuser --data-dir DATA --mount-point MNT --suid` plus
-  `--auto-unmount --dev [--idmap|--posix-acl] [--async]`.
+  `--auto-unmount --dev [--idmap|--posix-acl] [--async]` (with `--suid` omitted
+  on linuxkit kernels as noted above).
   It must run in the foreground until unmounted, mount with a `findmnt` source
   matching `fuser`, and serve the requested synchronous or session-thread async
-  variant. No future bfuser CLI names are assumed.
+  variant. No future bfuser CLI names are assumed. The runner makes its fixture
+  root and per-phase mount directories traversable so unprivileged xfstests
+  accounts can reach the mounted trees.
 - Actual runs require Linux, uid 0, `/dev/fuse`, the pinned suite built with
   `check`, `include/builddefs`, and generated group lists, plus a writable
   `/code/logs` directory because the pinned upstream scripts hardcode it.

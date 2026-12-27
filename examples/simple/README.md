@@ -79,12 +79,27 @@ Supported flags:
   not detected.
   The format is not the upstream Rust `superblock`, `inodes`, `contents`, or
   MessagePack layout.
-  Startup takes a nonblocking exclusive OS lock on the sentinel
+  Startup takes an exclusive OS lock on the sentinel
   `DIR/.simple-state.json.lock` before cleanup or snapshot loading and holds it
-  for the mounted server's lifetime. A second server on the same `DIR` exits 1
-  with an already-locked diagnostic without touching the snapshot; the sentinel
-  is never deleted and the kernel releases the lock on process exit or crash.
+  for the mounted server's lifetime. Acquisition retries briefly (up to two
+  seconds in 20 ms steps) so a rapid remount can wait for an exiting process to
+  release its lock, without ever admitting two live servers; an actual conflict
+  exits 1 with an already-locked diagnostic without touching the snapshot. The
+  sentinel is never deleted and the kernel releases the lock on process exit or
+  crash.
   Without `--data-dir`, the callback layer keeps contents in memory as before.
+  Attribute and entry replies use zero cache TTL like upstream simple so mode
+  and ownership changes are immediately visible to subsequent metadata calls.
+  Live serving uses wall-clock timestamps anchored to monotonic nanosecond time
+  so creation, access, modification, and change times track current UTC while
+  remaining monotonic; disk-backed `SEEK_DATA`/`SEEK_HOLE` skips unallocated
+  backing-file extents and scans in 512-byte blocks (the advertised allocation
+  size), treating an all-zero block as a hole. On mounts with caller ids,
+  privilege stripping on write, truncate, chown, fallocate, and copy_file_range
+  follows caller `CAP_FSETID`, file-group membership, and group-execute rules;
+  idmapped and POSIX ACL mounts rely on the kernel's access and killpriv
+  handling, while file capabilities are cleared on modifications that negotiate
+  killpriv.
 - `--direct-io` sets `FOPEN_DIRECT_IO` on file and directory open replies
 - `--async` selects `SyncFilesystem.SessionThread` with `SessionInterrupt.Live`
   instead of the synchronous adapter; Tokio runtime modes are not provided

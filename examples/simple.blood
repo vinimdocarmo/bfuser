@@ -6,12 +6,15 @@ priv const MAX_SYMLINK_TARGET: u64 = 4095
 priv const MAX_FILE_SIZE: u64 = 1024 * 1024 * 1024 * 1024
 priv const TOTAL_BLOCKS: u64 = 2048
 priv const TOTAL_FILES: u64 = 1024
-priv const TTL: bfuser.filesystem.CacheTime = bfuser.filesystem.CacheTime { seconds: 1 }
+// Upstream simple serves uncached attributes so immediate stat calls observe updates.
+priv const TTL: bfuser.filesystem.CacheTime = bfuser.filesystem.CacheTime { seconds: 0 }
 priv const EPOCH: bfuser.values.Timestamp = bfuser.values.Timestamp.EPOCH
 priv const CONTENTS_DIR: str = "contents"
 priv const CONTENT_COPY_CHUNK: u64 = 1024 * 1024
 priv const CONTENT_ZERO_CHUNK: u64 = 65536
 priv const CONTENT_TEMP_PREFIX: str = ".tmp-"
+priv const LINUX_FMODE_EXEC: i32 = 0x20
+priv const LINUX_O_TRUNC: i32 = 0x200
 
 @derive(Copy, Eq)
 priv struct SimpleHandle {
@@ -132,6 +135,8 @@ priv enum StoreRecord {
         mtime: bfuser.values.Timestamp,
         ctime: bfuser.values.Timestamp,
         strip_suid_sgid: bool = false,
+        perm_bits: u32 = 0,
+        has_perm: bool = false,
         clear_capability: bool = false,
     },
     CopyRange {
@@ -142,6 +147,8 @@ priv enum StoreRecord {
         dst_size: u64,
         data: str,
         strip_suid_sgid: bool = false,
+        dst_perm_bits: u32 = 0,
+        has_dst_perm: bool = false,
         clear_capability: bool = false,
         dst_mtime: bfuser.values.Timestamp,
         dst_ctime: bfuser.values.Timestamp,
@@ -155,6 +162,8 @@ priv enum StoreRecord {
         copied: u64,
         dst_size: u64,
         strip_suid_sgid: bool = false,
+        dst_perm_bits: u32 = 0,
+        has_dst_perm: bool = false,
         clear_capability: bool = false,
         dst_mtime: bfuser.values.Timestamp,
         dst_ctime: bfuser.values.Timestamp,
@@ -221,6 +230,10 @@ pub struct SimpleState {
     priv handles: Vec<SimpleHandle>,
     priv direct_io: bool,
     priv clock_seconds: i64 = 0,
+    priv wall_clock: bool = false,
+    priv wall_base_ns: i64 = 0,
+    priv wall_mono_ns: u64 = 0,
+    priv store_dirty: bool = false,
     /// Last durable log sequence incorporated into the base snapshot/state.
     priv store_seq: u64 = 0,
     /// End offset of the last complete durable log line.
@@ -245,6 +258,19 @@ pub fn SimpleState.configure_mount_features(move state: SimpleState, idmapped: b
 /// Configure whether setuid and setgid bits requested at creation are preserved.
 pub fn SimpleState.configure_suid_support(move state: SimpleState, suid: bool) -> SimpleState {
     state.suid_support = suid
+    state
+}
+
+/// Use wall-clock timestamps for live serving while keeping timestamps monotonic.
+pub fn SimpleState.configure_wall_clock(move state: SimpleState) -> SimpleState needs { std.sys.Clock } {
+    state.wall_clock = true
+    state.wall_base_ns = std.time.wall_ns()
+    state.wall_mono_ns = std.perf.now_ns()
+    if state.nodes.len() > 0 && state.nodes[0].crtime == EPOCH {
+        let (_, root_now) = next_time(state)
+        state.nodes[0].crtime = root_now
+        state.store_dirty = true
+    }
     state
 }
 
@@ -664,6 +690,59 @@ priv fn caller_in_group(state: view SimpleState, req: bfuser.filesystem.RequestC
         }
     }
     false
+}
+
+priv const CAP_FSETID_MASK: u64 = 1 << 4
+
+priv fn caller_has_fsetid(req: bfuser.filesystem.RequestContext) -> bool needs { std.sys.Fs } {
+    let path = "/proc/${req.pid}/task/${req.pid}/status"
+    let content: str = try {
+        std.sys.Fs.read_text(path)?
+    } catch {
+        std.sys.IoError { .. } => return req.uid is .Some(0),
+        std.Malformed { .. } => return req.uid is .Some(0),
+    };
+    for line in content.lines() {
+        if line.starts_with("CapEff:") {
+            let token = line[7..].trim()
+            if token.len() == 0 {
+                break
+            }
+            let value = 0u64
+            for i in 0..token.len() {
+                let c = token.byte(i)
+                let digit: u64 = if c >= 48 && c <= 57 {
+                    (c - 48).to_u64()
+                } else if c >= 97 && c <= 102 {
+                    (c - 87).to_u64()
+                } else if c >= 65 && c <= 70 {
+                    (c - 55).to_u64()
+                } else {
+                    return req.uid is .Some(0)
+                }
+                value = (value << 4) | digit
+            }
+            return (value & CAP_FSETID_MASK) != 0
+        }
+    }
+    req.uid is .Some(0)
+}
+
+priv fn strip_privileged_bits(state: view SimpleState, req: bfuser.filesystem.RequestContext, perm: bfuser.flags.Mode, file_gid: u32, lacking_fsetid: bool) -> bfuser.flags.Mode needs { std.sys.Fs } {
+    let bits: u16 = perm.bits & (0o7777 ^ bfuser.flags.Mode.S_ISUID.bits)
+    let sgid_exec = (bits & bfuser.flags.Mode.S_ISGID.bits) != 0 && (bits & bfuser.flags.Mode.S_IXGRP.bits) != 0
+    let outside_group = lacking_fsetid && !caller_in_group(state, req, file_gid)
+    if sgid_exec || outside_group {
+        bits = bits & (0o7777 ^ bfuser.flags.Mode.S_ISGID.bits)
+    }
+    bfuser.flags.Mode.permissions_of(bits.to_u32())
+}
+
+priv fn clear_privileges_unprompted(state: view SimpleState, req: bfuser.filesystem.RequestContext, perm: bfuser.flags.Mode, file_gid: u32) -> bfuser.flags.Mode needs { std.sys.Fs } {
+    if caller_has_fsetid(req) {
+        return perm
+    }
+    strip_privileged_bits(state, req, perm, file_gid, true)
 }
 
 priv fn directory_searchable(state: view SimpleState, req: bfuser.filesystem.RequestContext, dir_index: u64) -> bool {
@@ -1087,12 +1166,19 @@ priv fn time_value(value: bfuser.values.TimeOrNow, now: bfuser.values.Timestamp)
     }
 }
 
-priv fn next_clock(state: view SimpleState) -> i64 {
-    state.clock_seconds + 1
-}
-
-priv fn timestamp_at(seconds: i64) -> bfuser.values.Timestamp {
-    bfuser.values.Timestamp { seconds, nanoseconds: std.time.Nano(0) }
+priv fn next_time(state: view SimpleState) -> (i64, bfuser.values.Timestamp) {
+    if state.wall_clock {
+        let now_mono = std.perf.now_ns()
+        let elapsed = if now_mono >= state.wall_mono_ns { now_mono - state.wall_mono_ns } else { 0 }
+        let ns = state.wall_base_ns + elapsed.to_i64()
+        let seconds = if ns >= 0 { ns / 1_000_000_000 } else { let positive = -ns; let whole = positive / 1_000_000_000; let part = positive % 1_000_000_000; if part == 0 { -whole } else { -(whole + 1) } }
+        let remainder: u32 = if ns >= 0 { (ns % 1_000_000_000).to_u32() } else { let positive = -ns; let part = positive % 1_000_000_000; if part == 0 { 0 } else { (1_000_000_000 - part).to_u32() } }
+        let now = bfuser.values.Timestamp { seconds, nanoseconds: std.time.Nano(remainder) }
+        (seconds, now)
+    } else {
+        let seconds = state.clock_seconds + 1
+        (seconds, bfuser.values.Timestamp { seconds, nanoseconds: std.time.Nano(0) })
+    }
 }
 
 priv fn decode_record_bytes(raw: str) -> Option<Vec<u8>> {
@@ -1390,7 +1476,7 @@ priv fn apply_record(mut state: SimpleState, move record: StoreRecord) -> bool n
             state.nodes[index].ctime = ctime
             true
         },
-        .Fallocate { clock_seconds, ino, offset, length, mode_bits, size, mtime, ctime, strip_suid_sgid, clear_capability } => {
+        .Fallocate { clock_seconds, ino, offset, length, mode_bits, size, mtime, ctime, strip_suid_sgid, perm_bits, has_perm, clear_capability } => {
             if ino == 0 || ino > state.nodes.len() || size > MAX_FILE_SIZE || offset > MAX_FILE_SIZE {
                 return false
             }
@@ -1436,7 +1522,9 @@ priv fn apply_record(mut state: SimpleState, move record: StoreRecord) -> bool n
                 }
             }
             state.nodes[index].size = final_size
-            if strip_suid_sgid {
+            if has_perm {
+                state.nodes[index].perm = bfuser.flags.Mode.permissions_of(perm_bits)
+            } else if strip_suid_sgid {
                 state.nodes[index].perm = clear_suid_sgid(state.nodes[index].perm)
             }
             if clear_capability {
@@ -1448,7 +1536,7 @@ priv fn apply_record(mut state: SimpleState, move record: StoreRecord) -> bool n
             state.clock_seconds = clock_seconds
             true
         },
-        .CopyRange { clock_seconds, src_ino, dst_ino, dst_offset, dst_size, data, strip_suid_sgid, clear_capability, dst_mtime, dst_ctime } => {
+        .CopyRange { clock_seconds, src_ino, dst_ino, dst_offset, dst_size, data, strip_suid_sgid, dst_perm_bits, has_dst_perm, clear_capability, dst_mtime, dst_ctime } => {
             if src_ino == 0 || src_ino > state.nodes.len() || dst_ino == 0 || dst_ino > state.nodes.len() {
                 return false
             }
@@ -1485,7 +1573,9 @@ priv fn apply_record(mut state: SimpleState, move record: StoreRecord) -> bool n
                 }
             }
             state.nodes[dst_index].size = dst_size
-            if strip_suid_sgid {
+            if has_dst_perm {
+                state.nodes[dst_index].perm = bfuser.flags.Mode.permissions_of(dst_perm_bits)
+            } else if strip_suid_sgid {
                 state.nodes[dst_index].perm = clear_suid_sgid(state.nodes[dst_index].perm)
             }
             if clear_capability {
@@ -1497,7 +1587,7 @@ priv fn apply_record(mut state: SimpleState, move record: StoreRecord) -> bool n
             state.clock_seconds = clock_seconds
             true
         },
-        .CopyRangeDisk { clock_seconds, src_ino, dst_ino, src_offset, dst_offset, copied, dst_size, strip_suid_sgid, clear_capability, dst_mtime, dst_ctime } => {
+        .CopyRangeDisk { clock_seconds, src_ino, dst_ino, src_offset, dst_offset, copied, dst_size, strip_suid_sgid, dst_perm_bits, has_dst_perm, clear_capability, dst_mtime, dst_ctime } => {
             if !state.disk_backed {
                 return false
             }
@@ -1529,7 +1619,9 @@ priv fn apply_record(mut state: SimpleState, move record: StoreRecord) -> bool n
                 return false
             }
             state.nodes[dst_index].size = dst_size
-            if strip_suid_sgid {
+            if has_dst_perm {
+                state.nodes[dst_index].perm = bfuser.flags.Mode.permissions_of(dst_perm_bits)
+            } else if strip_suid_sgid {
                 state.nodes[dst_index].perm = clear_suid_sgid(state.nodes[dst_index].perm)
             }
             if clear_capability {
@@ -1770,8 +1862,7 @@ priv fn prepare_setattr(state: view SimpleState, req: bfuser.filesystem.RequestC
     if handle is .None && !inode_searchable(state, req, ino) {
         fail bfuser.errno.Errno.EACCES
     }
-    let clock_seconds = next_clock(state)
-    let now = timestamp_at(clock_seconds)
+    let (clock_seconds, now) = next_time(state)
     let perm = state.nodes[index].perm
     let uid = state.nodes[index].uid
     let gid = state.nodes[index].gid
@@ -1812,7 +1903,13 @@ priv fn prepare_setattr(state: view SimpleState, req: bfuser.filesystem.RequestC
         if !is_root(state, req) && !is_owner(state, req, owner) {
             fail bfuser.errno.Errno.EPERM
         }
-        perm = if kill_suid_gid { clear_suid_sgid(mode) } else { mode }
+        let requested = mode
+        if kill_suid_gid {
+            requested = strip_privileged_bits(state, req, requested, state.nodes[index].gid, true)
+        } else if !is_root(state, req) && !caller_in_group(state, req, state.nodes[index].gid) {
+            requested = bfuser.flags.Mode.permissions_of((requested.bits & (0o7777 ^ bfuser.flags.Mode.S_ISGID.bits)).to_u32())
+        }
+        perm = requested
         metadata_changed = true
     }
     if changes.uid is .Some(new_uid) {
@@ -1832,18 +1929,16 @@ priv fn prepare_setattr(state: view SimpleState, req: bfuser.filesystem.RequestC
             }
         }
     }
+    if (changes.uid is .Some(_) || changes.gid is .Some(_) || resize) && kill_suid_gid {
+        let lacking = resize || !caller_has_fsetid(req)
+        perm = strip_privileged_bits(state, req, perm, state.nodes[index].gid, lacking)
+    }
     if changes.uid is .Some(new_uid) {
         uid = new_uid
-        if kill_suid_gid {
-            perm = clear_suid_sgid(perm)
-        }
         metadata_changed = true
     }
     if changes.gid is .Some(new_gid) {
         gid = new_gid
-        if kill_suid_gid {
-            perm = clear_suid_sgid(perm)
-        }
         metadata_changed = true
     }
     if changes.atime is .Some(atime_change) {
@@ -1941,8 +2036,7 @@ priv fn prepare_create(state: view SimpleState, req: bfuser.filesystem.RequestCo
     if flags.bits & 3 == 3 {
         fail bfuser.errno.Errno.EINVAL
     }
-    let clock_seconds = next_clock(state)
-    let now = timestamp_at(clock_seconds)
+    let (clock_seconds, now) = next_time(state)
     let (perm, xattrs) = prepare_creation_mode(state, req, parent_index, creation, .RegularFile)
     StoreRecord.NewNode {
         clock_seconds,
@@ -1996,8 +2090,7 @@ priv fn prepare_mkdir(state: view SimpleState, req: bfuser.filesystem.RequestCon
     if find_child(state, parent_index, name) is .Some(_) {
         fail bfuser.errno.Errno.EEXIST
     }
-    let clock_seconds = next_clock(state)
-    let now = timestamp_at(clock_seconds)
+    let (clock_seconds, now) = next_time(state)
     let (base_perm, xattrs) = prepare_creation_mode(state, req, parent_index, creation, .Directory)
     let perm = if parent_node.perm.contains(bfuser.flags.Mode.S_ISGID) {
         base_perm.union(bfuser.flags.Mode.S_ISGID)
@@ -2053,8 +2146,7 @@ priv fn prepare_symlink(state: view SimpleState, req: bfuser.filesystem.RequestC
     if find_child(state, parent_index, name) is .Some(_) {
         fail bfuser.errno.Errno.EEXIST
     }
-    let clock_seconds = next_clock(state)
-    let now = timestamp_at(clock_seconds)
+    let (clock_seconds, now) = next_time(state)
     StoreRecord.NewNode {
         clock_seconds,
         parent_ino: parent.value,
@@ -2108,8 +2200,7 @@ priv fn prepare_link(state: view SimpleState, req: bfuser.filesystem.RequestCont
     if find_child(state, new_parent_index, new_name) is .Some(_) {
         fail bfuser.errno.Errno.EEXIST
     }
-    let clock_seconds = next_clock(state)
-    let now = timestamp_at(clock_seconds)
+    let (clock_seconds, now) = next_time(state)
     StoreRecord.Link {
         clock_seconds,
         target_ino: ino.value,
@@ -2141,8 +2232,18 @@ priv fn open(mut state: SimpleState, req: bfuser.filesystem.RequestContext, ino:
     if node.kind != .RegularFile {
         fail bfuser.errno.Errno.EINVAL
     }
+    let acc = flags.acc_mode()
+    let truncating = (flags.bits & LINUX_O_TRUNC) != 0
+    if acc is .ReadOnly && truncating {
+        fail bfuser.errno.Errno.EACCES
+    }
     let (read, write) = open_access(flags)
-    if !allowed(state, req, node, access_mask(read, write)) {
+    let mask = if acc is .ReadOnly && (flags.bits & LINUX_FMODE_EXEC) != 0 {
+        bfuser.flags.AccessFlags.X_OK
+    } else {
+        access_mask(read, write)
+    }
+    if !allowed(state, req, node, mask) {
         fail bfuser.errno.Errno.EACCES
     }
     let handle = allocate_handle(mut state, ino.value, read, write, false)
@@ -2166,7 +2267,7 @@ priv fn opendir(mut state: SimpleState, req: bfuser.filesystem.RequestContext, i
     bfuser.filesystem.OpenReply.ordinary(handle, reply_flags(state))?
 }
 
-priv fn read(state: view SimpleState, file: bfuser.filesystem.FilePosition, size: u32) -> bfuser.filesystem.DataReply needs { std.sys.Fs } fails { bfuser.errno.Errno } {
+priv fn read(mut state: SimpleState, file: bfuser.filesystem.FilePosition, size: u32) -> bfuser.filesystem.DataReply needs { std.sys.Fs } fails { bfuser.errno.Errno } {
     let .Some(opened) = handle_lookup(state, file.handle, file.ino) else {
         fail bfuser.errno.Errno.EACCES
     }
@@ -2181,17 +2282,22 @@ priv fn read(state: view SimpleState, file: bfuser.filesystem.FilePosition, size
     if node.kind != .RegularFile {
         fail bfuser.errno.Errno.EINVAL
     }
-    if state.disk_backed {
+    let reply: bfuser.filesystem.DataReply = if state.disk_backed {
         let available = if file.offset >= node.size { 0u64 } else { node.size - file.offset }
         let wanted = size.to_u64()
         let count = if wanted > available { available } else { wanted }
         .Bytes(content_read_exact(state, node.ino, file.offset, count)?)
     } else {
         .Bytes(read_range(node.data, file.offset, size))
-    }
+    };
+    let (clock_seconds, now) = next_time(state)
+    state.clock_seconds = clock_seconds
+    state.nodes[index].atime = now
+    state.store_dirty = true
+    reply
 }
 
-priv fn prepare_write(state: view SimpleState, file: bfuser.filesystem.FilePosition, data: [u8], write_flags: bfuser.flags.WriteFlags) -> StoreRecord fails { bfuser.errno.Errno } {
+priv fn prepare_write(state: view SimpleState, req: bfuser.filesystem.RequestContext, file: bfuser.filesystem.FilePosition, data: [u8], write_flags: bfuser.flags.WriteFlags) -> StoreRecord needs { std.sys.Fs } fails { bfuser.errno.Errno } {
     let .Some(opened) = handle_lookup(state, file.handle, file.ino) else {
         fail bfuser.errno.Errno.EACCES
     }
@@ -2216,12 +2322,11 @@ priv fn prepare_write(state: view SimpleState, file: bfuser.filesystem.FilePosit
     let current_size = if state.disk_backed { state.nodes[index].size } else { state.nodes[index].data.len() }
     let next_size = if end > current_size { end } else { current_size }
     let perm = if write_flags.contains(bfuser.flags.WriteFlags.FUSE_WRITE_KILL_SUIDGID) {
-        clear_suid_sgid(state.nodes[index].perm)
+        strip_privileged_bits(state, req, state.nodes[index].perm, state.nodes[index].gid, true)
     } else {
         state.nodes[index].perm
     }
-    let clock_seconds = next_clock(state)
-    let now = timestamp_at(clock_seconds)
+    let (clock_seconds, now) = next_time(state)
     let capability_name = std.bytes.of_str("security.capability")
     let clear_capability = xattr_index(state, index, capability_name.view_of()) is .Some(_)
     StoreRecord.Write {
@@ -2237,8 +2342,8 @@ priv fn prepare_write(state: view SimpleState, file: bfuser.filesystem.FilePosit
     }
 }
 
-priv fn write(mut state: SimpleState, file: bfuser.filesystem.FilePosition, data: [u8], write_flags: bfuser.flags.WriteFlags) -> bfuser.filesystem.WriteReply needs { std.sys.Fs } fails { bfuser.errno.Errno } {
-    let record = prepare_write(state, file, data, write_flags)?
+priv fn write(mut state: SimpleState, req: bfuser.filesystem.RequestContext, file: bfuser.filesystem.FilePosition, data: [u8], write_flags: bfuser.flags.WriteFlags) -> bfuser.filesystem.WriteReply needs { std.sys.Fs } fails { bfuser.errno.Errno } {
+    let record = prepare_write(state, req, file, data, write_flags)?
     let count = data.len().to_u32()
     let _ = apply_record(mut state, move record)
     bfuser.filesystem.WriteReply { count }
@@ -2265,8 +2370,7 @@ priv fn prepare_unlink(state: view SimpleState, req: bfuser.filesystem.RequestCo
         fail bfuser.errno.Errno.EACCES
     }
     let child_nlink = if state.nodes[child_index].nlink > 0 { state.nodes[child_index].nlink - 1 } else { 0 }
-    let clock_seconds = next_clock(state)
-    let now = timestamp_at(clock_seconds)
+    let (clock_seconds, now) = next_time(state)
     StoreRecord.Unlink {
         clock_seconds,
         parent_ino: parent.value,
@@ -2309,8 +2413,7 @@ priv fn prepare_rmdir(state: view SimpleState, req: bfuser.filesystem.RequestCon
     if sticky_denied(state, req, parent_node, child) {
         fail bfuser.errno.Errno.EACCES
     }
-    let clock_seconds = next_clock(state)
-    let now = timestamp_at(clock_seconds)
+    let (clock_seconds, now) = next_time(state)
     StoreRecord.Rmdir {
         clock_seconds,
         parent_ino: parent.value,
@@ -2379,7 +2482,7 @@ priv fn prepare_rename(state: view SimpleState, req: bfuser.filesystem.RequestCo
             fail bfuser.errno.Errno.EEXIST
         }
         if dest_ino == child_ino {
-            let clock_seconds = next_clock(state)
+            let (clock_seconds, _now) = next_time(state)
             return .Some(StoreRecord.Clock { clock_seconds })
         }
         dest_is_dir = dest_node.kind == .Directory
@@ -2394,8 +2497,7 @@ priv fn prepare_rename(state: view SimpleState, req: bfuser.filesystem.RequestCo
             fail bfuser.errno.Errno.ENOTDIR
         }
     }
-    let clock_seconds = next_clock(state)
-    let now = timestamp_at(clock_seconds)
+    let (clock_seconds, now) = next_time(state)
     let final_old_nlink = parent_node.nlink
     let final_new_nlink = new_parent_node.nlink
     if parent.value == new_parent.value {
@@ -2469,8 +2571,7 @@ priv fn prepare_mknod(state: view SimpleState, req: bfuser.filesystem.RequestCon
     if find_child(state, parent_index, name) is .Some(_) {
         fail bfuser.errno.Errno.EEXIST
     }
-    let clock_seconds = next_clock(state)
-    let now = timestamp_at(clock_seconds)
+    let (clock_seconds, now) = next_time(state)
     let is_dir = kind == .Directory
     let device_rdev = if kind == .CharDevice || kind == .BlockDevice { rdev } else { 0 }
     let node_size = 0
@@ -2524,8 +2625,7 @@ priv fn prepare_tmpfile(state: view SimpleState, req: bfuser.filesystem.RequestC
     if !allowed(state, req, parent_node, bfuser.flags.AccessFlags.W_OK.union(bfuser.flags.AccessFlags.X_OK)) || !directory_searchable(state, req, parent_index) {
         fail bfuser.errno.Errno.EACCES
     }
-    let clock_seconds = next_clock(state)
-    let now = timestamp_at(clock_seconds)
+    let (clock_seconds, now) = next_time(state)
     let (perm, xattrs) = prepare_creation_mode(state, req, parent_index, creation, .RegularFile)
     StoreRecord.NewNode {
         clock_seconds,
@@ -2624,17 +2724,17 @@ priv fn lseek(state: view SimpleState, file: bfuser.filesystem.FilePosition, whe
         fail bfuser.errno.Errno.EINVAL
     }
     let size = state.nodes[index].size
-    if file.offset > size {
+    if file.offset >= size {
         fail bfuser.errno.Errno.ENXIO
     }
     let offset = match whence {
-        .Data => if file.offset >= size { fail bfuser.errno.Errno.ENXIO } else { file.offset },
-        .Hole => if file.offset >= size { file.offset } else { size },
+        .Data => file.offset,
+        .Hole => size,
     }
     bfuser.filesystem.SeekReply { offset }
 }
 
-priv fn prepare_fallocate(state: view SimpleState, req: bfuser.filesystem.RequestContext, file: bfuser.filesystem.FilePosition, length: u64, mode: bfuser.flags.FallocateFlags) -> StoreRecord fails { bfuser.errno.Errno } {
+priv fn prepare_fallocate(state: view SimpleState, req: bfuser.filesystem.RequestContext, file: bfuser.filesystem.FilePosition, length: u64, mode: bfuser.flags.FallocateFlags) -> StoreRecord needs { std.sys.Fs } fails { bfuser.errno.Errno } {
     let .Some(opened) = handle_lookup(state, file.handle, file.ino) else {
         fail bfuser.errno.Errno.EBADF
     }
@@ -2657,9 +2757,12 @@ priv fn prepare_fallocate(state: view SimpleState, req: bfuser.filesystem.Reques
     let end = file.offset + length
     let current_size = state.nodes[index].size
     let new_size = if !mode.contains(bfuser.flags.FallocateFlags.FALLOC_FL_KEEP_SIZE) && end > current_size { end } else { current_size }
-    let clock_seconds = next_clock(state)
-    let now = timestamp_at(clock_seconds)
-    let strip_suid_sgid = state.killpriv_negotiated && !is_root(state, req)
+    let (clock_seconds, now) = next_time(state)
+    let final_perm = if state.killpriv_negotiated {
+        clear_privileges_unprompted(state, req, state.nodes[index].perm, state.nodes[index].gid)
+    } else {
+        state.nodes[index].perm
+    }
     StoreRecord.Fallocate {
         clock_seconds,
         ino: file.ino.value,
@@ -2669,7 +2772,8 @@ priv fn prepare_fallocate(state: view SimpleState, req: bfuser.filesystem.Reques
         size: new_size,
         mtime: now,
         ctime: now,
-        strip_suid_sgid,
+        perm_bits: final_perm.bits.to_u32(),
+        has_perm: true,
         clear_capability: state.killpriv_negotiated,
     }
 }
@@ -2689,13 +2793,12 @@ priv struct CopyRangePlan {
     priv next_size: u64,
     priv clock_seconds: i64,
     priv dst_perm: bfuser.flags.Mode,
-    priv strip_suid_sgid: bool,
     priv clear_capability: bool,
     priv mtime: bfuser.values.Timestamp,
     priv ctime: bfuser.values.Timestamp,
 }
 
-priv fn plan_copy_file_range(state: view SimpleState, req: bfuser.filesystem.RequestContext, source: bfuser.filesystem.FilePosition, destination: bfuser.filesystem.FilePosition, length: u64, flags: bfuser.flags.CopyFileRangeFlags) -> CopyRangePlan fails { bfuser.errno.Errno } {
+priv fn plan_copy_file_range(state: view SimpleState, req: bfuser.filesystem.RequestContext, source: bfuser.filesystem.FilePosition, destination: bfuser.filesystem.FilePosition, length: u64, flags: bfuser.flags.CopyFileRangeFlags) -> CopyRangePlan needs { std.sys.Fs } fails { bfuser.errno.Errno } {
     if flags.bits != 0 {
         fail bfuser.errno.Errno.EINVAL
     }
@@ -2728,11 +2831,9 @@ priv fn plan_copy_file_range(state: view SimpleState, req: bfuser.filesystem.Req
     let end = destination.offset + copied
     let current_size = state.nodes[dst_index].size
     let next_size = if end > current_size { end } else { current_size }
-    let clock_seconds = next_clock(state)
-    let now = timestamp_at(clock_seconds)
-    let strip_suid_sgid = state.killpriv_negotiated && !is_root(state, req)
-    let dst_perm = if strip_suid_sgid {
-        clear_suid_sgid(state.nodes[dst_index].perm)
+    let (clock_seconds, now) = next_time(state)
+    let dst_perm = if state.killpriv_negotiated {
+        clear_privileges_unprompted(state, req, state.nodes[dst_index].perm, state.nodes[dst_index].gid)
     } else {
         state.nodes[dst_index].perm
     }
@@ -2745,14 +2846,13 @@ priv fn plan_copy_file_range(state: view SimpleState, req: bfuser.filesystem.Req
         next_size,
         clock_seconds,
         dst_perm,
-        strip_suid_sgid,
         clear_capability: state.killpriv_negotiated,
         mtime: now,
         ctime: now,
     }
 }
 
-priv fn prepare_copy_file_range(state: view SimpleState, req: bfuser.filesystem.RequestContext, source: bfuser.filesystem.FilePosition, destination: bfuser.filesystem.FilePosition, length: u64, flags: bfuser.flags.CopyFileRangeFlags) -> (StoreRecord, u64) fails { bfuser.errno.Errno } {
+priv fn prepare_copy_file_range(state: view SimpleState, req: bfuser.filesystem.RequestContext, source: bfuser.filesystem.FilePosition, destination: bfuser.filesystem.FilePosition, length: u64, flags: bfuser.flags.CopyFileRangeFlags) -> (StoreRecord, u64) needs { std.sys.Fs } fails { bfuser.errno.Errno } {
     let plan = plan_copy_file_range(state, req, source, destination, length, flags)?
     let record = if state.disk_backed {
         StoreRecord.CopyRangeDisk {
@@ -2763,7 +2863,8 @@ priv fn prepare_copy_file_range(state: view SimpleState, req: bfuser.filesystem.
             dst_offset: plan.dst_offset,
             copied: plan.copied,
             dst_size: plan.next_size,
-            strip_suid_sgid: plan.strip_suid_sgid,
+            dst_perm_bits: plan.dst_perm.bits.to_u32(),
+            has_dst_perm: true,
             clear_capability: plan.clear_capability,
             dst_mtime: plan.mtime,
             dst_ctime: plan.ctime,
@@ -2782,7 +2883,8 @@ priv fn prepare_copy_file_range(state: view SimpleState, req: bfuser.filesystem.
             dst_offset: plan.dst_offset,
             dst_size: plan.next_size,
             data: std.enc.base64_str(data.view_of(), .Standard),
-            strip_suid_sgid: plan.strip_suid_sgid,
+            dst_perm_bits: plan.dst_perm.bits.to_u32(),
+            has_dst_perm: true,
             clear_capability: plan.clear_capability,
             dst_mtime: plan.mtime,
             dst_ctime: plan.ctime,
@@ -2849,8 +2951,7 @@ priv fn prepare_setxattr(state: view SimpleState, req: bfuser.filesystem.Request
     if flags.contains(bfuser.flags.XattrFlags.XATTR_REPLACE) && !exists {
         fail bfuser.errno.Errno.ENODATA
     }
-    let clock_seconds = next_clock(state)
-    let now = timestamp_at(clock_seconds)
+    let (clock_seconds, now) = next_time(state)
     let perm = node.perm
     let remove = false
     let stored_value = value
@@ -2921,8 +3022,7 @@ priv fn prepare_removexattr(state: view SimpleState, req: bfuser.filesystem.Requ
     if xattr_index(state, index, name) is .None {
         fail bfuser.errno.Errno.ENODATA
     }
-    let clock_seconds = next_clock(state)
-    let now = timestamp_at(clock_seconds)
+    let (clock_seconds, now) = next_time(state)
     StoreRecord.Setxattr {
         clock_seconds,
         ino: ino.value,
@@ -3114,11 +3214,11 @@ pub layer Filesystem.Simple(move state: Shared<Mutex<SimpleState>>): bfuser.file
     }
 
     fn read(_req: bfuser.filesystem.RequestContext, file: bfuser.filesystem.FilePosition, size: u32, _flags: bfuser.flags.OpenFlags, _lock_owner: Option<bfuser.values.LockOwner>) -> bfuser.filesystem.DataReply fails { bfuser.errno.Errno } {
-        Shared.with_mutex(state, { s => read(s, file, size)? })
+        Shared.with_mutex(state, { mut s => read(mut s, file, size)? })
     }
 
-    fn write(_req: bfuser.filesystem.RequestContext, file: bfuser.filesystem.FilePosition, data: [u8], write_flags: bfuser.flags.WriteFlags, _flags: bfuser.flags.OpenFlags, _lock_owner: Option<bfuser.values.LockOwner>) -> bfuser.filesystem.WriteReply fails { bfuser.errno.Errno } {
-        Shared.with_mutex(state, { mut s => write(mut s, file, data, write_flags)? })
+    fn write(req: bfuser.filesystem.RequestContext, file: bfuser.filesystem.FilePosition, data: [u8], write_flags: bfuser.flags.WriteFlags, _flags: bfuser.flags.OpenFlags, _lock_owner: Option<bfuser.values.LockOwner>) -> bfuser.filesystem.WriteReply fails { bfuser.errno.Errno } {
+        Shared.with_mutex(state, { mut s => write(mut s, req, file, data, write_flags)? })
     }
 
     fn release(_req: bfuser.filesystem.RequestContext, ino: bfuser.values.INodeNo, handle: bfuser.values.FileHandle, _flags: bfuser.flags.OpenFlags, _lock_owner: Option<bfuser.values.LockOwner>, _flush: bool) -> () fails { bfuser.errno.Errno } {

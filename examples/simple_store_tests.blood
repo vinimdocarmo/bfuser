@@ -55,6 +55,8 @@ priv fn create_replay_padding(req: bfuser.filesystem.RequestContext, root: bfuse
 
 priv fn persistent_write_phase() needs {
     std.sys.Fs,
+    std.sys.Clock,
+    std.os.Libc,
 } fails {
     bfuser.errno.Errno,
     bfuser.examples.simple.SimpleStoreError,
@@ -134,6 +136,8 @@ priv fn persistent_write_phase() needs {
 
 priv fn persistent_read_phase() needs {
     std.sys.Fs,
+    std.sys.Clock,
+    std.os.Libc,
 } fails {
     bfuser.errno.Errno,
     bfuser.examples.simple.SimpleStoreError,
@@ -225,6 +229,8 @@ priv fn persistent_read_phase() needs {
 
 priv fn persistent_after_remount_phase() needs {
     std.sys.Fs,
+    std.sys.Clock,
+    std.os.Libc,
 } fails {
     bfuser.errno.Errno,
     bfuser.examples.simple.SimpleStoreError,
@@ -264,7 +270,7 @@ priv fn persistent_after_remount_phase() needs {
 }
 
 test "persistent simple state survives remounts, writes, cleanup, and direct-io reload" {
-    provide { std.sys.MemFs } {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.os.Libc } {
         persistent_write_phase()?
         std.sys.Fs.write(
             "/data/.simple-state.json.blood-tmp-999-0",
@@ -279,7 +285,7 @@ test "persistent simple state survives remounts, writes, cleanup, and direct-io 
 }
 
 test "persistent simple store refuses a corrupt snapshot without overwriting it" {
-    provide { std.sys.MemFs } {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.os.Libc } {
         std.sys.Fs.make_dir_all("/bad")?
         std.sys.Fs.write("/bad/simple-state.json", std.bytes.of_str("{not json"))?
         let loaded = try bfuser.examples.simple.SimpleState.load_persistent("/bad", false)
@@ -314,7 +320,7 @@ test "persistent simple store refuses a corrupt snapshot without overwriting it"
 }
 
 test "persistent simple layer maps log write failures to EIO without mutating memory" {
-    provide { std.sys.MemFs } {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.os.Libc } {
         let loaded = bfuser.examples.simple.SimpleState.load_persistent("/fail", false)?
         let (initial, lock) = loaded
         defer std.sys.Fs.Lock.release(move lock)
@@ -443,7 +449,7 @@ test "persistent simple layer maps log write failures to EIO without mutating me
 }
 
 test "persistent simple store lock rejects a second owner and reopens after release" {
-    provide { std.sys.MemFs } {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.os.Libc } {
         {
             let loaded = bfuser.examples.simple.SimpleState.load_persistent("/locked", false)?
             let (initial, lock) = loaded
@@ -524,7 +530,7 @@ test "persistent simple store lock rejects a second owner and reopens after rele
 }
 
 test "persistent simple store initializes a fresh root and cleans stale temps" {
-    provide { std.sys.MemFs } {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.os.Libc } {
         std.sys.Fs.make_dir_all("/init")?
         std.sys.Fs.write(
             "/init/.simple-state.json.blood-tmp-1-0",
@@ -555,6 +561,8 @@ test "persistent simple store initializes a fresh root and cleans stale temps" {
 
 priv fn persistent_symlink_write_phase() needs {
     std.sys.Fs,
+    std.sys.Clock,
+    std.os.Libc,
 } fails {
     bfuser.errno.Errno,
     bfuser.examples.simple.SimpleStoreError,
@@ -623,6 +631,8 @@ priv fn persistent_symlink_write_phase() needs {
 
 priv fn persistent_symlink_read_phase() needs {
     std.sys.Fs,
+    std.sys.Clock,
+    std.os.Libc,
 } fails {
     bfuser.errno.Errno,
     bfuser.examples.simple.SimpleStoreError,
@@ -708,6 +718,8 @@ priv fn persistent_symlink_read_phase() needs {
 
 priv fn persistent_symlink_remount_phase() needs {
     std.sys.Fs,
+    std.sys.Clock,
+    std.os.Libc,
 } fails {
     bfuser.errno.Errno,
     bfuser.examples.simple.SimpleStoreError,
@@ -752,7 +764,7 @@ priv fn persistent_symlink_remount_phase() needs {
 }
 
 test "persistent simple symlinks preserve raw targets across remounts and unlink cleanly" {
-    provide { std.sys.MemFs } {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.os.Libc } {
         persistent_symlink_write_phase()?
         persistent_symlink_read_phase()?
         persistent_symlink_remount_phase()?
@@ -760,7 +772,7 @@ test "persistent simple symlinks preserve raw targets across remounts and unlink
 }
 
 
-priv fn write_symlink_corruption_fixture() needs { std.sys.Fs } fails {
+priv fn write_symlink_corruption_fixture() needs { std.sys.Fs, std.sys.Clock, std.os.Libc } fails {
     bfuser.errno.Errno,
     bfuser.examples.simple.SimpleStoreError,
 } {
@@ -784,7 +796,7 @@ priv fn write_symlink_corruption_fixture() needs { std.sys.Fs } fails {
 }
 
 test "persistent simple store rejects corrupt persisted symlink metadata and targets" {
-    provide { std.sys.MemFs } {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.os.Libc } {
         write_symlink_corruption_fixture()?
         let original = std.sys.Fs.read_text("/symlink-corrupt/simple-state.json")?
         assert original.contains("\"version\":3")
@@ -852,6 +864,8 @@ test "persistent simple store rejects corrupt persisted symlink metadata and tar
 
 priv fn persistent_hardlink_write_phase() needs {
     std.sys.Fs,
+    std.sys.Clock,
+    std.os.Libc,
 } fails {
     bfuser.errno.Errno,
     bfuser.examples.simple.SimpleStoreError,
@@ -954,6 +968,8 @@ priv fn persistent_hardlink_write_phase() needs {
 
 priv fn persistent_hardlink_read_phase() needs {
     std.sys.Fs,
+    std.sys.Clock,
+    std.os.Libc,
 } fails {
     bfuser.errno.Errno,
     bfuser.examples.simple.SimpleStoreError,
@@ -1080,6 +1096,8 @@ priv fn persistent_hardlink_read_phase() needs {
 
 priv fn persistent_hardlink_remount_phase() needs {
     std.sys.Fs,
+    std.sys.Clock,
+    std.os.Libc,
 } fails {
     bfuser.errno.Errno,
     bfuser.examples.simple.SimpleStoreError,
@@ -1165,7 +1183,7 @@ priv fn persistent_hardlink_remount_phase() needs {
 }
 
 test "persistent simple hard links share data across remounts and survive rename/unlink" {
-    provide { std.sys.MemFs } {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.os.Libc } {
         persistent_hardlink_write_phase()?
         persistent_hardlink_read_phase()?
         persistent_hardlink_remount_phase()?
@@ -1173,7 +1191,7 @@ test "persistent simple hard links share data across remounts and survive rename
 }
 
 test "persistent simple store reads v1 snapshots and migrates them to disk-backed v3" {
-    provide { std.sys.MemFs } {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.os.Libc } {
         std.sys.Fs.make_dir_all("/legacy")?
         std.sys.Fs.write(
             "/legacy/simple-state.json",
@@ -1282,7 +1300,7 @@ test "persistent simple store reads v1 snapshots and migrates them to disk-backe
 }
 
 test "persistent simple store replays bounded log records across remounts" {
-    provide { std.sys.MemFs } {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.os.Libc } {
         {
             let loaded = bfuser.examples.simple.SimpleState.load_persistent("/log-data", false)?
             let (initial, lock) = move loaded
@@ -1357,7 +1375,7 @@ test "persistent simple store replays bounded log records across remounts" {
 }
 
 test "persistent simple store ignores partial log tails and recovers failed appends" {
-    provide { std.sys.MemFs } {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.os.Libc } {
         {
             let loaded = bfuser.examples.simple.SimpleState.load_persistent("/log-recover", false)?
             let (initial, lock) = move loaded
@@ -1426,7 +1444,7 @@ test "persistent simple store ignores partial log tails and recovers failed appe
 }
 
 test "persistent simple layer maps log append failures to EIO without corrupting durable state" {
-    provide { std.sys.MemFs } {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.os.Libc } {
         {
             let loaded = bfuser.examples.simple.SimpleState.load_persistent("/log-fail", false)?
             let (initial, lock) = move loaded
@@ -1513,7 +1531,7 @@ test "persistent simple layer maps log append failures to EIO without corrupting
 }
 
 test "persistent simple destroy compacts the bounded log into the base snapshot" {
-    provide { std.sys.MemFs } {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.os.Libc } {
         let loaded = bfuser.examples.simple.SimpleState.load_persistent("/log-destroy", false)?
         let (initial, lock) = move loaded
         defer std.sys.Fs.Lock.release(move lock)
@@ -1544,7 +1562,7 @@ test "persistent simple destroy compacts the bounded log into the base snapshot"
 }
 
 test "persistent simple layer reloads mknod, xattrs, ACLs, fallocate, copy_file_range, and linked tmpfiles" {
-    provide { std.sys.MemFs } {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.os.Libc } {
         let default_acl: [u8] = [2,0,0,0, 1,0,7,0,0,0,0,0, 4,0,5,0,0,0,0,0, 16,0,7,0,0,0,0,0, 32,0,4,0,0,0,0,0]
         {
             let loaded = bfuser.examples.simple.SimpleState.load_persistent("/ext-data", false)?
@@ -1654,7 +1672,7 @@ test "persistent simple layer reloads mknod, xattrs, ACLs, fallocate, copy_file_
 }
 
 test "persistent simple layer fails new mutations atomically when the log cannot be written" {
-    provide { std.sys.MemFs } {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.os.Libc } {
         let loaded = bfuser.examples.simple.SimpleState.load_persistent("/ext-fail", false)?
         let (initial, lock) = move loaded
         defer std.sys.Fs.Lock.release(move lock)
@@ -1695,7 +1713,7 @@ test "persistent simple layer fails new mutations atomically when the log cannot
 }
 
 test "persistent simple layer replays extended log records after remount" {
-    provide { std.sys.MemFs } {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.os.Libc } {
         let default_acl: [u8] = [2,0,0,0, 1,0,7,0,0,0,0,0, 4,0,5,0,0,0,0,0, 16,0,7,0,0,0,0,0, 32,0,4,0,0,0,0,0]
         {
             let loaded = bfuser.examples.simple.SimpleState.load_persistent("/ext-log", false)?
@@ -1798,7 +1816,7 @@ test "persistent simple layer replays extended log records after remount" {
 }
 
 test "persistent simple disk backing keeps sparse file and symlink bytes in content files" {
-    provide { std.sys.MemFs } {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.os.Libc } {
         {
             let loaded = bfuser.examples.simple.SimpleState.load_persistent("/disk-data", false)?
             let (initial, lock) = move loaded
@@ -1856,7 +1874,7 @@ test "persistent simple disk backing keeps sparse file and symlink bytes in cont
 }
 
 test "persistent simple store streams large copy_file_range without losing destination ranges" {
-    provide { std.sys.MemFs } {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.os.Libc } {
         let payload_size = 1024 * 1024 + 5
         {
             let loaded = bfuser.examples.simple.SimpleState.load_persistent("/copy-large", false)?
@@ -1918,7 +1936,7 @@ test "persistent simple store streams large copy_file_range without losing desti
 }
 
 test "persistent simple store validates and cleans disk content files" {
-    provide { std.sys.MemFs } {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.os.Libc } {
         {
             let loaded = bfuser.examples.simple.SimpleState.load_persistent("/content-check", false)?
             let (initial, lock) = move loaded
@@ -1995,7 +2013,7 @@ test "persistent simple store validates and cleans disk content files" {
 }
 
 test "persistent simple store migrates version 2 inline snapshots to disk-backed version 3" {
-    provide { std.sys.MemFs } {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.os.Libc } {
         std.sys.Fs.make_dir_all("/legacy-v2")?
         std.sys.Fs.write(
             "/legacy-v2/simple-state.json",
@@ -2025,7 +2043,7 @@ test "persistent simple store migrates version 2 inline snapshots to disk-backed
 }
 
 test "persistent simple store discards unlinked tmpfiles replayed from the log" {
-    provide { std.sys.MemFs } {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.os.Libc } {
         let unlinked_ino = bfuser.values.INodeNo { value: 0 }
         {
             let loaded = bfuser.examples.simple.SimpleState.load_persistent("/unlinked-log", false)?
@@ -2059,7 +2077,7 @@ test "persistent simple store discards unlinked tmpfiles replayed from the log" 
 }
 
 test "persistent simple store cleans owned content entries on fresh initialization" {
-    provide { std.sys.MemFs } {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.os.Libc } {
         std.sys.Fs.make_dir_all("/fresh-clean/contents")?
         std.sys.Fs.write("/fresh-clean/contents/99", std.bytes.of_str("orphan"))?
         std.sys.Fs.write("/fresh-clean/contents/.tmp-stale", std.bytes.of_str("stale"))?
