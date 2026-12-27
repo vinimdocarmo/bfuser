@@ -1,0 +1,1220 @@
+namespace bfuser.linux
+
+@derive(Eq, Show)
+enum FakeHelperRun {
+    Started { status: i32, stdout: str, stderr: str },
+    Missing { errno: i32 },
+}
+
+@derive(Copy, Eq, Show)
+struct FakeHelperStart {
+    errno: i32,
+    receive_sock: i32,
+    helper_pid: i32,
+    stdout_fd: i32,
+    stderr_fd: i32,
+}
+
+@derive(Copy, Eq, Show)
+struct FakeHelperReceive {
+    errno: i32,
+    fd: i32,
+}
+
+@derive(Eq, Show)
+struct FakeHelperWait {
+    errno: i32,
+    status: i32,
+    stdout: str,
+    stderr: str,
+    stdout_truncated: bool = false,
+    stderr_truncated: bool = false,
+}
+
+@derive(Eq, Show)
+enum FakeHelperCall {
+    Var { name: str },
+    Resolve { path: str },
+    Run { program: str, args: Vec<str> },
+    Start { helper: str, options: str, mountpoint: str },
+    Receive { sock: i32 },
+    WaitCaptured { pid: i32, stdout_fd: i32, stderr_fd: i32 },
+    Drain { fd: i32 },
+    ReapAsync { pid: i32 },
+    Close { fd: i32 },
+}
+
+struct FakeHelperState {
+    calls: Vec<FakeHelperCall> = [],
+    env_set: bool = false,
+    env_value: str = "",
+    resolve_value: str = "",
+    resolve_errno: i32 = 0,
+    run_script: Vec<FakeHelperRun> = [],
+    run_index: u64 = 0,
+    start_script: Vec<FakeHelperStart> = [],
+    start_index: u64 = 0,
+    receive_script: Vec<FakeHelperReceive> = [],
+    receive_index: u64 = 0,
+    wait_script: Vec<FakeHelperWait> = [],
+    wait_index: u64 = 0,
+    drain_calls: u64 = 0,
+}
+
+priv fn copy_helper_args(args: [str]) -> Vec<str> {
+    let out: Vec<str> = []
+    for arg in args {
+        out.push(arg.clone())
+    }
+    out
+}
+
+priv layer MountHelperHost.Fake(move state: Shared<Mutex<FakeHelperState>>): MountHelperHost {
+    fn var(name: str) -> Option<str> {
+        Shared.with_mutex(state, { mut s => {
+            s.calls.push(.Var { name: name.clone() })
+            if s.env_set {
+                .Some(s.env_value.clone())
+            } else {
+                .None
+            }
+        } })
+    }
+
+    fn resolve(path: str) -> str fails { bfuser.errno.Errno } {
+        let outcome: Result<str, i32> = Shared.with_mutex(state, { mut s => {
+            s.calls.push(.Resolve { path: path.clone() })
+            if s.resolve_errno != 0 {
+                .Err(s.resolve_errno)
+            } else if s.resolve_value.len() > 0 {
+                .Ok(s.resolve_value.clone())
+            } else {
+                .Ok(path.clone())
+            }
+        } })
+        match outcome {
+            .Ok(resolved) => resolved,
+            .Err(code) => fail bfuser.errno.Errno.from_i32(code),
+        }
+    }
+
+    fn run(program: str, args: [str]) -> HelperRun {
+        let outcome: FakeHelperRun = Shared.with_mutex(state, { mut s => {
+            s.calls.push(.Run { program: program.clone(), args: copy_helper_args(args) })
+            let next = s.run_script.get_cloned(s.run_index)
+            s.run_index += 1
+            match next {
+                .Some(scripted) => scripted,
+                .None => FakeHelperRun.Missing { errno: std.os.ENOENT },
+            }
+        } })
+        match outcome {
+            .Started { status, stdout, stderr } => HelperRun {
+                started: true,
+                errno: 0,
+                status,
+                stdout,
+                stderr,
+            },
+            .Missing { errno } => HelperRun {
+                started: false,
+                errno,
+                status: -1,
+                stdout: "",
+                stderr: "",
+            },
+        }
+    }
+
+    fn start(
+        helper: str,
+        options: str,
+        mountpoint: str,
+    ) -> bfuser.mount_helper.CapturedHelper fails { bfuser.errno.Errno } {
+        let outcome: Result<FakeHelperStart, i32> = Shared.with_mutex(state, { mut s => {
+            s.calls.push(.Start {
+                helper: helper.clone(),
+                options: options.clone(),
+                mountpoint: mountpoint.clone(),
+            })
+            let next = s.start_script.get_cloned(s.start_index)
+            s.start_index += 1
+            match next {
+                .Some(scripted) => {
+                    if scripted.errno != 0 {
+                        .Err(scripted.errno)
+                    } else {
+                        .Ok(scripted)
+                    }
+                },
+                .None => .Err(std.os.ENOENT),
+            }
+        } })
+        match outcome {
+            .Ok(started) => bfuser.mount_helper.CapturedHelper {
+                receive_sock: started.receive_sock,
+                helper_pid: started.helper_pid,
+                stdout_fd: started.stdout_fd,
+                stderr_fd: started.stderr_fd,
+            },
+            .Err(code) => fail bfuser.errno.Errno.from_i32(code),
+        }
+    }
+
+    fn receive_fd(sock: i32) -> i32 fails { bfuser.errno.Errno } {
+        let outcome: FakeHelperReceive = Shared.with_mutex(state, { mut s => {
+            s.calls.push(.Receive { sock })
+            let next = s.receive_script.get_cloned(s.receive_index)
+            s.receive_index += 1
+            match next {
+                .Some(scripted) => scripted,
+                .None => FakeHelperReceive { errno: std.os.EIO, fd: -1 },
+            }
+        } })
+        if outcome.errno != 0 {
+            fail bfuser.errno.Errno.from_i32(outcome.errno)
+        }
+        outcome.fd
+    }
+
+    fn wait_captured(
+        pid: i32,
+        stdout_fd: i32,
+        stderr_fd: i32,
+    ) -> bfuser.mount_helper.HelperOutput fails { bfuser.errno.Errno } {
+        let outcome: FakeHelperWait = Shared.with_mutex(state, { mut s => {
+            s.calls.push(.WaitCaptured { pid, stdout_fd, stderr_fd })
+            let next = s.wait_script.get_cloned(s.wait_index)
+            s.wait_index += 1
+            match next {
+                .Some(scripted) => scripted,
+                .None => FakeHelperWait { errno: std.os.ECHILD, status: -1, stdout: "", stderr: "" },
+            }
+        } })
+        if outcome.errno != 0 {
+            fail bfuser.errno.Errno.from_i32(outcome.errno)
+        }
+        bfuser.mount_helper.HelperOutput {
+            status: outcome.status,
+            stdout: std.bytes.of_str(outcome.stdout),
+            stderr: std.bytes.of_str(outcome.stderr),
+            stdout_truncated: outcome.stdout_truncated,
+            stderr_truncated: outcome.stderr_truncated,
+        }
+    }
+
+    fn drain(fd: i32) -> Vec<u8> {
+        Shared.with_mutex(state, { mut s => {
+            s.calls.push(.Drain { fd })
+            s.drain_calls += 1
+        } })
+        []
+    }
+
+    fn reap_async(pid: i32) -> () {
+        Shared.with_mutex(state, { s => s.calls.push(.ReapAsync { pid }) })
+    }
+
+    fn close(fd: i32) -> () {
+        Shared.with_mutex(state, { s => s.calls.push(.Close { fd }) })
+    }
+}
+
+@derive(Eq, Show)
+enum HelperKernelCall {
+    Open { path: str, flags: i32, mode: u32 },
+    Close { fd: i32 },
+    Mount {
+        source: Option<str>,
+        target: str,
+        fstype: str,
+        flags: u64,
+        data: Option<str>,
+    },
+    Umount2 { target: str, flags: i32 },
+    Poll { fd: i32, timeout_ms: i32 },
+}
+
+struct HelperKernelState {
+    calls: Vec<HelperKernelCall> = [],
+    next_fd: i32 = 10,
+    uid: u32 = 1000,
+    gid: u32 = 2000,
+    open_script: Vec<i32> = [],
+    open_index: u64 = 0,
+    mount_errno: i32 = 0,
+    umount2_script: Vec<i32> = [],
+    umount2_index: u64 = 0,
+    poll_script: Vec<i16> = [],
+    poll_index: u64 = 0,
+    fstat_mode: u32 = 0o40755,
+}
+
+priv layer Kernel.HelperFake(move state: Shared<Mutex<HelperKernelState>>): Kernel {
+    fn open(path: str, flags: i32, mode: u32) -> i32 fails { std.os.Errno } {
+        let outcome: Result<i32, i32> = Shared.with_mutex(state, { mut s => {
+            s.calls.push(.Open { path: path.clone(), flags, mode })
+            let code = match s.open_script.get_cloned(s.open_index) {
+                .Some(value) => {
+                    s.open_index += 1
+                    value
+                },
+                .None => 0,
+            }
+            if code != 0 {
+                .Err(code)
+            } else {
+                let fd = s.next_fd
+                s.next_fd += 1
+                .Ok(fd)
+            }
+        } })
+        match outcome {
+            .Ok(fd) => fd,
+            .Err(code) => fail std.os.Errno { code },
+        }
+    }
+
+    fn close(fd: i32) -> () fails { std.os.Errno } {
+        Shared.with_mutex(state, { s => s.calls.push(.Close { fd }) })
+        ()
+    }
+
+    fn read(fd: i32, mut buf: [u8]) -> u64 fails { std.os.Errno } {
+        let _ = fd
+        let _ = buf
+        0
+    }
+
+    fn writev(fd: i32, parts: [[u8]]) -> u64 fails { std.os.Errno } {
+        let _ = fd
+        let _ = parts
+        0
+    }
+
+    fn fstat_mode(fd: i32) -> u32 fails { std.os.Errno } {
+        let _ = fd
+        Shared.with_mutex(state, { s => s.fstat_mode })
+    }
+
+    fn poll_events(fd: i32, timeout_ms: i32) -> i16 fails { std.os.Errno } {
+        Shared.with_mutex(state, { mut s => {
+            s.calls.push(.Poll { fd, timeout_ms })
+            let next = s.poll_script.get_cloned(s.poll_index)
+            s.poll_index += 1
+            match next {
+                .Some(events) => events,
+                .None => 0,
+            }
+        } })
+    }
+
+    fn ioctl_clone(target_fd: i32, source_fd: i32) -> () fails { std.os.Errno } {
+        let _ = target_fd
+        let _ = source_fd
+        ()
+    }
+
+    fn getuid() -> u32 {
+        Shared.with_mutex(state, { s => s.uid })
+    }
+
+    fn getgid() -> u32 {
+        Shared.with_mutex(state, { s => s.gid })
+    }
+
+    fn page_size() -> u32 fails { std.os.Errno } {
+        4096
+    }
+
+    fn mount(
+        source: Option<str>,
+        target: str,
+        fstype: str,
+        flags: u64,
+        data: Option<str>,
+    ) -> () fails { std.os.Errno } {
+        let code: i32 = Shared.with_mutex(state, { mut s => {
+            let source_copy = match source {
+                .Some(value) => Option.Some(value.clone()),
+                .None => Option<str>.None,
+            }
+            let data_copy = match data {
+                .Some(value) => Option.Some(value.clone()),
+                .None => Option<str>.None,
+            }
+            s.calls.push(.Mount {
+                source: source_copy,
+                target: target.clone(),
+                fstype: fstype.clone(),
+                flags,
+                data: data_copy,
+            })
+            s.mount_errno
+        } })
+        if code != 0 {
+            fail std.os.Errno { code }
+        }
+        ()
+    }
+
+    fn umount2(target: str, flags: i32) -> () fails { std.os.Errno } {
+        let code: i32 = Shared.with_mutex(state, { mut s => {
+            s.calls.push(.Umount2 { target: target.clone(), flags })
+            let next = match s.umount2_script.get_cloned(s.umount2_index) {
+                .Some(value) => value,
+                .None => 0,
+            }
+            s.umount2_index += 1
+            next
+        } })
+        if code != 0 {
+            fail std.os.Errno { code }
+        }
+        ()
+    }
+}
+
+priv fn push_kernel_open(state: view Shared<Mutex<HelperKernelState>>, code: i32) -> () {
+    Shared.with_mutex(state, { mut s => s.open_script.push(code) })
+}
+
+priv fn push_kernel_umount2(state: view Shared<Mutex<HelperKernelState>>, code: i32) -> () {
+    Shared.with_mutex(state, { mut s => s.umount2_script.push(code) })
+}
+
+priv fn push_kernel_poll(state: view Shared<Mutex<HelperKernelState>>, events: i16) -> () {
+    Shared.with_mutex(state, { mut s => s.poll_script.push(events) })
+}
+
+priv fn helper_kernel_calls(state: view Shared<Mutex<HelperKernelState>>) -> Vec<HelperKernelCall> {
+    Shared.with_mutex(state, { s => s.calls.clone() })
+}
+
+priv fn helper_config(move options: Vec<MountOption>, acl: SessionAcl) -> Config {
+    Config {
+        mount_options: options,
+        acl,
+        n_threads: .None,
+        clone_fd: false,
+    }
+}
+
+priv fn helper_env(state: view Shared<Mutex<FakeHelperState>>, value: str) -> () {
+    Shared.with_mutex(state, { mut s => {
+        s.env_set = true
+        s.env_value = value.clone()
+    } })
+}
+
+priv fn push_helper_run(state: view Shared<Mutex<FakeHelperState>>, step: FakeHelperRun) -> () {
+    Shared.with_mutex(state, { mut s => s.run_script.push(step.clone()) })
+}
+
+priv fn push_helper_start(state: view Shared<Mutex<FakeHelperState>>, step: FakeHelperStart) -> () {
+    Shared.with_mutex(state, { mut s => s.start_script.push(step) })
+}
+
+priv fn push_helper_receive(state: view Shared<Mutex<FakeHelperState>>, step: FakeHelperReceive) -> () {
+    Shared.with_mutex(state, { mut s => s.receive_script.push(step) })
+}
+
+priv fn push_helper_wait(state: view Shared<Mutex<FakeHelperState>>, step: FakeHelperWait) -> () {
+    Shared.with_mutex(state, { mut s => s.wait_script.push(step.clone()) })
+}
+
+priv fn helper_calls(state: view Shared<Mutex<FakeHelperState>>) -> Vec<FakeHelperCall> {
+    Shared.with_mutex(state, { s => s.calls.clone() })
+}
+
+priv fn helper_start(receive_sock: i32, pid: i32, stdout_fd: i32, stderr_fd: i32) -> FakeHelperStart {
+    FakeHelperStart {
+        errno: 0,
+        receive_sock,
+        helper_pid: pid,
+        stdout_fd,
+        stderr_fd,
+    }
+}
+
+priv fn helper_start_error(errno: i32) -> FakeHelperStart {
+    FakeHelperStart {
+        errno,
+        receive_sock: -1,
+        helper_pid: -1,
+        stdout_fd: -1,
+        stderr_fd: -1,
+    }
+}
+
+test "helper version parsing and AutoUnmount Owner version rule match upstream" {
+    let v314 = parse_helper_version("fusermount3 version: 3.14.0\n")
+    match v314 {
+        .Some(found) => {
+            assert found.major == 3
+            assert found.minor == 14
+        },
+        .None => assert false,
+    }
+    let v317 = parse_helper_version("fusermount3 version: 3.17.4\n")
+    match v317 {
+        .Some(found) => {
+            assert found.major == 3
+            assert found.minor == 17
+        },
+        .None => assert false,
+    }
+    let legacy = parse_helper_version("fusermount version: 2.9.9\n")
+    match legacy {
+        .Some(found) => {
+            assert found.major == 2
+            assert found.minor == 9
+        },
+        .None => assert false,
+    }
+    assert parse_helper_version("usage: mount_fusefs ...") is .None
+    assert parse_helper_version("") is .None
+    assert parse_helper_version("fusermount3 version: nope") is .None
+
+    assert auto_unmount_owner_version_ok(parse_helper_version("fusermount3 version: 3.15.0\n"))
+    assert auto_unmount_owner_version_ok(parse_helper_version("fusermount3 version: 3.16.1\n"))
+    assert auto_unmount_owner_version_ok(parse_helper_version("fusermount3 version: 4.0.0\n"))
+    assert auto_unmount_owner_version_ok(parse_helper_version("fusermount3 version: 3.100.0\n"))
+    assert !auto_unmount_owner_version_ok(parse_helper_version("fusermount3 version: 3.14.9\n"))
+    assert !auto_unmount_owner_version_ok(parse_helper_version("fusermount3 version: 3.9.9\n"))
+    assert !auto_unmount_owner_version_ok(parse_helper_version("fusermount version: 2.9.9\n"))
+    assert !auto_unmount_owner_version_ok(.None)
+}
+
+test "helper candidate order and process escaping match upstream" {
+    let candidates = helper_candidates()
+    assert candidates.len() == 8
+    assert candidates[0] == "fusermount3"
+    assert candidates[1] == "fusermount"
+    assert candidates[2] == "mount_fusefs"
+    assert candidates[3] == "/sbin/fusermount3"
+    assert candidates[4] == "/sbin/fusermount"
+    assert candidates[5] == "/sbin/mount_fusefs"
+    assert candidates[6] == "/bin/fusermount3"
+    assert candidates[7] == "/bin/fusermount"
+
+    let options: Vec<MountOption> = []
+    options.push(.FsName("a,b\\c"))
+    options.push(.Subtype("sub"))
+    options.push(.Custom("custom=1"))
+    options.push(.DefaultPermissions)
+    options.push(.ReadOnly)
+    options.push(.AutoUnmount)
+    let config = helper_config(options, .All)
+    let formatted = helper_options(config)
+    assert formatted == "fsname=a\\,b\\\\c,subtype=sub,custom=1,default_permissions,ro,auto_unmount,allow_other"
+
+    let simple = helper_config([], .Owner)
+    assert helper_options(simple) == ""
+}
+
+test "FUSERMOUNT_PATH overrides discovery without probing candidates" {
+    let helper_state = Shared.new_mutex(FakeHelperState {})
+    defer Shared.release_mutex(move helper_state)
+    helper_env(helper_state, "/opt/custom/fusermount3")
+    provide { MountHelperHost.Fake(Shared.share(helper_state)) } {
+        assert detect_helper()? == "/opt/custom/fusermount3"
+    }
+    let calls = helper_calls(helper_state)
+    assert calls.len() == 1
+    assert calls[0] == FakeHelperCall.Var { name: "FUSERMOUNT_PATH" }
+}
+
+test "helper discovery prefers fusermount3 and falls back through candidates" {
+    let prefer_state = Shared.new_mutex(FakeHelperState {})
+    defer Shared.release_mutex(move prefer_state)
+    push_helper_run(prefer_state, .Started { status: 1, stdout: "", stderr: "" })
+    provide { MountHelperHost.Fake(Shared.share(prefer_state)) } {
+        assert detect_helper()? == "fusermount3"
+    }
+    let prefer_calls = helper_calls(prefer_state)
+    assert prefer_calls.len() == 2
+    assert prefer_calls[0] == FakeHelperCall.Var { name: "FUSERMOUNT_PATH" }
+    match prefer_calls[1] {
+        .Run { program, args } => {
+            assert program == "fusermount3"
+            assert args.len() == 1 && args[0] == "-h"
+        },
+        _ => assert false,
+    }
+
+    let fallback_state = Shared.new_mutex(FakeHelperState {})
+    defer Shared.release_mutex(move fallback_state)
+    push_helper_run(fallback_state, .Missing { errno: std.os.ENOENT })
+    push_helper_run(fallback_state, .Missing { errno: std.os.EACCES })
+    push_helper_run(fallback_state, .Started { status: 0, stdout: "", stderr: "" })
+    provide { MountHelperHost.Fake(Shared.share(fallback_state)) } {
+        assert detect_helper()? == "mount_fusefs"
+    }
+    let fallback_calls = helper_calls(fallback_state)
+    assert fallback_calls.len() == 4
+    match fallback_calls[1] {
+        .Run { program, .. } => assert program == "fusermount3",
+        _ => assert false,
+    }
+    match fallback_calls[2] {
+        .Run { program, .. } => assert program == "fusermount",
+        _ => assert false,
+    }
+    match fallback_calls[3] {
+        .Run { program, .. } => assert program == "mount_fusefs",
+        _ => assert false,
+    }
+
+    let missing_state = Shared.new_mutex(FakeHelperState {})
+    defer Shared.release_mutex(move missing_state)
+    for _ in 0..8 {
+        push_helper_run(missing_state, .Missing { errno: std.os.ENOENT })
+    }
+    provide { MountHelperHost.Fake(Shared.share(missing_state)) } {
+        let result = try detect_helper()
+        assert result.err() == .Some(bfuser.errno.Errno.ENOENT)
+    }
+    assert helper_calls(missing_state).len() == 9
+}
+
+test "AutoUnmount Owner version check is gated by uid ACL and helper version" {
+    let options: Vec<MountOption> = []
+    options.push(.AutoUnmount)
+    let auto_config = helper_config(options, .Owner)
+    let state = Shared.new_mutex(FakeHelperState {})
+    let kernel_state = Shared.new_mutex(HelperKernelState { uid: 1000 })
+    defer Shared.release_mutex(move state)
+    defer Shared.release_mutex(move kernel_state)
+    helper_env(state, "/custom/fm")
+    push_helper_run(state, .Started { status: 0, stdout: "fusermount3 version: 3.15.2\n", stderr: "" })
+    provide {
+        Kernel.HelperFake(Shared.share(kernel_state)),
+        MountHelperHost.Fake(Shared.share(state)),
+    } {
+        check_auto_unmount(auto_config.mount_options, auto_config.acl)?
+    }
+    let calls = helper_calls(state)
+    assert calls.len() == 2
+    match calls[1] {
+        .Run { program, args } => {
+            assert program == "/custom/fm"
+            assert args.len() == 1 && args[0] == "-V"
+        },
+        _ => assert false,
+    }
+
+    let old_state = Shared.new_mutex(FakeHelperState {})
+    let old_kernel = Shared.new_mutex(HelperKernelState { uid: 1000 })
+    defer Shared.release_mutex(move old_state)
+    defer Shared.release_mutex(move old_kernel)
+    helper_env(old_state, "/custom/fm")
+    push_helper_run(old_state, .Started { status: 0, stdout: "fusermount3 version: 3.14.9\n", stderr: "" })
+    provide {
+        Kernel.HelperFake(Shared.share(old_kernel)),
+        MountHelperHost.Fake(Shared.share(old_state)),
+    } {
+        let result = try check_auto_unmount(auto_config.mount_options, auto_config.acl)
+        assert result.err() == .Some(bfuser.errno.Errno.EINVAL)
+    }
+
+    let unknown_state = Shared.new_mutex(FakeHelperState {})
+    let unknown_kernel = Shared.new_mutex(HelperKernelState { uid: 1000 })
+    defer Shared.release_mutex(move unknown_state)
+    defer Shared.release_mutex(move unknown_kernel)
+    helper_env(unknown_state, "/custom/fm")
+    push_helper_run(unknown_state, .Started { status: 0, stdout: "usage: mount_fusefs ...", stderr: "" })
+    provide {
+        Kernel.HelperFake(Shared.share(unknown_kernel)),
+        MountHelperHost.Fake(Shared.share(unknown_state)),
+    } {
+        let result = try check_auto_unmount(auto_config.mount_options, auto_config.acl)
+        assert result.err() == .Some(bfuser.errno.Errno.EINVAL)
+    }
+
+    let missing_state = Shared.new_mutex(FakeHelperState {})
+    let missing_kernel = Shared.new_mutex(HelperKernelState { uid: 1000 })
+    defer Shared.release_mutex(move missing_state)
+    defer Shared.release_mutex(move missing_kernel)
+    for _ in 0..8 {
+        push_helper_run(missing_state, .Missing { errno: std.os.ENOENT })
+    }
+    provide {
+        Kernel.HelperFake(Shared.share(missing_kernel)),
+        MountHelperHost.Fake(Shared.share(missing_state)),
+    } {
+        // Missing helper is reported by mounting, not the version gate.
+        check_auto_unmount(auto_config.mount_options, auto_config.acl)?
+    }
+}
+
+test "AutoUnmount version check skips root and allow_other ACLs" {
+    let options: Vec<MountOption> = []
+    options.push(.AutoUnmount)
+    let config = helper_config(options, .Owner)
+    let root_state = Shared.new_mutex(FakeHelperState {})
+    let root_kernel = Shared.new_mutex(HelperKernelState { uid: 0 })
+    defer Shared.release_mutex(move root_state)
+    defer Shared.release_mutex(move root_kernel)
+    provide {
+        Kernel.HelperFake(Shared.share(root_kernel)),
+        MountHelperHost.Fake(Shared.share(root_state)),
+    } {
+        check_auto_unmount(config.mount_options, config.acl)?
+    }
+    assert helper_calls(root_state).len() == 0
+
+    let acl_state = Shared.new_mutex(FakeHelperState {})
+    let acl_kernel = Shared.new_mutex(HelperKernelState { uid: 1000 })
+    defer Shared.release_mutex(move acl_state)
+    defer Shared.release_mutex(move acl_kernel)
+    provide {
+        Kernel.HelperFake(Shared.share(acl_kernel)),
+        MountHelperHost.Fake(Shared.share(acl_state)),
+    } {
+        check_auto_unmount(config.mount_options, .All)?
+        check_auto_unmount(config.mount_options, .RootAndOwner)?
+    }
+    assert helper_calls(acl_state).len() == 0
+
+    let no_auto_state = Shared.new_mutex(FakeHelperState {})
+    let no_auto_kernel = Shared.new_mutex(HelperKernelState { uid: 1000 })
+    defer Shared.release_mutex(move no_auto_state)
+    defer Shared.release_mutex(move no_auto_kernel)
+    provide {
+        Kernel.HelperFake(Shared.share(no_auto_kernel)),
+        MountHelperHost.Fake(Shared.share(no_auto_state)),
+    } {
+        check_auto_unmount([], .Owner)?
+    }
+    assert helper_calls(no_auto_state).len() == 0
+}
+
+test "unified mount prefers direct mount when permitted and starts no helper" {
+    let kernel_state = Shared.new_mutex(HelperKernelState { next_fd: 10 })
+    let helper_state = Shared.new_mutex(FakeHelperState {})
+    defer Shared.release_mutex(move kernel_state)
+    defer Shared.release_mutex(move helper_state)
+    provide {
+        Kernel.HelperFake(Shared.share(kernel_state)),
+        MountHelperHost.Fake(Shared.share(helper_state)),
+    } {
+        let mounted = mount("/mnt/direct", helper_config([], .Owner))?
+        assert mounted.connection.raw_fd() == 11
+        assert mounted.owner.kind() == .Direct
+        assert mounted.owner.auto_unmount_pid() is .None
+        assert mounted.owner.is_attached()
+        mounted.connection.close()
+    }
+    let host_calls = helper_calls(helper_state)
+    assert host_calls.len() == 1
+    assert host_calls[0] == FakeHelperCall.Resolve { path: "/mnt/direct" }
+    let calls = helper_kernel_calls(kernel_state)
+    let mounts: u64 = 0
+    for call in calls {
+        if call is .Mount { .. } {
+            mounts += 1
+        }
+    }
+    assert mounts == 1
+}
+
+test "direct mount EPERM falls back to helper with escaped options and reaps it" {
+    let kernel_state = Shared.new_mutex(HelperKernelState {
+        next_fd: 10,
+        mount_errno: bfuser.errno.Errno.EPERM.code(),
+    })
+    let helper_state = Shared.new_mutex(FakeHelperState {})
+    defer Shared.release_mutex(move kernel_state)
+    defer Shared.release_mutex(move helper_state)
+    push_helper_run(helper_state, .Started { status: 0, stdout: "", stderr: "" })
+    push_helper_start(helper_state, helper_start(20, 300, 21, 22))
+    push_helper_receive(helper_state, FakeHelperReceive { errno: 0, fd: 30 })
+    push_helper_wait(helper_state, FakeHelperWait {
+        errno: 0,
+        status: 0,
+        stdout: "ok",
+        stderr: "note",
+    })
+    let options: Vec<MountOption> = []
+    options.push(.FsName("a,b"))
+    options.push(.Subtype("sub"))
+    let config = helper_config(options, .All)
+    provide {
+        Kernel.HelperFake(Shared.share(kernel_state)),
+        MountHelperHost.Fake(Shared.share(helper_state)),
+    } {
+        let mounted = mount("/mnt/helper", config)?
+        assert mounted.connection.raw_fd() == 30
+        assert mounted.owner.kind() == .Helper
+        assert mounted.owner.auto_unmount_pid() is .None
+        assert mounted.owner.is_attached()
+        let unmounted = mounted.owner.unmount(mounted.connection)?
+        assert unmounted == .Detached
+        assert !mounted.owner.is_attached()
+        assert mounted.connection.raw_fd() == 30
+        mounted.connection.close()
+    }
+    let host_calls = helper_calls(helper_state)
+    assert host_calls.len() == 7
+    assert host_calls[0] == FakeHelperCall.Resolve { path: "/mnt/helper" }
+    assert host_calls[1] == FakeHelperCall.Var { name: "FUSERMOUNT_PATH" }
+    match host_calls[2] {
+        .Run { program, args } => {
+            assert program == "fusermount3"
+            assert args.len() == 1 && args[0] == "-h"
+        },
+        _ => assert false,
+    }
+    assert host_calls[3] == FakeHelperCall.Start {
+        helper: "fusermount3",
+        options: "fsname=a\\,b,subtype=sub,allow_other",
+        mountpoint: "/mnt/helper",
+    }
+    assert host_calls[4] == FakeHelperCall.Receive { sock: 20 }
+    assert host_calls[5] == FakeHelperCall.Close { fd: 20 }
+    assert host_calls[6] == FakeHelperCall.WaitCaptured { pid: 300, stdout_fd: 21, stderr_fd: 22 }
+
+    let kernel_calls = helper_kernel_calls(kernel_state)
+    let mount_calls: u64 = 0
+    let device_closed = false
+    for call in kernel_calls {
+        match call {
+            .Mount { .. } => mount_calls += 1,
+            .Close { fd } => {
+                if fd == 11 {
+                    device_closed = true
+                }
+            },
+            _ => (),
+        }
+    }
+    assert mount_calls == 1
+    assert device_closed
+}
+
+test "AutoUnmount mounts through the helper, drains diagnostics, and releases watcher on unmount" {
+    let kernel_state = Shared.new_mutex(HelperKernelState { next_fd: 10, uid: 1000 })
+    let helper_state = Shared.new_mutex(FakeHelperState {})
+    defer Shared.release_mutex(move kernel_state)
+    defer Shared.release_mutex(move helper_state)
+    helper_env(helper_state, "/usr/bin/fusermount3")
+    push_helper_run(helper_state, .Started { status: 0, stdout: "fusermount3 version: 3.16.0\n", stderr: "" })
+    push_helper_start(helper_state, helper_start(20, 300, 21, 22))
+    push_helper_receive(helper_state, FakeHelperReceive { errno: 0, fd: 30 })
+    let options: Vec<MountOption> = []
+    options.push(.AutoUnmount)
+    let config = helper_config(options, .Owner)
+    provide {
+        Kernel.HelperFake(Shared.share(kernel_state)),
+        MountHelperHost.Fake(Shared.share(helper_state)),
+    } {
+        let mounted = mount("/mnt/auto", config)?
+        assert mounted.connection.raw_fd() == 30
+        assert mounted.owner.kind() == .Helper
+        assert mounted.owner.auto_unmount_pid() == .Some(300)
+        assert mounted.owner.is_attached()
+        let unmounted = mounted.owner.unmount(mounted.connection)?
+        assert unmounted == .Detached
+        assert !mounted.owner.is_attached()
+        assert mounted.owner.auto_unmount_pid() is .None
+        let again = mounted.owner.unmount(mounted.connection)?
+        assert again == .AlreadyDetached
+        mounted.connection.close()
+    }
+    let host_calls = helper_calls(helper_state)
+    assert host_calls.len() == 12
+    assert host_calls[0] == FakeHelperCall.Var { name: "FUSERMOUNT_PATH" }
+    match host_calls[1] {
+        .Run { program, args } => {
+            assert program == "/usr/bin/fusermount3"
+            assert args.len() == 1 && args[0] == "-V"
+        },
+        _ => assert false,
+    }
+    assert host_calls[2] == FakeHelperCall.Resolve { path: "/mnt/auto" }
+    assert host_calls[3] == FakeHelperCall.Var { name: "FUSERMOUNT_PATH" }
+    assert host_calls[4] == FakeHelperCall.Start {
+        helper: "/usr/bin/fusermount3",
+        options: "auto_unmount",
+        mountpoint: "/mnt/auto",
+    }
+    assert host_calls[5] == FakeHelperCall.Receive { sock: 20 }
+    assert host_calls[6] == FakeHelperCall.Drain { fd: 21 }
+    assert host_calls[7] == FakeHelperCall.Drain { fd: 22 }
+    assert host_calls[8] == FakeHelperCall.Close { fd: 21 }
+    assert host_calls[9] == FakeHelperCall.Close { fd: 22 }
+    assert host_calls[10] == FakeHelperCall.Close { fd: 20 }
+    assert host_calls[11] == FakeHelperCall.ReapAsync { pid: 300 }
+
+    let kernel_calls = helper_kernel_calls(kernel_state)
+    let mounts: u64 = 0
+    let umounts: u64 = 0
+    for call in kernel_calls {
+        if call is .Mount { .. } {
+            mounts += 1
+        }
+        if call is .Umount2 { .. } {
+            umounts += 1
+        }
+    }
+    assert mounts == 0
+    assert umounts == 1
+}
+
+test "AutoUnmount dead connection skips path unmount and releases only its watcher" {
+    let kernel_state = Shared.new_mutex(HelperKernelState { next_fd: 10, uid: 0 })
+    let helper_state = Shared.new_mutex(FakeHelperState {})
+    defer Shared.release_mutex(move kernel_state)
+    defer Shared.release_mutex(move helper_state)
+    helper_env(helper_state, "/helper/fm")
+    push_helper_start(helper_state, helper_start(20, 300, 21, 22))
+    push_helper_receive(helper_state, FakeHelperReceive { errno: 0, fd: 30 })
+    let options: Vec<MountOption> = []
+    options.push(.AutoUnmount)
+    let config = helper_config(options, .Owner)
+    provide {
+        Kernel.HelperFake(Shared.share(kernel_state)),
+        MountHelperHost.Fake(Shared.share(helper_state)),
+    } {
+        let mounted = mount("/mnt/auto-dead", config)?
+        push_kernel_poll(kernel_state, std.os.POLLERR)
+        let unmounted = mounted.owner.unmount(mounted.connection)?
+        assert unmounted == .ConnectionGone
+        assert !mounted.owner.is_attached()
+        assert mounted.owner.auto_unmount_pid() is .None
+        mounted.connection.close()
+    }
+    let host_calls = helper_calls(helper_state)
+    assert host_calls.len() == 10
+    assert host_calls[8] == FakeHelperCall.Close { fd: 20 }
+    assert host_calls[9] == FakeHelperCall.ReapAsync { pid: 300 }
+    let kernel_calls = helper_kernel_calls(kernel_state)
+    for call in kernel_calls {
+        if call is .Umount2 { .. } {
+            assert false
+        }
+    }
+}
+
+test "AutoUnmount EPERM unmount uses helper and releases watcher after success" {
+    let kernel_state = Shared.new_mutex(HelperKernelState { next_fd: 10, uid: 0 })
+    let helper_state = Shared.new_mutex(FakeHelperState {})
+    defer Shared.release_mutex(move kernel_state)
+    defer Shared.release_mutex(move helper_state)
+    helper_env(helper_state, "/helper/fm")
+    push_helper_start(helper_state, helper_start(20, 300, 21, 22))
+    push_helper_receive(helper_state, FakeHelperReceive { errno: 0, fd: 30 })
+    push_helper_run(helper_state, .Started { status: 0, stdout: "", stderr: "" })
+    let options: Vec<MountOption> = []
+    options.push(.AutoUnmount)
+    let config = helper_config(options, .Owner)
+    provide {
+        Kernel.HelperFake(Shared.share(kernel_state)),
+        MountHelperHost.Fake(Shared.share(helper_state)),
+    } {
+        let mounted = mount("/mnt/auto-unmount", config)?
+        push_kernel_umount2(kernel_state, bfuser.errno.Errno.EPERM.code())
+        let unmounted = mounted.owner.unmount(mounted.connection)?
+        assert unmounted == .Detached
+        assert !mounted.owner.is_attached()
+        assert mounted.owner.auto_unmount_pid() is .None
+        mounted.connection.close()
+    }
+    let host_calls = helper_calls(helper_state)
+    assert host_calls.len() == 12
+    assert host_calls[8] == FakeHelperCall.Var { name: "FUSERMOUNT_PATH" }
+    match host_calls[9] {
+        .Run { program, args } => {
+            assert program == "/helper/fm"
+            assert args.len() == 5
+            assert args[0] == "-u"
+            assert args[1] == "-q"
+            assert args[2] == "-z"
+            assert args[3] == "--"
+            assert args[4] == "/mnt/auto-unmount"
+        },
+        _ => assert false,
+    }
+    assert host_calls[10] == FakeHelperCall.Close { fd: 20 }
+    assert host_calls[11] == FakeHelperCall.ReapAsync { pid: 300 }
+}
+
+test "failed helper unmount keeps owner retryable and still drops the AutoUnmount watcher" {
+    let kernel_state = Shared.new_mutex(HelperKernelState { next_fd: 10, uid: 0 })
+    let helper_state = Shared.new_mutex(FakeHelperState {})
+    defer Shared.release_mutex(move kernel_state)
+    defer Shared.release_mutex(move helper_state)
+    helper_env(helper_state, "/helper/fm")
+    push_helper_start(helper_state, helper_start(20, 300, 21, 22))
+    push_helper_receive(helper_state, FakeHelperReceive { errno: 0, fd: 30 })
+    push_helper_run(helper_state, .Started { status: 1, stdout: "", stderr: "busy" })
+    push_kernel_umount2(kernel_state, bfuser.errno.Errno.EPERM.code())
+    let options: Vec<MountOption> = []
+    options.push(.AutoUnmount)
+    let config = helper_config(options, .Owner)
+    provide {
+        Kernel.HelperFake(Shared.share(kernel_state)),
+        MountHelperHost.Fake(Shared.share(helper_state)),
+    } {
+        let mounted = mount("/mnt/auto-fail", config)?
+        let first = try mounted.owner.unmount(mounted.connection)
+        assert first.err() == .Some(bfuser.errno.Errno.EIO)
+        assert mounted.owner.is_attached()
+        assert mounted.owner.auto_unmount_pid() is .None
+        let second = mounted.owner.unmount(mounted.connection)?
+        assert second == .Detached
+        assert !mounted.owner.is_attached()
+        mounted.connection.close()
+    }
+    let host_calls = helper_calls(helper_state)
+    assert host_calls.len() == 12
+    assert host_calls[8] == FakeHelperCall.Var { name: "FUSERMOUNT_PATH" }
+    assert host_calls[10] == FakeHelperCall.Close { fd: 20 }
+    assert host_calls[11] == FakeHelperCall.ReapAsync { pid: 300 }
+}
+
+test "direct owner helper unmount preserves spawn errno, reports nonzero status, and can retry" {
+    let kernel_state = Shared.new_mutex(HelperKernelState { next_fd: 10 })
+    let helper_state = Shared.new_mutex(FakeHelperState {})
+    defer Shared.release_mutex(move kernel_state)
+    defer Shared.release_mutex(move helper_state)
+    helper_env(helper_state, "/helper/fm")
+    push_helper_run(helper_state, .Missing { errno: std.os.ENOENT })
+    push_helper_run(helper_state, .Started { status: 2, stdout: "", stderr: "failed" })
+    push_kernel_umount2(kernel_state, bfuser.errno.Errno.EPERM.code())
+    push_kernel_umount2(kernel_state, bfuser.errno.Errno.EPERM.code())
+    provide {
+        Kernel.HelperFake(Shared.share(kernel_state)),
+        MountHelperHost.Fake(Shared.share(helper_state)),
+    } {
+        let direct = mount_direct("/mnt/direct-owner", helper_config([], .Owner))?
+        let .Mounted { connection, owner } = direct else {
+            assert false
+            return
+        };
+        let first = try owner.unmount(connection)
+        assert first.err() == .Some(bfuser.errno.Errno.ENOENT)
+        assert owner.is_attached()
+        let second = try owner.unmount(connection)
+        assert second.err() == .Some(bfuser.errno.Errno.EIO)
+        assert owner.is_attached()
+        let third = owner.unmount(connection)?
+        assert third == .Detached
+        assert !owner.is_attached()
+        connection.close()
+    }
+    let runs: u64 = 0
+    for call in helper_calls(helper_state) {
+        if call is .Run { .. } {
+            runs += 1
+        }
+    }
+    assert runs == 2
+}
+
+test "helper handoff failures classify allow_other, silent failures, start errors, and wait errors" {
+    let options: Vec<MountOption> = []
+    options.push(.AutoUnmount)
+    let config = helper_config(options, .Owner)
+
+    let allow_state = Shared.new_mutex(FakeHelperState {})
+    let allow_kernel = Shared.new_mutex(HelperKernelState { uid: 0 })
+    defer Shared.release_mutex(move allow_state)
+    defer Shared.release_mutex(move allow_kernel)
+    helper_env(allow_state, "/helper/fm")
+    push_helper_start(allow_state, helper_start(20, 300, 21, 22))
+    push_helper_receive(allow_state, FakeHelperReceive { errno: std.os.ECONNRESET, fd: -1 })
+    push_helper_wait(allow_state, FakeHelperWait {
+        errno: 0,
+        status: 1,
+        stdout: "",
+        stderr: "fusermount3: option allow_other only allowed if 'user_allow_other' is set in /etc/fuse.conf\n",
+    })
+    provide {
+        Kernel.HelperFake(Shared.share(allow_kernel)),
+        MountHelperHost.Fake(Shared.share(allow_state)),
+    } {
+        let result = try mount("/mnt/allow", config)
+        assert result.err() == .Some(bfuser.errno.Errno.EACCES)
+    }
+    let allow_calls = helper_calls(allow_state)
+    assert allow_calls.len() == 6
+    assert allow_calls[4] == FakeHelperCall.Close { fd: 20 }
+    assert allow_calls[5] == FakeHelperCall.WaitCaptured { pid: 300, stdout_fd: 21, stderr_fd: 22 }
+
+    let silent_state = Shared.new_mutex(FakeHelperState {})
+    let silent_kernel = Shared.new_mutex(HelperKernelState { uid: 0 })
+    defer Shared.release_mutex(move silent_state)
+    defer Shared.release_mutex(move silent_kernel)
+    helper_env(silent_state, "/helper/fm")
+    push_helper_start(silent_state, helper_start(20, 300, 21, 22))
+    push_helper_receive(silent_state, FakeHelperReceive { errno: std.os.ECONNRESET, fd: -1 })
+    push_helper_wait(silent_state, FakeHelperWait { errno: 0, status: 1, stdout: "", stderr: "fuse: denied" })
+    provide {
+        Kernel.HelperFake(Shared.share(silent_kernel)),
+        MountHelperHost.Fake(Shared.share(silent_state)),
+    } {
+        let result = try mount("/mnt/silent", config)
+        assert result.err() == .Some(bfuser.errno.Errno.EIO)
+    }
+
+    let start_state = Shared.new_mutex(FakeHelperState {})
+    let start_kernel = Shared.new_mutex(HelperKernelState { uid: 0 })
+    defer Shared.release_mutex(move start_state)
+    defer Shared.release_mutex(move start_kernel)
+    helper_env(start_state, "/helper/missing")
+    push_helper_start(start_state, helper_start_error(std.os.ENOENT))
+    provide {
+        Kernel.HelperFake(Shared.share(start_kernel)),
+        MountHelperHost.Fake(Shared.share(start_state)),
+    } {
+        let result = try mount("/mnt/start", config)
+        assert result.err() == .Some(bfuser.errno.Errno.ENOENT)
+    }
+    let start_calls = helper_calls(start_state)
+    assert start_calls.len() == 3
+
+    let wait_state = Shared.new_mutex(FakeHelperState {})
+    let wait_kernel = Shared.new_mutex(HelperKernelState { uid: 0 })
+    defer Shared.release_mutex(move wait_state)
+    defer Shared.release_mutex(move wait_kernel)
+    helper_env(wait_state, "/helper/fm")
+    push_helper_start(wait_state, helper_start(20, 300, 21, 22))
+    push_helper_receive(wait_state, FakeHelperReceive { errno: 0, fd: 30 })
+    push_helper_wait(wait_state, FakeHelperWait {
+        errno: std.os.ECHILD,
+        status: -1,
+        stdout: "",
+        stderr: "",
+    })
+    let plain_config = helper_config([], .Owner)
+    provide {
+        Kernel.HelperFake(Shared.share(wait_kernel)),
+        MountHelperHost.Fake(Shared.share(wait_state)),
+    } {
+        let result = try mount_through_helper("/mnt/wait-fail", plain_config)
+        assert result.err() == .Some(bfuser.errno.Errno.ECHILD)
+    }
+    let wait_calls = helper_calls(wait_state)
+    assert wait_calls.len() == 7
+    assert wait_calls[0] == FakeHelperCall.Resolve { path: "/mnt/wait-fail" }
+    assert wait_calls[6] == FakeHelperCall.Close { fd: 30 }
+
+    let status_state = Shared.new_mutex(FakeHelperState {})
+    let status_kernel = Shared.new_mutex(HelperKernelState { uid: 0 })
+    defer Shared.release_mutex(move status_state)
+    defer Shared.release_mutex(move status_kernel)
+    helper_env(status_state, "/helper/fm")
+    push_helper_start(status_state, helper_start(20, 300, 21, 22))
+    push_helper_receive(status_state, FakeHelperReceive { errno: 0, fd: 30 })
+    push_helper_wait(status_state, FakeHelperWait { errno: 0, status: 1, stdout: "out", stderr: "err" })
+    provide {
+        Kernel.HelperFake(Shared.share(status_kernel)),
+        MountHelperHost.Fake(Shared.share(status_state)),
+    } {
+        let mounted = mount_through_helper("/mnt/status", plain_config)?
+        assert mounted.owner.kind() == .Helper
+        assert mounted.connection.raw_fd() == 30
+        mounted.connection.close()
+    }
+}
+
+test "AutoUnmount Owner version failure happens before resolve or helper start" {
+    let kernel_state = Shared.new_mutex(HelperKernelState { uid: 1000 })
+    let helper_state = Shared.new_mutex(FakeHelperState {})
+    defer Shared.release_mutex(move kernel_state)
+    defer Shared.release_mutex(move helper_state)
+    helper_env(helper_state, "/helper/old")
+    push_helper_run(helper_state, .Started { status: 0, stdout: "fusermount3 version: 3.14.0\n", stderr: "" })
+    let options: Vec<MountOption> = []
+    options.push(.AutoUnmount)
+    let config = helper_config(options, .Owner)
+    provide {
+        Kernel.HelperFake(Shared.share(kernel_state)),
+        MountHelperHost.Fake(Shared.share(helper_state)),
+    } {
+        let result = try mount("/mnt/old-helper", config)
+        assert result.err() == .Some(bfuser.errno.Errno.EINVAL)
+    }
+    let calls = helper_calls(helper_state)
+    assert calls.len() == 2
+    assert calls[0] == FakeHelperCall.Var { name: "FUSERMOUNT_PATH" }
+    match calls[1] {
+        .Run { program, args } => {
+            assert program == "/helper/old"
+            assert args.len() == 1 && args[0] == "-V"
+        },
+        _ => assert false,
+    }
+    assert helper_kernel_calls(kernel_state).len() == 0
+}
+
+test "concurrent helper mounts keep independent watchers and replacement unmount safe" {
+    let kernel_state = Shared.new_mutex(HelperKernelState { uid: 0 })
+    let helper_state = Shared.new_mutex(FakeHelperState {})
+    defer Shared.release_mutex(move kernel_state)
+    defer Shared.release_mutex(move helper_state)
+    helper_env(helper_state, "/helper/fm")
+    push_helper_start(helper_state, helper_start(20, 300, 21, 22))
+    push_helper_start(helper_state, helper_start(23, 301, 24, 25))
+    push_helper_receive(helper_state, FakeHelperReceive { errno: 0, fd: 30 })
+    push_helper_receive(helper_state, FakeHelperReceive { errno: 0, fd: 31 })
+    let options: Vec<MountOption> = []
+    options.push(.AutoUnmount)
+    let config = helper_config(options, .Owner)
+    provide {
+        Kernel.HelperFake(Shared.share(kernel_state)),
+        MountHelperHost.Fake(Shared.share(helper_state)),
+    } {
+        let first = mount("/mnt/one", config)?
+        let second = mount("/mnt/two", config)?
+        assert first.owner.auto_unmount_pid() == .Some(300)
+        assert second.owner.auto_unmount_pid() == .Some(301)
+        assert first.connection.raw_fd() == 30
+        assert second.connection.raw_fd() == 31
+
+        push_kernel_poll(kernel_state, std.os.POLLERR)
+        let old_unmounted = first.owner.unmount(first.connection)?
+        assert old_unmounted == .ConnectionGone
+        assert !first.owner.is_attached()
+        assert second.owner.is_attached()
+        assert second.owner.auto_unmount_pid() == .Some(301)
+
+        let replacement_unmounted = second.owner.unmount(second.connection)?
+        assert replacement_unmounted == .Detached
+        assert !second.owner.is_attached()
+        first.connection.close()
+        second.connection.close()
+    }
+    let host_calls = helper_calls(helper_state)
+    // Second mount drains and closes its own stdio, then old watcher closes 20/300,
+    // and the live watcher closes 23/301.
+    let closed_sockets: u64 = 0
+    let reaped: u64 = 0
+    for call in host_calls {
+        match call {
+            .Close { fd } => {
+                if fd == 20 || fd == 23 {
+                    closed_sockets += 1
+                }
+            },
+            .ReapAsync { pid } => {
+                if pid == 300 || pid == 301 {
+                    reaped += 1
+                }
+            },
+            _ => (),
+        }
+    }
+    assert closed_sockets == 2
+    assert reaped == 2
+    let kernel_calls = helper_kernel_calls(kernel_state)
+    let umounts: u64 = 0
+    for call in kernel_calls {
+        if call is .Umount2 { .. } {
+            umounts += 1
+        }
+    }
+    assert umounts == 1
+}

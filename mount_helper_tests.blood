@@ -145,3 +145,71 @@ test "handshake fails cleanly when the helper exits without sending a descriptor
         assert handshake_code == std.os.ECONNRESET
     }
 }
+
+test "captured helper spawn waits drains both pipes and returns output and status" {
+    provide { Native, std.sys.SystemFs, std.sys.SystemEnv, std.mem.Arena } {
+        let dir = std.r#test.TempDir.with_prefix("bfuser-mount-helper")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let script = write_script(
+            std.r#test.TempDir.path(dir),
+            "captured.sh",
+            "printf hello-out\nprintf hello-err >&2\nexit 9\n",
+        )?
+        let started = start_captured_helper(c"/bin/sh", c"", script)?
+        close_fd(started.receive_sock)
+        let output = finish_captured(started.helper_pid, started.stdout_fd, started.stderr_fd)?
+        assert output.status == 9
+        assert !output.stdout_truncated
+        assert !output.stderr_truncated
+        assert output.stdout == std.bytes.of_str("hello-out")
+        assert output.stderr == std.bytes.of_str("hello-err")
+        let stdout_flags: i32 = try {
+            Native.fcntl(started.stdout_fd, F_GETFD, 0)?
+        } catch {
+            std.os.Errno { code } => code,
+        };
+        let stderr_flags: i32 = try {
+            Native.fcntl(started.stderr_fd, F_GETFD, 0)?
+        } catch {
+            std.os.Errno { code } => code,
+        };
+        assert stdout_flags == std.os.EBADF
+        assert stderr_flags == std.os.EBADF
+    }
+}
+
+test "captured helper output stays bounded without blocking on a full pipe" {
+    provide { Native, std.sys.SystemFs, std.sys.SystemEnv, std.mem.Arena } {
+        let dir = std.r#test.TempDir.with_prefix("bfuser-mount-helper")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let script = write_script(
+            std.r#test.TempDir.path(dir),
+            "large.sh",
+            "yes o | head -c 70000\nyes e | head -c 70000 >&2\nexit 4\n",
+        )?
+        let started = start_captured_helper(c"/bin/sh", c"", script)?
+        close_fd(started.receive_sock)
+        let output = finish_captured(started.helper_pid, started.stdout_fd, started.stderr_fd)?
+        assert output.status == 4
+        assert output.stdout_truncated
+        assert output.stderr_truncated
+        assert output.stdout.len() == 65536
+        assert output.stderr.len() == 65536
+        assert output.stdout[0] == 111
+        assert output.stderr[0] == 101
+    }
+}
+
+test "nonblocking helper drain and invalid async reap have safe boundaries" {
+    provide { Native } {
+        let empty = drain_nonblocking(-1)
+        assert empty.is_empty()
+        let bad_reap: i32 = try {
+            let _ = Native.reap_async(0)?;
+            0
+        } catch {
+            std.os.Errno { code } => code,
+        };
+        assert bad_reap == std.os.EINVAL
+    }
+}

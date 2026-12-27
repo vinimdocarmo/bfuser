@@ -12,7 +12,8 @@ The target is GNU/Linux on x86-64 and arm64. The API can be compiled and tested 
 | `bfuser.protocol` | Pure Linux FUSE ABI 7.47 codec: request framing and records, reply frames, notification records, and INIT handshake steps. |
 | `bfuser.values`, `bfuser.flags`, `bfuser.errno` | IDs, inode metadata, native serialization, flag domains, and positive Linux error codes. |
 | `bfuser.session` | Notification inputs. [#4][session] adds dispatch, mount-independent connection handling, reply lifetimes, interrupts, and teardown. |
-| `bfuser.linux` | Linux mount configuration. [#5][linux] and [#6][helper] add the native connection, mount ownership, helper handoff, and unmount. |
+| `bfuser.linux` | Linux mount configuration, direct mount, mount-helper discovery and lifecycle, and unmount ownership. `mount` returns `Mounted { connection, owner }`; `MountOwner.unmount` stays usable after the connection is handed to a session. |
+| `bfuser.mount_helper` | Narrow native handoff boundary: Unix socket pair, child-only `_FUSE_COMMFD` inheritance, `SCM_RIGHTS` descriptor receipt, captured helper output, wait, and reap. FUSE framing and filesystem logic stay in Blood. |
 
 The protocol layer has no OS or session dependencies. `parse_request` turns complete request
 bytes and the negotiated `InitFlags` into an owned `Request` and `Operation`, with
@@ -103,6 +104,46 @@ and forget never sends a reply. Tokio runtime modes are outside the contract.
 | Unmounter, join, unmount-then-join, and background teardown | [#4][session] owns serving and destroy ordering. [#5][linux] owns native unmount and detach outcomes. |
 | Kernel poll wakeup, entry and inode invalidation, store, delete, expiry, epoch, prune, and resend | `bfuser.session.Notification` has a variant for each. [#7][notifier] adds the connection-bound notifier, capability gates, and transport error handling. |
 | Linux backing-file registration and passthrough | `OpenReply.passthrough` takes a `BackingId`, also usable in `CreateReply`. [#8][backing] adds registration lifetime, raw fd operations, and eligibility checks. `OpenReply.ordinary` returns `EINVAL` if given the passthrough flag. |
+
+### Mount helper boundary and consumer authority
+
+`bfuser.linux.mount` validates options, applies the upstream `AutoUnmount` plus
+`Owner` helper-version rule when not root (`fusermount3` 3.15 or later), and
+canonicalizes the mountpoint. It tries direct `mount(2)` when no `AutoUnmount`
+is requested, falls back to a helper on `EPERM`, and otherwise uses the helper.
+Discovery honors `FUSERMOUNT_PATH`, then probes `fusermount3`, `fusermount`,
+`mount_fusefs`, and their `/sbin` and `/bin` locations. Helper options escape
+Linux `fsname` values and append `allow_other` for non-owner ACLs.
+
+`bfuser.linux.MountOwner.unmount` is independent of session serving. It lazily
+detaches through `umount2(MNT_DETACH)`, falls back to `fusermount -u -q -z --`
+on `EPERM`, skips unmount by path when the connection is already dead, and
+releases an `AutoUnmount` watcher by closing its handoff socket and reaping the
+helper. A failed unmount keeps the owner attached for retry.
+
+A separate GNU/Linux consumer fetches `bfuser` with `allow_ffi: true` and grants
+the capabilities its call path reaches: `.Fs`, `.Env`, and `.Process` for
+`MountHelperHost.Live` (plus `.Stdio` or other capabilities its own entry
+uses). If the consumer root-provides `std.os.Libc` as below, it also declares
+an empty `ffi: Ffi {}` in its own package manifest. The production root wiring
+is:
+
+```blood
+provide {
+    std.sys.Host,
+    std.os.Libc,
+    bfuser.linux.NativeMountSyscalls,
+    bfuser.mount_helper.Native,
+    bfuser.linux.MountSyscalls.Native,
+    bfuser.linux.Kernel.Libc,
+    bfuser.linux.MountHelperHost.Live,
+} { ... }
+```
+
+The package builds `native/mount_helper.c` with `-pthread` for the detached
+watcher reaper and does not link libfuse. `mount` is the session-adapter seam:
+the session owns INIT and request serving over `Mounted.connection`, while the
+caller retains `Mounted.owner` for unmount and teardown.
 
 ## Backend availability
 
