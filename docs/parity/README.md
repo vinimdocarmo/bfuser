@@ -23,9 +23,9 @@ Environment metadata for the recorded and future runs is defined in [Environment
 The ledger includes local pass records, hosted target pass records, the two
 pjdfstest baseline failures, the local arm64 and hosted x86-64/arm64 pjdfstest
 sync and session-thread async pass records that resolved those failures, and
-six bounded fuse-xfstests baseline failures (two at `06551c1`, two at
-`b461302`, two at `bb59a18`), and the bounded arm64 extended-simple subset at
-`9478429` that is not a full 743-test xfstests pass. Historical failed arm64 run `52109430119` is
+eight bounded fuse-xfstests baseline failures (two at `06551c1`, two at
+`b461302`, two at `bb59a18`, two at `e589b4d`), and the bounded arm64
+extended-simple subset at `9478429` that is not a full 743-test xfstests pass. Historical failed arm64 run `52109430119` is
 kept as a resolved test-race result, not a pass record.
 
 ## How to read the matrix
@@ -170,8 +170,27 @@ failures), permission/ownership mismatches (9 main plus ACL `generic/318`), and
 functional mismatches (`generic/285` SEEK_HOLE, `generic/528` btime,
 `generic/633` fscaps, `generic/697` POSIX ACL/setgid) plus idmapped failures
 (`generic/633`, `644`, `689`, `696`, `697`, `698`). The observed phase selection
-is 723 main + 8 idmapped + 15 ACL = 746 tests. The bounded
-extended-simple arm64 subset at `9478429`
+is 723 main + 8 idmapped + 15 ACL = 746 tests. At `e589b4d` (code fixes
+`8c11a5d`), fresh arm64 sync and session-thread async full three-phase baselines
+([sync d](evidence/XFSTESTS-sync-arm64-20261227-d.md),
+[async d](evidence/XFSTESTS-async-arm64-20261227-d.md)) completed within the
+1800 s bound (704 s sync, 694 s async) with no timeout, termination metadata,
+OOM, or mount-lock log lines; all previously failing fixture tests except
+`generic/696`/`697` now pass. Both remain failures, not passes: sync and async
+main `Ran: 723` (158 passed, 2 failed: `generic/633`/`697`; 563 not run, 58
+expunged; `Failed 2 of 723 tests`), idmapped `Failed 5 of 8` (`generic/633`,
+`644`, `689`, `696`, `697`; `generic/656`/`698` pass, `generic/699` not run,
+`generic/645` expunged), and ACL `Passed all 15 tests` (12 executed passes, 3
+not run). Environment-limited failures are `generic/633` (main/idmapped) and
+`generic/644` (idmapped) from linuxkit FUSE `security.capability` getxattr
+`EINVAL`, and `generic/689` (idmapped) from linuxkit tmpfs/userns ACL
+`EOPNOTSUPP`. Remaining real fixture failures at this commit are `generic/697`
+(main/idmapped ACL/setgid create; passes in ACL phase with `--posix-acl`) and
+`generic/696` (idmapped `O_TMPFILE` `EOVERFLOW`; passes in main). Fresh sync
+rerun superseded imported fix-agent sync logs, which showed `generic/696`/`697`
+passing and lacked the full result tree and revision metadata. The observed
+phase selection remains 746 tests; this is not all-746 pass or x86-64 xfstests
+evidence. The bounded extended-simple arm64 subset at `9478429`
 ([XFSTESTS-subset-arm64-20261227-a](evidence/XFSTESTS-subset-arm64-20261227-a.md))
 passes the seven executed targeted main tests in sync/async (`001`/`004`/`008`/
 `013`/`020`/`037`/`075`; sync also records `012`/`032` `Not run`), ACL 9/9 in
