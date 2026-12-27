@@ -90,11 +90,13 @@ lifetime lock, so the last close marks the descriptor closed before releasing th
 no managed operation can ioctl a closed or reused number. `BackingChannel.new` takes
 ownership of a standalone descriptor and its last close closes it as well.
 
-The remaining session wiring is to take strong `LinuxConnection.backing_channel()` shares
-for reply handlers that may outlive the connection handle, release every strong share at
-teardown, and pass the channel to open/create handlers so they can call `BackingId.create`
-or `wrap_raw` and build passthrough `OpenReply`/`CreateReply` values. That reply integration
-and the live privileged passthrough run are not part of this branch.
+The live author fixture in `linux_backing_live_tests.blood` takes a strong
+`LinuxConnection.backing_channel()` share into filesystem author state, creates one managed
+`BackingId` on the first open through `BackingId.create`, reuses its wire ID across two
+concurrent open handles, keeps it through both releases, and closes it while the connection
+descriptor is still open. It serves through the existing `mount_direct`, `Session.run`, and
+`LinuxTransport` seams without a new launcher. General session wiring that passes backing
+access to open/create handlers through `RequestContext` remains pending.
 
 `bfuser.linux.LinuxTransport` wraps one owned `LinuxConnection` for the session's
 shareable `Connection` seam as `Connection.Linux`. `receive` maps `ReadEvent` directly to
@@ -188,7 +190,7 @@ and forget never sends a reply. Tokio runtime modes are outside the contract.
 | `mount`, `spawn_mount`, owned external `from_fd`, session `run` and `spawn` | `bfuser.linux.Config` records mount options, ACL, worker count, and fd cloning. The session owns readiness and INIT. The Linux adapter owns the mount and device fd. External fds carry no mount ownership. [#4][session], [#5][linux], [#6][helper]. |
 | Unmounter, join, unmount-then-join, and background teardown | [#4][session] owns serving and destroy ordering. [#5][linux] owns native unmount and detach outcomes. |
 | Kernel poll wakeup, entry and inode invalidation, store, delete, expiry, epoch, prune, and resend | `bfuser.session.Notification` has a variant for each. `bfuser.notifier` implements the capability and ABI gates, `ENOENT` policy, `PollNotifier`, session metadata helpers, callback delivery, and connection-bound delivery over `bfuser.session.Connection.send(ReplyFrame)`. Codec and session dispatch preserve the full received request ID, including the kernel's resend high bit; live kernel effects remain pending. |
-| Linux backing-file registration and passthrough | `OpenReply.passthrough` takes a wire `bfuser.filesystem.BackingId`, also usable in `CreateReply`. `bfuser.linux.BackingId` implements raw and managed registration lifetime, `BackingChannel` liveness, reuse helpers, the ioctl seam, and `BackingEligibility`. `OpenReply.ordinary` returns `EINVAL` if given the passthrough flag. Session reply wiring and live passthrough evidence remain pending. |
+| Linux backing-file registration and passthrough | `OpenReply.passthrough` takes a wire `bfuser.filesystem.BackingId`, also usable in `CreateReply`. `bfuser.linux.BackingId` implements raw and managed registration lifetime, `BackingChannel` liveness, reuse helpers, the ioctl seam, and `BackingEligibility`. `OpenReply.ordinary` returns `EINVAL` if given the passthrough flag. [P-arm64-20261227-a](parity/evidence/P-arm64-20261227-a.md) records the live arm64 open-reply path; general session reply wiring through `RequestContext` remains pending. |
 
 ### Mount helper boundary and consumer authority
 
@@ -243,11 +245,12 @@ through the session's `Connection` service, while callback methods remain for te
 examples. Live kernel notification effects are not verified here. An operation such as
 `statx` can stop arriving after `ENOSYS`. These are different outcomes.
 
-Backing passthrough has deterministic adapter and reply-encoding tests only on this
-branch. No privileged Linux run has exercised `FUSE_DEV_IOC_BACKING_OPEN`/`CLOSE` on a
-real `/dev/fuse`, so live backing bytes, concurrent reuse, stat size, and kernel effect
-observation remain unclaimed until a kernel/ABI 7.40+ environment with root in the
-initial user namespace, `CAP_SYS_ADMIN`, and `CONFIG_FUSE_PASSTHROUGH` records evidence.
+Backing passthrough has deterministic adapter and reply-encoding tests plus a privileged
+Linux arm64 live run recorded as [P-arm64-20261227-a](parity/evidence/P-arm64-20261227-a.md)
+with direct `/dev/fuse`, FUSE ABI 7.45, root in the initial user namespace,
+`CAP_SYS_ADMIN`, and `CONFIG_FUSE_PASSTHROUGH=y`. That run exercises backing bytes,
+concurrent reuse of one backing ID, filesystem-supplied stat size, and backing open and
+close effects. Live x86-64, live async, and full parity remain pending.
 
 macOS backends are outside this Linux port. The upstream FSKit backend cannot
 deliver Linux kernel notification effects and may report a successful `chown`
