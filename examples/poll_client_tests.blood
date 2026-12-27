@@ -1,0 +1,38 @@
+namespace bfuser.examples.poll_client
+
+test "poll_client selector names the sixteen upstream files" {
+    assert selector(0) == "0"
+    assert selector(9) == "9"
+    assert selector(10) == "A"
+    assert selector(15) == "F"
+    assert selector(16) == ""
+}
+
+test "poll_client formats ready reads and idle slots like the upstream client" {
+    let counts: [Option<u64>; 16] = [
+        .Some(1), .None, .None, .None,
+        .None, .None, .None, .None,
+        .None, .None, .Some(15), .None,
+        .None, .None, .None, .Some(3),
+    ]
+    let expected = "0:01 _:   _:   _:   _:   _:   _:   _:   _:   _:   A:15 _:   _:   _:   _:   F:03 \n"
+    assert format_line(counts) == expected
+
+    let empty: [Option<u64>; 16] = [
+        .None, .None, .None, .None,
+        .None, .None, .None, .None,
+        .None, .None, .None, .None,
+        .None, .None, .None, .None,
+    ]
+    let idle = "_:   _:   _:   _:   _:   _:   _:   _:   _:   _:   _:   _:   _:   _:   _:   _:   \n"
+    assert format_line(empty) == idle
+
+    let wide: [Option<u64>; 16] = [
+        .Some(0), .None, .None, .None,
+        .None, .None, .None, .None,
+        .None, .None, .None, .None,
+        .None, .None, .None, .Some(128),
+    ]
+    let expected_wide = "0:00 _:   _:   _:   _:   _:   _:   _:   _:   _:   _:   _:   _:   _:   _:   F:128 \n"
+    assert format_line(wide) == expected_wide
+}
