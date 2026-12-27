@@ -123,12 +123,12 @@ variants on both targets with no exclusions: x86-64
 [sync](evidence/PJDFS-sync-arm64-20261227-c.md) and
 [async](evidence/PJDFS-async-arm64-20261227-c.md), each 205 files and 2,732 of
 2,732 assertions. The launcher supports `--suid`, `--dev`, positive
-`--n-threads N`, and `--clone-fd`, but still rejects `--idmap`/`--posix-acl` and
-lacks extended POSIX callbacks and complete durable/backing semantics; those
-gaps remain for fuse-xfstests and full #14 completion.
+`--n-threads N`, `--clone-fd`, `--idmap`, and `--posix-acl`, and adds extended
+callbacks and bounded incremental persistence. Locks, bmap, ioctl, poll, and
+complete backing/sparse semantics remain gaps for full xfstests and #14.
 
-Local Linux arm64 fuse-xfstests baselines at revision `06551c1` used the
-documented three-phase runner and a `fusermount3`-mode `examples/simple
+Historical local Linux arm64 fuse-xfstests baselines at revision `06551c1` used
+the documented three-phase runner and a `fusermount3`-mode `examples/simple
 --data-dir --auto-unmount` fixture. Both hit their bounded timeouts in the main
 auto phase and are recorded honestly as failures pending fixture compatibility,
 not parity passes: the 30-minute sync run
@@ -138,8 +138,9 @@ reached 66 of 723 included main tests (11 passed, `generic/013` failed with exit
 reasons, and `generic/075` terminated at timeout); the 15-minute async run
 ([XFSTESTS-async-arm64-20261227-a](evidence/XFSTESTS-async-arm64-20261227-a.md))
 reached 9 of 723 (4 passed, 4 not run, `generic/013` terminated). Both runs
-recorded `--idmap`/`--posix-acl` rejected with exit 2, so the 7 idmapped and 13
-ACL tests cannot mount or execute. Preparation root cause was missing
+recorded `--idmap`/`--posix-acl` rejected with exit 2; later fixture changes add
+those flags and extended callbacks, with bounded targeted xfstests subsets and
+the ACL/idmap cases passing. Preparation root cause was missing
 `pkg-config`/`pkg.m4` plus stale configure state; `prepare-suites.sh` now checks
 prerequisites and cleans stale configure state. No exclusions or tests were
 edited or weakened, and no phase or matrix cell is marked pass.

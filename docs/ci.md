@@ -187,10 +187,12 @@ of passing.
 The pinned `pjdfstest` suite is bound to this lane in its separate required
 step; `fuse-xfstests` remains intentionally unbound pending its fixture
 compatibility. The runnable `examples/simple` persists a Blood-native snapshot
-across mounts for `--data-dir`, maps `--suid` and `--dev` to mount options, and
-supports session-thread `--async` plus shared/cloned workers, but rejects the
-fixture flags `--idmap` and `--posix-acl` and lacks the extended callbacks and
-setuid/mknod behavior those suites exercise; see
+across mounts for `--data-dir`, maps `--suid` and `--dev` to mount options,
+supports session-thread `--async` plus shared/cloned workers, and now handles
+the `--idmap`/`--posix-acl` fixture flags plus extended callbacks mknod,
+tmpfile, statx, fallocate, lseek, copy_file_range, sync operations, readdirplus,
+xattrs, and POSIX ACLs; locks, bmap, ioctl, poll, and full backing/sparse
+semantics remain gaps; see
 [`examples/simple/README.md`](../examples/simple/README.md). `posix-suites.txt`
 records pjdfstest as `separate-pjdfstest-step` and fuse-xfstests as
 `not-run` / `pending-separate-binding`, not `pass`. Local arm64 pjdfstest sync
@@ -203,7 +205,9 @@ and the bound hosted step now passes both variants on both targets
 [async x64](parity/evidence/PJDFS-async-x64-20261227-a.md),
 [sync arm64](parity/evidence/PJDFS-sync-arm64-20261227-c.md),
 [async arm64](parity/evidence/PJDFS-async-arm64-20261227-c.md));
-fuse-xfstests remains pending and unbound.
+fuse-xfstests remains pending and unbound; bounded arm64 subsets pass for new
+extended callbacks and ACL/idmap cases, while the full 743-test matrix remains
+to be rerun after fixture fixes.
 
 ## Runners and prerequisites
 

@@ -72,15 +72,20 @@ Supported flags:
   no extra descriptors to clone
 - `--suid` and `--dev` map to `MountOption.Suid` and `MountOption.Dev`; direct
   mounts default to `nosuid,nodev`, and the selected flag clears its own default.
-  The callback layer still does not implement setuid privilege negotiation or
-  device-node `mknod`
+  The layer implements device-node `mknod` and `FUSE_HANDLE_KILLPRIV_V2`
+  privilege stripping.
+- `--idmap` selects `DefaultPermissions`, the `All` ACL, and negotiates
+  `FUSE_ALLOW_IDMAP`; initial capability refusal ends serving instead of mounting
+  without the requested behavior.
+- `--posix-acl` negotiates `FUSE_POSIX_ACL` and `FUSE_DONT_MASK` with kernel-side
+  access checks, storing and inheriting POSIX access/default ACL xattrs.
 - `-o OPTION` / `--option OPTION` passes `MountOption.Custom` through the
   existing mount option validation
 - `-h` / `--help`
 
 Unsupported upstream flags fail with exit code 2 instead of becoming no-ops:
-`--fsck`, `--idmap`, `--posix-acl`, and verbosity flags. `--n-threads 0` and
-invalid worker counts are also rejected. A permission-denied mount failure
+`--fsck` and verbosity flags. `--n-threads 0` and invalid worker counts are
+also rejected. A permission-denied mount failure
 (`EACCES`, such as a helper refusing `allow_other` when `user_allow_other` is
 absent from `/etc/fuse.conf`) also exits 2, matching the pinned upstream simple
 example's missing-`user_allow_other` result; other mount/serve failures exit 1.
@@ -154,27 +159,20 @@ by issue #14:
   `fuser --data-dir DATA --mount-point MNT --suid` plus
   `--auto-unmount --dev [--idmap|--posix-acl] [--async]`. This package accepts
   `--data-dir`, `--auto-unmount`, `--async` (session-thread), `--suid`, and
-  `--dev`, mapping the last two to `MountOption.Suid` and `MountOption.Dev`.
-  It still rejects `--idmap` and `--posix-acl` rather than accepting unsupported
-  ACL or idmap effects, and its callback layer still lacks setuid privilege
-  negotiation and device-node `mknod`.
-- The in-memory layer implements `symlink`/`readlink` with raw Unix names and
-  targets, 0777 metadata, and rename/unlink compatibility, and real hard links
-  that share inode data and `nlink` across directories while rejecting
-  directory links with `EPERM`. It also enforces directory search permissions
-  on path-prefix components, sticky-directory unlink/rmdir/rename ownership
-  rules, chown owner/group/root rules including supplementary groups read from
-  `/proc/<pid>/task/<pid>/status`, and owner/root/write timestamp permission
-  rules. The durable snapshot stores target bytes and separate directory
-  entries, migrates version 1 snapshots to version 2, and persists the same
-  permission checks transactionally. It still lacks the extended simple
-  callbacks and effects needed by `pjdfstest`/`xfstests`: mknod, tmpfile, xattr
-  and POSIX ACL operations, locks, bmap, ioctl, poll, fallocate, lseek,
-  copy_file_range, syncfs, readdirplus, statx, and durable/backing-file
-  semantics. Those callbacks stay at their explicit defaults and are not
-  converted into no-ops here. Symlink targets are returned verbatim for kernel
-  traversal; this package does not add a userspace resolver or claim full POSIX
-  symlink or hard-link coverage beyond these callback paths.
+  `--dev`, mapping the last two to `MountOption.Suid` and `MountOption.Dev`,
+  and accepts `--idmap`/`--posix-acl` with the negotiated kernel capability and
+  ACL/default-permission behavior.
+- The in-memory layer implements raw-byte `symlink`/`readlink`, hard links sharing
+  inode data and `nlink` across directories, directory search and sticky
+  permissions, chown/supplementary-group rules, timestamp rules, `mknod`,
+  `tmpfile`, `statx`, `fallocate` (except collapse/insert ranges), `lseek`,
+  `copy_file_range`, `flush`/`fsync`/`fsyncdir`/`syncfs`, `readdirplus`, and
+  `user.*`/POSIX ACL xattrs with access/default inheritance. The durable log
+  and version 2 snapshots persist these mutations with EIO rollback.
+- Remaining gaps are locks, bmap, ioctl, poll, immutable/append-only flags,
+  block/sparse backing-file semantics, and complete upstream example parity.
+  Those callbacks remain explicit defaults rather than no-ops. Symlink targets
+  are returned verbatim for kernel traversal.
 
 The durable `--data-dir` slice, symlink callbacks, hard-link callbacks, and
 permission rules have mount-free tests and hosted Linux x64/arm64 live smoke
@@ -191,4 +189,6 @@ records and the hosted
 [`PJDFS-sync-arm64`](../../docs/parity/evidence/PJDFS-sync-arm64-20261227-c.md),
 and
 [`PJDFS-async-arm64`](../../docs/parity/evidence/PJDFS-async-arm64-20261227-c.md)
-records. `xfstests` compatibility and canonical consumer evidence remain in #14.
+records. Bounded xfstests subsets now pass for new extended callbacks and the
+ACL/idmap cases, while the full 743-test matrix and canonical consumer evidence
+remain in #14.

@@ -15,10 +15,11 @@ with 205 files and 2,732 assertions each:
 [`PJDFS-sync-arm64`](../../docs/parity/evidence/PJDFS-sync-arm64-20261227-c.md),
 and
 [`PJDFS-async-arm64`](../../docs/parity/evidence/PJDFS-async-arm64-20261227-c.md).
-`fuse-xfstests` remains unbound pending fixture compatibility. A local arm64
-fuse-xfstests baseline at `06551c1` recorded bounded sync and async failures:
-both main phases timed out, `--idmap`/`--posix-acl` probes are rejected by
-`examples/simple`, and the runner did not reach the idmapped/ACL phases; see
+`fuse-xfstests` remains unbound pending full fixture compatibility. A historical
+local arm64 baseline at `06551c1` recorded bounded sync and async failures
+(main-phase timeouts and rejected `--idmap`/`--posix-acl` probes); the current
+fixture now implements those flags and many extended callbacks, with bounded
+subsets passing; see
 [`XFSTESTS-sync-arm64-20261227-a`](../../docs/parity/evidence/XFSTESTS-sync-arm64-20261227-a.md)
 and
 [`XFSTESTS-async-arm64-20261227-a`](../../docs/parity/evidence/XFSTESTS-async-arm64-20261227-a.md).
@@ -33,10 +34,11 @@ and
 passthrough probe supported). Notifier tests printed the scoped ABI
 diagnostics.
 
-Blocked `fuse-xfstests` work remains until the example supports the remaining
-fixture flags and idmapped/ACL groups on Linux x86-64 and arm64 with `/dev/fuse`
-and the required privileges/helpers, feeding per-case results into the parity
-matrix owned by #13.
+Remaining `fuse-xfstests` work is a full three-phase rerun on Linux x86-64 and
+arm64 with `/dev/fuse` and the required privileges/helpers. The example now
+supports the fixture flags, ACL/idmap phases, and bounded subsets; locks, bmap,
+ioctl, poll, and full backing/sparse semantics remain gaps. Per-case results
+feed the parity matrix owned by #13.
 
 ## Pinned upstream inputs
 
@@ -231,13 +233,12 @@ and `cp`, so the tests never execute real suite cases or touch a real mount.
 - Bind the fixture command to a bfuser example filesystem that can serve both
   variants and the upstream mount options (sync, idmap, ACL, auto-unmount).
   The runnable `examples/simple` accepts `--data-dir`, `--auto-unmount`,
-  session-thread `--async`, `--suid`, `--dev`, `--n-threads N`, and
-  `--clone-fd`, and persists its Blood-native runtime tree across mounts, but
-  it uses its own snapshot format rather than the upstream Rust store and
-  rejects `--idmap` and `--posix-acl` (and `--fsck`/verbosity). Its `--suid`
-  and `--dev` flags map mount options only; it also lacks the extended
-  callbacks and setuid/mknod behavior required by pjdfstest/xfstests. See
-  `examples/simple/README.md`.
+  session-thread `--async`, `--suid`, `--dev`, `--idmap`, `--posix-acl`,
+  `--n-threads N`, and `--clone-fd`, persists a bounded log plus atomic
+  Blood-native snapshots, and implements extended xattr/ACL and file callbacks.
+  It still uses its own store format rather than Rust `rmp-serde`, rejects
+  `--fsck`/verbosity, and leaves locks, bmap, ioctl, poll, and full
+  backing/sparse semantics unimplemented. See `examples/simple/README.md`.
 - Complete the remaining pinned host/session, helper, `simple`, and passthrough
   cases. The supported hello/null/simple smoke slice is recorded in
   [`E-arm64-20261227-a`](../../docs/parity/evidence/E-arm64-20261227-a.md).

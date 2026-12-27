@@ -67,7 +67,7 @@ POSIX_STATUS="$LOG_DIR/posix-suites.txt"
 printf 'case\tcommand\toutcome\texit_status\tnotes\n' > "$RESULTS"
 {
     printf 'suite=pjdfstest status=separate-pjdfstest-step reason=see pjdfstest/pjdfstest-metadata.txt and pjdfstest-results.tsv; root-lane outcome excludes it\n'
-    printf 'suite=fuse-xfstests status=not-run reason=pending-separate-binding: examples/simple rejects --idmap/--posix-acl and lacks extended callbacks; see examples/simple/README.md\n'
+    printf 'suite=fuse-xfstests status=not-run reason=pending-separate-binding: a full three-phase xfstests run is not yet bound; see examples/simple/README.md\n'
 } > "$POSIX_STATUS"
 
 CLEANUP_PROBE_DIR=""
