@@ -4,7 +4,7 @@ test "privileged Linux direct mount smoke test mounts and detaches" {
     if !std.os.linux() {
         return
     }
-    provide { std.sys.Host, std.os.Libc, MountSyscalls.Native, Kernel.Libc } {
+    provide { std.sys.Host, std.os.Libc, MountSyscalls.Native, NativeWritevSys, Kernel.Libc } {
         let dir = std.test.TempDir.with_prefix("bfuser-smoke")?
         defer std.test.TempDir.close_quiet(move dir)
         let mountpoint = dir.path().clone()
@@ -46,5 +46,61 @@ test "privileged Linux direct mount smoke test mounts and detaches" {
                 connection.close()
             },
         }
+    }
+}
+
+test "Linux production writev preserves backing slices and reports syscall errors" {
+    if !std.os.linux() {
+        return
+    }
+    provide { std.sys.Host, std.os.Libc, MountSyscalls.Native, NativeWritevSys, Kernel.Libc } {
+        let dir = std.test.TempDir.with_prefix("bfuser-writev")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = dir.join("raw")?
+        let fd = std.os.open(path, 1 | 64 | 512, 0o600)?
+        let raw = std.os.into_raw(move fd)
+        let first: Vec<u8> = [65, 66]
+        let empty: Vec<u8> = []
+        let middle: Vec<u8> = [67]
+        let last: Vec<u8> = [68, 69, 70]
+        let views: Vec<[u8]> = []
+        views.push(first.view_of())
+        views.push(empty.view_of())
+        views.push(middle.view_of())
+        views.push(last.view_of())
+        let written = Kernel.writev(raw, views.view_of())?
+        assert written == 6
+        let failed = try Kernel.writev(-1, views.view_of())
+        let .Some(os_error) = failed.err() else { assert false; return }
+        assert os_error.code == bfuser.errno.Errno.EBADF.code()
+        std.os.close(std.os.from_raw(raw))?
+        assert std.sys.Fs.read_text(path)? == "ABCDEF"
+
+        // A protocol ReplyFrame with multiple payload parts uses the same real syscall.
+        let protocol_path = dir.join("frame")?
+        let frame_fd = std.os.open(protocol_path, 1 | 64 | 512, 0o600)?
+        let frame_raw = std.os.into_raw(move frame_fd)
+        let connection = LinuxConnection.from_external_fd_with_limit(frame_raw, 128)
+        let segments: Vec<Vec<u8>> = [[0x68, 0x65], [0x6c, 0x6c, 0x6f]]
+        let frame = bfuser.protocol.encode_response(
+            bfuser.values.RequestId { value: 7 },
+            .Data(.Vectored(segments)),
+        )?
+        let expected = frame.to_bytes()
+        assert frame.parts.len() == 3
+        let sent = connection.write_frame(frame)?
+        assert sent == expected.len()
+        connection.close()
+        assert std.sys.Fs.read(protocol_path)? == expected
+
+        let bad = LinuxConnection.from_external_fd_with_limit(-1, 128)
+        let source: Vec<Vec<u8>> = [[1], [2]]
+        let bad_frame = bfuser.protocol.encode_response(
+            bfuser.values.RequestId { value: 8 },
+            .Data(.Vectored(source)),
+        )?
+        let rejected = try bad.write_frame(bad_frame)
+        assert rejected.err() == .Some(bfuser.errno.Errno.EBADF)
+        bad.close()
     }
 }

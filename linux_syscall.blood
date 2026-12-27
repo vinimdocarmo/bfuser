@@ -63,9 +63,28 @@ pub service MountSyscalls {
     fn umount2(target: str, flags: i32) -> () fails { std.os.Errno };
 }
 
-/// Production Linux syscall implementation. Device I/O, liveness, and descriptor
-/// cloning use `std.os.Libc`; mount, unmount, and process IDs come from `MountSyscalls`.
-pub layer Kernel.Libc: Kernel needs { std.os.Libc, MountSyscalls } {
+/// One input slice descriptor passed to the narrow `writev` bridge. The pointer is
+/// only live for the synchronous call that produced it and is consumed by the same
+/// `Kernel.writev` call before any backing buffer can be released.
+@derive(Copy)
+@repr(C)
+priv struct NativeSlice {
+    data: u64,
+    len: u64,
+}
+
+/// Narrow C bridge for Blood v0.0.23. `slice_ref` exposes the existing backing
+/// pointer of a `[u8]` slice; `writev` passes the descriptor array to one real
+/// `writev(2)` syscall without copying or flattening payload bytes.
+priv shareable extern service NativeWritevSys {
+    fn slice_ref(data: [u8]) -> NativeSlice = "bfuser_slice_ref";
+    fn writev(fd: i32, iov: [NativeSlice]) -> i64 fails { std.os.Errno } = "bfuser_writev";
+}
+
+/// Production Linux syscall implementation. Device I/O and liveness use `std.os.Libc`;
+/// vectored writes use the narrow `NativeWritevSys` bridge, and mount, unmount, and
+/// process IDs come from `MountSyscalls`.
+pub layer Kernel.Libc: Kernel needs { std.os.Libc, MountSyscalls, NativeWritevSys } {
     fn open(path: str, flags: i32, mode: u32) -> i32 fails { std.os.Errno } {
         std.os.Libc.open(path, flags, mode)?
     }
@@ -81,18 +100,11 @@ pub layer Kernel.Libc: Kernel needs { std.os.Libc, MountSyscalls } {
     }
 
     fn writev(fd: i32, parts: [[u8]]) -> u64 fails { std.os.Errno } {
-        // `std.os.Libc.writev` cannot receive a slice of borrowed slices from user code
-        // in Blood v0.0.23. One segment is written directly; more are coalesced so the
-        // FUSE device still receives one complete reply write.
-        let count = parts.len()
-        if count == 1 {
-            return std.os.Libc.write(fd, parts[0])?.to_u64()
-        }
-        let bytes: Vec<u8> = []
+        let iov: Vec<NativeSlice> = []
         for part in parts {
-            bytes.push_bytes(part)
+            iov.push(NativeWritevSys.slice_ref(part))
         }
-        std.os.Libc.write(fd, bytes.view_of())?.to_u64()
+        NativeWritevSys.writev(fd, iov.view_of())?.to_u64()
     }
 
     fn fstat_mode(fd: i32) -> u32 fails { std.os.Errno } {
