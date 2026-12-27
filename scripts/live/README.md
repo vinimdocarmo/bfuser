@@ -184,7 +184,15 @@ touch a real mount.
   missing prerequisites or empty/skipped selections as `not-verified`/fail,
   and keeps pinned POSIX suites separate. The root lane still runs and reports
   even if the unprivileged case cannot run, and the job fails if either step
-  fails. Latest hosted run
+  fails. The root lane now includes the newly runnable example smokes
+  (dedicated async_hello, simple symlink/hardlink, ioctl, poll_client, poll,
+  notification, and passthrough examples); passthrough/passthrough_fork cases
+  are gated by `probe-fuse-passthrough.sh`, which checks the live kernel INIT
+  offer and
+  `FUSE_DEV_IOC_BACKING_OPEN`, recording absent optional support as
+  `not-applicable` with probe evidence rather than failing a valid kernel or
+  passing a skipped effect. Those cases and the probe await the next hosted
+  run. Latest hosted run
   [52110121016](https://github.com/vinimdocarmo/bfuser/actions/runs/52110121016)
   passed on both targets at `9a9798c` with 9/9 root-live aggregate, the
   unprivileged helper fallback, and eleven smoke/persistence cases; the records
