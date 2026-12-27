@@ -524,24 +524,31 @@ test "getattr, statx, and setattr decode handles, masks, and selected changes" {
     }
     assert now_changes.atime == .Some(.Now)
 
-    let bad_time = std.bytes.Bytes.new()
-    bad_time.push_u32_le(16)
-    bad_time.push_u32_le(0)
-    bad_time.push_u64_le(0)
-    bad_time.push_u64_le(0)
-    bad_time.push_u64_le(0)
-    bad_time.push_u64_le(0)
-    bad_time.push_u64_le(0)
-    bad_time.push_u64_le(0)
-    bad_time.push_u32_le(1_000_000_000)
-    bad_time.push_u32_le(0)
-    bad_time.push_u32_le(0)
-    bad_time.push_u32_le(0)
-    bad_time.push_u32_le(0)
-    bad_time.push_u32_le(0)
-    bad_time.push_u32_le(0)
-    bad_time.push_u32_le(0)
-    assert (try bfuser.protocol.parse_request(frame(4, 1, 5, bad_time.into_vec()), flags)).err() == .Some(.InvalidTimestamp)
+    let clamped_time = std.bytes.Bytes.new()
+    clamped_time.push_u32_le(16 | 32 | 1024)
+    clamped_time.push_u32_le(0)
+    clamped_time.push_u64_le(0)
+    clamped_time.push_u64_le(0)
+    clamped_time.push_u64_le(0)
+    clamped_time.push_u64_le(1_700_000_001)
+    clamped_time.push_u64_le(33)
+    clamped_time.push_u64_le(0)
+    clamped_time.push_u32_le(1_000_000_000)
+    clamped_time.push_u32_le(std.u32.MAX)
+    clamped_time.push_u32_le(1_000_000_001)
+    clamped_time.push_u32_le(0)
+    clamped_time.push_u32_le(0)
+    clamped_time.push_u32_le(0)
+    clamped_time.push_u32_le(0)
+    clamped_time.push_u32_le(0)
+    let parsed_clamped = bfuser.protocol.parse_request(frame(4, 1, 5, clamped_time.into_vec()), flags)?
+    let .SetAttr { changes: clamped_changes, .. } = parsed_clamped.operation else {
+        assert false
+        return
+    }
+    assert clamped_changes.atime == .Some(.SpecificTime(bfuser.values.Timestamp { seconds: 1_700_000_001, nanoseconds: 999_999_999 }))
+    assert clamped_changes.mtime == .Some(.SpecificTime(bfuser.values.Timestamp { seconds: 33, nanoseconds: 999_999_999 }))
+    assert clamped_changes.ctime == .Some(bfuser.values.Timestamp { seconds: 0, nanoseconds: 999_999_999 })
 }
 
 test "read, write, flush, release, fsync, and directory handles decode flags" {
