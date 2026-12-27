@@ -561,12 +561,12 @@ pub layer Filesystem.PersistentSimple(
         Shared.with_mutex(state, { s => lookup(s, req, parent, name)? })
     }
 
-    fn getattr(_req: bfuser.filesystem.RequestContext, ino: bfuser.values.INodeNo, _handle: Option<bfuser.values.FileHandle>) -> bfuser.filesystem.AttrReply fails { bfuser.errno.Errno } {
-        Shared.with_mutex(state, { s => getattr(s, ino)? })
+    fn getattr(req: bfuser.filesystem.RequestContext, ino: bfuser.values.INodeNo, handle: Option<bfuser.values.FileHandle>) -> bfuser.filesystem.AttrReply fails { bfuser.errno.Errno } {
+        Shared.with_mutex(state, { s => getattr(s, req, ino, handle)? })
     }
 
-    fn readlink(_req: bfuser.filesystem.RequestContext, ino: bfuser.values.INodeNo) -> bfuser.filesystem.DataReply fails { bfuser.errno.Errno } {
-        Shared.with_mutex(state, { s => readlink(s, ino)? })
+    fn readlink(req: bfuser.filesystem.RequestContext, ino: bfuser.values.INodeNo) -> bfuser.filesystem.DataReply fails { bfuser.errno.Errno } {
+        Shared.with_mutex(state, { s => readlink(s, req, ino)? })
     }
 
     fn setattr(req: bfuser.filesystem.RequestContext, ino: bfuser.values.INodeNo, handle: Option<bfuser.values.FileHandle>, changes: bfuser.values.SetAttr, kill_suid_gid: bool) -> bfuser.filesystem.AttrReply fails { bfuser.errno.Errno } {

@@ -151,21 +151,29 @@ by issue #14:
 - The in-memory layer implements `symlink`/`readlink` with raw Unix names and
   targets, 0777 metadata, and rename/unlink compatibility, and real hard links
   that share inode data and `nlink` across directories while rejecting
-  directory links with `EPERM`. The durable snapshot stores target bytes and
-  separate directory entries, and migrates version 1 snapshots to version 2.
-  It still lacks the extended simple callbacks and effects needed by
-  `pjdfstest`/`xfstests`: mknod, tmpfile, xattr and POSIX ACL operations, locks,
-  bmap, ioctl, poll, fallocate, lseek, copy_file_range, syncfs, readdirplus,
-  statx, and durable/backing-file semantics. Those callbacks stay at their
-  explicit defaults and are not converted into no-ops here. Symlink targets are
-  returned verbatim for kernel traversal; this package does not add a
-  userspace resolver or claim full POSIX symlink or hard-link coverage beyond
-  these callback paths.
+  directory links with `EPERM`. It also enforces directory search permissions
+  on path-prefix components, sticky-directory unlink/rmdir/rename ownership
+  rules, chown owner/group/root rules including supplementary groups read from
+  `/proc/<pid>/task/<pid>/status`, and owner/root/write timestamp permission
+  rules. The durable snapshot stores target bytes and separate directory
+  entries, migrates version 1 snapshots to version 2, and persists the same
+  permission checks transactionally. It still lacks the extended simple
+  callbacks and effects needed by `pjdfstest`/`xfstests`: mknod, tmpfile, xattr
+  and POSIX ACL operations, locks, bmap, ioctl, poll, fallocate, lseek,
+  copy_file_range, syncfs, readdirplus, statx, and durable/backing-file
+  semantics. Those callbacks stay at their explicit defaults and are not
+  converted into no-ops here. Symlink targets are returned verbatim for kernel
+  traversal; this package does not add a userspace resolver or claim full POSIX
+  symlink or hard-link coverage beyond these callback paths.
 
-The durable `--data-dir` slice, symlink callbacks, and hard-link callbacks have
-mount-free tests and hosted Linux x64/arm64 live smoke evidence in
+The durable `--data-dir` slice, symlink callbacks, hard-link callbacks, and
+permission rules have mount-free tests and hosted Linux x64/arm64 live smoke
+evidence in
 [`L-sync-x64-20261227-c`](../../docs/parity/evidence/L-sync-x64-20261227-c.md)
-and [`L-sync-arm64-20261227-e`](../../docs/parity/evidence/L-sync-arm64-20261227-e.md)
-(sync and session-thread async, workers, persistence, symlink, hardlink, and
-`--suid --dev` cases). Full live-sync and live-session-thread suites, extended
-fixture compatibility, and canonical consumer evidence remain in #14.
+and [`L-sync-arm64-20261227-e`](../../docs/parity/evidence/L-sync-arm64-20261227-e.md).
+Local arm64 pinned pjdfstest sync and session-thread async runs pass all 2,732
+assertions without upstream exclusions; see the
+[`PJDFS-sync`](../../docs/parity/evidence/PJDFS-sync-arm64-20261227-b.md) and
+[`PJDFS-async`](../../docs/parity/evidence/PJDFS-async-arm64-20261227-b.md)
+records. Full x86-64 live-suite evidence, `xfstests` compatibility, and
+canonical consumer evidence remain in #14.
