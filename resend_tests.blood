@@ -1,0 +1,75 @@
+namespace bfuser.session
+
+priv fn resend_id(value: u64) -> bfuser.values.RequestId {
+    bfuser.values.RequestId { value }
+}
+
+priv fn resend_frame(opcode: u32, unique: u64, nodeid: u64, payload: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(40 + payload.len())
+    out.push_u32_le((40 + payload.len()).to_u32())
+    out.push_u32_le(opcode)
+    out.push_u64_le(unique)
+    out.push_u64_le(nodeid)
+    out.push_u32_le(1000)
+    out.push_u32_le(1001)
+    out.push_u32_le(42)
+    out.push_u16_le(0)
+    out.push_u16_le(0)
+    out.push_bytes(payload)
+    out.into_vec()
+}
+
+priv fn resend_init_frame(unique: u64) -> Vec<u8> {
+    let payload = std.bytes.Bytes.with_capacity(16)
+    payload.push_u32_le(7)
+    payload.push_u32_le(47)
+    payload.push_u32_le(0x20000)
+    payload.push_u32_le(0)
+    resend_frame(26, unique, 0, payload.view_of())
+}
+
+priv fn resend_options() -> bfuser.protocol.InitOptions {
+    bfuser.protocol.InitOptions {
+        default_permissions: false,
+        acl: .Owner,
+        page_size: 4096,
+    }
+}
+
+test "a high-bit resent request is answered under its full received id" {
+    let link = MemoryConnection.new()
+    defer link.release()
+    let session = Session.new_with_owner(91, 1000)
+    defer session.release()
+    let original: u64 = 0x2a
+    let resent = original | (1 << 63)
+    let expected_id = resend_id(resent)
+
+    provide { Connection.Memory(link.state()), SyncFilesystem.Default, std.sys.Stdio.Null } {
+        let step = Session.handshake_frame(session, resend_init_frame(900), resend_options())?
+        assert step == .Ready
+        assert Session.flush_replies(session).sent == 1
+
+        let request = bfuser.protocol.parse_request(
+            resend_frame(17, resent, 1, []),
+            bfuser.flags.InitFlags.empty(),
+        )?
+        assert request.header.unique == expected_id
+        assert request.context.id == expected_id
+        assert Session.dispatch(session, move request, 0) == .Dispatched
+        assert Session.flush_replies(session).sent == 1
+    }
+
+    let sent = link.sent_frames()
+    assert sent.len() == 2
+    assert sent[0].unique == resend_id(900)
+    let reply = sent[1]
+    assert reply.unique == expected_id
+    assert reply.unique.value != original
+    assert reply.error == 0
+    let bytes = reply.to_bytes()
+    assert std.bytes.load_u32_le(bytes, 0) == 96
+    assert std.bytes.load_i32_le(bytes, 4) == 0
+    assert std.bytes.load_u64_le(bytes, 8) == resent
+    assert (std.bytes.load_u64_le(bytes, 8) & (1 << 63)) != 0
+}

@@ -436,8 +436,9 @@ pub fn Notifier.prune_connection(
 
 /// Ask the kernel to send every unanswered request again. Requires the kernel's
 /// `FUSE_HAS_RESEND` offer; without it the call fails with `ENOTSUP` before sending.
-/// Upstream resend ID rewriting and retry behavior belong to session dispatch and are
-/// not implemented or verified by this notifier module.
+/// The kernel rewrites resent request IDs with its high bit (`1 << 63`); the session
+/// preserves the full received ID in the reply header without adding cancellation or
+/// dedup behavior here.
 pub fn Notifier.resend(
     notifier: Notifier,
     send: [u8] -> Result<(), std.sys.IoError>,
@@ -447,8 +448,9 @@ pub fn Notifier.resend(
 }
 
 /// Ask the kernel to resend unanswered requests through the session `Connection`.
-/// Requires the kernel's `FUSE_HAS_RESEND` offer. Upstream resend ID rewriting and
-/// retry behavior belong to session dispatch and are not implemented or verified here.
+/// Requires the kernel's `FUSE_HAS_RESEND` offer. The session preserves the full
+/// received request ID, including the kernel's resent-request high bit, in its reply
+/// header without adding cancellation or dedup behavior here.
 pub fn Notifier.resend_connection(
     notifier: Notifier,
 ) -> () needs { bfuser.session.Connection } fails { NotifierError } {
