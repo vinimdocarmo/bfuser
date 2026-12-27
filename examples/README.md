@@ -7,9 +7,9 @@ service, so they build and run mount-free without `/dev/fuse`, a mount helper,
 or mount privileges.
 
 The effect workflows also include author-side state updates and poll-client
-formatting. Notification updates call the existing `bfuser.notifier` operations,
-which encode through `bfuser.protocol.encode_notification` and hand frames to a
-caller-supplied transport callback.
+formatting. Their pure callback layers keep the callback seam for tests and pure
+examples, while the runnable packages send notifications through the session
+`Connection` using the existing `Notifier` and `PollNotifier` connection methods.
 
 The runnable `hello` package at [`examples/hello`](hello/README.md) serves the
 existing `Filesystem.Hello` layer through the synchronous or session-thread
@@ -22,8 +22,10 @@ existing callback layers with live smoke scripts. The effect packages
 [`notify_inval_entry`](notify_inval_entry/README.md) serve the effect layers
 with live client/notification smokes. `examples/ioctl` uses the shared
 `bfuser.linux.mount_and_serve` entrypoint; the poll and notification packages
-reuse the mount, transport, session, and unmount pieces directly so they retain
-the mounted descriptor for notifier callback frames. Backing workflows remain
+run the session on `Session.with_background_context` with an owned
+`Connection.Linux(transport.state())` handle so update loops call the notifier
+connection methods while the session serves, then clean up through the mount
+owner and transport. Backing workflows remain
 pending. The `simple` package persists a Blood-native tree in `--data-dir`
 mode but does not yet satisfy the pinned xfstests fixture contract.
 
@@ -62,10 +64,10 @@ blood test examples/notify_inval_entry_cli_tests.blood
 | `null.rs` | `examples/null.blood` `Filesystem.Null`; runnable package `examples/null` | Default `ENOSYS`, `EPERM`, stateless open/opendir, release/forget, and `statfs` outcomes; foreground single-worker and scoped shared/cloned background workers (`--n-threads N`, `--clone-fd`), with mount and cleanup smoke. | Full suite coverage (#14). |
 | `simple.rs` | [`examples/simple`](simple/README.md), `Filesystem.Simple` and `Filesystem.PersistentSimple` | Basic file and directory operations, raw-byte symlinks, hard links sharing inode data and `nlink` across directories, resumable directory listings, and ordinary or `RENAME_NOREPLACE` rename. Launchers support `--data-dir` with exclusive locking and atomic version 2 snapshots including symlinks and hard links, sync or session-thread async, `--n-threads N`, `--clone-fd`, `--suid`, `--dev`, direct I/O, AutoUnmount, and custom options. | Remaining extended POSIX callbacks, `--idmap`/`--posix-acl`, `--fsck`, verbosity, and full pinned-suite compatibility (#14). |
 | `ioctl.rs` | `examples/ioctl.blood` `Filesystem.Fioc` with `FiocState` and `FIOC_GET_SIZE`/`FIOC_SET_SIZE`; runnable package `examples/ioctl` | `lookup`, `getattr`, `read`, `readdir`, and restricted `ioctl` replies: get size returns the 8-byte little-endian content length, set size replaces content with zeros, undersized `out_size`, short input, unknown commands, and non-file inodes return `EINVAL`; fixed `blocks = 1` and zero attr size match upstream; common-flag synchronous mount entry and live smoke with disposable C client: GET_SIZE/SET_SIZE grow/shrink, fixed zero attr size/read EOF, unknown/non-file EINVAL, external unmount, `--auto-unmount` | Unrestricted-ioctl `ENOSYS` pre-dispatch fault and x86-64 live CI evidence (#14). |
-| `poll.rs` | `examples/poll.blood` `Filesystem.Poll` with `PollState` and `produce`; runnable package `examples/poll` | Sixteen `0`-`F` files, zero TTLs, cookie resume, single-open `EBUSY`, read-only `EACCES`, `FOPEN_DIRECT_IO`/`FOPEN_NONSEEKABLE`, draining reads, poll readiness, `PollHandle` storage, and producer ticks that send encoded `Notification.Poll` frames through `Notifier.poll`'s send seam; runnable producer loop and `ReadOnly`/`FsName("fsel")` mount config with live smoke waking a real `poll(2)` client and `--auto-unmount` | Live async/CI parity evidence and `PollNotifier` pairing beyond the existing deterministic tests (#14). |
+| `poll.rs` | `examples/poll.blood` `Filesystem.Poll` with `PollState`, `produce`, and `produce_connection`; runnable package `examples/poll` | Sixteen `0`-`F` files, zero TTLs, cookie resume, single-open `EBUSY`, read-only `EACCES`, `FOPEN_DIRECT_IO`/`FOPEN_NONSEEKABLE`, draining reads, poll readiness, `PollHandle` storage, pure `produce` callback seam, and connection-bound `PollNotifier.notify_connection` wakeups; runnable background producer loop and `ReadOnly`/`FsName("fsel")` mount config with live smoke waking a real `poll(2)` client and `--auto-unmount` | Live async/CI parity evidence (#14). |
 | `poll_client.rs` | `examples/poll_client.blood` `selector` and `format_line`; runnable package `examples/poll_client` | Upstream file selectors and per-iteration ready/idle output formatting, including minimum two-digit read widths; Linux runner opens the sixteen names, sets `O_NONBLOCK`, calls `poll(2)`, reads ready descriptors over sixteen iterations, and formats real mounted `fsel` results | x86-64 live CI evidence (#14). |
-| `notify_inval_inode.rs` | `examples/notify_inval_inode.blood` `Filesystem.InodeClock` with `InodeClockState` and `update_clock`; runnable package `examples/notify_inval_inode` | Deterministic clock content, `lookup`/`forget` lookup tracking, `getattr`, `open` with `FOPEN_KEEP_CACHE`, `read`, `readdir`, max TTL, and updates that send encoded `InvalidateInode` or `Store` frames through `Notifier.inval_inode`/`Notifier.store` only after a lookup; `Disabled` mirrors `--no-notify`; runnable clock loop, `--update-interval`/`--no-notify`/`--notify-store` flags, `ReadOnly`/`FsName("clock")` mount config, and live smoke for invalidate, store, no-notify, and `--auto-unmount` | Live async/CI parity, x86-64, and notifier epoch/prune/resend/delete effects (#14). |
-| `notify_inval_entry.rs` | `examples/notify_inval_entry.blood` `Filesystem.EntryClock` with `EntryClockState` and `update_name`; runnable package `examples/notify_inval_entry` | Deterministic timestamp filename, timeout TTL, `lookup`/`forget` lookup tracking, `getattr`, `readdir`, and updates that send encoded `InvalidateEntry` through `Notifier.inval_entry` or `ExpireEntry` through `Notifier.expire_entry`; expiry propagates `ENOTSUP` unless the notifier has `FUSE_HAS_EXPIRE_ONLY` instead of acting as a no-op; runnable clock loop, `--timeout`/`--update-interval`/`--no-notify`/`--only-expire` flags, `ReadOnly`/`FsName("clock")` mount config, and live smoke for invalidate, expire, no-notify, and `--auto-unmount` | Live async/CI parity, x86-64, and notifier delete/epoch/prune/resend effects (#14). |
+| `notify_inval_inode.rs` | `examples/notify_inval_inode.blood` `Filesystem.InodeClock` with `InodeClockState`, `update_clock`, and `update_clock_connection`; runnable package `examples/notify_inval_inode` | Deterministic clock content, `lookup`/`forget` lookup tracking, `getattr`, `open` with `FOPEN_KEEP_CACHE`, `read`, `readdir`, max TTL, callback-seam and connection-bound updates that send encoded `InvalidateInode` or `Store` frames only after a lookup; `Disabled` mirrors `--no-notify`; runnable background clock loop, `--update-interval`/`--no-notify`/`--notify-store` flags, `ReadOnly`/`FsName("clock")` mount config, and live smoke for invalidate, store, no-notify, and `--auto-unmount` | Live async/CI parity, x86-64, and notifier epoch/prune/resend/delete effects (#14). |
+| `notify_inval_entry.rs` | `examples/notify_inval_entry.blood` `Filesystem.EntryClock` with `EntryClockState`, `update_name`, and `update_name_connection`; runnable package `examples/notify_inval_entry` | Deterministic timestamp filename, timeout TTL, `lookup`/`forget` lookup tracking, `getattr`, `readdir`, callback-seam and connection-bound updates that send encoded `InvalidateEntry` or `ExpireEntry`; expiry propagates `ENOTSUP` unless the notifier has `FUSE_HAS_EXPIRE_ONLY` instead of acting as a no-op; runnable background clock loop, `--timeout`/`--update-interval`/`--no-notify`/`--only-expire` flags, `ReadOnly`/`FsName("clock")` mount config, and live smoke for invalidate, expire, no-notify, and `--auto-unmount` | Live async/CI parity, x86-64, and notifier delete/epoch/prune/resend effects (#14). |
 
 ### `simple` option scope
 
@@ -93,18 +95,16 @@ follows. Unsupported options are not converted into no-ops.
   rejecting unrestricted ioctls with `ENOSYS` before dispatch. The example's
   commands use the 64-bit `usize` size on the in-scope targets.
 - `poll` stores handles only when the callback receives one and wakes stored
-  handles through `Notifier.poll`. The runnable package runs the upstream
-  producer ticks from a worker beside the blocking session receive and writes
-  the encoded notifier frames through the documented callback seam on the
-  mounted FUSE descriptor.
+  handles through `Notifier.poll` in the pure callback seam and
+  `PollNotifier.notify_connection` in the runnable background loop.
 - `notify_inval_inode` updates emit invalidation or store frames after a lookup.
   `notify_inval_entry` updates emit invalidation or expiry frames after a lookup,
   and expiry keeps the notifier capability gate instead of silently succeeding.
   The `Disabled` modes mirror upstream `--no-notify` by refreshing content
-  without a notification. The runnable packages use the same callback seam for
-  their update loops and capture the kernel INIT offer into example state.
-  These live examples do not route concurrent sends through `Connection.Linux`,
-  whose receive path currently holds its transport state across blocking reads.
+  without a notification. The runnable packages capture notifier metadata in
+  `Filesystem.init` and call the connection-bound notifier methods through an
+  owned `Connection.Linux(transport.state())` handle while
+  `Session.with_background_context` serves the mount.
 
 ## Pending, not stubbed
 

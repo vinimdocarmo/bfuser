@@ -14,15 +14,12 @@ pub struct PollState {
     priv open_mask: u32 = 0,
     priv producer_index: u64 = 0,
     priv producer_count: u64 = 1,
-    priv notifier_offer: Option<bfuser.examples.live_notifier.NotifierOffer> = .None,
+    priv notifier: Option<bfuser.notifier.Notifier> = .None,
 }
 
 /// Notifier metadata captured during a mounted session's INIT, if available.
 pub fn PollState.notifier(state: Shared<Mutex<PollState>>) -> Option<bfuser.notifier.Notifier> {
-    Shared.with_mutex(state, { s => match s.notifier_offer {
-        .Some(offer) => .Some(bfuser.examples.live_notifier.NotifierOffer.notifier(offer)),
-        .None => .None,
-    } })
+    Shared.with_mutex(state, { s => s.notifier.clone() })
 }
 
 pub fn PollState.new() -> PollState {
@@ -270,6 +267,19 @@ pub fn produce(
     }
 }
 
+/// Run one upstream producer tick and wake every handled file through the
+/// connection-bound `PollNotifier` path.
+pub fn produce_connection(
+    state: Shared<Mutex<PollState>>,
+    notifier: bfuser.notifier.Notifier,
+) -> () needs { bfuser.session.Connection } fails { bfuser.notifier.NotifierError } {
+    let wake = Shared.with_mutex(state, { mut s => producer_tick(mut s) })
+    for handle in wake {
+        let poll_notifier = bfuser.notifier.PollNotifier.new(handle, notifier)
+        bfuser.notifier.PollNotifier.notify_connection(move poll_notifier)?
+    }
+}
+
 /// The upstream poll filesystem's author layer, including poll handle storage.
 pub layer Filesystem.Poll(move state: Shared<Mutex<PollState>>): bfuser.filesystem.Filesystem {
     fn init(
@@ -277,9 +287,7 @@ pub layer Filesystem.Poll(move state: Shared<Mutex<PollState>>): bfuser.filesyst
         mut config: bfuser.filesystem.KernelConfig,
     ) -> () fails { bfuser.filesystem.InitError } {
         Shared.with_mutex(state, { mut s => {
-            s.notifier_offer = .Some(
-                bfuser.examples.live_notifier.NotifierOffer.from_config(config),
-            )
+            s.notifier = .Some(bfuser.notifier.Notifier.from_config(config))
         } })
     }
 

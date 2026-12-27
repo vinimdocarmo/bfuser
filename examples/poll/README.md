@@ -4,7 +4,7 @@
 `bfuser.examples.poll.Filesystem.Poll` callback layer through the synchronous
 Linux mount entrypoint. The mount contains the sixteen upstream `fsel` files
 `0`-`9` and `A`-`F`; a producer loop advances byte counts every 250 ms and wakes
-stored poll handles through `Notifier.poll`'s callback seam.
+stored poll handles through the connection-bound `PollNotifier` path.
 
 ## Build and run
 
@@ -58,8 +58,11 @@ mounts with `allow_other`; a non-root helper mount therefore also needs
 
 ## Notification transport
 
-The producer loop runs beside the blocking session receive. The mounted device
-descriptor is retained before transferring ownership to `LinuxTransport`, and
-the producer writes encoded frames through the documented `Notifier` callback
-seam. This keeps the example independent of the session transport's blocking
-receive lock without adding a rival connection or changing the core runtime.
+The producer loop runs on the caller thread through
+`Session.with_background_context` while the session serves. The mounted
+connection is owned by `LinuxTransport`, and its shared state is provided as
+`Connection.Linux(transport.state())` so the producer calls
+`PollNotifier.notify_connection` and preserves typed connection errno values
+while the worker waits in receive. After the session ends, cleanup takes the
+connection back, unmounts through the mount owner, and closes it once. The pure
+`produce` callback seam remains available for mount-free example tests.

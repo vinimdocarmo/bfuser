@@ -2,15 +2,6 @@ namespace bfuser_example_notify_inval_entry
 
 priv const SESSION_ID: u64 = 1
 
-priv fn now_seconds() -> u64 needs { std.sys.Clock } {
-    let ns = std.time.wall_ns()
-    if ns <= 0 {
-        0
-    } else {
-        (ns / 1_000_000_000i64).to_u64()
-    }
-}
-
 priv fn config_from(
     args: view bfuser.examples.notify_inval_entry_cli.EntryNotifyArgs,
 ) -> bfuser.linux.Config {
@@ -35,52 +26,47 @@ priv fn config_from(
     }
 }
 
-priv fn notification_worker(
-    move state: std.sync.Shared<std.sync.Mutex<bfuser.examples.notify_inval_entry.EntryClockState>>,
-    raw_fd: i32,
-    stop: std.sync.WaitFlag,
+priv fn run_updates(
+    state: std.sync.Shared<std.sync.Mutex<bfuser.examples.notify_inval_entry.EntryClockState>>,
+    control: bfuser.session.SessionControl,
     mode: bfuser.examples.notify_inval_entry.EntryNotifyMode,
     interval_ns: u64,
-) -> u64 needs { std.os.Libc, std.sys.Clock, std.sys.Stdio } {
-    while !std.sync.WaitFlag.is_set(stop) {
-        match bfuser.examples.notify_inval_entry.EntryClockState.notifier(state) {
-            .Some(notifier) => break,
-            .None => {
-                let _ = std.sync.WaitFlag.wait_timeout(stop, 50_000_000)
-            },
-        }
-    }
-    if std.sync.WaitFlag.is_set(stop) {
-        std.sync.Shared.release_mutex(move state)
-        return 0
-    }
+) -> u64 needs {
+    bfuser.session.Connection,
+    std.sys.Clock,
+    std.sys.Stdio,
+} {
     let .Some(notifier) = bfuser.examples.notify_inval_entry.EntryClockState.notifier(state) else {
-        std.sync.Shared.release_mutex(move state)
+        std.sys.Stdio.eprintln(
+            "bfuser-example-notify-inval-entry: session INIT did not expose notifier metadata",
+        )
         return 1
     };
     let code = 0u64
-    while !std.sync.WaitFlag.is_set(stop) {
+    while bfuser.session.SessionControl.is_ready(control) {
         let updated: Result<(), bfuser.notifier.NotifierError> = try {
-            bfuser.examples.notify_inval_entry.update_name(
+            bfuser.examples.notify_inval_entry.update_name_connection(
                 state,
-                now_seconds(),
+                bfuser.examples.live_effects.wall_seconds(),
                 mode,
                 notifier,
-                { bytes => bfuser.examples.live_notifier.send_fd(raw_fd, bytes) },
             )?
         }
         match move updated {
             .Ok(_) => (),
-            .Err(error) => if !std.sync.WaitFlag.is_set(stop) {
-                std.sys.Stdio.eprintln(
-                    "bfuser-example-notify-inval-entry: notification failed with errno ${error.errno().code()}",
-                )
-                code = 1
+            .Err(error) => {
+                if bfuser.session.SessionControl.is_ready(control) {
+                    std.sys.Stdio.eprintln(
+                        "bfuser-example-notify-inval-entry: notification failed with errno ${error.errno().code()}",
+                    )
+                    code = 1
+                }
             },
         }
-        let _ = std.sync.WaitFlag.wait_timeout(stop, interval_ns)
+        if !bfuser.examples.live_effects.wait_while_serving(control, interval_ns) {
+            break
+        }
     }
-    std.sync.Shared.release_mutex(move state)
     code
 }
 
@@ -90,7 +76,6 @@ priv fn serve(
     bfuser.linux.Kernel,
     bfuser.linux.MountHelperHost,
     bfuser.linux.ProcessIdentity,
-    std.os.Libc,
     std.sys.Clock,
     std.sys.Stdio,
     std.tasks.Tasks,
@@ -116,7 +101,6 @@ priv fn serve(
         ),
     };
     let bfuser.linux.Mounted { connection, owner } = move mounted
-    let raw_fd = bfuser.linux.LinuxConnection.raw_fd(connection)
     let transport = bfuser.linux.LinuxTransport.new(connection)
     let mode: bfuser.examples.notify_inval_entry.EntryNotifyMode = if args.no_notify {
         .Disabled
@@ -128,45 +112,44 @@ priv fn serve(
     let interval_ns = args.update_interval_ns
     let state = std.sync.Shared.new_mutex(
         bfuser.examples.notify_inval_entry.EntryClockState.new(
-            now_seconds(),
+            bfuser.examples.live_effects.wall_seconds(),
             args.timeout,
         ),
     )
     defer std.sync.Shared.release_mutex(move state)
-    let stop = std.sync.WaitFlag.new()
-    defer std.sync.WaitFlag.close(move stop)
     let session = bfuser.session.Session.new_with_owner(
         SESSION_ID,
         bfuser.linux.ProcessIdentity.effective_uid(),
     )
-    defer bfuser.session.Session.release(move session)
-    let session_result: Result<bfuser.session.SessionOutcome, bfuser.session.SessionFailure> =
-        scope {
-            let worker = fork {
-                notification_worker(
-                    state.share(),
-                    raw_fd,
-                    stop,
-                    mode,
-                    interval_ns,
-                )
-            }
-            let run_result = provide {
-                bfuser.session.Connection.Linux(transport.state()),
-                bfuser.examples.notify_inval_entry.Filesystem.EntryClock(std.sync.Shared.share(state)),
-                bfuser.session.SyncFilesystem.Adapter,
-                std.sys.Stdio.Null,
-            } {
-                try bfuser.session.Session.run(session, init)
-            }
-            std.sync.WaitFlag.notify_all(stop)
-            let worker_code = worker.join_ok()
-            if worker_code != 0 && run_result.is_ok() {
-                .Err(bfuser.session.SessionFailure.Protocol)
-            } else {
-                run_result
-            }
-        };
+    let run_result = provide {
+        bfuser.session.Connection.Linux(transport.state()),
+        bfuser.examples.notify_inval_entry.Filesystem.EntryClock(std.sync.Shared.share(state)),
+        bfuser.session.SyncFilesystem.Adapter,
+    } {
+        let result: Result<
+            bfuser.session.BackgroundResult<u64>,
+            bfuser.session.SessionFailure,
+        > = try {
+            bfuser.session.Session.with_background_context(
+                session,
+                init,
+                (),
+                |control, _context| run_updates(state, control, mode, interval_ns),
+            )?
+        }
+        result
+    };
+    let background = match move run_result {
+        .Ok(background) => background,
+        .Err(failure) => bfuser.session.BackgroundResult<u64> {
+            value: 0u64,
+            outcome: Result<bfuser.session.SessionOutcome, bfuser.session.SessionFailure>.Err(
+                move failure,
+            ),
+        },
+    };
+    let bfuser.session.BackgroundResult { value: body_code, outcome: session_outcome } =
+        move background
     let restored = bfuser.linux.LinuxTransport.take_connection(move transport)
     let unmount_result: Result<bfuser.linux.UnmountOutcome, bfuser.errno.Errno> =
         match move restored {
@@ -178,9 +161,9 @@ priv fn serve(
             },
             .None => .Err(bfuser.errno.Errno.EIO),
         }
-    match move session_result {
+    match move session_outcome {
         .Ok(_) => match move unmount_result {
-            .Ok(_) => 0,
+            .Ok(_) => if body_code == 0 { 0 } else { 1 },
             .Err(error) => bfuser.examples.launcher.serve_error(
                 "bfuser-example-notify-inval-entry",
                 bfuser.linux.ServeError.Unmount(error),

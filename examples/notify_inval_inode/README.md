@@ -49,17 +49,22 @@ examples/notify_inval_inode/smoke.sh
 examples/notify_inval_inode/smoke.sh --notify-store
 ```
 
-With `--no-notify` the script instead verifies the cached content does not
-change, matching upstream's disabled-notification mode. The smoke needs Linux,
+With `--no-notify` the script exercises the disabled-notification clock loop
+across an update interval and checks readable content, clean unmount, and no
+notifier warning. Mount-free tests assert that `Disabled` sends no frames; the
+live check does not require stale kernel cache because the kernel may revalidate
+the opened file independently of FUSE notifications. The smoke needs Linux,
 `/dev/fuse`, and either direct mount permission or a working
 `fusermount3`/`fusermount` helper. It is not part of the mount-free CI job.
 
 ## Notification transport and scope
 
-The update loop runs beside the blocking session receive. The mounted device
-descriptor is retained before transferring ownership to `LinuxTransport`, and
-the loop writes the notifier's flattened frames through the documented callback
-seam on that descriptor. The notifier gates and ABI come from the kernel's
-INIT offer captured by `Filesystem.init`, the same fields as
-`Notifier.from_config`. Live kernel notification effects for epoch, prune,
-resend, and delete remain outside this example.
+The update loop runs on the caller thread through
+`Session.with_background_context` while the session serves. `Filesystem.init`
+captures `Notifier.from_config`, and the loop calls
+`Notifier.inval_inode_connection` or `Notifier.store_connection` through the
+owned `Connection.Linux(transport.state())` handle while the worker waits in
+receive. After the session ends, cleanup takes the connection back, unmounts
+through the mount owner, and closes it once. The pure `update_clock` callback
+seam remains available for mount-free example tests. Live kernel notification
+effects for epoch, prune, resend, and delete remain outside this example.

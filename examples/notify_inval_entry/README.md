@@ -58,9 +58,11 @@ job.
 
 ## Notification transport and scope
 
-The update loop runs beside the blocking session receive. The mounted device
-descriptor is retained before transferring ownership to `LinuxTransport`, and
-the loop writes the notifier's flattened frames through the documented callback
-seam on that descriptor. The notifier gates and ABI come from the kernel's
-INIT offer captured by `Filesystem.init`, the same fields as
-`Notifier.from_config`.
+The update loop runs on the caller thread through
+`Session.with_background_context` while the session serves. `Filesystem.init`
+captures `Notifier.from_config`, and the loop calls
+`Notifier.inval_entry_connection` or `Notifier.expire_entry_connection`
+through the owned `Connection.Linux(transport.state())` handle while the worker
+waits in receive. After the session ends, cleanup takes the connection back,
+unmounts through the mount owner, and closes it once. The pure `update_name`
+callback seam remains available for mount-free example tests.

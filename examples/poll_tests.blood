@@ -137,3 +137,23 @@ test "poll readiness and producer wakeups send encoded poll notification frames"
         assert (try bfuser.filesystem.Filesystem.poll(REQUEST, bfuser.values.INodeNo { value: 2 }, bfuser.values.FileHandle { value: 16 }, bfuser.flags.PollEvents.POLLIN, .None)).err() == .Some(bfuser.errno.Errno.EBADF)
     }
 }
+
+test "poll produce_connection wakes stored handle through PollNotifier connection path" {
+    let state = Shared.new_mutex(PollState.new())
+    defer Shared.release_mutex(move state)
+    let link = bfuser.session.MemoryConnection.new()
+    defer link.release()
+    let wake = bfuser.filesystem.PollHandle { value: 0x2468 }
+    provide {
+        Filesystem.Poll(Shared.share(state)),
+        bfuser.session.Connection.Memory(link.state()),
+    } {
+        let opened = bfuser.filesystem.Filesystem.open(REQUEST, bfuser.values.INodeNo { value: 2 }, READ_FLAGS, false)?
+        assert bfuser.filesystem.Filesystem.poll(REQUEST, bfuser.values.INodeNo { value: 2 }, opened.handle, bfuser.flags.PollEvents.POLLIN, .Some(wake))? == bfuser.flags.PollEvents.empty()
+        let notifier = bfuser.notifier.Notifier.new(bfuser.flags.InitFlags.empty(), .None)
+        produce_connection(state, notifier)?
+    }
+    let sent = link.sent_frames()
+    assert sent.len() == 1
+    assert sent[0].to_bytes() == bfuser.protocol.encode_notification(.Poll(wake))?.to_bytes()
+}

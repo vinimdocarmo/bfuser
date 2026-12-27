@@ -20,17 +20,14 @@ pub struct EntryClockState {
     priv name: Vec<u8>,
     priv timeout: bfuser.filesystem.CacheTime,
     priv lookup_count: u64,
-    priv notifier_offer: Option<bfuser.examples.live_notifier.NotifierOffer> = .None,
+    priv notifier: Option<bfuser.notifier.Notifier> = .None,
 }
 
 /// Notifier metadata captured during a mounted session's INIT, if available.
 pub fn EntryClockState.notifier(
     state: Shared<Mutex<EntryClockState>>,
 ) -> Option<bfuser.notifier.Notifier> {
-    Shared.with_mutex(state, { s => match s.notifier_offer {
-        .Some(offer) => .Some(bfuser.examples.live_notifier.NotifierOffer.notifier(offer)),
-        .None => .None,
-    } })
+    Shared.with_mutex(state, { s => s.notifier.clone() })
 }
 
 priv fn entry_name(seconds: u64) -> str {
@@ -170,6 +167,18 @@ priv fn readdir(
     bfuser.filesystem.DirectoryReply { entries }
 }
 
+priv fn advance_name(
+    state: Shared<Mutex<EntryClockState>>,
+    now_seconds: u64,
+) -> (Vec<u8>, u64) {
+    Shared.with_mutex(state, { mut s => {
+        let old_name = s.name.clone()
+        s.clock_seconds = now_seconds
+        s.name = std.bytes.of_str(entry_name(now_seconds))
+        (old_name, s.lookup_count)
+    } })
+}
+
 /// Advance the clock and emit the selected supported notifier effect when the
 /// kernel has looked up the entry. `Expire` surfaces `ENOTSUP` through the
 /// notifier when the kernel did not offer `FUSE_HAS_EXPIRE_ONLY`.
@@ -180,12 +189,7 @@ pub fn update_name(
     notifier: bfuser.notifier.Notifier,
     send: [u8] -> Result<(), std.sys.IoError>,
 ) -> () fails { bfuser.notifier.NotifierError } {
-    let (old_name, lookups) = Shared.with_mutex(state, { mut s => {
-        let old_name = s.name.clone()
-        s.clock_seconds = now_seconds
-        s.name = std.bytes.of_str(entry_name(now_seconds))
-        (old_name, s.lookup_count)
-    }})
+    let (old_name, lookups) = advance_name(state, now_seconds)
     if lookups == 0 || mode is .Disabled {
         return
     }
@@ -196,6 +200,32 @@ pub fn update_name(
     }
 }
 
+/// Advance the clock and emit through the session connection's notifier path.
+pub fn update_name_connection(
+    state: Shared<Mutex<EntryClockState>>,
+    now_seconds: u64,
+    mode: EntryNotifyMode,
+    notifier: bfuser.notifier.Notifier,
+) -> () needs { bfuser.session.Connection } fails { bfuser.notifier.NotifierError } {
+    let (old_name, lookups) = advance_name(state, now_seconds)
+    if lookups == 0 || mode is .Disabled {
+        return
+    }
+    if mode is .Invalidate {
+        bfuser.notifier.Notifier.inval_entry_connection(
+            notifier,
+            bfuser.values.INodeNo.ROOT,
+            old_name,
+        )?
+    } else {
+        bfuser.notifier.Notifier.expire_entry_connection(
+            notifier,
+            bfuser.values.INodeNo.ROOT,
+            old_name,
+        )?
+    }
+}
+
 /// The upstream `notify_inval_entry` clock filesystem author layer.
 pub layer Filesystem.EntryClock(move state: Shared<Mutex<EntryClockState>>): bfuser.filesystem.Filesystem {
     fn init(
@@ -203,9 +233,7 @@ pub layer Filesystem.EntryClock(move state: Shared<Mutex<EntryClockState>>): bfu
         mut config: bfuser.filesystem.KernelConfig,
     ) -> () fails { bfuser.filesystem.InitError } {
         Shared.with_mutex(state, { mut s => {
-            s.notifier_offer = .Some(
-                bfuser.examples.live_notifier.NotifierOffer.from_config(config),
-            )
+            s.notifier = .Some(bfuser.notifier.Notifier.from_config(config))
         } })
     }
 

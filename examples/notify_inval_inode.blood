@@ -20,17 +20,14 @@ pub struct InodeClockState {
     priv clock_seconds: u64,
     priv content: Vec<u8>,
     priv lookup_count: u64,
-    priv notifier_offer: Option<bfuser.examples.live_notifier.NotifierOffer> = .None,
+    priv notifier: Option<bfuser.notifier.Notifier> = .None,
 }
 
 /// Notifier metadata captured during a mounted session's INIT, if available.
 pub fn InodeClockState.notifier(
     state: Shared<Mutex<InodeClockState>>,
 ) -> Option<bfuser.notifier.Notifier> {
-    Shared.with_mutex(state, { s => match s.notifier_offer {
-        .Some(offer) => .Some(bfuser.examples.live_notifier.NotifierOffer.notifier(offer)),
-        .None => .None,
-    } })
+    Shared.with_mutex(state, { s => s.notifier.clone() })
 }
 
 priv fn clock_content(seconds: u64) -> str {
@@ -207,6 +204,18 @@ priv fn read(
     .Bytes(state.content.view_of()[file.offset..file.offset + count].to_vec())
 }
 
+priv fn advance_clock(
+    state: Shared<Mutex<InodeClockState>>,
+    now_seconds: u64,
+) -> (u64, u64) {
+    Shared.with_mutex(state, { mut s => {
+        let old_len = s.content.len()
+        s.clock_seconds = now_seconds
+        s.content = std.bytes.of_str(clock_content(now_seconds))
+        (old_len, s.lookup_count)
+    } })
+}
+
 /// Advance the clock and emit the selected supported notifier effect when the
 /// kernel has looked up the file. The notifier's `send` callback is the only
 /// transport seam.
@@ -217,12 +226,7 @@ pub fn update_clock(
     notifier: bfuser.notifier.Notifier,
     send: [u8] -> Result<(), std.sys.IoError>,
 ) -> () fails { bfuser.notifier.NotifierError } {
-    let (old_len, lookups) = Shared.with_mutex(state, { mut s => {
-        let old_len = s.content.len()
-        s.clock_seconds = now_seconds
-        s.content = std.bytes.of_str(clock_content(now_seconds))
-        (old_len, s.lookup_count)
-    }})
+    let (old_len, lookups) = advance_clock(state, now_seconds)
     if lookups == 0 || mode is .Disabled {
         return
     }
@@ -234,6 +238,30 @@ pub fn update_clock(
     }
 }
 
+/// Advance the clock and emit through the session connection's notifier path.
+pub fn update_clock_connection(
+    state: Shared<Mutex<InodeClockState>>,
+    now_seconds: u64,
+    mode: InodeNotifyMode,
+    notifier: bfuser.notifier.Notifier,
+) -> () needs { bfuser.session.Connection } fails { bfuser.notifier.NotifierError } {
+    let (old_len, lookups) = advance_clock(state, now_seconds)
+    if lookups == 0 || mode is .Disabled {
+        return
+    }
+    if mode is .Invalidate {
+        bfuser.notifier.Notifier.inval_inode_connection(
+            notifier,
+            FILE_INO,
+            0,
+            old_len.to_i64(),
+        )?
+    } else {
+        let data = std.bytes.of_str(clock_content(now_seconds))
+        bfuser.notifier.Notifier.store_connection(notifier, FILE_INO, 0, data.view_of())?
+    }
+}
+
 /// The upstream `notify_inval_inode` clock filesystem author layer.
 pub layer Filesystem.InodeClock(move state: Shared<Mutex<InodeClockState>>): bfuser.filesystem.Filesystem {
     fn init(
@@ -241,9 +269,7 @@ pub layer Filesystem.InodeClock(move state: Shared<Mutex<InodeClockState>>): bfu
         mut config: bfuser.filesystem.KernelConfig,
     ) -> () fails { bfuser.filesystem.InitError } {
         Shared.with_mutex(state, { mut s => {
-            s.notifier_offer = .Some(
-                bfuser.examples.live_notifier.NotifierOffer.from_config(config),
-            )
+            s.notifier = .Some(bfuser.notifier.Notifier.from_config(config))
         } })
     }
 

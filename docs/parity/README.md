@@ -129,7 +129,9 @@ remains pending. See [Environments and evidence](environments.md).
 
 [E-arm64-20261227-b](evidence/E-arm64-20261227-b.md) adds arm64 live example
 evidence for restricted ioctl, poll wakeup, inode invalidation/store, and entry
-invalidation/expiry. The latest hosted records also preserve historical failed
+invalidation/expiry. [E-arm64-20261227-c](evidence/E-arm64-20261227-c.md)
+records live poll and notification effects through the owned
+`Connection.Linux` handle and background session. The latest hosted records also preserve historical failed
 arm64 run `52109430119` as a resolved backing release-race test result.
 
 The protocol count contains 62 request, error, INIT, interrupt, async,

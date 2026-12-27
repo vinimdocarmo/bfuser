@@ -25,49 +25,36 @@ priv fn config_from(args: view bfuser.examples.poll_cli.PollArgs) -> bfuser.linu
     }
 }
 
-priv fn producer_worker(
-    move state: std.sync.Shared<std.sync.Mutex<bfuser.examples.poll.PollState>>,
-    raw_fd: i32,
-    stop: std.sync.WaitFlag,
-) -> u64 needs {
-    std.os.Libc,
-    std.sys.Stdio,
-} {
-    while !std.sync.WaitFlag.is_set(stop) {
-        match bfuser.examples.poll.PollState.notifier(state) {
-            .Some(notifier) => break,
-            .None => {
-                let _ = std.sync.WaitFlag.wait_timeout(stop, 50_000_000)
-            },
-        }
-    }
-    if std.sync.WaitFlag.is_set(stop) {
-        std.sync.Shared.release_mutex(move state)
-        return 0
-    }
+priv fn run_producer(
+    state: std.sync.Shared<std.sync.Mutex<bfuser.examples.poll.PollState>>,
+    control: bfuser.session.SessionControl,
+) -> u64 needs { bfuser.session.Connection, std.sys.Stdio } {
     let .Some(notifier) = bfuser.examples.poll.PollState.notifier(state) else {
-        std.sync.Shared.release_mutex(move state)
+        std.sys.Stdio.eprintln(
+            "bfuser-example-poll: session INIT did not expose notifier metadata",
+        )
         return 1
     };
     let code = 0u64
-    while !std.sync.WaitFlag.is_set(stop) {
+    while bfuser.session.SessionControl.is_ready(control) {
         let updated: Result<(), bfuser.notifier.NotifierError> = try {
-            bfuser.examples.poll.produce(state, notifier, {
-                bytes => bfuser.examples.live_notifier.send_fd(raw_fd, bytes)
-            })?
+            bfuser.examples.poll.produce_connection(state, notifier)?
         }
         match move updated {
             .Ok(_) => (),
-            .Err(error) => if !std.sync.WaitFlag.is_set(stop) {
-                std.sys.Stdio.eprintln(
-                    "bfuser-example-poll: poll notification failed with errno ${error.errno().code()}",
-                )
-                code = 1
+            .Err(error) => {
+                if bfuser.session.SessionControl.is_ready(control) {
+                    std.sys.Stdio.eprintln(
+                        "bfuser-example-poll: poll notification failed with errno ${error.errno().code()}",
+                    )
+                    code = 1
+                }
             },
         }
-        let _ = std.sync.WaitFlag.wait_timeout(stop, TICK_NS)
+        if !bfuser.examples.live_effects.wait_while_serving(control, TICK_NS) {
+            break
+        }
     }
-    std.sync.Shared.release_mutex(move state)
     code
 }
 
@@ -75,7 +62,6 @@ priv fn serve(move args: bfuser.examples.poll_cli.PollArgs) -> u8 needs {
     bfuser.linux.Kernel,
     bfuser.linux.MountHelperHost,
     bfuser.linux.ProcessIdentity,
-    std.os.Libc,
     std.sys.Stdio,
     std.tasks.Tasks,
 } {
@@ -100,38 +86,42 @@ priv fn serve(move args: bfuser.examples.poll_cli.PollArgs) -> u8 needs {
         ),
     };
     let bfuser.linux.Mounted { connection, owner } = move mounted
-    let raw_fd = bfuser.linux.LinuxConnection.raw_fd(connection)
     let transport = bfuser.linux.LinuxTransport.new(connection)
     let state = std.sync.Shared.new_mutex(bfuser.examples.poll.PollState.new())
     defer std.sync.Shared.release_mutex(move state)
-    let stop = std.sync.WaitFlag.new()
-    defer std.sync.WaitFlag.close(move stop)
     let session = bfuser.session.Session.new_with_owner(
         SESSION_ID,
         bfuser.linux.ProcessIdentity.effective_uid(),
     )
-    defer bfuser.session.Session.release(move session)
-    let session_result: Result<bfuser.session.SessionOutcome, bfuser.session.SessionFailure> =
-        scope {
-            let producer = fork {
-                producer_worker(state.share(), raw_fd, stop)
-            }
-            let run_result = provide {
-                bfuser.session.Connection.Linux(transport.state()),
-                bfuser.examples.poll.Filesystem.Poll(std.sync.Shared.share(state)),
-                bfuser.session.SyncFilesystem.Adapter,
-                std.sys.Stdio.Null,
-            } {
-                try bfuser.session.Session.run(session, init)
-            }
-            std.sync.WaitFlag.notify_all(stop)
-            let producer_code = producer.join_ok()
-            if producer_code != 0 && run_result.is_ok() {
-                .Err(bfuser.session.SessionFailure.Protocol)
-            } else {
-                run_result
-            }
-        };
+    let run_result = provide {
+        bfuser.session.Connection.Linux(transport.state()),
+        bfuser.examples.poll.Filesystem.Poll(std.sync.Shared.share(state)),
+        bfuser.session.SyncFilesystem.Adapter,
+    } {
+        let result: Result<
+            bfuser.session.BackgroundResult<u64>,
+            bfuser.session.SessionFailure,
+        > = try {
+            bfuser.session.Session.with_background_context(
+                session,
+                init,
+                (),
+                |control, _context| run_producer(state, control),
+            )?
+        }
+        result
+    };
+    let background = match move run_result {
+        .Ok(background) => background,
+        .Err(failure) => bfuser.session.BackgroundResult<u64> {
+            value: 0u64,
+            outcome: Result<bfuser.session.SessionOutcome, bfuser.session.SessionFailure>.Err(
+                move failure,
+            ),
+        },
+    };
+    let bfuser.session.BackgroundResult { value: body_code, outcome: session_outcome } =
+        move background
     let restored = bfuser.linux.LinuxTransport.take_connection(move transport)
     let unmount_result: Result<bfuser.linux.UnmountOutcome, bfuser.errno.Errno> =
         match move restored {
@@ -143,9 +133,9 @@ priv fn serve(move args: bfuser.examples.poll_cli.PollArgs) -> u8 needs {
             },
             .None => .Err(bfuser.errno.Errno.EIO),
         }
-    match move session_result {
+    match move session_outcome {
         .Ok(_) => match move unmount_result {
-            .Ok(_) => 0,
+            .Ok(_) => if body_code == 0 { 0 } else { 1 },
             .Err(error) => bfuser.examples.launcher.serve_error(
                 "bfuser-example-poll",
                 bfuser.linux.ServeError.Unmount(error),

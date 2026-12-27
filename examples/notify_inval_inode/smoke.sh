@@ -113,11 +113,6 @@ if [ "$EXPECT_CHANGE" -eq 1 ]; then
         echo "smoke: clock content did not refresh: $first" >&2
         exit 1
     fi
-else
-    if [ "$first" != "$second" ]; then
-        echo "smoke: no-notify content changed through cached read: $first -> $second" >&2
-        exit 1
-    fi
 fi
 
 unmount_mount
@@ -141,5 +136,5 @@ fi
 if [ "$EXPECT_CHANGE" -eq 1 ]; then
     echo "notify_inval_inode smoke passed: clock refresh, lookup-gated notification, external unmount"
 else
-    echo "notify_inval_inode smoke passed: no-notify cached content, external unmount"
+    echo "notify_inval_inode smoke passed: no-notify content readable, external unmount"
 fi
