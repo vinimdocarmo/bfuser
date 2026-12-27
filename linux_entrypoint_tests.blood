@@ -25,6 +25,7 @@ struct EntryKernelState {
     page_size_errno: i32 = 0,
     mount_errno: i32 = 0,
     umount_errno: i32 = 0,
+    poll_block: bool = false,
 }
 
 priv layer Kernel.EntryFake(move state: Shared<Mutex<EntryKernelState>>): Kernel {
@@ -90,7 +91,17 @@ priv layer Kernel.EntryFake(move state: Shared<Mutex<EntryKernelState>>): Kernel
     }
 
     fn poll_events(fd: i32, timeout_ms: i32) -> i16 fails { std.os.Errno } {
-        let _ = (fd, timeout_ms)
+        let _ = fd
+        let has_data = Shared.with_mutex(state, { s => s.read_index < s.read_script.len() })
+        if has_data {
+            return std.os.POLLIN
+        }
+        let block = Shared.with_mutex(state, { s => s.poll_block })
+        if block && timeout_ms > 0 {
+            let wait = std.sync.WaitFlag.new()
+            let _ = wait.wait_timeout(timeout_ms.to_u64() * 1_000_000u64)
+            wait.close()
+        }
         0
     }
 
@@ -568,4 +579,115 @@ test "Linux entrypoint closes an external device descriptor when session fails" 
     }
     assert entry_close_count(kernel, 56) == 1
     assert entry_umount_count(kernel) == 0
+}
+
+@timeout(ms: 5000)
+test "Linux entrypoint background device fd serves while caller runs and stops once" {
+    let kernel = Shared.new_mutex(EntryKernelState { poll_block: true })
+    defer Shared.release_mutex(move kernel)
+    let hello = Shared.new_mutex(bfuser.examples.hello.HelloState.new(1))
+    defer Shared.release_mutex(move hello)
+    entry_push_read(kernel, .Chunk(entry_init_frame(800, 0)))
+    entry_push_read(kernel, .Chunk(entry_lookup_frame(801, 4242, "hello.txt")))
+    let config = entry_config()
+    let result = provide {
+        Kernel.EntryFake(Shared.share(kernel)),
+        ProcessIdentity.EntryFake(4242),
+        bfuser.examples.hello.Filesystem.Hello(Shared.share(hello)),
+        bfuser.session.SyncFilesystem.Adapter,
+        std.sys.Stdio.Null,
+        std.tasks.PoolTasks,
+    } {
+        serve_device_fd_background(61, config, 21, |control| {
+            let ready = bfuser.session.SessionControl.is_ready(control)
+            while entry_writes(kernel).len() < 2u64 {
+                let pause = std.sync.WaitFlag.new()
+                let _ = pause.wait_timeout(200_000u64)
+                pause.close()
+            }
+            bfuser.session.SessionControl.stop(control)
+            if ready { 13u64 } else { 14u64 }
+        })?
+    }
+    assert result.value == 13u64
+    let session_result = result.session
+    let .Ok(outcome) = session_result else { assert false; return }
+    assert outcome.session_id == 21 && outcome.destroyed
+    assert entry_close_count(kernel, 61) == 1
+    let writes = entry_writes(kernel)
+    assert writes.len() == 2
+    assert entry_write_unique(writes[0]) == 800 && entry_write_error(writes[0]) == 0
+    assert entry_write_unique(writes[1]) == 801 && entry_write_error(writes[1]) == 0
+}
+
+@timeout(ms: 5000)
+test "Linux entrypoint background mount unmounts independently while worker serves and joins once" {
+    let kernel = Shared.new_mutex(EntryKernelState { poll_block: true })
+    defer Shared.release_mutex(move kernel)
+    let helper = Shared.new_mutex(0u64)
+    defer Shared.release_mutex(move helper)
+    entry_push_read(kernel, .Chunk(entry_init_frame(810, 0)))
+    let config = entry_config()
+    let result = provide {
+        Kernel.EntryFake(Shared.share(kernel)),
+        MountHelperHost.EntryFake(Shared.share(helper)),
+        ProcessIdentity.EntryFake(4242),
+        bfuser.session.SyncFilesystem.Default,
+        std.sys.Stdio.Null,
+        std.tasks.PoolTasks,
+    } {
+        mount_and_serve_background("/mnt/hello", config, 22, |session_control, mount_control| {
+            let detached = LinuxMountControl.unmount(mount_control) ?? .AlreadyDetached
+            bfuser.session.SessionControl.stop(session_control)
+            detached
+        })?
+    }
+    assert result.value == .Detached
+    let session_result = result.session
+    let .Ok(outcome) = session_result else { assert false; return }
+    assert outcome.session_id == 22 && outcome.destroyed
+    let unmount_result = result.unmount
+    let .Ok(unmount) = unmount_result else { assert false; return }
+    assert unmount == .AlreadyDetached
+    assert entry_mount_count(kernel) == 1
+    assert entry_umount_count(kernel) == 1
+    assert entry_close_count(kernel, 41) == 1
+    assert entry_events(kernel) == [1, 2, 3]
+    assert entry_writes(kernel).len() == 1
+}
+
+@timeout(ms: 5000)
+test "Linux entrypoint background mount cleanup unmounts and closes once after body returns" {
+    let kernel = Shared.new_mutex(EntryKernelState { poll_block: true })
+    defer Shared.release_mutex(move kernel)
+    let helper = Shared.new_mutex(0u64)
+    defer Shared.release_mutex(move helper)
+    entry_push_read(kernel, .Chunk(entry_init_frame(820, 0)))
+    let config = entry_config()
+    let result = provide {
+        Kernel.EntryFake(Shared.share(kernel)),
+        MountHelperHost.EntryFake(Shared.share(helper)),
+        ProcessIdentity.EntryFake(4242),
+        bfuser.session.SyncFilesystem.Default,
+        std.sys.Stdio.Null,
+        std.tasks.PoolTasks,
+    } {
+        mount_and_serve_background("/mnt/hello", config, 23, |session_control, mount_control| {
+            let _ = mount_control
+            bfuser.session.SessionControl.stop(session_control)
+            4u64
+        })?
+    }
+    assert result.value == 4u64
+    let session_result = result.session
+    let .Ok(outcome) = session_result else { assert false; return }
+    assert outcome.session_id == 23 && outcome.destroyed
+    let unmount_result = result.unmount
+    let .Ok(unmount) = unmount_result else { assert false; return }
+    assert unmount == .Detached
+    assert entry_mount_count(kernel) == 1
+    assert entry_umount_count(kernel) == 1
+    assert entry_close_count(kernel, 41) == 1
+    assert entry_events(kernel) == [1, 2, 3]
+    assert entry_writes(kernel).len() == 1
 }

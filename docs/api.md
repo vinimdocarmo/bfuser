@@ -119,6 +119,45 @@ unmount failures; an external device descriptor is closed after serving. `ServeO
 carries the session outcome and unmount outcome, and `ServeError` identifies the failing
 seam.
 
+Scoped background serving uses Blood 0.0.23 `scope`/`fork` tasks for one real session
+worker. `Session.with_background` and `Session.with_background_context` run INIT
+synchronously, then execute the serve loop on one scoped worker while the caller body runs
+on the caller's thread. They return `BackgroundResult<T>` with the body value and the
+worker's `Result<SessionOutcome, SessionFailure>`. `SessionControl` is an independent
+handle over the shared session state: `SessionControl.stop` is idempotent, refuses new
+work, and makes the worker exit on its next poll. Background workers use
+`Connection.receive_timeout` with `SESSION_BACKGROUND_POLL_NS`, so transports that
+implement timed receive (Memory and Linux) notice stop while idle; a transport that keeps
+the default blocking `receive` cannot be woken by stop while idle. When the body returns,
+the worker is stopped and joined exactly once, the worker owns and releases the session,
+and `Session.run_destroy`/`finish` run once. `body` is infallible in the `fails` row;
+return a `Result` as its value when the caller needs an error channel. The worker closure
+requires the Blood task rules for captured state and services, so non-shareable service
+layers keep working through synchronous `Session.run` but are refused at a background
+call site; `Session.with_background` is `@inline` so its body can use caller-side
+capabilities, while the Linux wrappers below are ordinary callbacks and follow Blood's
+conservative parallel-closure check for `std.tasks.Tasks` callers.
+
+`serve_device_fd_background`, `serve_mounted_background`, and
+`mount_and_serve_background` wrap that scoped worker for an external descriptor or an
+owned mount. They accept only the single-worker configuration and still reject
+`n_threads > 1` and `clone_fd` with `ENOTSUP`. The external path stops and joins once
+and closes the descriptor once. The owned-mount path passes an independent
+`LinuxMountControl` to the body: `LinuxMountControl.unmount` performs the direct lazy
+detach using connection liveness polled from the raw fd, without taking the transport
+read state lock, so it can run while the worker is blocked reading. It returns
+`.HelperRequired` when helper fallback is needed; final cleanup still runs full
+`MountOwner.unmount` fallback, stops and joins the worker once, unmounts only if still
+attached, and closes the connection once. `BackgroundServeResult` and
+`BackgroundMountResult` return the body value, session outcome, and unmount outcome.
+Remaining gaps are explicit: real `n_threads > 1` shared-FD or cloned-FD workers are not
+implemented or claimed (Blood scoped tasks share only `Shareable` service state, and the
+Linux transport currently holds its state mutex across a blocking read, which would
+serialize concurrent workers and block concurrent replies); detached background handles
+do not exist in Blood 0.0.23, so the API stays scope-bound; helper fallback during an
+in-body background unmount is deferred to final cleanup; and a non-timed legacy
+`Connection` cannot observe an idle stop request.
+
 `bfuser.filesystem.Filesystem` is a Blood service. A filesystem layer can override a
 subset of its methods, including methods that need host capabilities. Use
 `Filesystem.Default` for the upstream defaults. The operation tests invoke the

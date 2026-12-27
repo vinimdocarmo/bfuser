@@ -4,6 +4,10 @@ namespace bfuser.session
 /// interrupt retry is due. Bounds flush latency without busy looping.
 pub const SESSION_REPLY_POLL_NS: u64 = 10_000_000
 
+/// Maximum timed-receive wait for a scoped background session so an independent stop request
+/// is observed even while no reply or interrupt retry is pending.
+pub const SESSION_BACKGROUND_POLL_NS: u64 = 10_000_000
+
 /// A request to change kernel state outside a filesystem reply.
 /// A session sends it on the connection that owns its handles and inode numbers.
 pub enum Notification {
@@ -112,6 +116,11 @@ pub struct BackgroundStatus {
     pub connection_ended: bool,
 }
 
+pub struct BackgroundResult<T> {
+    pub value: T,
+    pub outcome: Result<SessionOutcome, SessionFailure>,
+}
+
 /// Classify a background owner operation without conflating waiting, unmounting, self-join,
 /// external detach, and bounded detach after a live connection.
 pub fn background_outcome(
@@ -161,6 +170,7 @@ priv struct DestroyClaim {
 
 priv struct SessionState {
     phase: SessionPhase,
+    stop_requested: bool = false,
     dispatch_active: u64,
     destroy_request: Option<bfuser.values.RequestId>,
     destroy_claimed: bool,
@@ -180,11 +190,19 @@ pub linear struct Session {
     priv interrupts: InterruptTracker,
 }
 
+/// Independent stop handle for a scoped background session. It shares the session state
+/// without owning the session, mount, or worker task; call `stop` from the caller thread or
+/// another task while the worker serves.
+pub struct SessionControl {
+    priv state: std.sync.Shared<std.sync.Mutex<SessionState>>,
+}
+
 pub fn Session.new(id: u64) -> Session {
     Session {
         id,
         state: std.sync.Shared.new_mutex(SessionState {
             phase: .Handshaking,
+            stop_requested: false,
             dispatch_active: 0,
             destroy_request: .None,
             destroy_claimed: false,
@@ -232,6 +250,41 @@ pub fn Session.release(move session: Session) {
     std.sync.Shared.release_mutex(move state)
     replies.release()
     interrupts.release()
+}
+
+pub fn Session.control(session: Session) -> SessionControl {
+    SessionControl { state: session.state.share() }
+}
+
+pub fn SessionControl.share(control: SessionControl) -> SessionControl {
+    SessionControl { state: control.state.share() }
+}
+
+/// Request an orderly background stop. New requests are refused with EIO and the serving loop
+/// exits on its next poll, runs the one-shot destroy/finish cleanup, and lets the scoped task
+/// join. Calling stop more than once is idempotent.
+pub fn SessionControl.stop(control: SessionControl) {
+    std.sync.Shared.with_mutex(control.state, { mut state =>
+        state.stop_requested = true
+        if state.phase is .Serving {
+            state.phase = .Destroying
+        }
+    })
+}
+
+pub fn SessionControl.is_stop_requested(control: SessionControl) -> bool {
+    std.sync.Shared.with_mutex(control.state, { state => state.stop_requested })
+}
+
+pub fn SessionControl.is_ready(control: SessionControl) -> bool {
+    std.sync.Shared.with_mutex(control.state, { state =>
+        state.phase is .Serving && state.version is .Some(_)
+    })
+}
+
+pub fn SessionControl.release(move control: SessionControl) {
+    let SessionControl { state } = move control
+    std.sync.Shared.release_mutex(move state)
 }
 
 pub fn Session.id(session: Session) -> u64 {
@@ -688,8 +741,15 @@ priv fn wait_for_incoming(timeout_ns: Option<u64>) -> WaitOutcome needs { Connec
 
 /// Choose the next timed-receive wait. An earlier interrupt retry sets the deadline; an
 /// outstanding reply token bounds the wait by the reply poll interval so a completion from
-/// another session worker can be flushed without another request arriving.
-priv fn next_wait_timeout(session: Session, now_ns: u64) -> Option<u64> {
+/// another session worker can be flushed without another request arriving. Background workers
+/// always bound the wait so an independent stop request is observed while idle.
+priv fn next_wait_timeout(session: Session, now_ns: u64, background: bool) -> Option<u64> {
+    if background {
+        let stopped = std.sync.Shared.with_mutex(session.state, { state => state.stop_requested })
+        if stopped {
+            return .Some(0u64)
+        }
+    }
     let pending = session.replies.pending_replies()
     let queued = session.replies.pending_count()
     if pending == 0u64 && queued > 0u64 {
@@ -700,24 +760,33 @@ priv fn next_wait_timeout(session: Session, now_ns: u64) -> Option<u64> {
     match next_retry {
         .Some(at) => {
             let due_ns = if at > now_ns { at - now_ns } else { 0u64 }
-            if reply_pending {
-                .Some(std.num.min(due_ns, SESSION_REPLY_POLL_NS))
+            let wait = if reply_pending {
+                std.num.min(due_ns, SESSION_REPLY_POLL_NS)
             } else {
-                .Some(due_ns)
+                due_ns
+            }
+            if background {
+                .Some(std.num.min(wait, SESSION_BACKGROUND_POLL_NS))
+            } else {
+                .Some(wait)
             }
         },
-        .None => if reply_pending { .Some(SESSION_REPLY_POLL_NS) } else { .None },
+        .None => {
+            if reply_pending {
+                .Some(SESSION_REPLY_POLL_NS)
+            } else if background {
+                .Some(SESSION_BACKGROUND_POLL_NS)
+            } else {
+                .None
+            }
+        },
     }
 }
 
-/// Run INIT, then serve decoded requests from the connection until the connection closes or
-/// a destroy request ends the session. The connection seam keeps this independent of mounts.
-/// Post-INIT receive and protocol failures still run the one-shot destroy/finish cleanup
-/// before the failure is returned.
-pub fn Session.run(
+priv fn handshake_session(
     session: Session,
     options: bfuser.protocol.InitOptions,
-) -> SessionOutcome needs { Connection, SyncFilesystem, std.sys.Stdio } fails { SessionFailure } {
+) -> () needs { Connection, SyncFilesystem, std.sys.Stdio } fails { SessionFailure } {
     loop {
         let incoming = receive_or_fail()?
         match incoming {
@@ -734,14 +803,31 @@ pub fn Session.run(
             },
         }
     }
+}
+
+priv fn serve_after_init(
+    session: Session,
+    options: bfuser.protocol.InitOptions,
+    background: bool,
+) -> SessionOutcome needs { Connection, SyncFilesystem, std.sys.Stdio } fails { SessionFailure } {
+    let _ = options
     let serving = true
     let failure: Option<SessionFailure> = .None
     while serving {
+        let should_stop = if background {
+            std.sync.Shared.with_mutex(session.state, { state => state.stop_requested })
+        } else {
+            false
+        }
+        if should_stop {
+            serving = false
+            continue
+        }
         let _ = Session.flush_replies(session)
         let now_ns = std.perf.now_ns()
         let _ = Session.poll_interrupts(session, now_ns)
         let _ = Session.flush_replies(session)
-        let timeout = next_wait_timeout(session, std.perf.now_ns())
+        let timeout = next_wait_timeout(session, std.perf.now_ns(), background)
         match wait_for_incoming(timeout) {
             .Timeout => continue,
             .Failed(error) => {
@@ -803,6 +889,182 @@ pub fn Session.run(
                 destroyed,
             }
         },
+    }
+}
+
+/// Run INIT, then serve decoded requests from the connection until the connection closes or
+/// a destroy request ends the session. The connection seam keeps this independent of mounts.
+/// Post-INIT receive and protocol failures still run the one-shot destroy/finish cleanup
+/// before the failure is returned.
+pub fn Session.run(
+    session: Session,
+    options: bfuser.protocol.InitOptions,
+) -> SessionOutcome needs { Connection, SyncFilesystem, std.sys.Stdio } fails { SessionFailure } {
+    let handshake_result: Result<(), SessionFailure> = try { handshake_session(session, options)? }
+    match handshake_result {
+        .Ok(()) => (),
+        .Err(failure) => fail failure,
+    }
+    serve_after_init(session, options, false)?
+}
+
+/// Serve on a scoped background worker after the INIT handshake has completed. This is a
+/// single session worker on one OS task; `n_threads` is not implemented here. The caller
+/// retains `SessionControl` to stop the loop and joins the task on scope exit.
+priv fn serve_background(
+    session: Session,
+    options: bfuser.protocol.InitOptions,
+) -> SessionOutcome needs { Connection, SyncFilesystem, std.sys.Stdio } fails { SessionFailure } {
+    serve_after_init(session, options, true)?
+}
+
+/// Run INIT synchronously, then serve on one scoped worker while `body` runs on the caller's
+/// thread. The caller gets an independent `SessionControl` and a borrowed context value to
+/// request stop or inspect its own state. When `body` returns (or its result is produced),
+/// the worker is stopped and joined exactly once and the one-shot destroy/finish cleanup runs
+/// inside that worker. The worker owns the session and releases it after joining. Returning
+/// an error from `body` is represented by its value (for example `Result<T, E>`), so cleanup
+/// always runs.
+@inline
+pub fn Session.with_background_context<T: ?Discard, C: ?Discard>(
+    move session: Session,
+    options: bfuser.protocol.InitOptions,
+    context: C,
+    body: |SessionControl, C| -> T from { body },
+) -> BackgroundResult<T> needs {
+    Connection,
+    SyncFilesystem,
+    std.sys.Stdio,
+    std.tasks.Tasks,
+} fails { SessionFailure } {
+    let handshake_result: Result<(), SessionFailure> = try { handshake_session(session, options)? }
+    match handshake_result {
+        .Ok(()) => (),
+        .Err(failure) => {
+            Session.release(move session)
+            fail failure
+        },
+    }
+    let control = Session.control(session)
+    defer SessionControl.release(move control)
+    let channel = std.sync.Channel.new<Session>(1)
+    scope {
+        let worker = fork {
+            let received: Option<Session> = try {
+                .Some(channel.recv()?)
+            } catch {
+                std.sync.ChannelClosed { .. } => .None
+            }
+            let result: Result<SessionOutcome, SessionFailure> = match received {
+                .Some(moved) => {
+                    let served: Result<SessionOutcome, SessionFailure> = try {
+                        serve_background(moved, options)?
+                    }
+                    Session.release(move moved)
+                    served
+                },
+                .None => Result<SessionOutcome, SessionFailure>.Err(SessionFailure.Protocol),
+            }
+            result
+        }
+        let sent_ok = match channel.send(move session) {
+            .Ok(()) => true,
+            .Err(.Full { item }) => {
+                Session.release(move item)
+                std.sync.Channel.close(channel)
+                false
+            },
+            .Err(.Closed { item }) => {
+                Session.release(move item)
+                false
+            },
+        }
+        if !sent_ok {
+            let failed = std.tasks.Task.join_ok(move worker)
+            let _ = failed
+            std.sync.Channel.close_drain(move channel, |move item| {
+                Session.release(move item)
+            })
+            fail SessionFailure.Protocol
+        }
+        let value = body(control, context)
+        SessionControl.stop(control)
+        let worker_result = std.tasks.Task.join_ok(move worker)
+        std.sync.Channel.close_drain(move channel, |move item| {
+            Session.release(move item)
+        })
+        BackgroundResult { value, outcome: worker_result }
+    }
+}
+
+@inline
+pub fn Session.with_background<T: ?Discard>(
+    move session: Session,
+    options: bfuser.protocol.InitOptions,
+    body: |SessionControl| -> T from { body },
+) -> BackgroundResult<T> needs {
+    Connection,
+    SyncFilesystem,
+    std.sys.Stdio,
+    std.tasks.Tasks,
+} fails { SessionFailure } {
+    let handshake_result: Result<(), SessionFailure> = try { handshake_session(session, options)? }
+    match handshake_result {
+        .Ok(()) => (),
+        .Err(failure) => {
+            Session.release(move session)
+            fail failure
+        },
+    }
+    let control = Session.control(session)
+    defer SessionControl.release(move control)
+    let channel = std.sync.Channel.new<Session>(1)
+    scope {
+        let worker = fork {
+            let received: Option<Session> = try {
+                .Some(channel.recv()?)
+            } catch {
+                std.sync.ChannelClosed { .. } => .None
+            }
+            let result: Result<SessionOutcome, SessionFailure> = match received {
+                .Some(moved) => {
+                    let served: Result<SessionOutcome, SessionFailure> = try {
+                        serve_background(moved, options)?
+                    }
+                    Session.release(move moved)
+                    served
+                },
+                .None => Result<SessionOutcome, SessionFailure>.Err(SessionFailure.Protocol),
+            }
+            result
+        }
+        let sent_ok = match channel.send(move session) {
+            .Ok(()) => true,
+            .Err(.Full { item }) => {
+                Session.release(move item)
+                std.sync.Channel.close(channel)
+                false
+            },
+            .Err(.Closed { item }) => {
+                Session.release(move item)
+                false
+            },
+        }
+        if !sent_ok {
+            let failed = std.tasks.Task.join_ok(move worker)
+            let _ = failed
+            std.sync.Channel.close_drain(move channel, |move item| {
+                Session.release(move item)
+            })
+            fail SessionFailure.Protocol
+        }
+        let value = body(control)
+        SessionControl.stop(control)
+        let worker_result = std.tasks.Task.join_ok(move worker)
+        std.sync.Channel.close_drain(move channel, |move item| {
+            Session.release(move item)
+        })
+        BackgroundResult { value, outcome: worker_result }
     }
 }
 
