@@ -2,6 +2,7 @@ namespace bfuser.examples.simple
 
 priv const BLOCK_SIZE: u32 = 512
 priv const MAX_NAME_LENGTH: u64 = 255
+priv const MAX_SYMLINK_TARGET: u64 = 4095
 priv const MAX_FILE_SIZE: u64 = 1024 * 1024 * 1024 * 1024
 priv const TOTAL_BLOCKS: u64 = 2048
 priv const TOTAL_FILES: u64 = 1024
@@ -233,6 +234,21 @@ priv fn validate_name(name: [u8]) -> () fails { bfuser.errno.Errno } {
     ()
 }
 
+priv fn validate_symlink_target(target: [u8]) -> () fails { bfuser.errno.Errno } {
+    if target.len() == 0 {
+        fail bfuser.errno.Errno.ENOENT
+    }
+    if target.len() > MAX_SYMLINK_TARGET {
+        fail bfuser.errno.Errno.ENAMETOOLONG
+    }
+    for i in 0..target.len() {
+        if target[i] == 0 {
+            fail bfuser.errno.Errno.EINVAL
+        }
+    }
+    ()
+}
+
 priv fn creation_perm(creation: bfuser.filesystem.Creation) -> bfuser.flags.Mode {
     let raw = (creation.mode.bits & (0o7777 ^ creation.umask.bits) & 0o1777).to_u32()
     bfuser.flags.Mode.permissions_of(raw)
@@ -425,6 +441,15 @@ priv fn getattr(state: view SimpleState, ino: bfuser.values.INodeNo) -> bfuser.f
     attr_reply(node_attr(state.nodes[index]))
 }
 
+priv fn readlink(state: view SimpleState, ino: bfuser.values.INodeNo) -> bfuser.filesystem.DataReply fails { bfuser.errno.Errno } {
+    let index = require_node(state, ino)?
+    let node = state.nodes[index]
+    if node.kind != .Symlink {
+        fail bfuser.errno.Errno.EINVAL
+    }
+    .Bytes(node.data.clone())
+}
+
 priv fn setattr(mut state: SimpleState, req: bfuser.filesystem.RequestContext, ino: bfuser.values.INodeNo, handle: Option<bfuser.values.FileHandle>, changes: bfuser.values.SetAttr, kill_suid_gid: bool) -> bfuser.filesystem.AttrReply fails { bfuser.errno.Errno } {
     let index = require_node(state, ino)?
     let now = tick_time(mut state)
@@ -599,6 +624,50 @@ priv fn mkdir(mut state: SimpleState, req: bfuser.filesystem.RequestContext, cre
         mtime: now,
         ctime: now,
         data: [],
+        children: [],
+        live: true,
+    })
+    insert_child_sorted(mut state, parent_index, new_ino)
+    entry_reply(node_attr(state.nodes[new_ino - 1]))
+}
+
+priv fn symlink(mut state: SimpleState, req: bfuser.filesystem.RequestContext, parent: bfuser.values.INodeNo, name: [u8], target: [u8], owner: bfuser.values.Owner, _security_contexts: [bfuser.filesystem.SecurityContext]) -> bfuser.filesystem.EntryReply fails { bfuser.errno.Errno } {
+    validate_name(name)?
+    validate_symlink_target(target)?
+    let parent_index = require_node(state, parent)?
+    let parent_node = state.nodes[parent_index]
+    if parent_node.kind != .Directory {
+        fail bfuser.errno.Errno.ENOTDIR
+    }
+    if !allowed(req, parent_node, bfuser.flags.AccessFlags.W_OK) {
+        fail bfuser.errno.Errno.EACCES
+    }
+    if find_child(state, parent_index, name) is .Some(_) {
+        fail bfuser.errno.Errno.EEXIST
+    }
+    let new_ino = state.nodes.len() + 1
+    let gid = child_gid(parent_node, owner)
+    let name_bytes = name.to_vec()
+    let target_bytes = target.to_vec()
+    let target_size = target_bytes.len()
+    let now = tick_time(mut state)
+    state.nodes[parent_index].mtime = now
+    state.nodes[parent_index].ctime = now
+    state.nodes.push(SimpleNode {
+        ino: new_ino,
+        parent: parent.value,
+        name: name_bytes,
+        kind: .Symlink,
+        perm: bfuser.flags.Mode.permissions_of(0o777),
+        uid: owner.uid,
+        gid,
+        nlink: 1,
+        open_handles: 0,
+        size: target_size,
+        atime: now,
+        mtime: now,
+        ctime: now,
+        data: target_bytes,
         children: [],
         live: true,
     })
@@ -910,6 +979,10 @@ pub layer Filesystem.Simple(move state: Shared<Mutex<SimpleState>>): bfuser.file
         Shared.with_mutex(state, { s => getattr(s, ino)? })
     }
 
+    fn readlink(_req: bfuser.filesystem.RequestContext, ino: bfuser.values.INodeNo) -> bfuser.filesystem.DataReply fails { bfuser.errno.Errno } {
+        Shared.with_mutex(state, { s => readlink(s, ino)? })
+    }
+
     fn setattr(req: bfuser.filesystem.RequestContext, ino: bfuser.values.INodeNo, handle: Option<bfuser.values.FileHandle>, changes: bfuser.values.SetAttr, kill_suid_gid: bool) -> bfuser.filesystem.AttrReply fails { bfuser.errno.Errno } {
         Shared.with_mutex(state, { mut s => setattr(mut s, req, ino, handle, changes, kill_suid_gid)? })
     }
@@ -924,6 +997,10 @@ pub layer Filesystem.Simple(move state: Shared<Mutex<SimpleState>>): bfuser.file
 
     fn mkdir(req: bfuser.filesystem.RequestContext, creation: bfuser.filesystem.Creation, name: [u8]) -> bfuser.filesystem.EntryReply fails { bfuser.errno.Errno } {
         Shared.with_mutex(state, { mut s => mkdir(mut s, req, creation, name)? })
+    }
+
+    fn symlink(req: bfuser.filesystem.RequestContext, parent: bfuser.values.INodeNo, name: [u8], target: [u8], owner: bfuser.values.Owner, security_contexts: [bfuser.filesystem.SecurityContext]) -> bfuser.filesystem.EntryReply fails { bfuser.errno.Errno } {
+        Shared.with_mutex(state, { mut s => symlink(mut s, req, parent, name, target, owner, security_contexts)? })
     }
 
     fn unlink(req: bfuser.filesystem.RequestContext, parent: bfuser.values.INodeNo, name: [u8]) -> () fails { bfuser.errno.Errno } {

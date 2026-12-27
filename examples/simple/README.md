@@ -33,7 +33,7 @@ Supported flags:
   mount. On startup it removes stale `.simple-state.json.blood-tmp-*` files,
   treats unlinked open inodes as unlinked after restart, and refuses to
   overwrite a snapshot that is malformed or in an unsupported format. The
-  snapshot stores inode metadata and file contents in Blood-native JSON with
+  snapshot stores inode metadata, file contents, and symlink targets in Blood-native JSON with
   base64 byte fields. It is not the upstream Rust `superblock`, `inodes`,
   `contents`, or MessagePack layout. Mutating callbacks persist a candidate
   tree before replacing the live tree, so an I/O failure answers `EIO` without
@@ -83,7 +83,16 @@ examples/simple/persistence_smoke.sh
 examples/simple/persistence_smoke.sh --async
 ```
 
-Both need Linux, `/dev/fuse`, and either direct mount permission or a working
+[`symlink_smoke.sh`](symlink_smoke.sh) checks create, `readlink`, rename, and
+unlink for in-memory and `--data-dir` symlinks, including target bytes across a
+remount:
+
+```sh
+examples/simple/symlink_smoke.sh
+examples/simple/symlink_smoke.sh --async
+```
+
+These need Linux, `/dev/fuse`, and either direct mount permission or a working
 `fusermount3`/`fusermount` helper. `--auto-unmount` sets the `All` ACL, which
 mounts with `allow_other`; a non-root helper mount therefore also needs
 `user_allow_other` in `/etc/fuse.conf`. They are not part of the mount-free CI
@@ -105,12 +114,16 @@ by issue #14:
   `--data-dir`, `--auto-unmount`, and `--async` (session-thread), but rejects
   `--suid`, `--dev`, `--idmap`, and `--posix-acl`; it does not silently accept
   those ACL, idmap, or device effects.
-- The in-memory layer also lacks the extended simple callbacks and effects
-  needed by `pjdfstest`/`xfstests`: symlink, hard link, mknod, tmpfile, xattr
-  and POSIX ACL operations, locks, bmap, ioctl, poll, fallocate, lseek,
-  copy_file_range, syncfs, readdirplus, statx, and durable/backing-file
+- The in-memory layer implements `symlink`/`readlink` with raw Unix names and
+  targets, 0777 metadata, and rename/unlink compatibility, and the durable
+  snapshot stores the target bytes. It still lacks the extended simple
+  callbacks and effects needed by `pjdfstest`/`xfstests`: hard link, mknod,
+  tmpfile, xattr and POSIX ACL operations, locks, bmap, ioctl, poll, fallocate,
+  lseek, copy_file_range, syncfs, readdirplus, statx, and durable/backing-file
   semantics. Those callbacks stay at their explicit defaults and are not
-  converted into no-ops here.
+  converted into no-ops here. Symlink targets are returned verbatim for kernel
+  traversal; this package does not add a userspace resolver or claim full POSIX
+  symlink coverage.
 
 The durable `--data-dir` slice has mount-free tests and local Linux arm64
 sync/async persistence smoke evidence. Full live-sync and live-session-thread
