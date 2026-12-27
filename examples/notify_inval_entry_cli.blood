@@ -1,0 +1,197 @@
+namespace bfuser.examples.notify_inval_entry_cli
+
+pub const USAGE: str = "usage: bfuser-example-notify-inval-entry [--mount-point DIR | DIR] [--auto-unmount] [--allow-root] [--n-threads 1] [-o OPTION] [-t|--timeout SECONDS] [-u|--update-interval SECONDS] [-n|--no-notify] [--only-expire]"
+
+pub struct EntryNotifyArgs {
+    pub mountpoint: str,
+    pub auto_unmount: bool,
+    pub allow_root: bool,
+    pub options: Vec<str>,
+    pub timeout: bfuser.filesystem.CacheTime,
+    pub update_interval_ns: u64,
+    pub no_notify: bool,
+    pub only_expire: bool,
+}
+
+pub enum EntryNotifyCli {
+    Help,
+    Serve(EntryNotifyArgs),
+    Error(str),
+}
+
+priv fn parse_worker_count(text: str) -> Option<u64> {
+    let parsed: u64 = try {
+        std.num.parse_u64(text)?
+    } catch {
+        std.Malformed { .. } | std.Overflow { .. } => return .None,
+    };
+    .Some(parsed)
+}
+
+priv fn parse_seconds(text: str) -> Option<u64> {
+    let seconds: f64 = try {
+        std.num.parse_f64(text)?
+    } catch {
+        std.Malformed { .. } => return .None,
+    };
+    if !(seconds >= 0.0) || seconds > 3600.0 {
+        return .None
+    }
+    .Some((seconds * 1_000_000_000.0).to_u64())
+}
+
+priv fn parse_cache_time(text: str) -> Option<bfuser.filesystem.CacheTime> {
+    let total_ns = parse_seconds(text)
+    let .Some(value) = total_ns else {
+        return .None
+    };
+    .Some(bfuser.filesystem.CacheTime {
+        seconds: value / 1_000_000_000u64,
+        nanoseconds: std.time.Nano((value % 1_000_000_000u64).to_u32()),
+    })
+}
+
+priv fn is_option(arg: str) -> bool {
+    arg.len() > 1 && arg.byte(0) == 45
+}
+
+pub fn parse(args: [str]) -> EntryNotifyCli {
+    let mountpoint: Option<str> = .None
+    let auto_unmount = false
+    let allow_root = false
+    let options: Vec<str> = []
+    let timeout = bfuser.filesystem.CacheTime { seconds: 5, nanoseconds: std.time.Nano(0) }
+    let update_interval_ns = 1_000_000_000u64
+    let no_notify = false
+    let only_expire = false
+    let index = 0u64
+    while index < args.len() {
+        let arg = args[index]
+        if arg == "-h" || arg == "--help" {
+            return .Help
+        } else if arg == "--mount-point" {
+            if index + 1 >= args.len() {
+                return .Error("--mount-point requires a directory")
+            }
+            if mountpoint is .Some(_) {
+                return .Error("mount point given more than once")
+            }
+            let value = args[index + 1]
+            if value.len() == 0 {
+                return .Error("--mount-point requires a directory")
+            }
+            mountpoint = .Some(value.clone())
+            index += 2
+        } else if arg.starts_with("--mount-point=") {
+            let value = arg[14..]
+            if value.len() == 0 {
+                return .Error("--mount-point requires a directory")
+            }
+            if mountpoint is .Some(_) {
+                return .Error("mount point given more than once")
+            }
+            mountpoint = .Some(value.clone())
+            index += 1
+        } else if arg == "--auto-unmount" {
+            auto_unmount = true
+            index += 1
+        } else if arg == "--allow-root" {
+            allow_root = true
+            index += 1
+        } else if arg == "-o" || arg == "--option" {
+            if index + 1 >= args.len() {
+                return .Error("--option requires a value")
+            }
+            options.push(args[index + 1].clone())
+            index += 2
+        } else if arg.starts_with("--option=") {
+            options.push(arg[9..].clone())
+            index += 1
+        } else if arg == "--n-threads" || arg.starts_with("--n-threads=") {
+            let text: str = ""
+            if arg == "--n-threads" {
+                if index + 1 >= args.len() {
+                    return .Error("--n-threads requires a worker count")
+                }
+                text = args[index + 1]
+                index += 2
+            } else {
+                text = arg[12..]
+                index += 1
+            }
+            let count = parse_worker_count(text)
+            let .Some(value) = count else {
+                return .Error("--n-threads requires a positive integer")
+            };
+            if value != 1 {
+                return .Error("--n-threads supports only one worker")
+            }
+        } else if arg == "-t" || arg == "--timeout" || arg.starts_with("--timeout=") {
+            let text: str = ""
+            if arg == "-t" || arg == "--timeout" {
+                if index + 1 >= args.len() {
+                    return .Error("--timeout requires seconds")
+                }
+                text = args[index + 1]
+                index += 2
+            } else {
+                text = arg[10..]
+                index += 1
+            }
+            let parsed = parse_cache_time(text)
+            let .Some(value) = parsed else {
+                return .Error("--timeout requires nonnegative seconds")
+            };
+            timeout = value
+        } else if arg == "-u" || arg == "--update-interval" || arg.starts_with("--update-interval=") {
+            let text: str = ""
+            if arg == "-u" || arg == "--update-interval" {
+                if index + 1 >= args.len() {
+                    return .Error("--update-interval requires seconds")
+                }
+                text = args[index + 1]
+                index += 2
+            } else {
+                text = arg[18..]
+                index += 1
+            }
+            let parsed = parse_seconds(text)
+            let .Some(value) = parsed else {
+                return .Error("--update-interval requires nonnegative seconds")
+            };
+            update_interval_ns = value
+        } else if arg == "-n" || arg == "--no-notify" {
+            no_notify = true
+            index += 1
+        } else if arg == "--only-expire" {
+            only_expire = true
+            index += 1
+        } else if arg == "--clone-fd" {
+            return .Error("--clone-fd is not supported: only one session worker is available")
+        } else if is_option(arg) {
+            return .Error("unsupported option: $arg")
+        } else {
+            if arg.len() == 0 {
+                return .Error("mount point must not be empty")
+            }
+            if mountpoint is .Some(_) {
+                return .Error("mount point given more than once")
+            }
+            mountpoint = .Some(arg.clone())
+            index += 1
+        }
+    }
+    let .Some(mountpoint) = mountpoint else {
+        return .Error("missing mount point")
+    };
+    .Serve(EntryNotifyArgs {
+        mountpoint,
+        auto_unmount,
+        allow_root,
+        options,
+        timeout,
+        update_interval_ns,
+        no_notify,
+        only_expire,
+    })
+}

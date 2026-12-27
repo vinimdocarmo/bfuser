@@ -20,6 +20,17 @@ pub struct EntryClockState {
     priv name: Vec<u8>,
     priv timeout: bfuser.filesystem.CacheTime,
     priv lookup_count: u64,
+    priv notifier_offer: Option<bfuser.examples.live_notifier.NotifierOffer> = .None,
+}
+
+/// Notifier metadata captured during a mounted session's INIT, if available.
+pub fn EntryClockState.notifier(
+    state: Shared<Mutex<EntryClockState>>,
+) -> Option<bfuser.notifier.Notifier> {
+    Shared.with_mutex(state, { s => match s.notifier_offer {
+        .Some(offer) => .Some(bfuser.examples.live_notifier.NotifierOffer.notifier(offer)),
+        .None => .None,
+    } })
 }
 
 priv fn entry_name(seconds: u64) -> str {
@@ -187,6 +198,17 @@ pub fn update_name(
 
 /// The upstream `notify_inval_entry` clock filesystem author layer.
 pub layer Filesystem.EntryClock(move state: Shared<Mutex<EntryClockState>>): bfuser.filesystem.Filesystem {
+    fn init(
+        _req: bfuser.filesystem.RequestContext,
+        mut config: bfuser.filesystem.KernelConfig,
+    ) -> () fails { bfuser.filesystem.InitError } {
+        Shared.with_mutex(state, { mut s => {
+            s.notifier_offer = .Some(
+                bfuser.examples.live_notifier.NotifierOffer.from_config(config),
+            )
+        } })
+    }
+
     fn lookup(
         _req: bfuser.filesystem.RequestContext,
         parent: bfuser.values.INodeNo,
