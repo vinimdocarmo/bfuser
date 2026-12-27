@@ -9,14 +9,14 @@ variant): see
 and
 [`PJDFS-async-arm64-20261227-a`](../../docs/parity/evidence/PJDFS-async-arm64-20261227-a.md).
 Those are not parity passes. The separate hosted live CI lane ran the root live
-tests, unprivileged helper case, and supported hello/null/simple smoke and
-persistence commands; its latest x86-64 evidence is recorded in
-[`L-sync-x64-20261227-b`](../../docs/parity/evidence/L-sync-x64-20261227-b.md)
+tests, unprivileged helper case, and all example smoke commands; its latest
+per-target evidence is recorded in
+[`L-sync-x64-20261227-c`](../../docs/parity/evidence/L-sync-x64-20261227-c.md)
 and
-[`L-sync-arm64-20261227-c`](../../docs/parity/evidence/L-sync-arm64-20261227-c.md)
-(run 52110121016 at `9a9798c`). The notifier entry-invalidation test printed
-the only ABI diagnostic, scoped to that test and hosted kernels. Pinned POSIX
-suites remain pending.
+[`L-sync-arm64-20261227-e`](../../docs/parity/evidence/L-sync-arm64-20261227-e.md)
+(run 52118219591 at `6ceefa1`: 46 root-lane rows plus unprivileged helper row,
+47 total, 0 not-applicable, passthrough probe supported). Notifier tests printed
+the scoped ABI diagnostics. Pinned POSIX suites remain pending.
 
 Blocked POSIX work remains until the bfuser examples and a mount fixture exist:
 bind one of the compatible fixture commands to the bfuser example filesystem,
@@ -184,25 +184,24 @@ touch a real mount.
   missing prerequisites or empty/skipped selections as `not-verified`/fail,
   and keeps pinned POSIX suites separate. The root lane still runs and reports
   even if the unprivileged case cannot run, and the job fails if either step
-  fails. The root lane now includes the newly runnable example smokes
-  (dedicated async_hello, simple symlink/hardlink, ioctl, poll_client, poll,
-  notification, and passthrough examples); passthrough/passthrough_fork cases
-  are gated by `probe-fuse-passthrough.sh`, which checks the live kernel INIT
-  offer and
-  `FUSE_DEV_IOC_BACKING_OPEN`, recording absent optional support as
-  `not-applicable` with probe evidence rather than failing a valid kernel or
-  passing a skipped effect. Those cases and the probe await the next hosted
-  run. Latest hosted run
-  [52110121016](https://github.com/vinimdocarmo/bfuser/actions/runs/52110121016)
-  passed on both targets at `9a9798c` with 9/9 root-live aggregate, the
-  unprivileged helper fallback, and eleven smoke/persistence cases; the records
-  are
-  [`L-sync-x64-20261227-b`](../../docs/parity/evidence/L-sync-x64-20261227-b.md)
+  fails. The root lane includes the runnable example smokes (dedicated
+  async_hello, simple symlink/hardlink/persistence/worker/suid-dev, ioctl,
+  poll_client, poll, notification, and passthrough/passthrough_fork examples);
+  passthrough cases are gated by `probe-fuse-passthrough.sh`, which checks the
+  live kernel INIT offer and `FUSE_DEV_IOC_BACKING_OPEN`, recording absent
+  optional support as `not-applicable` with probe evidence rather than failing
+  a valid kernel or passing a skipped effect. Latest hosted run
+  [52118219591](https://github.com/vinimdocarmo/bfuser/actions/runs/52118219591)
+  passed on both targets at `6ceefa1` with 46 root-lane rows (14/14 root-live
+  aggregate + 45 smoke commands) plus unprivileged helper, 47 total rows, 0
+  not-applicable, and probe `result=supported`; records are
+  [`L-sync-x64-20261227-c`](../../docs/parity/evidence/L-sync-x64-20261227-c.md)
   and
-  [`L-sync-arm64-20261227-c`](../../docs/parity/evidence/L-sync-arm64-20261227-c.md).
-  The notifier entry-invalidation test printed the only ABI diagnostic, scoped
-  to that test and hosted kernels. Historical failed arm64 run 52109430119 is
-  kept in those records as a resolved release-race test result.
+  [`L-sync-arm64-20261227-e`](../../docs/parity/evidence/L-sync-arm64-20261227-e.md).
+  Notifier tests printed exact ABI diagnostics scoped to those tests and hosted
+  kernels; per-backing-test ABI/flags were not printed. Historical failed arm64
+  run 52109430119 is kept in those records as a resolved release-race test
+  result.
 - Re-run pjdfstest after the fixture compatibility fixes, and run pinned xfstests
   on disposable Linux x86-64 and arm64 environments with `/dev/fuse`. Record
   kernel, ABI, privilege, mount mode, suite revisions, exclusions, and per-case

@@ -210,35 +210,32 @@ pins `actions/upload-artifact` to the `v4.6.2` commit SHA.
 
 `blood test` discovers `*_tests.blood` files, so executable protocol and session
 tests run in the mount-free workflow. Latest hosted mount-free run
-[52110121008](https://github.com/vinimdocarmo/bfuser/actions/runs/52110121008)
-passed on both native targets at revision `9a9798c`: `blood check` was ok,
+[52118219616](https://github.com/vinimdocarmo/bfuser/actions/runs/52118219616)
+passed on both native targets at revision `6ceefa1`: `blood check` was ok,
 `blood lint` completed with one `advice lint[unmarked_copy]` message (advice
-only), and 331 mount-free tests passed per target (`skipped=0`). That run does
+only), and 348 mount-free tests passed per target (`skipped=0`). That run does
 not map individual rows in the parity matrix; one local Linux arm64 mount-free
 run is recorded in [D-arm64-20261227-a](parity/evidence/D-arm64-20261227-a.md)
 for deterministic protocol cells only.
 
 Latest hosted [Live Linux CI run
-52110121016](https://github.com/vinimdocarmo/bfuser/actions/runs/52110121016)
-passed on both hosted `linux-x64` and `linux-arm64` at `9a9798c`: the root
-live-tagged aggregate was 9/9 with no skips, the unprivileged helper fallback
-case passed as uid 1001 with `CapEff 0`, both synchronous and session-thread
-persistence smoke cases passed, and all smoke cases exited 0. The root aggregate
-includes two-worker shared-FD and cloned-FD background tests, and the backing
-test passed after the release-race fix in `9a9798c`. Its per-target records are
-[L-sync-x64-20261227-b](parity/evidence/L-sync-x64-20261227-b.md) and
-[L-sync-arm64-20261227-c](parity/evidence/L-sync-arm64-20261227-c.md). The
-notifier entry-invalidation test printed the only ABI diagnostic: negotiated
-7.45, offered flags `0x5ff73fffffb`, reply flags `0x60408021`, negotiated flags
-`0x20408021`, kernel capabilities `0x5ff33fffffb` on both hosted kernels; this
-is scoped to that test and those kernels, not an all-kernel assumption. The
-backing test did not print its own ABI or flags. Historical failed arm64 run
+52118219591](https://github.com/vinimdocarmo/bfuser/actions/runs/52118219591)
+passed on both hosted `linux-x64` and `linux-arm64` at `6ceefa1`:
+`results.tsv` has 46 root-lane rows (root-live-tests aggregate picked/executed/passed
+14/14 plus 45 example smoke commands) and the separate unprivileged helper row
+passed, 47 total rows all `pass` with exit status 0. `optional_not_applicable_cases=0`,
+and the passthrough probe on both targets reported `result=supported` (init
+offer 7.45, `FUSE_PASSTHROUGH` offered, `backing_open id=1`, close ok). Its
+per-target records are
+[L-sync-x64-20261227-c](parity/evidence/L-sync-x64-20261227-c.md) and
+[L-sync-arm64-20261227-e](parity/evidence/L-sync-arm64-20261227-e.md).
+Notifier tests printed exact observed ABI diagnostics (entry invalidation,
+delete, inc_epoch, prune, resend): negotiated 7.45, offered flags
+`0x5ff73fffffb`, reply flags `0x60408021`, negotiated flags `0x20408021`, kernel
+capabilities `0x5ff33fffffb` on both hosted kernels; these are scoped to those
+tests and kernels, not all-kernel assumptions. Historical failed arm64 run
 [52109430119](https://github.com/vinimdocarmo/bfuser/actions/runs/52109430119)
-is retained in the latest records as a resolved test-race result. The later
-dedicated `async_hello`, simple symlink/hardlink, ioctl, poll_client, poll,
-notification, and passthrough example smoke cases plus the passthrough
-prerequisite probe were added after that run and await the next hosted live
-run. Pinned pjdfstest and
+remains preserved as a resolved test-race result. Pinned pjdfstest and
 fuse-xfstests were reported separately as `not-run-fixture-incompatible` and
 remain pending; the canonical fetched consumer was not exercised. Full live
 async coverage, feature-specific live rows, and parity row outcomes remain

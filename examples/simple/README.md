@@ -159,10 +159,10 @@ by issue #14:
   userspace resolver or claim full POSIX symlink or hard-link coverage beyond
   these callback paths.
 
-The durable `--data-dir` slice has mount-free tests and hosted Linux x64/arm64
-synchronous and session-thread async persistence smoke evidence in
-[`L-sync-x64-20261227-b`](../../docs/parity/evidence/L-sync-x64-20261227-b.md)
-and [`L-sync-arm64-20261227-c`](../../docs/parity/evidence/L-sync-arm64-20261227-c.md).
-Symlink and hard-link callbacks have mount-free tests and local arm64 smoke
-evidence. Full live-sync and live-session-thread suites, extended fixture
-compatibility, and canonical consumer evidence remain in #14.
+The durable `--data-dir` slice, symlink callbacks, and hard-link callbacks have
+mount-free tests and hosted Linux x64/arm64 live smoke evidence in
+[`L-sync-x64-20261227-c`](../../docs/parity/evidence/L-sync-x64-20261227-c.md)
+and [`L-sync-arm64-20261227-e`](../../docs/parity/evidence/L-sync-arm64-20261227-e.md)
+(sync and session-thread async, workers, persistence, symlink, hardlink, and
+`--suid --dev` cases). Full live-sync and live-session-thread suites, extended
+fixture compatibility, and canonical consumer evidence remain in #14.
