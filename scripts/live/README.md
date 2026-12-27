@@ -8,24 +8,30 @@ no exclusions using `examples/simple --data-dir --suid --dev --auto-unmount`
 ([`PJDFS-sync-arm64-20261227-b`](../../docs/parity/evidence/PJDFS-sync-arm64-20261227-b.md)
 and
 [`PJDFS-async-arm64-20261227-b`](../../docs/parity/evidence/PJDFS-async-arm64-20261227-b.md)).
-A hosted pjdfstest run and evidence record are still pending. `fuse-xfstests`
-remains unbound pending fixture compatibility. A local arm64 fuse-xfstests
-baseline at `06551c1` recorded bounded sync and async failures: both main phases
-timed out, `--idmap`/`--posix-acl` probes are rejected by `examples/simple`, and
-the runner did not reach the idmapped/ACL phases; see
+The hosted required step now passes both variants on both targets at `41a3baf`
+with 205 files and 2,732 assertions each:
+[`PJDFS-sync-x64`](../../docs/parity/evidence/PJDFS-sync-x64-20261227-a.md),
+[`PJDFS-async-x64`](../../docs/parity/evidence/PJDFS-async-x64-20261227-a.md),
+[`PJDFS-sync-arm64`](../../docs/parity/evidence/PJDFS-sync-arm64-20261227-c.md),
+and
+[`PJDFS-async-arm64`](../../docs/parity/evidence/PJDFS-async-arm64-20261227-c.md).
+`fuse-xfstests` remains unbound pending fixture compatibility. A local arm64
+fuse-xfstests baseline at `06551c1` recorded bounded sync and async failures:
+both main phases timed out, `--idmap`/`--posix-acl` probes are rejected by
+`examples/simple`, and the runner did not reach the idmapped/ACL phases; see
 [`XFSTESTS-sync-arm64-20261227-a`](../../docs/parity/evidence/XFSTESTS-sync-arm64-20261227-a.md)
 and
 [`XFSTESTS-async-arm64-20261227-a`](../../docs/parity/evidence/XFSTESTS-async-arm64-20261227-a.md).
 Those are not parity passes. The hosted live CI lane runs root live tests, the
 unprivileged helper case, the host suite, and all example smoke commands; its
 latest per-target evidence is recorded in
-[`L-sync-x64-20261227-c`](../../docs/parity/evidence/L-sync-x64-20261227-c.md)
+[`L-sync-x64-20261227-d`](../../docs/parity/evidence/L-sync-x64-20261227-d.md)
 and
-[`L-sync-arm64-20261227-e`](../../docs/parity/evidence/L-sync-arm64-20261227-e.md)
-(run 52118219591 at `6ceefa1`: 46 root-lane rows plus unprivileged helper row,
-47 total, 0 not-applicable, passthrough probe supported). Notifier tests printed
-the scoped ABI diagnostics. The separate pjdfstest CI step awaits its first
-hosted run.
+[`L-sync-arm64-20261227-f`](../../docs/parity/evidence/L-sync-arm64-20261227-f.md)
+(run 52123959641 at `41a3baf`: 46 root-lane rows plus unprivileged helper row,
+47 total, host-suite config-absent 4/4 and config-active 3/3, 0 not-applicable,
+passthrough probe supported). Notifier tests printed the scoped ABI
+diagnostics.
 
 Blocked `fuse-xfstests` work remains until the example supports the remaining
 fixture flags and idmapped/ACL groups on Linux x86-64 and arm64 with `/dev/fuse`
@@ -240,22 +246,29 @@ touch a real mount.
   live kernel INIT offer and `FUSE_DEV_IOC_BACKING_OPEN`, recording absent
   optional support as `not-applicable` with probe evidence rather than failing
   a valid kernel or passing a skipped effect. Latest hosted run
-  [52118219591](https://github.com/vinimdocarmo/bfuser/actions/runs/52118219591)
-  passed on both targets at `6ceefa1` with 46 root-lane rows (14/14 root-live
-  aggregate + 45 smoke commands) plus unprivileged helper, 47 total rows, 0
-  not-applicable, and probe `result=supported`; records are
-  [`L-sync-x64-20261227-c`](../../docs/parity/evidence/L-sync-x64-20261227-c.md)
+  [52123959641](https://github.com/vinimdocarmo/bfuser/actions/runs/52123959641)
+  passed on both targets at `41a3baf` with 46 root-lane rows (14/14 root-live
+  aggregate + 45 smoke commands), unprivileged helper (47 total rows),
+  host-suite config-absent 4/4 and config-active 3/3, 0 not-applicable, and
+  probe `result=supported`; records are
+  [`L-sync-x64-20261227-d`](../../docs/parity/evidence/L-sync-x64-20261227-d.md)
   and
-  [`L-sync-arm64-20261227-e`](../../docs/parity/evidence/L-sync-arm64-20261227-e.md).
+  [`L-sync-arm64-20261227-f`](../../docs/parity/evidence/L-sync-arm64-20261227-f.md).
   Notifier tests printed exact ABI diagnostics scoped to those tests and hosted
   kernels; per-backing-test ABI/flags were not printed. Historical failed arm64
   run 52109430119 is kept in those records as a resolved release-race test
   result.
 - The pjdfstest prepare/run steps are bound to `.github/workflows/live-linux.yml`
-  for hosted x86-64 and arm64, but the first hosted pjdfstest run and evidence
-  record are still pending. The bounded arm64 xfstests baselines timed out in
-  the slow full-snapshot persistence main phase, logged an OOM kill around
-  `generic/013` (sync `generic/013` failed exit 137/output mismatch), and cannot
-  honor `--idmap` or `--posix-acl`. Run xfstests on disposable Linux x86-64 and
-  arm64 environments after fixture fixes; bind it only after its contract is
-  met. It is not part of this lane today.
+  for hosted x86-64 and arm64, and their first hosted run passed both variants
+  on both targets at `41a3baf`; records are
+  [`PJDFS-sync-x64`](../../docs/parity/evidence/PJDFS-sync-x64-20261227-a.md),
+  [`PJDFS-async-x64`](../../docs/parity/evidence/PJDFS-async-x64-20261227-a.md),
+  [`PJDFS-sync-arm64`](../../docs/parity/evidence/PJDFS-sync-arm64-20261227-c.md),
+  and
+  [`PJDFS-async-arm64`](../../docs/parity/evidence/PJDFS-async-arm64-20261227-c.md).
+  The bounded arm64 xfstests baselines timed out in the slow full-snapshot
+  persistence main phase, logged an OOM kill around `generic/013` (sync
+  `generic/013` failed exit 137/output mismatch), and cannot honor `--idmap` or
+  `--posix-acl`. Run xfstests on disposable Linux x86-64 and arm64 environments
+  after fixture fixes; bind it only after its contract is met. It is not part of
+  this lane today.

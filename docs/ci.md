@@ -197,8 +197,13 @@ records pjdfstest as `separate-pjdfstest-step` and fuse-xfstests as
 and session-thread async runs through `examples/simple` pass all 2,732 assertions
 each with no exclusions
 ([PJDFS-sync-arm64-20261227-b](parity/evidence/PJDFS-sync-arm64-20261227-b.md),
-[PJDFS-async-arm64-20261227-b](parity/evidence/PJDFS-async-arm64-20261227-b.md));
-hosted pjdfstest and fuse-xfstests remain pending.
+[PJDFS-async-arm64-20261227-b](parity/evidence/PJDFS-async-arm64-20261227-b.md)),
+and the bound hosted step now passes both variants on both targets
+([sync x64](parity/evidence/PJDFS-sync-x64-20261227-a.md),
+[async x64](parity/evidence/PJDFS-async-x64-20261227-a.md),
+[sync arm64](parity/evidence/PJDFS-sync-arm64-20261227-c.md),
+[async arm64](parity/evidence/PJDFS-async-arm64-20261227-c.md));
+fuse-xfstests remains pending and unbound.
 
 ## Runners and prerequisites
 
@@ -257,25 +262,32 @@ pins `actions/upload-artifact` to the `v4.6.2` commit SHA.
 
 `blood test` discovers `*_tests.blood` files, so executable protocol and session
 tests run in the mount-free workflow. Latest hosted mount-free run
-[52118219616](https://github.com/vinimdocarmo/bfuser/actions/runs/52118219616)
-passed on both native targets at revision `6ceefa1`: `blood check` was ok,
+[52123959597](https://github.com/vinimdocarmo/bfuser/actions/runs/52123959597)
+passed on both native targets at revision `41a3baf`: `blood check` was ok,
 `blood lint` completed with one `advice lint[unmarked_copy]` message (advice
-only), and 348 mount-free tests passed per target (`skipped=0`). That run does
+only), and 353 mount-free tests passed per target (`skipped=0`). That run does
 not map individual rows in the parity matrix; one local Linux arm64 mount-free
 run is recorded in [D-arm64-20261227-a](parity/evidence/D-arm64-20261227-a.md)
 for deterministic protocol cells only.
 
 Latest hosted [Live Linux CI run
-52118219591](https://github.com/vinimdocarmo/bfuser/actions/runs/52118219591)
-passed on both hosted `linux-x64` and `linux-arm64` at `6ceefa1`:
+52123959641](https://github.com/vinimdocarmo/bfuser/actions/runs/52123959641)
+passed on both hosted `linux-x64` and `linux-arm64` at `41a3baf`:
 `results.tsv` has 46 root-lane rows (root-live-tests aggregate picked/executed/passed
-14/14 plus 45 example smoke commands) and the separate unprivileged helper row
-passed, 47 total rows all `pass` with exit status 0. `optional_not_applicable_cases=0`,
-and the passthrough probe on both targets reported `result=supported` (init
-offer 7.45, `FUSE_PASSTHROUGH` offered, `backing_open id=1`, close ok). Its
-per-target records are
-[L-sync-x64-20261227-c](parity/evidence/L-sync-x64-20261227-c.md) and
-[L-sync-arm64-20261227-e](parity/evidence/L-sync-arm64-20261227-e.md).
+14/14 plus 45 example smoke commands), the separate unprivileged helper row
+passed (47 total rows), host-suite config-absent passed 4/4 rows and
+config-active passed 3/3 rows, and the separate required pjdfstest step passed
+both sync and async variants with 205 files and 2,732 assertions each, all
+`pass` with exit status 0. `optional_not_applicable_cases=0`, and the passthrough
+probe on both targets reported `result=supported` (init offer 7.45,
+`FUSE_PASSTHROUGH` offered, `backing_open id=1`, close ok). Its per-target
+records are [L-sync-x64-20261227-d](parity/evidence/L-sync-x64-20261227-d.md),
+[L-sync-arm64-20261227-f](parity/evidence/L-sync-arm64-20261227-f.md),
+[PJDFS-sync-x64-20261227-a](parity/evidence/PJDFS-sync-x64-20261227-a.md),
+[PJDFS-async-x64-20261227-a](parity/evidence/PJDFS-async-x64-20261227-a.md),
+[PJDFS-sync-arm64-20261227-c](parity/evidence/PJDFS-sync-arm64-20261227-c.md),
+and
+[PJDFS-async-arm64-20261227-c](parity/evidence/PJDFS-async-arm64-20261227-c.md).
 Notifier tests printed exact observed ABI diagnostics (entry invalidation,
 delete, inc_epoch, prune, resend): negotiated 7.45, offered flags
 `0x5ff73fffffb`, reply flags `0x60408021`, negotiated flags `0x20408021`, kernel
@@ -283,10 +295,10 @@ capabilities `0x5ff33fffffb` on both hosted kernels; these are scoped to those
 tests and kernels, not all-kernel assumptions. Historical failed arm64 run
 [52109430119](https://github.com/vinimdocarmo/bfuser/actions/runs/52109430119)
 remains preserved as a resolved test-race result. The dedicated pjdfstest
-prepare/run steps await the next hosted live run on both targets; fuse-xfstests
-remains pending and unbound. The canonical fetched consumer was not exercised.
-Full live async coverage, feature-specific live rows, and parity row outcomes
-remain pending. Neither workflow marks a parity row as passing.
+prepare/run steps passed on both hosted targets; fuse-xfstests remains pending
+and unbound. The canonical fetched consumer was not exercised. Full live async
+coverage, feature-specific live rows, and parity row outcomes remain pending.
+Neither workflow marks a parity row as passing.
 
 The live workflow's run metadata and per-case results are attached to each run
 as artifacts. A hosted live run becomes evidence only after its run record is

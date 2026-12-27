@@ -169,13 +169,16 @@ by issue #14:
 The durable `--data-dir` slice, symlink callbacks, hard-link callbacks, and
 permission rules have mount-free tests and hosted Linux x64/arm64 live smoke
 evidence in
-[`L-sync-x64-20261227-c`](../../docs/parity/evidence/L-sync-x64-20261227-c.md)
-and [`L-sync-arm64-20261227-e`](../../docs/parity/evidence/L-sync-arm64-20261227-e.md).
-Local arm64 pinned pjdfstest sync and session-thread async runs pass all 2,732
-assertions without upstream exclusions; see the
+[`L-sync-x64-20261227-d`](../../docs/parity/evidence/L-sync-x64-20261227-d.md)
+and [`L-sync-arm64-20261227-f`](../../docs/parity/evidence/L-sync-arm64-20261227-f.md).
+Local arm64 and hosted x64/arm64 pinned pjdfstest sync and session-thread async
+runs pass all 2,732 assertions without upstream exclusions; see the local arm64
 [`PJDFS-sync`](../../docs/parity/evidence/PJDFS-sync-arm64-20261227-b.md) and
 [`PJDFS-async`](../../docs/parity/evidence/PJDFS-async-arm64-20261227-b.md)
-records. The hosted live CI workflow binds both pjdfstest variants in a
-separate step; its hosted pjdfstest evidence is still pending. Full x86-64
-live-suite evidence, `xfstests` compatibility, and canonical consumer evidence
-remain in #14.
+records and the hosted
+[`PJDFS-sync-x64`](../../docs/parity/evidence/PJDFS-sync-x64-20261227-a.md),
+[`PJDFS-async-x64`](../../docs/parity/evidence/PJDFS-async-x64-20261227-a.md),
+[`PJDFS-sync-arm64`](../../docs/parity/evidence/PJDFS-sync-arm64-20261227-c.md),
+and
+[`PJDFS-async-arm64`](../../docs/parity/evidence/PJDFS-async-arm64-20261227-c.md)
+records. `xfstests` compatibility and canonical consumer evidence remain in #14.
