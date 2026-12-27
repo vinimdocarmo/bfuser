@@ -217,7 +217,7 @@ canonical anonymous lock/evidence.
 - [ ] Update the parity matrix with the shipped version, environments, and
       evidence links. Keep skipped and unavailable cases out of the pass claim.
 
-## Fixture status and remaining gates
+## Fixture and release evidence
 
 The standalone fixture is committed under `fixtures/fetched-consumer/`:
 
@@ -234,18 +234,11 @@ The standalone fixture is committed under `fixtures/fetched-consumer/`:
   fresh-cache lock/commit/hash verification, and the normal-build protocol plus
   real-mount smoke with an isolated fresh package cache.
 
-Still pending before canonical release evidence can be recorded:
-
-- Checked-in resolved `package.lock` files for tag and commit pins. The
-  canonical repository is currently private and has no release tag; anonymous
-  fetch fails, so no canonical lock is fabricated.
-- Anonymous canonical `F-x64` and `F-arm64` evidence records and parity matrix
-  updates. Skipped and unavailable checks do not count as passes.
-- The release semver `version` in `package.blood` and the actual canonical
-  tag. Creating the tag, changing visibility, and publishing remain outside
-  this fixture change.
-- The live environment metadata required by issue #14 for the real-mount
-  cells.
+The [v0.0.1 release](https://github.com/vinimdocarmo/bfuser/releases/tag/v0.0.1)
+uses the public canonical repository. Fresh independent tag and commit pins
+passed on [native x86-64](parity/evidence/F-x64-20261227-a.md) and
+[native arm64](parity/evidence/F-arm64-20261227-a.md). Both locked the same
+commit and package hash and passed the protocol and real-mount checks.
 
 A disposable local `file://` Git fixture containing the `cde5a47` tree and a
 local annotated tag validated the equivalent mechanics on Linux arm64 without

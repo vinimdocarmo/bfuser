@@ -4,8 +4,7 @@ This directory is a persistent template for a standalone Blood v0.0.25 consumer
 of `bfuser`. It has no local path dependency, sibling checkout, or workspace
 membership in `bfuser`. The normal workflow uses only the canonical HTTPS Git
 source `https://github.com/vinimdocarmo/bfuser.git` and accepts either an exact
-`vX.Y.Z` semver tag or a full 40-character lowercase SHA-1 commit ID. No tag is
-checked in because the canonical repository has no release tag.
+`vX.Y.Z` semver tag or a full 40-character lowercase SHA-1 commit ID.
 
 ## Materialize and verify
 
@@ -67,13 +66,12 @@ DATA reply. With Linux and an accessible `/dev/fuse`, it then starts
 mount. Missing Linux or `/dev/fuse` fails the smoke instead of counting as a
 pass.
 
-## Current status
+## Evidence
 
-- Canonical checked-in resolved locks: pending. The canonical repository is
-  still private with no release tag, so anonymous fetch cannot be claimed.
-- Canonical anonymous `F-x64` and `F-arm64` evidence: pending for the same
-  reason. Do not change visibility, create tags, or use private credentials as
-  part of the fixture workflow.
+- Canonical `v0.0.1` and its commit both passed independent anonymous lock,
+  build, protocol, and real-mount checks on
+  [x86-64](../../docs/parity/evidence/F-x64-20261227-a.md) and
+  [arm64](../../docs/parity/evidence/F-arm64-20261227-a.md).
 - Local non-release mechanics validation (2026-12-27): a disposable `file://`
   Git fixture containing the `cde5a47` tree and a local annotated tag passed
   equivalent lock verification and `smoke.sh` for both selectors on Linux arm64
