@@ -114,13 +114,13 @@ git rev-parse vX.Y.Z^{commit}
 
 ## FFI authority
 
-The dependency package declares the C surface in its `package.blood`. It lists
-the native symbols (`close`, `fcntl`, `read`, `getuid`, `getgid`, `geteuid`,
-`sysconf`, `mount`, `umount2`, `bfuser_mount_helper_*`, `bfuser_slice_ref`,
-`bfuser_writev`), builds `native/mount_helper.c` and `native/linux_writev.c`
-with `-std=c11 -D_GNU_SOURCE -Wall -Wextra -pthread`, and does not link libfuse.
-Blood builds those `c_sources` from the fetched package during the normal
-consumer build. Raw pointers and `std.Unsafe` stay out of the fetched package.
+The dependency declares its libc calls and shim symbols in `package.blood`.
+Mount-helper socket setup and diagnostic capture use direct `socketpair`,
+`fcntl`, `poll`, `read`, `close`, and `waitpid` bindings. The C shims handle
+helper spawn, `SCM_RIGHTS` receipt, detached reaping, and vectored FUSE writes.
+Blood builds `native/mount_helper.c` and `native/linux_writev.c` from the
+fetched package during the normal consumer build on Linux. The package does
+not link libfuse or use `std.Unsafe`.
 
 The standalone fixture grants authority in its `Dep` and provides the exported
 services at the root:

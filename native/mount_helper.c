@@ -3,8 +3,6 @@
 #endif
 #include <errno.h>
 #include <fcntl.h>
-#include <limits.h>
-#include <poll.h>
 #include <pthread.h>
 #include <spawn.h>
 #include <stdint.h>
@@ -14,7 +12,6 @@
 #include <sys/socket.h>
 #include <sys/types.h>
 #include <sys/wait.h>
-#include <time.h>
 #include <unistd.h>
 
 extern char **environ;
@@ -32,14 +29,6 @@ struct bfuser_spawned_helper {
     int32_t pid;
     int32_t stdout_fd;
     int32_t stderr_fd;
-};
-
-struct bfuser_captured_output {
-    uint64_t stdout_len;
-    uint64_t stderr_len;
-    int32_t status;
-    int32_t stdout_truncated;
-    int32_t stderr_truncated;
 };
 
 static int make_cloexec_pipe(int fds[2]) {
@@ -276,139 +265,6 @@ int bfuser_mount_helper_spawn_captured(
     struct bfuser_spawned_helper *spawned
 ) {
     return spawn_helper_common(helper, options, mountpoint, child_sock, 1, spawned);
-}
-
-/*
- * Waits for the helper while draining its stdout and stderr pipes so a large
- * diagnostic cannot fill a pipe and block the child before exit. Each output
- * is copied into its caller-provided buffer, capped and flagged when longer.
- * Returns 0 after waitpid succeeds, or -1 with errno set if waitpid itself
- * fails. The caller still owns and closes both read descriptors.
- */
-int bfuser_mount_helper_wait_captured(
-    int pid,
-    int stdout_fd,
-    int stderr_fd,
-    unsigned char *stdout_buf,
-    size_t stdout_cap,
-    unsigned char *stderr_buf,
-    size_t stderr_cap,
-    struct bfuser_captured_output *out
-) {
-    if (pid <= 0 || stdout_fd < 0 || stderr_fd < 0 || out == NULL ||
-        (stdout_cap > 0 && stdout_buf == NULL) ||
-        (stderr_cap > 0 && stderr_buf == NULL)) {
-        errno = EINVAL;
-        return -1;
-    }
-    memset(out, 0, sizeof(*out));
-
-    int fds[2] = {stdout_fd, stderr_fd};
-    unsigned char *buffers[2] = {stdout_buf, stderr_buf};
-    size_t caps[2] = {stdout_cap, stderr_cap};
-    size_t stored[2] = {0, 0};
-    int truncated[2] = {0, 0};
-    for (int i = 0; i < 2; i++) {
-        int flags = fcntl(fds[i], F_GETFL);
-        if (flags >= 0) {
-            (void)fcntl(fds[i], F_SETFL, flags | O_NONBLOCK);
-        }
-    }
-
-    int status = 0;
-    int child_done = 0;
-    int result = 0;
-    while (!child_done || fds[0] >= 0 || fds[1] >= 0) {
-        if (!child_done) {
-            pid_t waited = waitpid((pid_t)pid, &status, WNOHANG);
-            if (waited == (pid_t)pid) {
-                child_done = 1;
-            } else if (waited < 0 && errno != EINTR) {
-                result = -1;
-                break;
-            }
-        }
-
-        struct pollfd pfds[2];
-        nfds_t nfds = 0;
-        int map[2] = {-1, -1};
-        for (int i = 0; i < 2; i++) {
-            if (fds[i] >= 0) {
-                pfds[nfds].fd = fds[i];
-                pfds[nfds].events = POLLIN;
-                pfds[nfds].revents = 0;
-                map[nfds] = i;
-                nfds++;
-            }
-        }
-        if (nfds > 0) {
-            int rc = poll(pfds, nfds, child_done ? 0 : 10);
-            if (rc < 0) {
-                if (errno == EINTR) {
-                    continue;
-                }
-                result = -1;
-                break;
-            }
-            for (nfds_t p = 0; p < nfds; p++) {
-                if (pfds[p].revents == 0) {
-                    continue;
-                }
-                int which = map[p];
-                unsigned char scratch[4096];
-                for (;;) {
-                    ssize_t n = read(fds[which], scratch, sizeof(scratch));
-                    if (n == 0) {
-                        fds[which] = -1;
-                        break;
-                    }
-                    if (n < 0) {
-                        if (errno == EINTR) {
-                            continue;
-                        }
-                        if (errno == EAGAIN || errno == EWOULDBLOCK) {
-                            break;
-                        }
-                        fds[which] = -1;
-                        break;
-                    }
-                    size_t count = (size_t)n;
-                    size_t room = caps[which] > stored[which] ? caps[which] - stored[which] : 0;
-                    size_t copy = count < room ? count : room;
-                    if (copy > 0) {
-                        memcpy(buffers[which] + stored[which], scratch, copy);
-                        stored[which] += copy;
-                    }
-                    if (copy < count) {
-                        truncated[which] = 1;
-                    }
-                    if ((pfds[p].revents & POLLHUP) != 0 && count == 0) {
-                        fds[which] = -1;
-                        break;
-                    }
-                }
-            }
-        } else if (!child_done) {
-            struct timespec pause = {0, 1000000};
-            nanosleep(&pause, NULL);
-        }
-    }
-
-    if (result != 0) {
-        return -1;
-    }
-    out->stdout_len = (uint64_t)stored[0];
-    out->stderr_len = (uint64_t)stored[1];
-    out->stdout_truncated = truncated[0];
-    out->stderr_truncated = truncated[1];
-    if (WIFEXITED(status)) {
-        out->status = WEXITSTATUS(status);
-    } else if (WIFSIGNALED(status)) {
-        out->status = 128 + WTERMSIG(status);
-    } else {
-        out->status = 129;
-    }
-    return 0;
 }
 
 struct bfuser_reap_args {

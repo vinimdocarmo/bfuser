@@ -26,16 +26,9 @@ pub shareable extern service Native {
     ) -> i32 fails { std.os.Errno } = "bfuser_mount_helper_spawn_captured";
     fn receive_fd(sock: i32) -> i32 fails { std.os.Errno } = "bfuser_mount_helper_recv_fd";
     fn waitpid(pid: i32, mut status: std.sys.SpawnStatus, options: i32) -> i32 fails { std.os.Errno } = "waitpid";
-    fn wait_captured(
-        pid: i32,
-        stdout_fd: i32,
-        stderr_fd: i32,
-        mut stdout_buf: [u8],
-        mut stderr_buf: [u8],
-        mut captured: CapturedOutput,
-    ) -> i32 fails { std.os.Errno } = "bfuser_mount_helper_wait_captured";
     fn reap_async(pid: i32) -> i32 fails { std.os.Errno } = "bfuser_mount_helper_reap_async";
     fn fcntl(fd: i32, command: i32, ...argument: i32) -> i32 fails { std.os.Errno } = "fcntl";
+    fn poll(mut fds: std.os.PollBatch, count: std.ffi.CNfds, timeout_ms: i32) -> i32 fails { std.os.Errno } = "poll";
     fn read(fd: i32, mut buf: [u8]) -> i64 fails { std.os.Errno } = "read";
     fn close(fd: i32) -> i32 fails { std.os.Errno } = "close";
 }
@@ -47,18 +40,6 @@ pub struct SpawnedHelper {
     pub pid: i32,
     pub stdout_fd: i32,
     pub stderr_fd: i32,
-}
-
-/// Captured helper output and exit status, with the 64 KiB per-stream cap used
-/// while draining diagnostics.
-@derive(Copy, Eq, Show)
-@repr(C)
-pub struct CapturedOutput {
-    pub stdout_len: u64,
-    pub stderr_len: u64,
-    pub status: i32,
-    pub stdout_truncated: i32,
-    pub stderr_truncated: i32,
 }
 
 /// A started helper whose handoff socket and output pipes are still open in the
@@ -81,6 +62,11 @@ pub struct HelperOutput {
 }
 
 priv const CAPTURE_LIMIT: u64 = 65536
+
+priv struct PipeCapture {
+    bytes: Vec<u8>,
+    truncated: bool,
+}
 
 /// The descriptor received from a mount helper together with its exit status.
 @derive(Copy, Eq, Show)
@@ -265,54 +251,75 @@ pub fn finish_captured(
     stdout_fd: i32,
     stderr_fd: i32,
 ) -> HelperOutput needs { Native } fails { std.os.Errno } {
-    let stdout_buf = std.Vec.zeroed_u8(CAPTURE_LIMIT)
-    let stderr_buf = std.Vec.zeroed_u8(CAPTURE_LIMIT)
-    let captured: CapturedOutput = CapturedOutput {
-        stdout_len: 0,
-        stderr_len: 0,
-        status: -1,
-        stdout_truncated: 0,
-        stderr_truncated: 0,
-    };
-    let wait_err: Option<std.os.Errno> = try {
-        let _ = Native.wait_captured(
-            pid,
-            stdout_fd,
-            stderr_fd,
-            mut stdout_buf.view_of_mut(),
-            mut stderr_buf.view_of_mut(),
-            mut captured,
-        )?;
-        .None
-    } catch {
-        e => .Some(move e),
-    };
-    close_fd(stdout_fd);
-    close_fd(stderr_fd);
-    if wait_err is .Some(e) {
-        fail e;
-    };
-    let stdout: Vec<u8> = []
-    if captured.stdout_len > 0 {
-        stdout.push_bytes(stdout_buf.view_range(0, captured.stdout_len))
-    };
-    let stderr: Vec<u8> = []
-    if captured.stderr_len > 0 {
-        stderr.push_bytes(stderr_buf.view_range(0, captured.stderr_len))
-    };
+    defer close_fd(stderr_fd)
+    defer close_fd(stdout_fd)
+    if pid <= 0 || stdout_fd < 0 || stderr_fd < 0 {
+        fail std.os.Errno { code: std.os.EINVAL }
+    }
+
+    let _ = set_nonblocking(stdout_fd) ?? -1
+    let _ = set_nonblocking(stderr_fd) ?? -1
+    let fds = std.os.poll_batch(stdout_fd, std.os.POLLIN)
+    fds.items[1] = std.os.PollFd { fd: stderr_fd, events: std.os.POLLIN, revents: 0 }
+
+    let stdout = PipeCapture { bytes: [], truncated: false }
+    let stderr = PipeCapture { bytes: [], truncated: false }
+    let scratch: [u8; 4096] = [0; 4096]
+    let status = std.sys.SpawnStatus { value: 0 }
+    let reaped = false
+    while fds.items[0].fd >= 0 || fds.items[1].fd >= 0 {
+        if !reaped {
+            reaped = wait_pid(pid, mut status, std.sys.WNOHANG)? == pid
+        }
+        let timeout_ms: i32 = if reaped { -1 } else { 10 }
+        let _ = try { Native.poll(mut fds, std.ffi.CNfds.from_u64(2), timeout_ms)? } catch {
+            e => {
+                if e.code == std.os.EINTR {
+                    continue
+                }
+                fail e
+            },
+        }
+        if fds.items[0].revents != 0 && drain_ready(fds.items[0].fd, mut scratch, mut stdout) {
+            fds.items[0].fd = -1
+        }
+        if fds.items[1].revents != 0 && drain_ready(fds.items[1].fd, mut scratch, mut stderr) {
+            fds.items[1].fd = -1
+        }
+    }
+    let status_code = if reaped { exit_status(std.sys.wait_exit(status.value)) } else { wait_helper(pid)? }
     HelperOutput {
-        status: captured.status,
-        stdout,
-        stderr,
-        stdout_truncated: captured.stdout_truncated != 0,
-        stderr_truncated: captured.stderr_truncated != 0,
+        status: status_code,
+        stdout: move stdout.bytes,
+        stderr: move stderr.bytes,
+        stdout_truncated: stdout.truncated,
+        stderr_truncated: stderr.truncated,
+    }
+}
+
+priv fn drain_ready(fd: i32, mut scratch: [u8], mut capture: PipeCapture) -> bool needs { Native } {
+    loop {
+        let count = try { Native.read(fd, mut scratch)? } catch {
+            std.os.Errno { code } => {
+                if code == std.os.EINTR {
+                    continue
+                }
+                return code != std.os.EAGAIN
+            },
+        }
+        if count == 0 {
+            return true
+        }
+        let stored = std.num.min(count.to_u64(), CAPTURE_LIMIT - capture.bytes.len())
+        capture.bytes.push_bytes(scratch[0..stored])
+        capture.truncated = capture.truncated || stored < count.to_u64()
     }
 }
 
 /// Reads at most one nonblocking chunk from a helper output pipe.
 pub fn drain_nonblocking(fd: i32) -> Vec<u8> needs { Native } {
     try {
-        set_nonblocking(fd)?
+        let _ = set_nonblocking(fd)?
         let buf = std.Vec.zeroed_u8(CAPTURE_LIMIT)
         let count = Native.read(fd, mut buf.view_of_mut())?
         buf.truncate(count.to_u64())
@@ -322,9 +329,9 @@ pub fn drain_nonblocking(fd: i32) -> Vec<u8> needs { Native } {
     }
 }
 
-priv fn set_nonblocking(fd: i32) needs { Native } fails { std.os.Errno } {
+priv fn set_nonblocking(fd: i32) -> i32 needs { Native } fails { std.os.Errno } {
     let flags = Native.fcntl(fd, std.os.F_GETFL, 0)?
-    let _ = Native.fcntl(fd, std.os.F_SETFL, flags | std.os.O_NONBLOCK)?
+    Native.fcntl(fd, std.os.F_SETFL, flags | std.os.O_NONBLOCK)?
 }
 
 /// Reaps an already-requested helper on a detached thread.
