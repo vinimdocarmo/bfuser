@@ -225,6 +225,46 @@ test "mount helper wait and capture report the terminating signal" {
     }
 }
 
+test "nonblocking helper drain reads pending bytes without waiting for EOF" {
+    provide { Native, std.os.Libc } {
+        let pair = create_socket_pair()?
+        defer close_fd(pair.child)
+        defer close_fd(pair.receive)
+        let message = std.bytes.of_str("ready")
+        let written = std.os.Libc.write(pair.child, message.view_of())?
+        assert written == 5
+        assert drain_nonblocking(pair.receive) == message
+        assert drain_nonblocking(pair.receive).is_empty()
+    }
+}
+
+test "captured helper closes both output descriptors when the child is already reaped" {
+    provide { Native, std.sys.SystemFs, std.sys.SystemEnv, std.mem.Arena } {
+        let dir = std.r#test.TempDir.with_prefix("bfuser-mount-helper")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let script = write_script(std.r#test.TempDir.path(dir), "reaped.sh", SILENT_SCRIPT)?
+        let started = start_captured_helper(c"/bin/sh", c"errexit", script)?
+        close_fd(started.receive_sock)
+        let status = wait_helper(started.helper_pid)?
+        assert status == 5
+
+        let err = try {
+            let _ = finish_captured(started.helper_pid, started.stdout_fd, started.stderr_fd)?
+            0
+        } catch {
+            std.os.Errno { code } => code,
+        }
+        assert err == std.os.ECHILD
+
+        for fd in [started.stdout_fd, started.stderr_fd] {
+            let err = try { Native.fcntl(fd, F_GETFD, 0)? } catch {
+                std.os.Errno { code } => code,
+            }
+            assert err == std.os.EBADF
+        }
+    }
+}
+
 test "nonblocking helper drain and invalid async reap have safe boundaries" {
     provide { Native } {
         let empty = drain_nonblocking(-1)

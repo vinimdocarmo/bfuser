@@ -54,8 +54,15 @@ fn helper_cstr(value: str) -> std.ffi.CStr needs { std.mem.Arena } fails { bfuse
     out
 }
 
-/// Production helper host over the narrow native wrapper and standard system
-/// services. Discovery probes, version checks, and helper unmounts use `std.sys.Process`.
+pub fn exit_status(status: std.sys.Exit) -> i32 {
+    match status {
+        .Code { code } => code.to_i32(),
+        .Signal { number } => 128 + number.to_i32(),
+        .Unknown => 129,
+    }
+}
+
+/// Discovery probes, version checks, and helper unmounts use `std.sys.Process`.
 pub layer MountHelperHost.Live: MountHelperHost needs {
     bfuser.mount_helper.Native,
     std.sys.Env,
@@ -97,7 +104,7 @@ pub layer MountHelperHost.Live: MountHelperHost needs {
             .Some(output) => HelperRun {
                 started: true,
                 errno: 0,
-                status: bfuser.mount_helper.exit_status(output.status),
+                status: exit_status(output.status),
                 stdout: output.stdout.clone(),
                 stderr: output.stderr.clone(),
             },
