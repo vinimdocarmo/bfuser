@@ -206,6 +206,25 @@ test "captured helper output stays bounded without blocking on a full pipe" {
     }
 }
 
+test "mount helper wait and capture report the terminating signal" {
+    provide { Native, std.sys.SystemFs, std.sys.SystemEnv, std.mem.Arena } {
+        let dir = std.r#test.TempDir.with_prefix("bfuser-mount-helper")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let script = write_script(std.r#test.TempDir.path(dir), "signal.sh", "printf ready\nkill -TERM $$$$\n")?
+
+        let pending = start_helper(c"/bin/sh", c"errexit", script)?
+        close_fd(pending.receive_sock)
+        assert wait_helper(pending.helper_pid)? == 128 + std.os.SIGTERM
+
+        let captured = start_captured_helper(c"/bin/sh", c"errexit", script)?
+        close_fd(captured.receive_sock)
+        let output = finish_captured(captured.helper_pid, captured.stdout_fd, captured.stderr_fd)?
+        assert output.status == 128 + std.os.SIGTERM
+        assert output.stdout == std.bytes.of_str("ready")
+        assert output.stderr.is_empty()
+    }
+}
+
 test "nonblocking helper drain and invalid async reap have safe boundaries" {
     provide { Native } {
         let empty = drain_nonblocking(-1)

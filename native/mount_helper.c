@@ -19,7 +19,7 @@
 
 extern char **environ;
 
-#if !defined(SOCK_CLOEXEC) || !defined(MSG_CMSG_CLOEXEC) || !defined(O_CLOEXEC)
+#if !defined(MSG_CMSG_CLOEXEC) || !defined(O_CLOEXEC)
 static int set_cloexec(int fd) {
     int flags = fcntl(fd, F_GETFD);
     if (flags < 0) return -1;
@@ -41,38 +41,6 @@ struct bfuser_captured_output {
     int32_t stdout_truncated;
     int32_t stderr_truncated;
 };
-
-/*
- * Creates a connected Unix stream socket pair with close-on-exec set on both
- * ends. Writes the child and parent descriptors to pair[0] and pair[1] only on
- * success.
- */
-int bfuser_mount_helper_socket_pair(int pair[2]) {
-    if (pair == NULL) {
-        errno = EINVAL;
-        return -1;
-    }
-    int fds[2] = {-1, -1};
-#ifdef SOCK_CLOEXEC
-    if (socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, fds) != 0) {
-        return -1;
-    }
-#else
-    if (socketpair(AF_UNIX, SOCK_STREAM, 0, fds) != 0) {
-        return -1;
-    }
-    if (set_cloexec(fds[0]) != 0 || set_cloexec(fds[1]) != 0) {
-        int saved = errno;
-        close(fds[0]);
-        close(fds[1]);
-        errno = saved;
-        return -1;
-    }
-#endif
-    pair[0] = fds[0];
-    pair[1] = fds[1];
-    return 0;
-}
 
 static int make_cloexec_pipe(int fds[2]) {
     fds[0] = -1;
@@ -308,29 +276,6 @@ int bfuser_mount_helper_spawn_captured(
     struct bfuser_spawned_helper *spawned
 ) {
     return spawn_helper_common(helper, options, mountpoint, child_sock, 1, spawned);
-}
-
-/*
- * Reads at most one chunk from a helper output pipe without blocking. Returns
- * the byte count, or 0 when no bytes are ready or the read fails; the caller
- * does not need the error because this only forwards diagnostics.
- */
-int64_t bfuser_mount_helper_drain_nonblocking(int fd, unsigned char *buf, size_t cap) {
-    if (fd < 0 || buf == NULL || cap == 0) {
-        return 0;
-    }
-    int flags = fcntl(fd, F_GETFL);
-    if (flags < 0) {
-        return 0;
-    }
-    if (fcntl(fd, F_SETFL, flags | O_NONBLOCK) < 0) {
-        return 0;
-    }
-    ssize_t n = read(fd, buf, cap);
-    if (n <= 0) {
-        return 0;
-    }
-    return (int64_t)n;
 }
 
 /*
@@ -622,35 +567,4 @@ int bfuser_mount_helper_recv_fd(int sock) {
     }
 #endif
     return fd;
-}
-
-/*
- * Waits for the helper. Returns its exit status (128 + signal when signaled), or
- * -1 with errno set if waitpid itself fails. Rejects nonpositive pids so it
- * cannot reap an unrelated child.
- */
-int bfuser_mount_helper_wait(int pid) {
-    if (pid <= 0) {
-        errno = EINVAL;
-        return -1;
-    }
-    int status = 0;
-    pid_t waited = 0;
-    do {
-        waited = waitpid((pid_t)pid, &status, 0);
-    } while (waited < 0 && errno == EINTR);
-    if (waited < 0) {
-        return -1;
-    }
-    if (waited != (pid_t)pid) {
-        errno = ECHILD;
-        return -1;
-    }
-    if (WIFEXITED(status)) {
-        return WEXITSTATUS(status);
-    }
-    if (WIFSIGNALED(status)) {
-        return 128 + WTERMSIG(status);
-    }
-    return 129;
 }
