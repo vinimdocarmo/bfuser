@@ -12,6 +12,7 @@ It holds one row for each in-scope public capability from the
 | Reference revision | [cberner/fuser `b5b0f1d681914755582087bfe8b86bf754ff6509`][reference], manifest version 0.23.0 |
 | Reference basis | The pinned manifest identifies 0.23.0 and the pinned ABI source advertises 7.47. Older upstream changelog headings and README usage snippets do not override the pin. |
 | Blood version | 0.0.25 |
+| Released bfuser version | [`v0.0.3`](https://github.com/vinimdocarmo/bfuser/releases/tag/v0.0.3), `54a37d22f6f1dd67c8ba3426fae0a95a33da74fb`. Anonymous tag and commit consumer checks passed on [x86-64](evidence/F-x64-20261228-a.md) and [arm64](evidence/F-arm64-20261228-a.md). |
 | Targets | GNU/Linux x86-64 (`linux-x64`) and GNU/Linux arm64 (`linux-arm64`) |
 | Planned FUSE ABI ceiling | 7.47 |
 | Backends in scope | Linux `/dev/fuse` through direct mount, `fusermount3`, and legacy `fusermount` |

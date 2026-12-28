@@ -69,11 +69,10 @@ pass.
 
 ## Current status
 
-- Canonical checked-in resolved locks: pending. The canonical repository is
-  still private with no release tag, so anonymous fetch cannot be claimed.
-- Canonical anonymous `F-x64` and `F-arm64` evidence: pending for the same
-  reason. Do not change visibility, create tags, or use private credentials as
-  part of the fixture workflow.
+- Canonical `v0.0.3` and its commit (`54a37d22f6f1dd67c8ba3426fae0a95a33da74fb`)
+  both passed independent anonymous lock, build, protocol, and real-mount checks
+  on [x86-64](../../docs/parity/evidence/F-x64-20261228-a.md) and
+  [arm64](../../docs/parity/evidence/F-arm64-20261228-a.md).
 - Local non-release mechanics validation (2026-12-27): a disposable `file://`
   Git fixture containing the `cde5a47` tree and a local annotated tag passed
   equivalent lock verification and `smoke.sh` for both selectors on Linux arm64
