@@ -317,8 +317,8 @@ provide {
 } { ... }
 ```
 
-The package builds `native/mount_helper.c` with `-pthread` for the detached
-watcher reaper and does not link libfuse. `mount` is the session-adapter seam:
+The mount-helper handoff and detached watcher reaper use Blood code and
+libc FFI. The package does not link libfuse. `mount` is the session-adapter seam:
 the session owns INIT and request serving over `Mounted.connection`, while the
 caller retains `Mounted.owner` for unmount and teardown.
 

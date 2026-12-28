@@ -4,6 +4,60 @@ const F_GETFD: i32 = 1
 const HELPER_SCRIPT: str = "fd=$${_FUSE_COMMFD#_FUSE_COMMFD=}\nprintf x >&\"$$fd\"\nexit 7\n"
 const SILENT_SCRIPT: str = "exit 5\n"
 
+priv shareable extern service RightsSender {
+    fn sendmsg(sock: i32, message: u64, flags: i32) -> i64 fails { std.os.Errno } = "sendmsg";
+    fn kill(pid: i32, sig: i32) -> i32 fails { std.os.Errno } = "kill";
+    fn usleep(microseconds: u32) -> i32 = "usleep";
+}
+
+priv fn send_rights(sock: i32, fds: [i32], split: bool) needs { Native, RightsSender } fails { std.os.Errno } {
+    let block = Native.malloc(1024)
+    if block == 0 { fail std.os.Errno { code: std.os.ENOMEM } }
+    defer Native.free(block)
+    let _ = Native.memset(block, 0, 1024)
+    let control = block + 80
+    put_u64(block + 64, block + 800)
+    put_u64(block + 72, 1)
+    put_u64(block + 16, block + 64)
+    put_u32(block + 24, 1)
+    put_u64(block + 32, control)
+    let linux = std.os.linux()
+    let header: u64 = if linux { 16 } else { 12 }
+    let alignment: u64 = if linux { 8 } else { 4 }
+    let index: u64 = 0
+    let offset: u64 = 0
+    while index < fds.len() {
+        let count = if split { 1 } else { fds.len() }
+        let length = header + count * 4
+        if linux {
+            put_u64(control + offset, length)
+            put_u32(control + offset + 8, 1)
+            put_u32(control + offset + 12, 1)
+        } else {
+            put_u32(control + offset, length.to_u32())
+            put_u32(control + offset + 4, 0xffff)
+            put_u32(control + offset + 8, 1)
+        }
+        for i in 0..count {
+            put_u32(control + offset + header + i * 4, fds[index + i].to_u32())
+        }
+        index += count
+        offset += ((length + alignment - 1) / alignment) * alignment
+    }
+    if linux { put_u64(block + 40, offset) } else { put_u32(block + 40, offset.to_u32()) }
+    let sent = RightsSender.sendmsg(sock, block, 0)?
+    assert sent == 1
+}
+
+priv fn open_fd_count() -> u64 needs { Native } {
+    let count: u64 = 0
+    for fd in 3..512 {
+        let result = Native.fcntl(fd.to_i32(), F_GETFD, 0) catch { std.os.Errno { .. } => -1 }
+        if result >= 0 { count += 1 }
+    }
+    count
+}
+
 priv fn write_script(
     dir_path: str,
     name: str,
@@ -131,6 +185,146 @@ test "receive reports a closed helper socket as connection reset" {
     }
 }
 
+test "receive transfers exactly one close-on-exec descriptor" {
+    provide { Native, RightsSender, std.os.Libc } {
+        let pair = create_socket_pair()?
+        defer close_fd(pair.child)
+        defer close_fd(pair.receive)
+        let source = create_socket_pair()?
+        defer close_fd(source.child)
+        defer close_fd(source.receive)
+        send_rights(pair.child, [source.child], false)?
+        let fd = receive_fuse_fd(pair.receive)?
+        defer close_fd(fd)
+        let flags = Native.fcntl(fd, F_GETFD, 0)?
+        assert (flags & std.os.FD_CLOEXEC) != 0
+        let bytes = std.bytes.of_str("x")
+        let _ = std.os.Libc.write(fd, bytes.view_of())?
+        let read: Vec<u8> = [0]
+        assert Native.read(source.receive, mut read)? == 1
+        assert read[0] == 120
+    }
+}
+
+test "receive closes all rights from multiple headers and rejects multiple descriptors" {
+    provide { Native, RightsSender } {
+        let pair = create_socket_pair()?
+        defer close_fd(pair.child)
+        defer close_fd(pair.receive)
+        let source = create_socket_pair()?
+        defer close_fd(source.child)
+        defer close_fd(source.receive)
+        let before = open_fd_count()
+        send_rights(pair.child, [source.child, source.receive], std.os.linux())?
+        let result = try { receive_fuse_fd(pair.receive)?; 0 } catch {
+            std.os.Errno { code } => code,
+        }
+        assert result == bad_message()
+        assert open_fd_count() == before
+    }
+}
+
+test "multiple control headers and malformed rights close every delivered descriptor" {
+    provide { Native } {
+        let pair = create_socket_pair()?
+        defer close_fd(pair.child)
+        defer close_fd(pair.receive)
+        let command = if std.os.linux() { 1030 } else { 67 }
+        let first = Native.fcntl(pair.child, command, 3)?
+        let second = Native.fcntl(pair.child, command, 3)?
+        let before = open_fd_count() - 2
+        let block = Native.malloc(64)
+        if block == 0 { fail std.os.Errno { code: std.os.ENOMEM } }
+        defer Native.free(block)
+        let _ = Native.memset(block, 0, 64)
+        let header: u64 = if std.os.linux() { 16 } else { 12 }
+        let step: u64 = if std.os.linux() { 24 } else { 16 }
+        for i in 0..2 {
+            let at = block + i * step
+            if std.os.linux() {
+                put_u64(at, header + 4)
+                put_u32(at + 8, 1)
+                put_u32(at + 12, 1)
+            } else {
+                put_u32(at, (header + 4).to_u32())
+                put_u32(at + 4, 0xffff)
+                put_u32(at + 8, 1)
+            }
+            put_u32(at + header, if i == 0 { first.to_u32() } else { second.to_u32() })
+        }
+        let bytes = std.Vec.zeroed_u8(64)
+        let _ = Native.copy(mut bytes.view_of_mut(), block, 64)
+        let invalid = try { parse_rights(bytes.view_of(), step * 2, 0)?; 0 } catch {
+            std.os.Errno { code } => code,
+        }
+        assert invalid == bad_message()
+        assert open_fd_count() == before
+
+        let malformed = Native.fcntl(pair.child, command, 3)?
+        put_u32(block + header, malformed.to_u32())
+        if std.os.linux() { put_u64(block, header + 5) } else { put_u32(block, (header + 5).to_u32()) }
+        let _ = Native.copy(mut bytes.view_of_mut(), block, 64)
+        let error = try { parse_rights(bytes.view_of(), step, 0)?; 0 } catch {
+            std.os.Errno { code } => code,
+        }
+        assert error == bad_message()
+        assert open_fd_count() == before
+    }
+}
+
+test "receive closes delivered descriptors when ancillary data is truncated" {
+    provide { Native, RightsSender } {
+        let pair = create_socket_pair()?
+        defer close_fd(pair.child)
+        defer close_fd(pair.receive)
+        let source = create_socket_pair()?
+        defer close_fd(source.child)
+        defer close_fd(source.receive)
+        let rights: Vec<i32> = []
+        for _ in 0..70 { rights.push(source.child) }
+        let before = open_fd_count()
+        send_rights(pair.child, rights.view_of(), false)?
+        let result = try { receive_fuse_fd(pair.receive)?; 0 } catch {
+            std.os.Errno { code } => code,
+        }
+        assert result == if std.os.linux() { std.os.EMSGSIZE } else { bad_message() }
+        assert open_fd_count() == before
+    }
+}
+
+test "spawn preserves parent environment and keeps unrelated close-on-exec fds private" {
+    provide { Native, std.sys.SystemFs, std.sys.SystemEnv, std.mem.Arena } {
+        let dir = std.r#test.TempDir.with_prefix("bfuser-mount-helper")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let pair = create_socket_pair()?
+        defer close_fd(pair.child)
+        defer close_fd(pair.receive)
+        let spare = Native.fcntl(pair.child, if std.os.linux() { 1030 } else { 67 }, 90)?
+        defer close_fd(spare)
+        let script = write_script(
+            std.r#test.TempDir.path(dir),
+            "inherit.sh",
+            "if [ -e /dev/fd/$spare ]; then exit 81; fi\nprintf '%s|%s' \"$$HOME\" \"$$_FUSE_COMMFD\"\n",
+        )?
+        let before = std.sys.Env.var("_FUSE_COMMFD")
+        let home = std.sys.Env.var("HOME") ?? ""
+        let started = start_captured_helper(c"/bin/sh", c"errexit", script)?
+        close_fd(started.receive_sock)
+        let output = finish_captured(started.helper_pid, started.stdout_fd, started.stderr_fd)?
+        assert output.status == 0
+        let shown = std.text.from_utf8_slice(output.stdout.view_of())?
+        let prefix = "$home|"
+        assert shown.starts_with(prefix)
+        let passed_fd = std.num.parse_u64(shown[prefix.len()..])?
+        assert passed_fd >= 3
+        assert passed_fd != spare.to_u64()
+        assert passed_fd != pair.child.to_u64()
+        assert passed_fd != pair.receive.to_u64()
+        assert std.sys.Env.var("_FUSE_COMMFD") == before
+        assert (Native.fcntl(spare, F_GETFD, 0)? & std.os.FD_CLOEXEC) != 0
+    }
+}
+
 test "handshake fails cleanly when the helper exits without sending a descriptor" {
     provide { Native, std.sys.SystemFs, std.sys.SystemEnv, std.mem.Arena } {
         let dir = std.r#test.TempDir.with_prefix("bfuser-mount-helper")?
@@ -175,6 +369,20 @@ test "captured helper spawn waits drains both pipes and returns output and statu
         };
         assert stdout_flags == std.os.EBADF
         assert stderr_flags == std.os.EBADF
+    }
+}
+
+test "failed captured spawn leaves no parent descriptors open" {
+    provide { Native } {
+        let before = open_fd_count()
+        let code = try {
+            let _ = start_captured_helper(c"/bfuser-no-such-helper", c"", c"/tmp")?
+            0
+        } catch {
+            std.os.Errno { code } => code,
+        }
+        assert code == std.os.ENOENT
+        assert open_fd_count() == before
     }
 }
 
@@ -270,11 +478,41 @@ test "nonblocking helper drain and invalid async reap have safe boundaries" {
         let empty = drain_nonblocking(-1)
         assert empty.is_empty()
         let bad_reap: i32 = try {
-            let _ = Native.reap_async(0)?;
+            reap_async(0)?;
             0
         } catch {
             std.os.Errno { code } => code,
         };
         assert bad_reap == std.os.EINVAL
+    }
+}
+
+test "detached reap returns while the child runs and eventually collects it" {
+    provide { Native, RightsSender, std.sys.SystemFs, std.sys.SystemEnv, std.mem.Arena } {
+        let dir = std.r#test.TempDir.with_prefix("bfuser-mount-helper")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let script = write_script(std.r#test.TempDir.path(dir), "slow.sh", "sleep 0.3\nexit 3\n")?
+        let pending = start_helper(c"/bin/sh", c"errexit", script)?
+        close_fd(pending.receive_sock)
+        reap_async(pending.helper_pid)?
+        let status = std.sys.SpawnStatus { value: 0 }
+        let still_running = Native.waitpid(pending.helper_pid, mut status, std.sys.WNOHANG)?
+        assert still_running == 0
+        let reaped = false
+        for _ in 0..300 {
+            let result = try { RightsSender.kill(pending.helper_pid, 0)?; 0 } catch {
+                std.os.Errno { code } => code,
+            }
+            if result == std.os.ESRCH {
+                reaped = true
+                break
+            }
+            let _ = RightsSender.usleep(10000)
+        }
+        assert reaped
+        let already = try { wait_helper(pending.helper_pid)?; 0 } catch {
+            std.os.Errno { code } => code,
+        }
+        assert already == std.os.ECHILD
     }
 }
