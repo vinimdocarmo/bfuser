@@ -54,18 +54,15 @@ fn helper_cstr(value: str) -> std.ffi.CStr needs { std.mem.Arena } fails { bfuse
     out
 }
 
-fn exit_status(status: std.sys.Exit) -> i32 {
+pub fn exit_status(status: std.sys.Exit) -> i32 {
     match status {
-        .Code { code } => code.to_u32().to_i32(),
-        .Signal { number } => 128u32.to_i32() + number.to_u32().to_i32(),
+        .Code { code } => code.to_i32(),
+        .Signal { number } => 128 + number.to_i32(),
         .Unknown => 129,
     }
 }
 
-/// Production helper host over the narrow native wrapper and standard system
-/// services. Discovery probes, version checks, and helper unmounts use
-/// `std.sys.Process`; only child-only socket inheritance and descriptor receipt
-/// cross into the C wrapper.
+/// Discovery probes, version checks, and helper unmounts use `std.sys.Process`.
 pub layer MountHelperHost.Live: MountHelperHost needs {
     bfuser.mount_helper.Native,
     std.sys.Env,
