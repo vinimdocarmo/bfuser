@@ -1,0 +1,80 @@
+name: Verify bfuser v0.0.3 consumer
+
+on:
+  push:
+    branches: [verify/bfuser-v0.0.3]
+
+permissions:
+  contents: read
+
+jobs:
+  fetched-consumer:
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            host: linux-x86_64
+            machine: x86_64
+            checksum: 0c5e90877eda2a174500dbe02f37b35b0c5e771a7e60919b3eb42cb517fd7e84
+          - runner: ubuntu-24.04-arm
+            host: linux-arm64
+            machine: aarch64
+            checksum: 68a0dd09f4386ee8a39c4120857e015fc94afa1830ca98341bb7a0fb294b2249
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install pinned Blood
+        env:
+          BLOOD_HOST: ${{ matrix.host }}
+          BLOOD_SHA256: ${{ matrix.checksum }}
+          EXPECTED_MACHINE: ${{ matrix.machine }}
+        run: |
+          set -euo pipefail
+          test "$(uname -s)" = Linux
+          test "$(uname -m)" = "$EXPECTED_MACHINE"
+          archive="blood-0.0.25-${BLOOD_HOST}.tar.gz"
+          toolchain="${RUNNER_TEMP}/blood-toolchain"
+          mkdir "$toolchain"
+          cd "$toolchain"
+          curl -fsSLO --retry 4 "https://github.com/anomalyco/blood/releases/download/v0.0.25/$archive"
+          printf '%s  %s\n' "$BLOOD_SHA256" "$archive" | sha256sum -c
+          tar -xzf "$archive"
+          echo "$toolchain" >> "$GITHUB_PATH"
+      - name: Verify independent anonymous consumers
+        env:
+          RELEASE_REV: 54a37d22f6f1dd67c8ba3426fae0a95a33da74fb
+        run: |
+          set -euo pipefail
+          git_anon=(env GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 GIT_TERMINAL_PROMPT=0 git)
+          fixtures/fetched-consumer/materialize.sh --rev "$RELEASE_REV" --dest "$RUNNER_TEMP/consumer-rev"
+          tag_ref="$("${git_anon[@]}" ls-remote https://github.com/vinimdocarmo/bfuser.git 'refs/tags/v0.0.3^{}')"
+          if [[ -n "$tag_ref" ]]; then
+            test "${tag_ref%%$'\t'*}" = "$RELEASE_REV"
+            fixtures/fetched-consumer/materialize.sh --tag v0.0.3 --dest "$RUNNER_TEMP/consumer-tag"
+          fi
+          if [[ ! -c /dev/fuse ]]; then
+            sudo modprobe fuse
+          fi
+          sudo env "PATH=$PATH" "RUNNER_TEMP=$RUNNER_TEMP" "RELEASE_REV=$RELEASE_REV" \
+              GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 GIT_TERMINAL_PROMPT=0 bash -euo pipefail <<'SH'
+          uname -srm
+          blood --version
+          id
+          ls -l /dev/fuse
+          cd "$RUNNER_TEMP/consumer-rev"
+          ./lock.sh
+          ./verify-lock.sh --rev "$RELEASE_REV"
+          ./smoke.sh
+          if [[ -d "$RUNNER_TEMP/consumer-tag" ]]; then
+            cd "$RUNNER_TEMP/consumer-tag"
+            ./lock.sh
+            ./verify-lock.sh --tag v0.0.3
+            diff -u <(grep -E '^[[:space:]]+(commit|hash):' ../consumer-rev/package.lock) \
+                    <(grep -E '^[[:space:]]+(commit|hash):' package.lock)
+            ./smoke.sh
+          fi
+          SH
