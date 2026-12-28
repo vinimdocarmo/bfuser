@@ -65,7 +65,7 @@ Blockers name implementation and test work in the `bfuser` tracker.
 | `codec` | [#3][issue-3] Linux FUSE protocol codec and INIT negotiation |
 | `session` | [#4][issue-4] session core, replies, interrupts, and teardown |
 | `mount` | [#5][issue-5] Linux connection adapter and direct mount lifecycle |
-| `helper` | [#6][issue-6] Linux mount-helper path, AutoUnmount, and C handoff wrapper |
+| `helper` | [#6][issue-6] Linux mount-helper path, AutoUnmount, and Blood FFI handoff |
 | `notifier` | [#7][issue-7] Linux notifier operations |
 | `backing` | [#8][issue-8] Linux passthrough backing-ID operations |
 | `callbacks` | [#9][issue-9] metadata and namespace, [#10][issue-10] file and directory I/O, [#11][issue-11] xattr, locks, and extended callbacks |

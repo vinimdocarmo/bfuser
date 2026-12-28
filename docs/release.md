@@ -115,10 +115,9 @@ git rev-parse vX.Y.Z^{commit}
 ## FFI authority
 
 The dependency declares its libc calls and shim symbols in `package.blood`.
-Mount-helper socket setup and diagnostic capture use direct `socketpair`,
-`fcntl`, `poll`, `read`, `close`, and `waitpid` bindings. The C shims handle
-helper spawn, `SCM_RIGHTS` receipt, detached reaping, and vectored FUSE writes.
-Blood builds `native/mount_helper.c` and `native/linux_writev.c` from the
+Blood implements mount-helper socket setup, spawn, `SCM_RIGHTS` receipt,
+diagnostic capture, and detached reaping through libc FFI. The C shim handles
+only vectored FUSE writes. Blood builds `native/linux_writev.c` from the
 fetched package during the normal consumer build on Linux. The package does
 not link libfuse or use `std.Unsafe`.
 
