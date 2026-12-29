@@ -40,7 +40,7 @@ pub struct HelperRun {
 pub service MountHelperHost {
     fn var(name: str) -> Option<str>;
     fn resolve(path: str) -> str fails { bfuser.errno.Errno };
-    fn run(program: str, args: [str]) -> HelperRun;
+    fn run(program: str, arguments: [str]) -> HelperRun;
     fn start(
         helper: str,
         options: str,
@@ -128,14 +128,14 @@ pub layer MountHelperHost.Live: MountHelperHost needs {
         resolved
     }
 
-    fn run(program: str, args: [str]) -> HelperRun {
+    fn run(program: str, arguments: [str]) -> HelperRun {
         assert program.len() <= std.u64.MAX
         let command = std.sys.command(program)
-        let count = args.len()
-        assert count == args.len()
+        let count = arguments.len()
+        assert count == arguments.len()
         for index in 0..count {
             assert index < count
-            std.sys.arg(mut command, args[index])
+            std.sys.arg(mut command, arguments[index])
         }
         let outcome: Result<std.sys.Output, std.sys.IoError> = try {
             std.sys.Process.run_status(command)?
@@ -411,11 +411,11 @@ pub fn detect_helper() -> str needs { MountHelperHost } fails { bfuser.errno.Err
 
 /// Runs `helper -V` and parses its version.
 pub fn query_helper_version(helper: str) -> Option<HelperVersion> needs { MountHelperHost } {
-    let args: Vec<str> = Vec.with_capacity(HELPER_VERSION_ARGS_MAX)
-    args.push("-V")
-    assert args.len() == HELPER_VERSION_ARGS_MAX
+    let arguments: Vec<str> = Vec.with_capacity(HELPER_VERSION_ARGS_MAX)
+    arguments.push("-V")
+    assert arguments.len() == HELPER_VERSION_ARGS_MAX
     assert helper.len() <= std.u64.MAX
-    let outcome = MountHelperHost.run(helper, args.view_of())
+    let outcome = MountHelperHost.run(helper, arguments.view_of())
     if outcome.started {
         assert outcome.status >= 0
         let parsed = parse_helper_version(outcome.stdout)
@@ -514,15 +514,15 @@ pub fn unmount_with_helper(
     assert mountpoint.len() <= std.u64.MAX
     let helper = detect_helper()?
     assert helper.len() <= std.u64.MAX
-    let args: Vec<str> = Vec.with_capacity(HELPER_UNMOUNT_ARGS_MAX)
-    args.push("-u")
-    args.push("-q")
-    args.push("-z")
-    args.push("--")
-    args.push(mountpoint.clone())
-    assert args.len() == HELPER_UNMOUNT_ARGS_MAX
-    assert args[HELPER_UNMOUNT_ARGS_MAX - 1] == mountpoint
-    let outcome = MountHelperHost.run(helper, args.view_of())
+    let arguments: Vec<str> = Vec.with_capacity(HELPER_UNMOUNT_ARGS_MAX)
+    arguments.push("-u")
+    arguments.push("-q")
+    arguments.push("-z")
+    arguments.push("--")
+    arguments.push(mountpoint.clone())
+    assert arguments.len() == HELPER_UNMOUNT_ARGS_MAX
+    assert arguments[HELPER_UNMOUNT_ARGS_MAX - 1] == mountpoint
+    let outcome = MountHelperHost.run(helper, arguments.view_of())
     if !outcome.started {
         assert !outcome.started
         fail bfuser.errno.Errno.from_i32(outcome.errno)

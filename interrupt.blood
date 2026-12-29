@@ -30,7 +30,7 @@ pub enum InterruptDecision {
 }
 
 @derive(Copy, Eq)
-pub struct DispatchDecision {
+pub struct InterruptDispatchDecision {
     pub tracked: bool,
     /// When an interrupt held before dispatch should be passed on again, if any.
     pub early_retry_at: Option<u64>,
@@ -141,13 +141,24 @@ priv fn dispatch_slot_empty() -> DispatchSlot {
 pub fn InterruptTracker.new_with_limits(
     in_flight_requests_max: u64,
     parked_interrupts_max: u64,
-) -> InterruptTracker {
+) -> InterruptTracker
+    requires in_flight_requests_max > 0
+    requires in_flight_requests_max <= std.u16.MAX.to_u64()
+    requires parked_interrupts_max > 0
+    requires parked_interrupts_max <= std.u32.MAX.to_u64()
+{
+    assert in_flight_requests_max > 0
+    assert in_flight_requests_max <= std.u16.MAX.to_u64()
+    assert parked_interrupts_max > 0
+    assert parked_interrupts_max <= std.u32.MAX.to_u64()
     let tracked = Vec.filled(in_flight_requests_max, tracked_slot_empty())
     let parked = Vec.filled(parked_interrupts_max, parked_slot_empty())
     let dispatching = Vec.filled(in_flight_requests_max, dispatch_slot_empty())
     assert tracked.len() == in_flight_requests_max
     assert parked.len() == parked_interrupts_max
     assert dispatching.len() == in_flight_requests_max
+    assert in_flight_requests_max > 0
+    assert parked_interrupts_max > 0
     InterruptTracker {
         state: std.sync.Shared.new_mutex(InterruptState {
             tracked,
@@ -346,7 +357,12 @@ pub fn InterruptTracker.try_dispatching(
 /// The event loop has read `id` and is deciding whether to dispatch it. An early interrupt
 /// for it is no longer stale while this marker is present.
 pub fn InterruptTracker.dispatching(tracker: InterruptTracker, id: bfuser.values.RequestId) {
-    let _ = tracker.try_dispatching(id)
+    let marked = tracker.try_dispatching(id)
+    if marked {
+        assert marked
+    } else {
+        assert !marked
+    }
 }
 
 pub fn InterruptTracker.dispatched(tracker: InterruptTracker, id: bfuser.values.RequestId) {
@@ -387,7 +403,7 @@ priv fn install_early_interrupt(
     index: u64,
     notice: InterruptNotice,
     now_ns: u64,
-) -> DispatchDecision {
+) -> InterruptDispatchDecision {
     assert index < state.tracked.len()
     assert state.tracked[index].occupied
     if state.unsupported {
@@ -407,7 +423,7 @@ priv fn install_early_interrupt(
                 assert stored is .Some(_)
             },
         }
-        return DispatchDecision { tracked: true, early_retry_at: .None }
+        return InterruptDispatchDecision { tracked: true, early_retry_at: .None }
     }
     let retry_at = now_ns + INTERRUPT_AGAIN_FIRST_NS
     assert retry_at >= now_ns
@@ -427,7 +443,7 @@ priv fn install_early_interrupt(
             assert stored is .Some(_)
         },
     }
-    DispatchDecision { tracked: true, early_retry_at: .Some(retry_at) }
+    InterruptDispatchDecision { tracked: true, early_retry_at: .Some(retry_at) }
 }
 
 /// Pass the request to its handler. Returns whether its reply must untrack it, and the
@@ -436,11 +452,11 @@ pub fn InterruptTracker.begin_dispatch(
     tracker: InterruptTracker,
     id: bfuser.values.RequestId,
     now_ns: u64,
-) -> DispatchDecision {
+) -> InterruptDispatchDecision {
     std.sync.Shared.with_mutex(tracker.state, { mut state =>
         if state.off {
             assert state.off
-            return DispatchDecision { tracked: false, early_retry_at: .None }
+            return InterruptDispatchDecision { tracked: false, early_retry_at: .None }
         }
         expire_parked(mut state, now_ns)
         let existing = find_tracked_slot(state, id.value)
@@ -451,7 +467,7 @@ pub fn InterruptTracker.begin_dispatch(
         let .Some(index) = slot else {
             assert existing is .None
             assert find_free_tracked_slot(state) is .None
-            return DispatchDecision { tracked: false, early_retry_at: .None }
+            return InterruptDispatchDecision { tracked: false, early_retry_at: .None }
         }
         assert index < state.tracked.len()
         state.tracked[index] = TrackedSlot {
@@ -468,7 +484,7 @@ pub fn InterruptTracker.begin_dispatch(
         }
         assert early is .None
         assert state.tracked[index].interrupt is .None
-        DispatchDecision { tracked: true, early_retry_at: .None }
+        InterruptDispatchDecision { tracked: true, early_retry_at: .None }
     })
 }
 
@@ -887,6 +903,7 @@ pub fn InterruptTracker.complete_interrupt(
     result: InterruptResult,
     now_ns: u64,
 ) -> InterruptFollowup {
+    assert notice.target.value <= std.u64.MAX
     std.sync.Shared.with_mutex(tracker.state, { mut state =>
         match result {
             .Unsupported => complete_unsupported(mut state, notice),

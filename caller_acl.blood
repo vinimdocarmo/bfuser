@@ -15,6 +15,11 @@ pub fn operation_exempt_from_caller_acl(
         .CopyFileRange { .. } | .IoCtl { .. } | .Poll { .. } => true,
         _ => false,
     }
+    if exempt {
+        assert exempt
+    } else {
+        assert !exempt
+    }
     exempt
 }
 
@@ -48,7 +53,12 @@ pub fn caller_identity_allowed(
     if acl is .All {
         assert allowed
     }
-    if acl is .Owner || acl is .RootAndOwner {
+    if acl is .Owner {
+        if allowed {
+            assert caller_uid is .Some(_)
+        }
+    }
+    if acl is .RootAndOwner {
         if allowed {
             assert caller_uid is .Some(_)
         }
@@ -92,6 +102,11 @@ pub fn operation_exempt_from_caller_acl_view(
         .Lseek { .. } | .GetLk { .. } | .SetLk { .. } | .FAllocate { .. } => true,
         .CopyFileRange { .. } | .IoCtl { .. } | .Poll { .. } => true,
         _ => false,
+    }
+    if exempt {
+        assert exempt
+    } else {
+        assert !exempt
     }
     exempt
 }

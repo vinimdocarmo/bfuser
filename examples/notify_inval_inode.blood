@@ -231,7 +231,12 @@ pub fn update_clock(
         return
     }
     if mode is .Invalidate {
-        bfuser.notifier.Notifier.inval_inode(notifier, FILE_INO, 0, old_len.to_i64(), send)?
+        bfuser.notifier.Notifier.inval_inode(
+            notifier,
+            FILE_INO,
+            bfuser.notifier.InodeInvalidateRange { offset: 0, length: old_len.to_i64() },
+            send,
+        )?
     } else {
         let data = std.bytes.of_str(clock_content(now_seconds))
         bfuser.notifier.Notifier.store(notifier, FILE_INO, 0, data.view_of(), send)?
@@ -253,8 +258,7 @@ pub fn update_clock_connection(
         bfuser.notifier.Notifier.inval_inode_connection(
             notifier,
             FILE_INO,
-            0,
-            old_len.to_i64(),
+            bfuser.notifier.InodeInvalidateRange { offset: 0, length: old_len.to_i64() },
         )?
     } else {
         let data = std.bytes.of_str(clock_content(now_seconds))

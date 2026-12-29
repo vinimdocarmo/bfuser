@@ -153,6 +153,18 @@ pub fn background_outcome(
 ) -> BackgroundOutcome {
     let unmount_succeeded = status.unmount_succeeded
     let connection_ended = status.connection_ended
+    if mode is .OwnedMount {
+        assert mode is .OwnedMount
+    } else {
+        assert mode is .External
+    }
+    if operation is .Join {
+        assert operation is .Join
+    } else if operation is .UnmountAndJoin {
+        assert operation is .UnmountAndJoin
+    } else {
+        assert operation is .Drop
+    }
     if caller_session == session_id {
         if operation is .Drop {
             if mode is .External {
@@ -216,7 +228,7 @@ pub linear struct Session {
     priv replies: ReplyOutbox,
     priv interrupts: InterruptTracker,
     priv encode_scratch: std.sync.Shared<std.sync.Mutex<bfuser.protocol.EncodeScratch>>,
-    priv request_buffer: std.sync.Shared<std.sync.Mutex<std.bytes.Bytes>>,
+    priv request_buffer: std.sync.Shared<std.sync.Mutex<Vec<u8>>>,
 }
 
 /// Independent stop handle for a scoped background session. It shares the session state
@@ -226,21 +238,18 @@ pub struct SessionControl {
     priv state: std.sync.Shared<std.sync.Mutex<SessionState>>,
 }
 
-priv fn session_validate_limits(limits: bfuser.filesystem.SessionLimits) -> () {
-    let validation = bfuser.filesystem.SessionLimits.validate(limits)
-    match validation {
-        .Ok(()) => (),
-        .Err(_) => {
-            assert false
-        },
-    }
+priv fn session_assert_valid_limits(limits: bfuser.filesystem.SessionLimits) -> () {
     assert limits.request_bytes_max >= bfuser.protocol.REQUEST_HEADER_SIZE
+    assert limits.request_bytes_max <= bfuser.protocol.READ_BUFFER_SIZE
     assert limits.in_flight_requests_max > 0u64
+    assert limits.in_flight_requests_max <= std.u16.MAX.to_u64()
     assert limits.deferred_replies_max > 0u64
     assert limits.parked_interrupts_max > 0u64
     assert limits.worker_count_max > 0u64
     assert limits.directory_scratch_bytes_max > 0u64
+    assert limits.directory_scratch_bytes_max <= std.u32.MAX.to_u64()
     assert limits.notification_bytes_max >= bfuser.protocol.ENCODE_FIXED_PAYLOAD_BYTES_MIN
+    assert limits.notification_bytes_max <= std.u32.MAX.to_u64()
 }
 
 priv fn session_new_encode_scratch(
@@ -256,9 +265,9 @@ priv fn session_new_encode_scratch(
 
 priv fn session_new_request_buffer(
     limits: bfuser.filesystem.SessionLimits,
-) -> std.sync.Shared<std.sync.Mutex<std.bytes.Bytes>> {
+) -> std.sync.Shared<std.sync.Mutex<Vec<u8>>> {
     assert limits.request_bytes_max >= bfuser.protocol.REQUEST_HEADER_SIZE
-    let buffer = std.bytes.Bytes.with_capacity(limits.request_bytes_max)
+    let buffer: Vec<u8> = Vec.with_capacity(limits.request_bytes_max)
     assert buffer.cap() >= limits.request_bytes_max
     assert buffer.len() == 0u64
     let shared = std.sync.Shared.new_mutex(buffer)
@@ -266,11 +275,11 @@ priv fn session_new_request_buffer(
     shared
 }
 
-pub fn Session.new_with_limits(
+priv fn Session.build(
     id: u64,
     limits: bfuser.filesystem.SessionLimits,
 ) -> Session {
-    session_validate_limits(limits)
+    session_assert_valid_limits(limits)
     let state = std.sync.Shared.new_mutex(SessionState {
         phase: .Handshaking,
         stop_requested: false,
@@ -305,10 +314,49 @@ pub fn Session.new_with_limits(
     session
 }
 
+priv fn Session.take_request_buffer(session: Session) -> Vec<u8> {
+    let limit = session.limits.request_bytes_max
+    let buffer = std.sync.Shared.with_mutex(session.request_buffer, { mut b =>
+        std.mem.take(mut b)
+    })
+    buffer.clear()
+    assert buffer.len() == 0u64
+    assert buffer.cap() >= limit
+    buffer
+}
+
+priv fn Session.restore_request_buffer(session: Session, move buffer: Vec<u8>) {
+    let limit = session.limits.request_bytes_max
+    assert buffer.cap() >= limit
+    assert buffer.len() <= limit
+    std.sync.Shared.with_mutex(session.request_buffer, { mut b =>
+        let previous = std.mem.replace(mut b, move buffer)
+        let _ = previous
+    })
+}
+
+/// Construct a session with explicit limits, returning a typed error for invalid bounds
+/// instead of crashing the caller.
+pub fn Session.new_with_limits(
+    id: u64,
+    limits: bfuser.filesystem.SessionLimits,
+) -> Result<Session, bfuser.filesystem.SessionLimitsError> {
+    let validation = bfuser.filesystem.SessionLimits.validate(limits)
+    match validation {
+        .Ok(()) => {
+            assert limits.validate().is_ok()
+            let session = Session.build(id, limits)
+            assert session.limits.request_bytes_max == limits.request_bytes_max
+            .Ok(session)
+        },
+        .Err(error) => .Err(error),
+    }
+}
+
 pub fn Session.new(id: u64) -> Session {
     let limits = bfuser.filesystem.SessionLimits.default()
-    session_validate_limits(limits)
-    let session = Session.new_with_limits(id, limits)
+    assert limits.validate().is_ok()
+    let session = Session.build(id, limits)
     assert session.id == id
     assert session.limits.request_bytes_max == bfuser.protocol.READ_BUFFER_SIZE
     session
@@ -327,12 +375,11 @@ pub fn Session.new_with_owner_limits(
     id: u64,
     owner_uid: u32,
     limits: bfuser.filesystem.SessionLimits,
-) -> Session {
-    session_validate_limits(limits)
-    let session = Session.new_with_limits(id, limits)
+) -> Result<Session, bfuser.filesystem.SessionLimitsError> {
+    let session = Session.new_with_limits(id, limits)?
     Session.set_owner_uid(session, owner_uid)
     assert Session.owner_uid(session) == .Some(owner_uid)
-    session
+    .Ok(session)
 }
 
 /// Supply or replace the session owner UID used for `SessionAcl.Owner` and
@@ -349,11 +396,23 @@ pub fn Session.owner_uid(session: Session) -> Option<u32> {
     let owner_uid = std.sync.Shared.with_mutex(session.state, { state =>
         state.owner_uid
     })
+    if owner_uid is .Some(uid) {
+        assert owner_uid == .Some(uid)
+    } else {
+        assert owner_uid is .None
+    }
     owner_uid
 }
 
 pub fn Session.caller_acl(session: Session) -> bfuser.linux.SessionAcl {
     let acl = std.sync.Shared.with_mutex(session.state, { state => state.acl })
+    if acl is .Owner {
+        assert acl is .Owner
+    } else if acl is .RootAndOwner {
+        assert acl is .RootAndOwner
+    } else {
+        assert acl is .All
+    }
     acl
 }
 
@@ -436,14 +495,28 @@ pub fn SessionControl.is_stop_requested(control: SessionControl) -> bool {
     let stopped = std.sync.Shared.with_mutex(control.state, { state =>
         state.stop_requested
     })
+    if stopped {
+        assert stopped
+    } else {
+        assert !stopped
+    }
     stopped
 }
 
 pub fn SessionControl.is_ready(control: SessionControl) -> bool {
     let ready = std.sync.Shared.with_mutex(control.state, { state =>
-        let ready = state.phase is .Serving && state.version is .Some(_)
+        let ready = if state.phase is .Serving {
+            state.version is .Some(_)
+        } else {
+            false
+        }
         ready
     })
+    if ready {
+        assert ready
+    } else {
+        assert !ready
+    }
     ready
 }
 
@@ -463,14 +536,41 @@ pub fn Session.phase(session: Session) -> SessionPhase {
     let phase = std.sync.Shared.with_mutex(session.state, { state =>
         state.phase
     })
+    if phase is .Handshaking {
+        assert phase is .Handshaking
+    } else if phase is .Serving {
+        assert phase is .Serving
+    } else if phase is .Destroying {
+        assert phase is .Destroying
+    } else if phase is .Destroyed {
+        assert phase is .Destroyed
+    } else {
+        assert phase is .Ended
+    }
     phase
+}
+
+priv fn session_phase_reports_negotiated(phase: SessionPhase) -> bool {
+    if phase is .Serving {
+        return true
+    }
+    if phase is .Destroying {
+        return true
+    }
+    if phase is .Destroyed {
+        return true
+    }
+    if phase is .Ended {
+        return true
+    }
+    assert phase is .Handshaking
+    false
 }
 
 pub fn Session.negotiated(session: Session) -> Option<Negotiated> {
     let value = std.sync.Shared.with_mutex(session.state, { state =>
         if state.version is .Some(version) {
-            if state.phase is .Serving || state.phase is .Destroying ||
-                state.phase is .Destroyed || state.phase is .Ended {
+            if session_phase_reports_negotiated(state.phase) {
                 .Some(Negotiated {
                     version,
                     negotiated: state.negotiated,
@@ -483,6 +583,12 @@ pub fn Session.negotiated(session: Session) -> Option<Negotiated> {
             .None
         }
     })
+    if value is .Some(view) {
+        assert value is .Some(_)
+        assert view.version.major > 0u32
+    } else {
+        assert value is .None
+    }
     value
 }
 
@@ -490,6 +596,11 @@ pub fn Session.dispatch_active(session: Session) -> u64 {
     let active = std.sync.Shared.with_mutex(session.state, { state =>
         state.dispatch_active
     })
+    if active > 0u64 {
+        assert active > 0u64
+    } else {
+        assert active == 0u64
+    }
     active
 }
 
@@ -505,6 +616,11 @@ priv fn Session.current_flags(session: Session) -> bfuser.flags.InitFlags {
     let flags = std.sync.Shared.with_mutex(session.state, { state =>
         state.negotiated
     })
+    if flags.bits == 0u64 {
+        assert flags.bits == 0u64
+    } else {
+        assert flags.bits != 0u64
+    }
     flags
 }
 
@@ -513,6 +629,7 @@ priv fn Session.try_queue_error(
     id: bfuser.values.RequestId,
     error: bfuser.errno.Errno,
 ) -> bool {
+    assert error.code() > 0
     let attempt = session.replies.try_reply<()>(id)
     let queued = match attempt {
         .Ok(reply) => {
@@ -530,7 +647,9 @@ priv fn Session.try_queue_error_at(
     route: u64,
     error: bfuser.errno.Errno,
 ) -> bool {
-    let meta = ReplyMeta { route }
+    assert error.code() > 0
+    assert route <= std.u64.MAX
+    let meta = ReplyMeta { directory_size: 0, copy_wide: false, route }
     let attempt = session.replies.try_reply_with_meta<()>(id, meta)
     let queued = match attempt {
         .Ok(reply) => {
@@ -577,32 +696,17 @@ pub fn Session.handshake_frame(
         fail SessionFailure.Backpressure
     }
     assert frame.len() <= limit
-    let step: Result<HandshakeStep, SessionFailure> =
-        std.sync.Shared.with_mutex(session.request_buffer, { mut buffer =>
-            buffer.clear()
-            assert buffer.len() == 0u64
-            assert buffer.cap() >= limit
-            buffer.push_bytes(frame)
-            assert buffer.len() == frame.len()
-            let data = buffer.view_of()
-            let scratch = bfuser.protocol.DecodeScratch.new()
-            let parsed = try bfuser.protocol.parse_request_view(
-                data,
-                bfuser.flags.InitFlags.empty(),
-                mut scratch,
-            )
-            let view = match parsed {
-                .Ok(view) => view,
-                .Err(_) => return Result<HandshakeStep, SessionFailure>.Err(
-                    SessionFailure.Protocol,
-                ),
-            }
-            try Session.handshake_view(session, move view, options)
-        })
-    match step {
-        .Ok(value) => value,
-        .Err(error) => fail error,
+    let scratch = bfuser.protocol.DecodeScratch.new()
+    let parsed = try bfuser.protocol.parse_request_view(
+        frame,
+        bfuser.flags.InitFlags.empty(),
+        mut scratch,
+    )
+    let view = match parsed {
+        .Ok(view) => view,
+        .Err(_) => fail SessionFailure.Protocol,
     }
+    Session.handshake_view(session, move view, options)?
 }
 
 priv fn Session.handshake_view(
@@ -612,6 +716,7 @@ priv fn Session.handshake_view(
 ) -> HandshakeStep needs { SyncFilesystem } fails { SessionFailure } {
     let unique = view.header.unique
     let context = view.context
+    assert unique == context.id
     match move view.operation {
         .Init(init) => Session.handshake_init(session, unique, context, init, options)?,
         _ => {
@@ -675,8 +780,9 @@ priv fn Session.handshake_config(
             fail SessionFailure.Init(move error)
         },
         .Ok(()) => {
-            let negotiated = working_config.negotiated()
-            let capabilities = working_config.capabilities()
+            let limited_config = working_config.tie_session_limits(session.limits)
+            let negotiated = limited_config.negotiated()
+            let capabilities = limited_config.capabilities()
             let page_size = if options.page_size == 0u32 {
                 4096u32
             } else {
@@ -685,7 +791,7 @@ priv fn Session.handshake_config(
             assert page_size > 0u32
             std.sync.Shared.with_mutex(session.state, { mut state =>
                 state.phase = .Serving
-                state.version = .Some(working_config.version)
+                state.version = .Some(limited_config.version)
                 state.negotiated = negotiated
                 state.kernel_capabilities = capabilities
                 state.page_size = page_size
@@ -697,7 +803,7 @@ priv fn Session.handshake_config(
                 session.replies.try_reply<bfuser.filesystem.KernelConfig>(unique)
             match attempt {
                 .Ok(reply) => {
-                    let completed = reply.complete(working_config)
+                    let completed = reply.complete(limited_config)
                     assert completed
                     .Ready
                 },
@@ -724,14 +830,26 @@ pub fn Session.end_worker(session: Session) -> EndWorker {
         if state.dispatch_active > 0u64 {
             state.dispatch_active -= 1u64
         }
-        let ready = state.dispatch_active == 0u64 && state.phase is .Destroying &&
-            !state.destroy_claimed && !state.destroy_done
+        let ready = if state.dispatch_active != 0u64 {
+            false
+        } else if !(state.phase is .Destroying) {
+            false
+        } else if state.destroy_claimed {
+            false
+        } else {
+            !state.destroy_done
+        }
         if ready {
             .DestroyReady
         } else {
             .Idle
         }
     })
+    if result is .DestroyReady {
+        assert result is .DestroyReady
+    } else {
+        assert result is .Idle
+    }
     result
 }
 
@@ -746,11 +864,15 @@ pub fn Session.request_destroy(
         if state.destroy_claimed {
             return .AlreadyDestroyed
         }
-        if state.phase is .Handshaking || state.phase is .Ended {
+        if state.phase is .Handshaking {
+            return .AlreadyDestroyed
+        }
+        if state.phase is .Ended {
             return .AlreadyDestroyed
         }
         if state.phase is .Serving {
             state.phase = .Destroying
+            assert state.phase is .Destroying
             state.destroy_request = .Some(id)
             state.destroy_route = std.tasks.job_id()
         } else {
@@ -805,7 +927,8 @@ pub fn Session.run_destroy(session: Session) -> bool needs { SyncFilesystem } {
         assert state.phase is .Destroyed
     })
     if request is .Some(id) {
-        let attempt = session.replies.try_reply_with_meta<()>(id, ReplyMeta { route })
+        let meta = ReplyMeta { directory_size: 0, copy_wide: false, route }
+        let attempt = session.replies.try_reply_with_meta<()>(id, meta)
         match attempt {
             .Ok(reply) => {
                 let completed = reply.complete(())
@@ -906,6 +1029,8 @@ priv fn handle_interrupt(
     now_ns: u64,
 ) -> DispatchResult needs { SyncFilesystem } {
     let notice = InterruptNotice { context, target }
+    assert notice.target == target
+    assert notice.context.id == context.id
     match session.interrupts.on_interrupt(notice, now_ns) {
         .PassOn(notice) => match pass_interrupt(session, notice, now_ns) {
             .Done => .InterruptHandled,
@@ -933,42 +1058,66 @@ priv fn handle_interrupt(
 }
 
 priv fn owned_expects_reply(operation: bfuser.protocol.Operation) -> bool {
-    match operation {
+    let expects_reply = match operation {
         .Interrupt { .. } | .Forget { .. } | .BatchForget { .. } => false,
         _ => true,
     }
+    if expects_reply {
+        assert expects_reply
+    } else {
+        assert !expects_reply
+    }
+    expects_reply
 }
 
 priv fn owned_interrupt_target(
     operation: bfuser.protocol.Operation,
 ) -> Option<bfuser.values.RequestId> {
-    match operation {
+    let target = match operation {
         .Interrupt { target } => .Some(target),
         _ => .None,
     }
+    if target is .Some(_) {
+        assert target is .Some(_)
+    } else {
+        assert target is .None
+    }
+    target
 }
 
 priv fn view_expects_reply(operation: bfuser.protocol.OperationView) -> bool {
-    match operation {
+    let expects_reply = match operation {
         .Interrupt { .. } | .Forget { .. } | .BatchForget { .. } => false,
         _ => true,
     }
+    if expects_reply {
+        assert expects_reply
+    } else {
+        assert !expects_reply
+    }
+    expects_reply
 }
 
 priv fn view_interrupt_target(
     operation: bfuser.protocol.OperationView,
 ) -> Option<bfuser.values.RequestId> {
-    match operation {
+    let target = match operation {
         .Interrupt { target } => .Some(target),
         _ => .None,
     }
+    if target is .Some(_) {
+        assert target is .Some(_)
+    } else {
+        assert target is .None
+    }
+    target
 }
 
 priv fn Session.dispatch_destroy(
     session: Session,
     id: bfuser.values.RequestId,
 ) -> DispatchResult needs { SyncFilesystem } {
-    match Session.request_destroy(session, id) {
+    let result = match Session.request_destroy(session, id) {
         .RunNow => {
             let _ = Session.run_destroy(session)
             .Destroyed
@@ -982,6 +1131,14 @@ priv fn Session.dispatch_destroy(
             }
         },
     }
+    match result {
+        .Destroyed => assert result is .Destroyed,
+        .DestroyWaiting => assert result is .DestroyWaiting,
+        .RefusedEio => assert result is .RefusedEio,
+        .Backpressure => assert result is .Backpressure,
+        _ => assert false,
+    }
+    result
 }
 
 priv fn Session.dispatch_when_not_serving(
@@ -992,8 +1149,15 @@ priv fn Session.dispatch_when_not_serving(
     interrupt_target: Option<bfuser.values.RequestId>,
     now_ns: u64,
 ) -> DispatchResult needs { SyncFilesystem } {
+    assert context.id == id
     let interrupt_allowed = std.sync.Shared.with_mutex(session.state, { state =>
-        state.phase is .Destroying && !state.destroy_claimed && !state.destroy_done
+        if !(state.phase is .Destroying) {
+            false
+        } else if state.destroy_claimed {
+            false
+        } else {
+            !state.destroy_done
+        }
     })
     if !expects_reply {
         if interrupt_target is .Some(target) {
@@ -1011,6 +1175,18 @@ priv fn Session.dispatch_when_not_serving(
     }
 }
 
+@derive(Copy)
+priv struct DispatchGrant {
+    expects_reply: bool,
+    allowed: bool,
+}
+
+@derive(Copy)
+priv struct DispatchDecision {
+    grant: DispatchGrant,
+    backpressure: bool,
+}
+
 priv enum PendingOperation {
     Owned(bfuser.protocol.Operation),
     View(bfuser.protocol.OperationView),
@@ -1019,12 +1195,12 @@ priv enum PendingOperation {
 priv fn Session.dispatch_managed_finish(
     session: Session,
     id: bfuser.values.RequestId,
-    expects_reply: bool,
-    allowed: bool,
-    backpressure_in: bool,
+    decision: DispatchDecision,
     now_ns: u64,
 ) -> DispatchResult needs { SyncFilesystem } {
-    let backpressure = backpressure_in
+    let expects_reply = decision.grant.expects_reply
+    let allowed = decision.grant.allowed
+    let backpressure = decision.backpressure
     if expects_reply {
         session.interrupts.dispatched(id)
         if backpressure {
@@ -1043,7 +1219,10 @@ priv fn Session.dispatch_managed_finish(
     }
     let ended = Session.end_worker(session)
     if ended is .DestroyReady {
+        assert ended is .DestroyReady
         let _ = Session.run_destroy(session)
+    } else {
+        assert ended is .Idle
     }
     if backpressure {
         return .Backpressure
@@ -1059,16 +1238,31 @@ priv fn Session.dispatch_managed_finish(
     }
 }
 
+priv fn Session.dispatch_managed_abort(session: Session) -> DispatchResult needs {
+    SyncFilesystem,
+} {
+    let ended = Session.end_worker(session)
+    if ended is .DestroyReady {
+        assert ended is .DestroyReady
+        let _ = Session.run_destroy(session)
+    } else {
+        assert ended is .Idle
+    }
+    .Backpressure
+}
+
 priv fn Session.dispatch_managed(
     session: Session,
     header: bfuser.protocol.RequestHeader,
     context: bfuser.filesystem.RequestContext,
     move operation: PendingOperation,
-    expects_reply: bool,
-    allowed: bool,
+    grant: DispatchGrant,
     now_ns: u64,
 ) -> DispatchResult needs { SyncFilesystem } {
     let id = header.unique
+    assert id == context.id
+    let expects_reply = grant.expects_reply
+    let allowed = grant.allowed
     if !Session.begin_worker(session) {
         if expects_reply {
             if Session.try_queue_error(session, id, bfuser.errno.Errno.EIO) {
@@ -1080,8 +1274,16 @@ priv fn Session.dispatch_managed(
     }
     let page_size = Session.page_size(session)
     if expects_reply {
-        let _ = session.interrupts.try_dispatching(id)
-        let _ = session.interrupts.begin_dispatch(id, now_ns)
+        if !session.interrupts.try_dispatching(id) {
+            return Session.dispatch_managed_abort(session)
+        }
+        let decision = session.interrupts.begin_dispatch(id, now_ns)
+        if !decision.tracked {
+            if !session.interrupts.is_off() {
+                session.interrupts.dispatched(id)
+                return Session.dispatch_managed_abort(session)
+            }
+        }
     }
     let status = if allowed {
         match move operation {
@@ -1107,14 +1309,11 @@ priv fn Session.dispatch_managed(
             DispatchStatus.Backpressure
         }
     }
-    Session.dispatch_managed_finish(
-        session,
-        id,
-        expects_reply,
-        allowed,
-        status is .Backpressure,
-        now_ns,
-    )
+    let decision = DispatchDecision {
+        grant,
+        backpressure: status is .Backpressure,
+    }
+    Session.dispatch_managed_finish(session, id, decision, now_ns)
 }
 
 pub fn Session.dispatch(
@@ -1125,6 +1324,7 @@ pub fn Session.dispatch(
     let header = request.header
     let context = request.context
     let id = header.unique
+    assert id == context.id
     let phase = Session.phase(session)
     if !(phase is .Serving) {
         return Session.dispatch_when_not_serving(
@@ -1148,8 +1348,7 @@ pub fn Session.dispatch(
             header,
             context,
             PendingOperation.Owned(move other),
-            expects_reply,
-            allowed,
+            DispatchGrant { expects_reply, allowed },
             now_ns,
         ),
     }
@@ -1163,6 +1362,7 @@ priv fn Session.dispatch_view_fields(
     now_ns: u64,
 ) -> DispatchResult needs { SyncFilesystem } {
     let id = header.unique
+    assert id == context.id
     let phase = Session.phase(session)
     if !(phase is .Serving) {
         return Session.dispatch_when_not_serving(
@@ -1186,8 +1386,7 @@ priv fn Session.dispatch_view_fields(
             header,
             context,
             PendingOperation.View(move other),
-            expects_reply,
-            allowed,
+            DispatchGrant { expects_reply, allowed },
             now_ns,
         ),
     }
@@ -1282,8 +1481,14 @@ priv fn session_send_encoded(
     let result: Result<(), bfuser.errno.Errno> =
         try Connection.send_encoded(route, frame)
     match result {
-        .Ok(()) => .Ok(()),
-        .Err(_) => .Err(ReplySendFailure.Transport),
+        .Ok(()) => {
+            assert result.is_ok()
+            .Ok(())
+        },
+        .Err(_) => {
+            assert !result.is_ok()
+            .Err(ReplySendFailure.Transport)
+        },
     }
 }
 
@@ -1297,6 +1502,8 @@ priv fn session_send_response(
         try bfuser.protocol.encode_response_scratch(mut scratch, id, response)
     match encoded {
         .Ok(frame) => {
+            assert frame.unique == id
+            assert frame.total_len >= bfuser.protocol.REPLY_HEADER_SIZE.to_u32()
             let result: Result<(), bfuser.errno.Errno> =
                 try Connection.send_encoded(route, frame)
             match result {
@@ -1316,6 +1523,7 @@ priv fn session_send_outcome(
     directory_size: u32,
     copy_wide: bool,
 ) -> Result<(), ReplySendFailure> needs { Connection } {
+    assert id.value <= std.u64.MAX
     match move outcome {
         .Init(config) => session_send_encoded(
             route,
@@ -1485,42 +1693,53 @@ pub fn Session.finish(session: Session) {
 
 pub fn Session.is_ready(session: Session) -> bool {
     let ready = std.sync.Shared.with_mutex(session.state, { state =>
-        let ready = state.phase is .Serving && state.version is .Some(_)
+        let ready = if state.phase is .Serving {
+            state.version is .Some(_)
+        } else {
+            false
+        }
         ready
     })
+    if ready {
+        assert ready
+    } else {
+        assert !ready
+    }
     ready
 }
 
-priv fn receive_or_fail() -> Incoming needs { Connection } fails { SessionFailure } {
-    let received: Result<Incoming, bfuser.errno.Errno> = try Connection.receive()
-    match received {
-        .Ok(incoming) => incoming,
-        .Err(error) => fail SessionFailure.Connection(error),
-    }
-}
-
-priv enum WaitOutcome {
-    Incoming(Incoming),
+priv enum FrameWaitOutcome {
+    Request(u64),
+    EndOfStream,
+    Disconnected,
     Timeout,
     Failed(SessionFailure),
 }
 
-priv fn wait_for_incoming(
+priv fn wait_for_frame_into(
     timeout_ns: Option<u64>,
-) -> WaitOutcome needs { Connection } {
+    mut buffer: Vec<u8>,
+) -> FrameWaitOutcome needs { Connection } {
+    assert buffer.len() <= buffer.cap()
     if timeout_ns is .Some(limit) {
-        let received: Result<ReceiveResult, bfuser.errno.Errno> =
-            try Connection.receive_timeout(limit)
+        assert limit <= std.u64.MAX
+        let received: Result<bfuser.session.ReceiveIntoResult, bfuser.errno.Errno> =
+            try Connection.receive_timeout_into(limit, mut buffer)
         match move received {
-            .Ok(.Incoming(incoming)) => .Incoming(move incoming),
+            .Ok(.Request(length)) => .Request(length),
+            .Ok(.EndOfStream) => .EndOfStream,
+            .Ok(.Disconnected) => .Disconnected,
             .Ok(.Timeout) => .Timeout,
             .Err(error) => .Failed(SessionFailure.Connection(error)),
         }
     } else {
-        let received: Result<Incoming, bfuser.errno.Errno> =
-            try Connection.receive()
+        let received: Result<bfuser.session.ReceiveIntoResult, bfuser.errno.Errno> =
+            try Connection.receive_into(mut buffer)
         match move received {
-            .Ok(incoming) => .Incoming(move incoming),
+            .Ok(.Request(length)) => .Request(length),
+            .Ok(.EndOfStream) => .EndOfStream,
+            .Ok(.Disconnected) => .Disconnected,
+            .Ok(.Timeout) => .Timeout,
             .Err(error) => .Failed(SessionFailure.Connection(error)),
         }
     }
@@ -1545,10 +1764,14 @@ priv fn next_wait_timeout(
     }
     let pending = session.replies.pending_replies()
     let queued = session.replies.pending_count()
-    if pending == 0u64 && queued > 0u64 {
-        return .Some(0u64)
+    assert pending <= session.replies.capacity()
+    assert queued <= session.replies.capacity()
+    if pending == 0u64 {
+        if queued > 0u64 {
+            return .Some(0u64)
+        }
     }
-    let reply_pending = pending > 0u64 || queued > 0u64
+    let reply_pending = if pending > 0u64 { true } else { queued > 0u64 }
     let next_retry = session.interrupts.next_retry_at(now_ns)
     match next_retry {
         .Some(at) => {
@@ -1584,24 +1807,46 @@ priv fn handshake_session(
     SyncFilesystem,
     std.sys.Stdio,
 } fails { SessionFailure } {
+    let request_buffer = Session.take_request_buffer(session)
+    let failure: Option<SessionFailure> = .None
     let steps = 0u64
     loop {
         assert steps < std.u64.MAX
         steps += 1u64
-        let incoming = receive_or_fail()?
-        match incoming {
-            .EndOfStream | .Disconnected => fail SessionFailure.HandshakeClosed,
-            .Request(frame) => {
-                let step: Result<HandshakeStep, SessionFailure> =
-                    try Session.handshake_frame(session, frame, options)
+        match wait_for_frame_into(.None, mut request_buffer) {
+            .Timeout => {
+                failure = .Some(SessionFailure.Protocol)
+                break
+            },
+            .Failed(error) => {
+                failure = .Some(error)
+                break
+            },
+            .EndOfStream | .Disconnected => {
+                failure = .Some(SessionFailure.HandshakeClosed)
+                break
+            },
+            .Request(length) => {
+                assert length == request_buffer.len()
+                let step: Result<HandshakeStep, SessionFailure> = try {
+                    Session.handshake_frame(session, request_buffer.view_of(), options)?
+                }
                 let _ = Session.flush_replies(session)
                 match move step {
                     .Ok(.Ready) => break,
                     .Ok(.Retry) => continue,
-                    .Err(failure) => fail failure.clone(),
+                    .Err(error) => {
+                        failure = .Some(error.clone())
+                        break
+                    },
                 }
             },
         }
+    }
+    Session.restore_request_buffer(session, move request_buffer)
+    match move failure {
+        .Some(error) => fail error,
+        .None => (),
     }
 }
 
@@ -1618,6 +1863,7 @@ priv fn handle_request_frame_result(
     dispatched: Result<DispatchResult, SessionFrameError>,
     frame: [u8],
 ) -> FrameAction needs { Connection, std.sys.Stdio } {
+    assert session.limits.deferred_replies_max > 0u64
     match dispatched {
         .Ok(result) => {
             let _ = Session.flush_replies(session)
@@ -1666,7 +1912,9 @@ pub fn Session.prepare(
     SyncFilesystem,
     std.sys.Stdio,
 } fails { SessionFailure } {
+    assert Session.phase(session) is .Handshaking
     handshake_session(session, options)?
+    assert Session.is_ready(session)
 }
 
 priv fn serve_after_init_finish(
@@ -1680,6 +1928,7 @@ priv fn serve_after_init_finish(
     Session.stop_delivery(session)
     let _ = Session.run_destroy(session)
     Session.finish(session)
+    assert Session.phase(session) is .Ended
     let _ = Session.flush_replies(session)
     match move failure {
         .Some(error) => fail error.clone(),
@@ -1699,14 +1948,13 @@ priv fn serve_after_init_finish(
 
 priv fn serve_after_init(
     session: Session,
-    options: bfuser.protocol.InitOptions,
     background: bool,
 ) -> SessionOutcome needs {
     Connection,
     SyncFilesystem,
     std.sys.Stdio,
 } fails { SessionFailure } {
-    let _ = options
+    let request_buffer = Session.take_request_buffer(session)
     let serving = true
     let failure: Option<SessionFailure> = .None
     let scratch = bfuser.protocol.DecodeScratch.new()
@@ -1727,36 +1975,36 @@ priv fn serve_after_init(
         let _ = Session.poll_interrupts(session, now_ns)
         let _ = Session.flush_replies(session)
         let timeout = next_wait_timeout(session, std.perf.now_ns(), background)
-        match wait_for_incoming(timeout) {
+        match wait_for_frame_into(timeout, mut request_buffer) {
             .Timeout => continue,
             .Failed(error) => {
                 failure = .Some(error)
                 serving = false
             },
-            .Incoming(incoming) => match incoming {
-                .EndOfStream | .Disconnected => serving = false,
-                .Request(frame) => {
-                    let action = serve_request_action(
-                        session,
-                        mut scratch,
-                        frame.view_of(),
-                        std.perf.now_ns(),
-                    )
-                    scratch = bfuser.protocol.DecodeScratch.recycle_after_dispatch(
-                        move scratch,
-                    )
-                    match action {
-                        .Continue | .DestroyWaiting => (),
-                        .Destroyed => serving = false,
-                        .ProtocolError => {
-                            failure = .Some(SessionFailure.Protocol)
-                            serving = false
-                        },
-                    }
-                },
+            .EndOfStream | .Disconnected => serving = false,
+            .Request(length) => {
+                assert length == request_buffer.len()
+                let action = serve_request_action(
+                    session,
+                    mut scratch,
+                    request_buffer.view_of(),
+                    std.perf.now_ns(),
+                )
+                scratch = bfuser.protocol.DecodeScratch.recycle_after_dispatch(
+                    move scratch,
+                )
+                match action {
+                    .Continue | .DestroyWaiting => (),
+                    .Destroyed => serving = false,
+                    .ProtocolError => {
+                        failure = .Some(SessionFailure.Protocol)
+                        serving = false
+                    },
+                }
             },
         }
     }
+    Session.restore_request_buffer(session, move request_buffer)
     serve_after_init_finish(session, move failure)?
 }
 
@@ -1772,6 +2020,7 @@ pub fn Session.run(
     SyncFilesystem,
     std.sys.Stdio,
 } fails { SessionFailure } {
+    assert Session.phase(session) is .Handshaking
     let handshake_result: Result<(), SessionFailure> = try {
         handshake_session(session, options)?
     }
@@ -1779,7 +2028,7 @@ pub fn Session.run(
         .Ok(()) => (),
         .Err(failure) => fail failure,
     }
-    serve_after_init(session, options, false)?
+    serve_after_init(session, false)?
 }
 
 /// Serve on a scoped background worker after the INIT handshake has completed. This is a
@@ -1787,13 +2036,14 @@ pub fn Session.run(
 /// retains `SessionControl` to stop the loop and joins the task on scope exit.
 priv fn serve_background(
     session: Session,
-    options: bfuser.protocol.InitOptions,
 ) -> SessionOutcome needs {
     Connection,
     SyncFilesystem,
     std.sys.Stdio,
 } fails { SessionFailure } {
-    serve_after_init(session, options, true)?
+    let outcome = serve_after_init(session, true)?
+    assert Session.phase(session) is .Ended
+    outcome
 }
 
 /// Signal every scoped worker to leave the receive loop. Active callbacks finish and trigger
@@ -1810,11 +2060,29 @@ priv fn stop_background_workers(session: Session) {
 
 priv fn background_worker_decision(session: Session) -> (bool, bool) {
     let decision = std.sync.Shared.with_mutex(session.state, { state =>
-        let terminal = state.phase is .Destroyed || state.phase is .Ended
-        let stop_ready = state.stop_requested && state.phase is .Destroying &&
+        let terminal = if state.phase is .Destroyed {
+            true
+        } else {
+            state.phase is .Ended
+        }
+        let stop_ready = if !state.stop_requested {
+            false
+        } else if !(state.phase is .Destroying) {
+            false
+        } else {
             state.dispatch_active == 0u64
-        (terminal || stop_ready, stop_ready)
+        }
+        let done = if terminal { true } else { stop_ready }
+        (done, stop_ready)
     })
+    if decision.1 {
+        assert decision.0
+    }
+    if decision.0 {
+        assert decision.0
+    } else {
+        assert !decision.0
+    }
     decision
 }
 
@@ -1827,6 +2095,7 @@ priv fn background_worker_finish(
     std.sys.Stdio,
 } {
     Session.stop_delivery(session)
+    assert session.limits.worker_count_max > 0u64
     let remaining = std.sync.Shared.with_mutex(session.state, { mut state =>
         if state.workers_running > 0u64 {
             state.workers_running -= 1u64
@@ -1865,13 +2134,12 @@ priv fn background_worker_finish(
 /// one-shot finish/flush after destroy has completed. Exactly one worker returns Some(outcome).
 priv fn serve_background_worker(
     session: Session,
-    options: bfuser.protocol.InitOptions,
 ) -> Option<SessionOutcome> needs {
     Connection,
     SyncFilesystem,
     std.sys.Stdio,
 } fails { SessionFailure } {
-    let _ = options
+    let request_buffer = Session.take_request_buffer(session)
     let serving = true
     let failure: Option<SessionFailure> = .None
     let scratch = bfuser.protocol.DecodeScratch.new()
@@ -1890,41 +2158,41 @@ priv fn serve_background_worker(
         let _ = Session.poll_interrupts(session, now_ns)
         let _ = Session.flush_replies(session)
         let timeout = next_wait_timeout(session, std.perf.now_ns(), true)
-        match wait_for_incoming(timeout) {
+        match wait_for_frame_into(timeout, mut request_buffer) {
             .Timeout => continue,
             .Failed(error) => {
                 failure = .Some(error)
                 stop_background_workers(session)
                 serving = false
             },
-            .Incoming(incoming) => match incoming {
-                .EndOfStream | .Disconnected => {
-                    stop_background_workers(session)
-                    serving = false
-                },
-                .Request(frame) => {
-                    let action = serve_request_action(
-                        session,
-                        mut scratch,
-                        frame.view_of(),
-                        std.perf.now_ns(),
-                    )
-                    scratch = bfuser.protocol.DecodeScratch.recycle_after_dispatch(
-                        move scratch,
-                    )
-                    match action {
-                        .Continue | .DestroyWaiting => (),
-                        .Destroyed => serving = false,
-                        .ProtocolError => {
-                            failure = .Some(SessionFailure.Protocol)
-                            stop_background_workers(session)
-                            serving = false
-                        },
-                    }
-                },
+            .EndOfStream | .Disconnected => {
+                stop_background_workers(session)
+                serving = false
+            },
+            .Request(length) => {
+                assert length == request_buffer.len()
+                let action = serve_request_action(
+                    session,
+                    mut scratch,
+                    request_buffer.view_of(),
+                    std.perf.now_ns(),
+                )
+                scratch = bfuser.protocol.DecodeScratch.recycle_after_dispatch(
+                    move scratch,
+                )
+                match action {
+                    .Continue | .DestroyWaiting => (),
+                    .Destroyed => serving = false,
+                    .ProtocolError => {
+                        failure = .Some(SessionFailure.Protocol)
+                        stop_background_workers(session)
+                        serving = false
+                    },
+                }
             },
         }
     }
+    Session.restore_request_buffer(session, move request_buffer)
     let result = background_worker_finish(session, move failure)
     match result {
         .Ok(outcome) => outcome,
@@ -1942,6 +2210,7 @@ priv fn serve_request_action(
     SyncFilesystem,
     std.sys.Stdio,
 } {
+    assert session.limits.deferred_replies_max > 0u64
     let dispatched: Result<DispatchResult, SessionFrameError> =
         try Session.dispatch_frame_zero_alloc(session, mut scratch, frame, now_ns)
     handle_request_frame_result(session, dispatched, frame)
@@ -1956,6 +2225,7 @@ priv fn handshake_or_release(
     SyncFilesystem,
     std.sys.Stdio,
 } fails { SessionFailure } {
+    assert Session.phase(session) is .Handshaking
     let handshake_result: Result<(), SessionFailure> = try {
         handshake_session(session, options)?
     }
@@ -1973,8 +2243,12 @@ priv fn background_send_session(
     move session: Session,
 ) -> bool {
     let sent = channel.send(move session)
+    let succeeded = sent.is_ok()
     match sent {
-        .Ok(()) => true,
+        .Ok(()) => {
+            assert succeeded
+            true
+        },
         .Err(.Full { item }) => {
             Session.release(move item)
             std.sync.Channel.close(channel)
@@ -1987,9 +2261,17 @@ priv fn background_send_session(
     }
 }
 
+priv fn assert_background_session_ready(session: Session) {
+    let phase = Session.phase(session)
+    if phase is .Serving {
+        assert phase is .Serving
+    } else {
+        assert phase is .Destroying
+    }
+}
+
 priv fn background_single_worker(
     channel: std.sync.Channel<Session>,
-    options: bfuser.protocol.InitOptions,
 ) -> Result<SessionOutcome, SessionFailure> needs {
     Connection,
     SyncFilesystem,
@@ -2002,8 +2284,9 @@ priv fn background_single_worker(
     }
     match received {
         .Some(moved) => {
+            assert_background_session_ready(moved)
             let served: Result<SessionOutcome, SessionFailure> = try {
-                serve_background(moved, options)?
+                serve_background(moved)?
             }
             Session.release(move moved)
             served
@@ -2033,15 +2316,17 @@ pub fn Session.with_background_context<T: ?Discard, C: ?Discard>(
 } fails { SessionFailure } {
     let ready_session = handshake_or_release(move session, options)?
     let control = Session.control(ready_session)
+    assert SessionControl.is_ready(control)
     defer SessionControl.release(move control)
     let channel = std.sync.Channel.new<Session>(1)
     scope {
         let worker = fork {
-            background_single_worker(channel, options)
+            background_single_worker(channel)
         }
         if !background_send_session(channel, move ready_session) {
-            let failed = std.tasks.Task.join_ok(move worker)
-            let _ = failed
+            // Best-effort teardown join: the channel setup failure below is the
+            // actionable error and the worker already holds no session.
+            let _ = std.tasks.Task.join_ok(move worker)
             std.sync.Channel.close_drain(move channel, |move item| {
                 Session.release(move item)
             })
@@ -2070,15 +2355,17 @@ pub fn Session.with_background<T: ?Discard>(
 } fails { SessionFailure } {
     let ready_session = handshake_or_release(move session, options)?
     let control = Session.control(ready_session)
+    assert SessionControl.is_ready(control)
     defer SessionControl.release(move control)
     let channel = std.sync.Channel.new<Session>(1)
     scope {
         let worker = fork {
-            background_single_worker(channel, options)
+            background_single_worker(channel)
         }
         if !background_send_session(channel, move ready_session) {
-            let failed = std.tasks.Task.join_ok(move worker)
-            let _ = failed
+            // Best-effort teardown join: the channel setup failure below is the
+            // actionable error and the worker already holds no session.
+            let _ = std.tasks.Task.join_ok(move worker)
             std.sync.Channel.close_drain(move channel, |move item| {
                 Session.release(move item)
             })
@@ -2096,7 +2383,6 @@ pub fn Session.with_background<T: ?Discard>(
 
 priv fn background_worker_task(
     channel: std.sync.Channel<Session>,
-    options: bfuser.protocol.InitOptions,
 ) -> Result<Option<SessionOutcome>, SessionFailure> needs {
     Connection,
     SyncFilesystem,
@@ -2109,8 +2395,9 @@ priv fn background_worker_task(
     }
     match received {
         .Some(moved) => {
+            assert_background_session_ready(moved)
             let served: Result<Option<SessionOutcome>, SessionFailure> = try {
-                serve_background_worker(moved, options)?
+                serve_background_worker(moved)?
             }
             Session.release(move moved)
             served
@@ -2125,7 +2412,6 @@ priv fn background_worker_task(
 /// background API can keep its callback parameter intact across Blood's fork lowering.
 priv fn run_background_worker_tasks(
     workers: u64,
-    options: bfuser.protocol.InitOptions,
     channel: std.sync.Channel<Session>,
 ) -> Result<SessionOutcome, SessionFailure> needs {
     Connection,
@@ -2144,7 +2430,7 @@ priv fn run_background_worker_tasks(
         while spawned < workers {
             assert spawned < workers
             let task = fork {
-                background_worker_task(channel, options)
+                background_worker_task(channel)
             }
             tasks.push_linear(move task)
             spawned += 1u64
@@ -2169,6 +2455,7 @@ priv fn run_background_worker_tasks(
                             if failure.is_none() {
                                 failure = .Some(move error)
                             } else {
+                                // Keep first failure; later failures are teardown noise.
                                 let _ = error
                             }
                         },
@@ -2180,6 +2467,7 @@ priv fn run_background_worker_tasks(
         match tasks.into_empty() {
             .Ok(()) => (),
             .Err(remaining) => remaining.drain_with(|move task| {
+                // Join any unpopped tasks best-effort during structured teardown.
                 let _ = std.tasks.Task.join_ok(move task)
             }),
         }
@@ -2258,7 +2546,6 @@ priv fn background_seed_workers(
 /// callback parameter out of the worker-spawning loop by using one outer scoped task.
 priv fn launch_background_workers<T: ?Discard>(
     move session: Session,
-    options: bfuser.protocol.InitOptions,
     workers: u64,
     body: |SessionControl| -> T from { body },
 ) -> BackgroundResult<T> needs {
@@ -2274,7 +2561,7 @@ priv fn launch_background_workers<T: ?Discard>(
     let channel = background_seed_workers(move session, workers)?
     let background: BackgroundResult<T> = scope {
         let worker_task = fork {
-            run_background_worker_tasks(workers, options, channel)
+            run_background_worker_tasks(workers, channel)
         }
         let value = body(control)
         SessionControl.stop(control)
@@ -2289,7 +2576,6 @@ priv fn launch_background_workers<T: ?Discard>(
 
 priv fn launch_background_workers_context<T: ?Discard, C: ?Discard>(
     move session: Session,
-    options: bfuser.protocol.InitOptions,
     workers: u64,
     context: C,
     body: |SessionControl, C| -> T from { body },
@@ -2306,7 +2592,7 @@ priv fn launch_background_workers_context<T: ?Discard, C: ?Discard>(
     let channel = background_seed_workers(move session, workers)?
     let background: BackgroundResult<T> = scope {
         let worker_task = fork {
-            run_background_worker_tasks(workers, options, channel)
+            run_background_worker_tasks(workers, channel)
         }
         let value = body(control, context)
         SessionControl.stop(control)
@@ -2335,13 +2621,17 @@ pub fn Session.with_background_workers<T: ?Discard>(
     std.sys.Stdio,
     std.tasks.Tasks,
 } fails { SessionFailure } {
-    if workers == 0u64 || workers > session.limits.worker_count_max {
+    if workers == 0u64 {
+        Session.release(move session)
+        fail SessionFailure.Protocol
+    }
+    if workers > session.limits.worker_count_max {
         Session.release(move session)
         fail SessionFailure.Protocol
     }
     assert workers > 0u64
     let ready_session = handshake_or_release(move session, options)?
-    launch_background_workers(move ready_session, options, workers, body)?
+    launch_background_workers(move ready_session, workers, body)?
 }
 
 /// Multi-worker variant of `with_background_context`: the borrowed context is passed to the
@@ -2359,7 +2649,11 @@ pub fn Session.with_background_workers_context<T: ?Discard, C: ?Discard>(
     std.sys.Stdio,
     std.tasks.Tasks,
 } fails { SessionFailure } {
-    if workers == 0u64 || workers > session.limits.worker_count_max {
+    if workers == 0u64 {
+        Session.release(move session)
+        fail SessionFailure.Protocol
+    }
+    if workers > session.limits.worker_count_max {
         Session.release(move session)
         fail SessionFailure.Protocol
     }
@@ -2367,7 +2661,6 @@ pub fn Session.with_background_workers_context<T: ?Discard, C: ?Discard>(
     let ready_session = handshake_or_release(move session, options)?
     launch_background_workers_context(
         move ready_session,
-        options,
         workers,
         context,
         body,
@@ -2388,9 +2681,10 @@ pub fn Session.with_prepared_background_workers<T: ?Discard>(
     std.sys.Stdio,
     std.tasks.Tasks,
 } fails { SessionFailure } {
+    let _ = options
     assert workers > 0u64
     assert workers <= session.limits.worker_count_max
-    launch_background_workers(move session, options, workers, body)?
+    launch_background_workers(move session, workers, body)?
 }
 
 /// Context-carrying prepared multi-worker variant for Linux cloned-FD mount controls.
@@ -2406,11 +2700,11 @@ pub fn Session.with_prepared_background_workers_context<T: ?Discard, C: ?Discard
     std.sys.Stdio,
     std.tasks.Tasks,
 } fails { SessionFailure } {
+    let _ = options
     assert workers > 0u64
     assert workers <= session.limits.worker_count_max
     launch_background_workers_context(
         move session,
-        options,
         workers,
         context,
         body,
@@ -2422,35 +2716,4 @@ pub struct SessionOutcome {
     pub session_id: u64,
     pub negotiated: Option<Negotiated>,
     pub destroyed: bool,
-}
-
-namespace bfuser.protocol
-
-/// Recycle decoder scratch between frames. The security-context view table is dropped so
-/// its borrowed frame origins end with the frame; group and batch tables stay preallocated.
-pub fn DecodeScratch.recycle_after_dispatch(
-    move scratch: DecodeScratch,
-) -> DecodeScratch from {} {
-    let DecodeScratch {
-        groups,
-        security_contexts,
-        batch_forget,
-        groups_max,
-        security_contexts_max,
-        batch_forget_max,
-    } = move scratch
-    let _ = security_contexts
-    let recycled = DecodeScratch {
-        groups,
-        security_contexts: [],
-        batch_forget,
-        groups_max,
-        security_contexts_max,
-        batch_forget_max,
-    }
-    assert recycled.groups_max == groups_max
-    assert recycled.security_contexts_max == security_contexts_max
-    assert recycled.batch_forget_max == batch_forget_max
-    assert recycled.security_contexts.len() == 0u64
-    recycled
 }

@@ -326,21 +326,3 @@ test "a full parked table evicts an evictable interrupt and drops an unevictable
     assert begun.early_retry_at == .Some(3 + INTERRUPT_AGAIN_FIRST_NS)
     assert tracker.parked_count() == 0
 }
-
-test "zero capacity limits saturate every interrupt table without crashing" {
-    let tracker = InterruptTracker.new_with_limits(0, 0)
-    defer tracker.release()
-    assert !tracker.try_dispatching(req(50))
-    let begun = tracker.begin_dispatch(req(50), 0)
-    assert !begun.tracked
-    assert begun.early_retry_at is .None
-    assert tracker.on_interrupt(notice(501, 51), 0) == InterruptDecision.Dropped
-    assert tracker.parked_count() == 0
-    assert tracker.next_due(INTERRUPT_AGAIN_MAX_NS) is .None
-    assert tracker.next_retry_at(0) is .None
-    assert tracker.complete_interrupt(notice(501, 51), .Again, 0) == InterruptFollowup.Done
-    tracker.answered(req(50))
-    tracker.kernel_took_enosys()
-    assert tracker.is_off()
-    tracker.finish()
-}

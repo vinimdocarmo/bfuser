@@ -1705,14 +1705,13 @@ priv fn directory_reply_encode_no_alloc(
 
 @budget(max_heap_allocs: 0)
 priv fn notification_encode_no_alloc(
-    mut scratch: bfuser.protocol.EncodeScratch,
-    cases: [bfuser.session.Notification],
+    cases: [bfuser.protocol.NotificationView],
 ) -> bool fails { bfuser.protocol.EncodeError } {
     let index: u64 = 0
     while index < cases.len() {
         assert index < cases.len()
-        let notification = cases[index]
-        let expected: i32 = match notification {
+        let view = cases[index]
+        let expected: i32 = match view {
             .Poll(_) => 1,
             .InvalidateEntry { .. } => 3,
             .InvalidateInode { .. } => 2,
@@ -1723,7 +1722,9 @@ priv fn notification_encode_no_alloc(
             .Prune(_) => 9,
             .Resend => 7,
         }
-        let frame = bfuser.protocol.encode_notification_scratch(mut scratch, notification)?
+        let out: [u8; 65_552] = [0; 65_552]
+        let total = bfuser.protocol.encode_notification_view_flat(view, mut out)?
+        let frame = bfuser.protocol.notification_frame_from_flat(out, total)
         if frame.unique.value != 0 { return false }
         if frame.error != expected { return false }
         if frame.total_len < 16 { return false }
@@ -1883,7 +1884,6 @@ test "zero-copy data and directory replies encode without heap allocations" {
 }
 
 test "notification encoding performs no heap allocations after initialization" {
-    let scratch = bfuser.protocol.EncodeScratch.new()
     let parent = bfuser.values.INodeNo { value: 0x42 }
     let child = bfuser.values.INodeNo { value: 0x43 }
     let name: Vec<u8> = [0x61, 0x62, 0x63]
@@ -1892,25 +1892,25 @@ test "notification encoding performs no heap allocations after initialization" {
         bfuser.values.INodeNo { value: 0x42 },
         bfuser.values.INodeNo { value: 0x1234 },
     ]
-    let cases: Vec<bfuser.session.Notification> = []
+    let cases: Vec<bfuser.protocol.NotificationView> = []
     cases.push(.Poll(bfuser.filesystem.PollHandle { value: 0x4321 }))
-    cases.push(.InvalidateEntry { parent, name: name.clone() })
+    cases.push(.InvalidateEntry { parent, name: name.view_of() })
     cases.push(.InvalidateInode { ino: parent, offset: 100, length: 200 })
-    cases.push(.Store { ino: parent, offset: 50, data })
-    cases.push(.Delete { parent, child, name: name.clone() })
-    cases.push(.ExpireEntry { parent, name: name.clone() })
+    cases.push(.Store { ino: parent, offset: 50, data: data.view_of() })
+    cases.push(.Delete { parent, child, name: name.view_of() })
+    cases.push(.ExpireEntry { parent, name: name.view_of() })
     cases.push(.IncEpoch)
-    cases.push(.Prune(inos))
+    cases.push(.Prune(inos.view_of()))
     cases.push(.Resend)
     let before = std.perf.heap_allocs()
-    let ok = notification_encode_no_alloc(mut scratch, cases.view_of())?
+    let ok = notification_encode_no_alloc(cases.view_of())?
     let after = std.perf.heap_allocs()
     assert ok
     assert after == before
 }
 
 test "decode scratch capacity saturation returns typed errors" {
-    let scratch = bfuser.protocol.DecodeScratch.with_capacities(1, 1, 1)
+    let scratch = bfuser.protocol.DecodeScratch.with_capacities(bfuser.protocol.DecodeScratchCapacities { groups_max: 1, security_contexts_max: 1, batch_forget_max: 1 })
     let flags = bfuser.flags.InitFlags.empty()
     let batch_payload = std.bytes.Bytes.new()
     batch_payload.push_u32_le(2)
@@ -1934,15 +1934,15 @@ test "decode scratch capacity saturation returns typed errors" {
         .Some(bfuser.protocol.RequestError.TooManyGroups)
 }
 
-test "bounded encode scratch rejects notifications that exceed fixed payload capacity" {
-    let scratch = bfuser.protocol.EncodeScratch.with_capacities(288, 1)
+test "bounded notification encode rejects payloads that exceed the output capacity" {
     let data: Vec<u8> = []
     for i in 0..300u64 { data.push(i.to_u8()) }
-    let notification = bfuser.session.Notification.Store {
+    let view = bfuser.protocol.NotificationView.Store {
         ino: bfuser.values.INodeNo { value: 1 },
         offset: 0,
-        data,
+        data: data.view_of(),
     }
-    assert (try bfuser.protocol.encode_notification_scratch(mut scratch, notification)).err() ==
+    let out: [u8; 320] = [0; 320]
+    assert (try bfuser.protocol.encode_notification_view_flat(view, mut out)).err() ==
         .Some(bfuser.protocol.EncodeError.MessageTooLarge)
 }

@@ -138,7 +138,7 @@ test "notifier sends every notification record through the transport callback" {
     let sent: Vec<Vec<u8>> = []
     Notifier.poll(notifier, handle, { bytes => { sent.push(bytes.to_vec()); .Ok(()) } })?
     Notifier.inval_entry(notifier, parent, name, { bytes => { sent.push(bytes.to_vec()); .Ok(()) } })?
-    Notifier.inval_inode(notifier, parent, 100, 200, { bytes => { sent.push(bytes.to_vec()); .Ok(()) } })?
+    Notifier.inval_inode(notifier, parent, InodeInvalidateRange { offset: 100, length: 200 }, { bytes => { sent.push(bytes.to_vec()); .Ok(()) } })?
     Notifier.store(notifier, parent, 50, data, { bytes => { sent.push(bytes.to_vec()); .Ok(()) } })?
     Notifier.delete(notifier, parent, child, name, { bytes => { sent.push(bytes.to_vec()); .Ok(()) } })?
     Notifier.expire_entry(notifier, parent, name, { bytes => { sent.push(bytes.to_vec()); .Ok(()) } })?
@@ -173,7 +173,7 @@ test "unconditional notifications need no capability or ABI offer" {
     let sent: Vec<Vec<u8>> = []
     Notifier.poll(notifier, bfuser.filesystem.PollHandle { value: 1 }, { bytes => { sent.push(bytes.to_vec()); .Ok(()) } })?
     Notifier.inval_entry(notifier, parent, name, { bytes => { sent.push(bytes.to_vec()); .Ok(()) } })?
-    Notifier.inval_inode(notifier, parent, 0, -1, { bytes => { sent.push(bytes.to_vec()); .Ok(()) } })?
+    Notifier.inval_inode(notifier, parent, InodeInvalidateRange { offset: 0, length: -1 }, { bytes => { sent.push(bytes.to_vec()); .Ok(()) } })?
     Notifier.store(notifier, parent, 0, data, { bytes => { sent.push(bytes.to_vec()); .Ok(()) } })?
     Notifier.delete(notifier, parent, child, name, { bytes => { sent.push(bytes.to_vec()); .Ok(()) } })?
     assert sent.len() == 5
@@ -275,7 +275,7 @@ test "cache invalidations ignore kernel ENOENT and preserve other transport erro
     let data: Vec<u8> = [0xde, 0xad]
     Notifier.inval_entry(notifier, parent, name, enoent_transport)?
     Notifier.inval_entry(notifier, parent, name, not_found_transport)?
-    Notifier.inval_inode(notifier, parent, 0, -1, enoent_transport)?
+    Notifier.inval_inode(notifier, parent, InodeInvalidateRange { offset: 0, length: -1 }, enoent_transport)?
     Notifier.store(notifier, parent, 0, data, enoent_transport)?
     Notifier.delete(notifier, parent, child, name, enoent_transport)?
     Notifier.expire_entry(notifier, parent, name, enoent_transport)?
@@ -401,7 +401,7 @@ test "connection notifier sends every notification frame through Connection with
     provide { bfuser.session.Connection.Scripted(Shared.share(state)) } {
         Notifier.poll_connection(notifier, handle)?
         Notifier.inval_entry_connection(notifier, parent, name)?
-        Notifier.inval_inode_connection(notifier, parent, 100, 200)?
+        Notifier.inval_inode_connection(notifier, parent, InodeInvalidateRange { offset: 100, length: 200 })?
         Notifier.store_connection(notifier, parent, 50, data)?
         Notifier.delete_connection(notifier, parent, child, name)?
         Notifier.expire_entry_connection(notifier, parent, name)?
@@ -447,7 +447,7 @@ test "connection notifier ignores native ENOENT for cache records and preserves 
 
     provide { bfuser.session.Connection.Scripted(Shared.share(state)) } {
         Notifier.inval_entry_connection(notifier, parent, name)?
-        Notifier.inval_inode_connection(notifier, parent, 0, -1)?
+        Notifier.inval_inode_connection(notifier, parent, InodeInvalidateRange { offset: 0, length: -1 })?
         Notifier.store_connection(notifier, parent, 0, data)?
         Notifier.delete_connection(notifier, parent, child, name)?
         Notifier.expire_entry_connection(notifier, parent, name)?
@@ -578,7 +578,7 @@ priv fn notification_callback_no_alloc(
 ) -> bool fails { NotifierError } {
     Notifier.poll(notifier, handle, send_frame_nonempty)?
     Notifier.inval_entry(notifier, parent, name, send_frame_nonempty)?
-    Notifier.inval_inode(notifier, parent, 100, 200, send_frame_nonempty)?
+    Notifier.inval_inode(notifier, parent, InodeInvalidateRange { offset: 100, length: 200 }, send_frame_nonempty)?
     Notifier.store(notifier, parent, 50, data, send_frame_nonempty)?
     Notifier.delete(notifier, parent, child, name, send_frame_nonempty)?
     Notifier.expire_entry(notifier, parent, name, send_frame_nonempty)?
@@ -618,9 +618,43 @@ priv fn notification_callback_no_alloc(
     true
 }
 
+@derive(Copy)
+priv struct NoAllocSinkState {
+    sent: u64 = 0,
+    last_total: u32 = 0,
+}
+
+priv layer NoAllocConnection(
+    move state: std.sync.Shared<std.sync.Mutex<NoAllocSinkState>>,
+): bfuser.session.Connection {
+    fn receive() -> bfuser.session.Incoming fails { bfuser.errno.Errno } {
+        .Disconnected
+    }
+
+    fn send(move frame: bfuser.protocol.ReplyFrame) fails { bfuser.errno.Errno } {
+        let _ = frame
+        fail bfuser.errno.Errno.ENOSYS
+    }
+
+    fn send_encoded(
+        route: u64,
+        frame: bfuser.protocol.EncodedFrame,
+    ) fails { bfuser.errno.Errno } {
+        let _ = route
+        let count = frame.part_count()
+        let views = frame.parts()
+        assert count >= 1u64
+        assert views.len() == count
+        assert views[0].len() == 16u64
+        std.sync.Shared.with_mutex(state, { mut sink =>
+            sink.sent += 1u64
+            sink.last_total = frame.total_len
+        })
+    }
+}
+
 @budget(max_heap_allocs: 0)
-priv fn notification_scratch_no_alloc(
-    mut scratch: bfuser.protocol.EncodeScratch,
+priv fn notification_connection_no_alloc(
     notifier: Notifier,
     handle: bfuser.filesystem.PollHandle,
     parent: bfuser.values.INodeNo,
@@ -628,41 +662,18 @@ priv fn notification_scratch_no_alloc(
     name: [u8],
     data: [u8],
     inos: [bfuser.values.INodeNo],
-) -> bool fails { NotifierError } {
-    let poll_view = NotificationView.Poll(handle)
-    deliver_scratch_callback(notifier, mut scratch, poll_view, send_frame_nonempty)?
-    let entry_view = NotificationView.InvalidateEntry { parent, name }
-    deliver_scratch_callback(notifier, mut scratch, entry_view, send_frame_nonempty)?
-    let inode_view = NotificationView.InvalidateInode {
-        ino: parent,
-        offset: 100,
-        length: 200,
-    }
-    deliver_scratch_callback(notifier, mut scratch, inode_view, send_frame_nonempty)?
-    let store_view = NotificationView.Store { ino: parent, offset: 50, data }
-    deliver_scratch_callback(notifier, mut scratch, store_view, send_frame_nonempty)?
-    let delete_view = NotificationView.Delete { parent, child, name }
-    deliver_scratch_callback(notifier, mut scratch, delete_view, send_frame_nonempty)?
-    let expire_view = NotificationView.ExpireEntry { parent, name }
-    deliver_scratch_callback(notifier, mut scratch, expire_view, send_frame_nonempty)?
-    deliver_scratch_callback(notifier, mut scratch, .IncEpoch, send_frame_nonempty)?
-    let prune_view = NotificationView.Prune(inos)
-    deliver_scratch_callback(notifier, mut scratch, prune_view, send_frame_nonempty)?
-    deliver_scratch_callback(notifier, mut scratch, .Resend, send_frame_nonempty)?
-
-    let refused = Notifier.new(bfuser.flags.InitFlags.empty(), .None)
-    let denied = try deliver_scratch_callback(
-        refused,
-        mut scratch,
-        expire_view,
-        send_frame_nonempty,
-    )
-    match denied {
-        .Err(error) => {
-            if error != NotifierError.Unsupported { return false }
-        },
-        .Ok(()) => return false,
-    }
+) -> bool needs { bfuser.session.Connection } fails { NotifierError } {
+    Notifier.poll_connection(notifier, handle)?
+    Notifier.inval_entry_connection(notifier, parent, name)?
+    Notifier.inval_inode_connection(notifier, parent, InodeInvalidateRange { offset: 100, length: 200 })?
+    Notifier.store_connection(notifier, parent, 50, data)?
+    Notifier.delete_connection(notifier, parent, child, name)?
+    Notifier.expire_entry_connection(notifier, parent, name)?
+    Notifier.inc_epoch_connection(notifier)?
+    Notifier.prune_connection(notifier, inos)?
+    Notifier.resend_connection(notifier)?
+    let wrapped = PollNotifier.new(handle, notifier)
+    wrapped.notify_connection()?
     true
 }
 
@@ -689,8 +700,9 @@ test "notification callback hot path performs no heap allocations after initiali
     assert after == before
 }
 
-test "notification scratch hot path performs no heap allocations after initialization" {
-    let scratch = bfuser.protocol.EncodeScratch.new()
+test "notification connection hot path performs no heap allocations after initialization" {
+    let sink_state = std.sync.Shared.new_mutex(NoAllocSinkState {})
+    defer std.sync.Shared.release_mutex(move sink_state)
     let notifier = Notifier.new(expire_resend_offer(), .Some(version(7, 47)))
     let handle = bfuser.filesystem.PollHandle { value: 0x4321 }
     let parent = bfuser.values.INodeNo { value: 0x42 }
@@ -698,18 +710,21 @@ test "notification scratch hot path performs no heap allocations after initializ
     let name: Vec<u8> = [0x61, 0x62, 0x63]
     let data: Vec<u8> = [0xde, 0xad, 0xbe, 0xef]
     let inos: Vec<bfuser.values.INodeNo> = [parent, child]
-    let before = std.perf.heap_allocs()
-    let ok = notification_scratch_no_alloc(
-        mut scratch,
-        notifier,
-        handle,
-        parent,
-        child,
-        name,
-        data,
-        inos,
-    )?
-    let after = std.perf.heap_allocs()
-    assert ok
-    assert after == before
+    provide { NoAllocConnection(Shared.share(sink_state)) } {
+        let before = std.perf.heap_allocs()
+        let ok = notification_connection_no_alloc(
+            notifier,
+            handle,
+            parent,
+            child,
+            name,
+            data,
+            inos,
+        )?
+        let after = std.perf.heap_allocs()
+        assert ok
+        assert after == before
+    }
+    let sent = std.sync.Shared.with_mutex(sink_state, { state => state.sent })
+    assert sent == 10u64
 }

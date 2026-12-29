@@ -123,14 +123,6 @@ pub enum RequestError {
 }
 
 pub fn RequestError.errno(error: RequestError) -> bfuser.errno.Errno {
-    assert error is .ShortReadHeader || error is .ShortRead ||
-        error is .InvalidHeaderLength || error is .UnknownOpcode(_) ||
-        error is .InsufficientData || error is .MalformedExtensions ||
-        error is .InvalidFileType || error is .InvalidLockType ||
-        error is .InvalidWhence || error is .InvalidTimestamp ||
-        error is .InvalidOffset || error is .NegativeSeekOffset ||
-        error is .TooManyGroups || error is .TooManySecurityContexts ||
-        error is .TooManyBatchForget
     let result = match error {
         .ShortReadHeader | .ShortRead => bfuser.errno.Errno.ENOSYS,
         .InvalidHeaderLength | .UnknownOpcode(_) => bfuser.errno.Errno.ENOSYS,
@@ -190,38 +182,57 @@ pub fn RequestHeader.decode(data: [u8]) -> RequestHeader fails { RequestError } 
 /// Names and values remain borrowed slices of the request frame.
 pub struct DecodeScratch {
     priv groups: Vec<u32>,
-    priv security_contexts: Vec<SecurityContextView>,
+    priv security_contexts: [bfuser.filesystem.SecurityContext; 31],
+    priv security_context_count: u64,
     priv batch_forget: Vec<bfuser.filesystem.Forget>,
     priv groups_max: u64,
     priv security_contexts_max: u64,
     priv batch_forget_max: u64,
 }
 
+priv fn empty_security_context() -> bfuser.filesystem.SecurityContext {
+    let context = bfuser.filesystem.SecurityContext { name: [], value: [] }
+    assert context.name.len() == 0u64
+    assert context.value.len() == 0u64
+    context
+}
+
+@derive(Copy, Eq)
+pub struct DecodeScratchCapacities {
+    pub groups_max: u64,
+    pub security_contexts_max: u64,
+    pub batch_forget_max: u64,
+}
+
 pub fn DecodeScratch.with_capacities(
-    groups_max: u64,
-    security_contexts_max: u64,
-    batch_forget_max: u64,
+    capacities: DecodeScratchCapacities,
 ) -> DecodeScratch
-    requires groups_max > 0
-    requires security_contexts_max > 0
-    requires batch_forget_max > 0
+    requires capacities.groups_max > 0
+    requires capacities.security_contexts_max > 0
+    requires capacities.batch_forget_max > 0
 {
+    let groups_max = capacities.groups_max
+    let security_contexts_max = capacities.security_contexts_max
+    let batch_forget_max = capacities.batch_forget_max
     assert groups_max > 0
     assert security_contexts_max > 0
     assert batch_forget_max > 0
     let groups: Vec<u32> = Vec.with_capacity(groups_max)
-    let contexts: Vec<SecurityContextView> = Vec.with_capacity(security_contexts_max)
+    let contexts: [bfuser.filesystem.SecurityContext; 31] =
+        [empty_security_context(); 31]
     let batch: Vec<bfuser.filesystem.Forget> = Vec.with_capacity(batch_forget_max)
     let scratch = DecodeScratch {
         groups,
         security_contexts: contexts,
+        security_context_count: 0u64,
         batch_forget: batch,
         groups_max,
         security_contexts_max,
         batch_forget_max,
     }
     assert scratch.groups.len() == 0
-    assert scratch.security_contexts.len() == 0
+    assert scratch.security_context_count == 0u64
+    assert scratch.security_contexts.len() == 31u64
     assert scratch.batch_forget.len() == 0
     assert scratch.groups.cap() >= groups_max
     scratch
@@ -231,11 +242,11 @@ pub fn DecodeScratch.new() -> DecodeScratch {
     assert DECODE_GROUPS_MAX > 0
     assert DECODE_SECURITY_CONTEXTS_MAX == FUSE_MAX_NR_SECCTX.to_u64()
     assert DECODE_BATCH_FORGET_MAX > 0
-    let scratch = DecodeScratch.with_capacities(
-        DECODE_GROUPS_MAX,
-        DECODE_SECURITY_CONTEXTS_MAX,
-        DECODE_BATCH_FORGET_MAX,
-    )
+    let scratch = DecodeScratch.with_capacities(DecodeScratchCapacities {
+        groups_max: DECODE_GROUPS_MAX,
+        security_contexts_max: DECODE_SECURITY_CONTEXTS_MAX,
+        batch_forget_max: DECODE_BATCH_FORGET_MAX,
+    })
     assert scratch.groups.len() == 0
     assert scratch.security_contexts_max == DECODE_SECURITY_CONTEXTS_MAX
     scratch
@@ -243,114 +254,98 @@ pub fn DecodeScratch.new() -> DecodeScratch {
 
 pub fn DecodeScratch.reset(mut scratch: DecodeScratch) {
     assert scratch.groups.len() <= scratch.groups_max
-    assert scratch.security_contexts.len() <= scratch.security_contexts_max
+    assert scratch.security_context_count <= scratch.security_contexts_max
     assert scratch.batch_forget.len() <= scratch.batch_forget_max
     scratch.groups.clear()
-    scratch.security_contexts.clear()
+    scratch.security_contexts = [empty_security_context(); 31]
+    scratch.security_context_count = 0u64
     scratch.batch_forget.clear()
     assert scratch.groups.len() == 0
-    assert scratch.security_contexts.len() == 0
+    assert scratch.security_context_count == 0u64
     assert scratch.batch_forget.len() == 0
-}
-
-/// Borrowed security context record: both slices point into the request frame.
-@derive(Copy, Eq)
-pub struct SecurityContextView {
-    pub name: [u8],
-    pub value: [u8],
-}
-
-/// Borrowed creation fields for named and unnamed inode creation requests.
-@derive(Copy, Eq)
-pub struct CreationView {
-    pub parent: bfuser.values.INodeNo,
-    pub mode: bfuser.flags.Mode,
-    pub umask: bfuser.flags.Mode,
-    pub owner: bfuser.values.Owner,
-    pub security_contexts: [SecurityContextView],
 }
 
 /// Byte cursor over one request frame for fixed-width fields.
 @derive(Copy)
 priv struct Reader {
     data: [u8],
-    at: u64,
+    offset: u64,
 }
 
 priv fn Reader.new(data: [u8]) -> Reader {
-    let reader = Reader { data, at: 0 }
-    assert reader.at == 0
-    assert reader.at <= reader.data.len()
+    let reader = Reader { data, offset: 0 }
+    assert reader.offset == 0
+    assert reader.offset <= reader.data.len()
     reader
 }
 
-priv fn Reader.remaining(r: Reader) -> u64 {
-    assert r.at <= r.data.len()
-    let remaining = r.data.len() - r.at
-    assert remaining <= r.data.len()
+priv fn Reader.remaining(reader: Reader) -> u64 {
+    assert reader.offset <= reader.data.len()
+    let remaining = reader.data.len() - reader.offset
+    assert remaining <= reader.data.len()
     remaining
 }
 
-priv fn Reader.u32_le(mut r: Reader) -> u32 fails { RequestError } {
-    assert r.at <= r.data.len()
-    if r.remaining() < 4 { fail RequestError.InsufficientData }
-    let value = std.bytes.load_u32_le(r.data, r.at)
-    r.at += 4
-    assert r.at <= r.data.len()
+priv fn Reader.u32_le(mut reader: Reader) -> u32 fails { RequestError } {
+    assert reader.offset <= reader.data.len()
+    if reader.remaining() < 4 { fail RequestError.InsufficientData }
+    let value = std.bytes.load_u32_le(reader.data, reader.offset)
+    reader.offset += 4
+    assert reader.offset <= reader.data.len()
     value
 }
 
-priv fn Reader.u64_le(mut r: Reader) -> u64 fails { RequestError } {
-    assert r.at <= r.data.len()
-    if r.remaining() < 8 { fail RequestError.InsufficientData }
-    let value = std.bytes.load_u64_le(r.data, r.at)
-    r.at += 8
-    assert r.at <= r.data.len()
+priv fn Reader.u64_le(mut reader: Reader) -> u64 fails { RequestError } {
+    assert reader.offset <= reader.data.len()
+    if reader.remaining() < 8 { fail RequestError.InsufficientData }
+    let value = std.bytes.load_u64_le(reader.data, reader.offset)
+    reader.offset += 8
+    assert reader.offset <= reader.data.len()
     value
 }
 
-priv fn Reader.i64_le(mut r: Reader) -> i64 fails { RequestError } {
-    assert r.at <= r.data.len()
-    if r.remaining() < 8 { fail RequestError.InsufficientData }
-    let value = std.bytes.load_i64_le(r.data, r.at)
-    r.at += 8
-    assert r.at <= r.data.len()
+priv fn Reader.i64_le(mut reader: Reader) -> i64 fails { RequestError } {
+    assert reader.offset <= reader.data.len()
+    if reader.remaining() < 8 { fail RequestError.InsufficientData }
+    let value = std.bytes.load_i64_le(reader.data, reader.offset)
+    reader.offset += 8
+    assert reader.offset <= reader.data.len()
     value
 }
 
-priv fn cstr_at(data: [u8], at: u64) -> ([u8], u64) from { data } fails { RequestError } {
-    assert at <= data.len()
-    let index = at
+priv fn cstr_at(data: [u8], offset: u64) -> ([u8], u64) from { data } fails { RequestError } {
+    assert offset <= data.len()
+    let index = offset
     while index < data.len() {
         assert index < data.len()
         if data[index] == 0 {
             let next = index + 1
             assert next <= data.len()
-            return (data[at..index], next)
+            return (data[offset..index], next)
         }
         index += 1
     }
     fail RequestError.InsufficientData
 }
 
-priv fn rest_at(data: [u8], at: u64) -> [u8] from { data } {
-    assert at <= data.len()
-    let rest = data[at..]
-    assert rest.len() == data.len() - at
+priv fn rest_at(data: [u8], offset: u64) -> [u8] from { data } {
+    assert offset <= data.len()
+    let rest = data[offset..]
+    assert rest.len() == data.len() - offset
     rest
 }
 
 priv fn take_at(
     data: [u8],
-    at: u64,
+    offset: u64,
     count: u64,
 ) -> ([u8], u64) from { data } fails { RequestError } {
-    assert at <= data.len()
-    if count > data.len() - at { fail RequestError.InsufficientData }
-    assert count <= data.len() - at
-    let next = at + count
+    assert offset <= data.len()
+    if count > data.len() - offset { fail RequestError.InsufficientData }
+    assert count <= data.len() - offset
+    let next = offset + count
     assert next <= data.len()
-    let taken = data[at..next]
+    let taken = data[offset..next]
     assert taken.len() == count
     (taken, next)
 }
@@ -365,7 +360,11 @@ priv fn signed_bits(value: u32) -> i32 {
 priv fn timestamp(seconds: i64, nanoseconds: u32) -> bfuser.values.Timestamp {
     let clamped = if nanoseconds > 999_999_999 { 999_999_999 } else { nanoseconds }
     assert clamped <= 999_999_999
-    assert clamped == nanoseconds || clamped == 999_999_999
+    if clamped == nanoseconds {
+        assert clamped == nanoseconds
+    } else {
+        assert clamped == 999_999_999
+    }
     bfuser.values.Timestamp { seconds, nanoseconds: std.time.Nano(clamped) }
 }
 
@@ -384,9 +383,9 @@ priv fn align8_bytes(value: u64) -> u64 fails { RequestError } {
     aligned
 }
 
-priv fn malformed_u32(mut r: Reader) -> u32 fails { RequestError } {
-    assert r.at <= r.data.len()
-    let result: Result<u32, RequestError> = try r.u32_le()
+priv fn malformed_u32(mut reader: Reader) -> u32 fails { RequestError } {
+    assert reader.offset <= reader.data.len()
+    let result: Result<u32, RequestError> = try reader.u32_le()
     match result {
         .Ok(value) => {
             assert value <= std.u32.MAX
@@ -396,9 +395,12 @@ priv fn malformed_u32(mut r: Reader) -> u32 fails { RequestError } {
     }
 }
 
-priv fn malformed_cstr(data: [u8], at: u64) -> ([u8], u64) from { data } fails { RequestError } {
-    assert at <= data.len()
-    let result: Result<([u8], u64), RequestError> = try cstr_at(data, at)
+priv fn malformed_cstr(
+    data: [u8],
+    offset: u64,
+) -> ([u8], u64) from { data } fails { RequestError } {
+    assert offset <= data.len()
+    let result: Result<([u8], u64), RequestError> = try cstr_at(data, offset)
     match result {
         .Ok(value) => {
             assert value.1 <= data.len()
@@ -410,12 +412,12 @@ priv fn malformed_cstr(data: [u8], at: u64) -> ([u8], u64) from { data } fails {
 
 priv fn malformed_take(
     data: [u8],
-    at: u64,
+    offset: u64,
     count: u64,
 ) -> ([u8], u64) from { data } fails { RequestError } {
-    assert at <= data.len()
+    assert offset <= data.len()
     assert count <= std.u64.MAX
-    let result: Result<([u8], u64), RequestError> = try take_at(data, at, count)
+    let result: Result<([u8], u64), RequestError> = try take_at(data, offset, count)
     match result {
         .Ok(value) => value,
         .Err(_) => fail RequestError.MalformedExtensions,
@@ -428,7 +430,7 @@ priv fn parse_security_contexts(
     mut scratch: DecodeScratch,
     store: bool,
 ) -> () fails { RequestError } {
-    let before = scratch.security_contexts.len()
+    let before = scratch.security_context_count
     assert before <= scratch.security_contexts_max
     let required = count.to_u64()
     if store {
@@ -442,33 +444,39 @@ priv fn parse_security_contexts(
         assert index < count
         let record_size = malformed_u32(mut reader)?
         let _padding = malformed_u32(mut reader)?
-        let (name, next_name) = malformed_cstr(body, reader.at)?
-        reader.at = next_name
-        assert reader.at <= body.len()
-        let (value, next_value) = malformed_take(body, reader.at, record_size.to_u64())?
-        reader.at = next_value
-        assert reader.at <= body.len()
+        let (name, next_name) = malformed_cstr(body, reader.offset)?
+        reader.offset = next_name
+        assert reader.offset <= body.len()
+        let (value, next_value) = malformed_take(body, reader.offset, record_size.to_u64())?
+        reader.offset = next_value
+        assert reader.offset <= body.len()
         let consumed = 8 + name.len() + 1 + value.len()
         assert consumed >= 9
         let aligned = align8_bytes(consumed)?
         let skip = aligned - consumed
         if skip > 0 {
             if reader.remaining() >= skip {
-                reader.at += skip
+                reader.offset += skip
             } else {
                 if index + 1 < count { fail RequestError.MalformedExtensions }
-                reader.at = body.len()
+                reader.offset = body.len()
             }
         }
-        assert reader.at <= body.len()
+        assert reader.offset <= body.len()
         if store {
-            assert scratch.security_contexts.len() < scratch.security_contexts_max
-            scratch.security_contexts.push(SecurityContextView { name, value })
+            assert scratch.security_context_count < scratch.security_contexts_max
+            assert scratch.security_context_count < 31u64
+            let context_index = scratch.security_context_count
+            scratch.security_contexts[context_index] = bfuser.filesystem.SecurityContext {
+                name,
+                value,
+            }
+            scratch.security_context_count = context_index + 1u64
         }
         index += 1
     }
-    assert reader.at <= body.len()
-    if store { assert scratch.security_contexts.len() == before + required }
+    assert reader.offset <= body.len()
+    if store { assert scratch.security_context_count == before + required }
 }
 
 priv fn parse_groups(body: [u8], mut scratch: DecodeScratch) -> () fails { RequestError } {
@@ -497,23 +505,24 @@ priv fn parse_extensions(
     mut scratch: DecodeScratch,
 ) -> () fails { RequestError } {
     scratch.groups.clear()
-    scratch.security_contexts.clear()
+    scratch.security_contexts = [empty_security_context(); 31]
+    scratch.security_context_count = 0u64
     assert scratch.groups.len() == 0
-    assert scratch.security_contexts.len() == 0
+    assert scratch.security_context_count == 0u64
     let seen_security = false
     let seen_groups = false
-    let at: u64 = 0
-    while at < extensions.len() {
-        assert at < extensions.len()
-        let remaining = extensions.len() - at
+    let offset: u64 = 0
+    while offset < extensions.len() {
+        assert offset < extensions.len()
+        let remaining = extensions.len() - offset
         if remaining < 8 { fail RequestError.MalformedExtensions }
-        let size = std.bytes.load_u32_le(extensions, at).to_u64()
-        let type_ = std.bytes.load_u32_le(extensions, at + 4)
+        let size = std.bytes.load_u32_le(extensions, offset).to_u64()
+        let type_ = std.bytes.load_u32_le(extensions, offset + 4)
         if size < 8 { fail RequestError.MalformedExtensions }
         if size > remaining { fail RequestError.MalformedExtensions }
         let next = align8_bytes(size)?
         if next > remaining { fail RequestError.MalformedExtensions }
-        let body = extensions[at + 8..at + size]
+        let body = extensions[offset + 8..offset + size]
         if type_ <= FUSE_MAX_NR_SECCTX {
             let store = !seen_security
             parse_security_contexts(body, type_, mut scratch, store)?
@@ -525,12 +534,12 @@ priv fn parse_extensions(
             }
         }
         assert next >= 8
-        let next_at = at + next
+        let next_at = offset + next
         assert next_at <= extensions.len()
-        at = next_at
+        offset = next_at
     }
-    assert at == extensions.len()
-    assert scratch.security_contexts.len() <= scratch.security_contexts_max
+    assert offset == extensions.len()
+    assert scratch.security_context_count <= scratch.security_contexts_max
 }
 
 @derive(Copy, Eq)
@@ -559,10 +568,15 @@ pub enum OperationView {
         name: [u8],
         target: [u8],
         owner: bfuser.values.Owner,
-        security_contexts: [SecurityContextView],
+        security_contexts: [bfuser.filesystem.SecurityContext],
     },
-    MkNod { creation: CreationView, name: [u8], kind: bfuser.values.FileType, rdev: u32 },
-    MkDir { creation: CreationView, name: [u8] },
+    MkNod {
+        creation: bfuser.filesystem.Creation,
+        name: [u8],
+        kind: bfuser.values.FileType,
+        rdev: u32,
+    },
+    MkDir { creation: bfuser.filesystem.Creation, name: [u8] },
     Unlink { name: [u8] },
     RmDir { name: [u8] },
     Rename {
@@ -620,7 +634,7 @@ pub enum OperationView {
     SetLk { handle: bfuser.values.FileHandle, lock: bfuser.filesystem.SetLock, flock: bool },
     Access { mask: bfuser.flags.AccessFlags },
     Create {
-        creation: CreationView,
+        creation: bfuser.filesystem.Creation,
         name: [u8],
         flags: bfuser.flags.OpenFlags,
         kill_suid_gid: bool,
@@ -654,7 +668,7 @@ pub enum OperationView {
     },
     SyncFs,
     TmpFile {
-        creation: CreationView,
+        creation: bfuser.filesystem.Creation,
         flags: bfuser.flags.OpenFlags,
         kill_suid_gid: bool,
     },
@@ -700,10 +714,10 @@ priv fn creation_view(
     mode: u32,
     umask: u32,
     owner: bfuser.values.Owner,
-    contexts: [SecurityContextView],
-) -> CreationView from { contexts } {
+    contexts: [bfuser.filesystem.SecurityContext],
+) -> bfuser.filesystem.Creation from { contexts } {
     assert contexts.len() <= DECODE_SECURITY_CONTEXTS_MAX
-    let creation = CreationView {
+    let creation = bfuser.filesystem.Creation {
         parent: header.nodeid,
         mode: bfuser.flags.Mode.permissions_of(mode),
         umask: bfuser.flags.Mode.permissions_of(umask),
@@ -715,16 +729,16 @@ priv fn creation_view(
     creation
 }
 
-priv fn decode_open_handle(flags: u32, fh: u64) -> Option<bfuser.values.FileHandle> {
+priv fn decode_open_handle(flags: u32, file_handle: u64) -> Option<bfuser.values.FileHandle> {
     let getattr = bfuser.flags.GetattrFlags { bits: flags }
     let has_handle = getattr.contains(bfuser.flags.GetattrFlags.FUSE_GETATTR_FH)
     let handle: Option<bfuser.values.FileHandle> = if has_handle {
-        .Some(bfuser.values.FileHandle { value: fh })
+        .Some(bfuser.values.FileHandle { value: file_handle })
     } else {
         .None
     }
     assert handle.is_some() == has_handle
-    if handle is .Some(value) { assert value.value == fh }
+    if handle is .Some(value) { assert value.value == file_handle }
     handle
 }
 
@@ -732,10 +746,10 @@ priv fn parse_getattr(arguments: [u8]) -> OperationView fails { RequestError } {
     let reader = Reader.new(arguments)
     let flags = reader.u32_le()?
     let _dummy = reader.u32_le()?
-    let fh = reader.u64_le()?
-    assert reader.at == 16
-    assert reader.at <= arguments.len()
-    let result = OperationView.GetAttr { handle: decode_open_handle(flags, fh) }
+    let file_handle = reader.u64_le()?
+    assert reader.offset == 16
+    assert reader.offset <= arguments.len()
+    let result = OperationView.GetAttr { handle: decode_open_handle(flags, file_handle) }
     assert result is .GetAttr(_)
     result
 }
@@ -744,7 +758,7 @@ priv fn parse_setattr(arguments: [u8]) -> OperationView fails { RequestError } {
     let reader = Reader.new(arguments)
     let valid = bfuser.flags.FattrFlags { bits: reader.u32_le()? }
     let _padding = reader.u32_le()?
-    let fh = reader.u64_le()?
+    let file_handle = reader.u64_le()?
     let size = reader.u64_le()?
     let _lock_owner = reader.u64_le()?
     let atime_sec = reader.i64_le()?
@@ -784,13 +798,13 @@ priv fn parse_setattr(arguments: [u8]) -> OperationView fails { RequestError } {
     }
     let handle: Option<bfuser.values.FileHandle> =
         if valid.contains(bfuser.flags.FattrFlags.FATTR_FH) {
-        Option.Some(bfuser.values.FileHandle { value: fh })
+        Option.Some(bfuser.values.FileHandle { value: file_handle })
     } else {
         Option.None
     }
     let kill_suid_gid = valid.contains(bfuser.flags.FattrFlags.FATTR_KILL_SUIDGID)
-    assert reader.at == 88
-    assert reader.at <= arguments.len()
+    assert reader.offset == 88
+    assert reader.offset <= arguments.len()
     OperationView.SetAttr { handle, changes, kill_suid_gid }
 }
 
@@ -800,13 +814,16 @@ priv fn parse_symlink(
     mut scratch: DecodeScratch,
 ) -> OperationView from { arguments, scratch } fails { RequestError } {
     let reader = Reader.new(arguments)
-    assert reader.at == 0
-    let (name, next_name) = cstr_at(arguments, reader.at)?
+    assert reader.offset == 0
+    let (name, next_name) = cstr_at(arguments, reader.offset)?
     let (target, next_target) = cstr_at(arguments, next_name)?
     assert next_name <= next_target
     assert next_target <= arguments.len()
-    let contexts = scratch.security_contexts.view_of()
-    assert contexts.len() <= scratch.security_contexts_max
+    let context_count = scratch.security_context_count
+    assert context_count <= scratch.security_contexts_max
+    assert context_count <= 31u64
+    let contexts = scratch.security_contexts[0..context_count]
+    assert contexts.len() == context_count
     OperationView.SymLink { name, target, owner, security_contexts: contexts }
 }
 
@@ -821,8 +838,8 @@ priv fn parse_mknod(
     let rdev = reader.u32_le()?
     let umask = reader.u32_le()?
     let _padding = reader.u32_le()?
-    assert reader.at == 16
-    let (name, next) = cstr_at(arguments, reader.at)?
+    assert reader.offset == 16
+    let (name, next) = cstr_at(arguments, reader.offset)?
     assert next <= arguments.len()
     let kind = match bfuser.values.FileType.from_linux_mode(mode) {
         .Some(kind) => kind,
@@ -830,7 +847,11 @@ priv fn parse_mknod(
     }
     let type_bits = mode & 0xffff_f000
     if type_bits != 0 { assert kind.to_linux_mode() == type_bits }
-    let contexts = scratch.security_contexts.view_of()
+    let context_count = scratch.security_context_count
+    assert context_count <= scratch.security_contexts_max
+    assert context_count <= 31u64
+    let contexts = scratch.security_contexts[0..context_count]
+    assert contexts.len() == context_count
     let creation = creation_view(header, mode, umask, owner, contexts)
     assert creation.parent == header.nodeid
     OperationView.MkNod { creation, name, kind, rdev }
@@ -845,10 +866,14 @@ priv fn parse_mkdir(
     let reader = Reader.new(arguments)
     let mode = reader.u32_le()?
     let umask = reader.u32_le()?
-    assert reader.at == 8
-    let (name, next) = cstr_at(arguments, reader.at)?
+    assert reader.offset == 8
+    let (name, next) = cstr_at(arguments, reader.offset)?
     assert next <= arguments.len()
-    let contexts = scratch.security_contexts.view_of()
+    let context_count = scratch.security_context_count
+    assert context_count <= scratch.security_contexts_max
+    assert context_count <= 31u64
+    let contexts = scratch.security_contexts[0..context_count]
+    assert contexts.len() == context_count
     let creation = creation_view(header, mode, umask, owner, contexts)
     assert creation.parent == header.nodeid
     assert creation.security_contexts.len() == contexts.len()
@@ -858,8 +883,8 @@ priv fn parse_mkdir(
 priv fn parse_rename(arguments: [u8]) -> OperationView fails { RequestError } {
     let reader = Reader.new(arguments)
     let new_parent = bfuser.values.INodeNo { value: reader.u64_le()? }
-    assert reader.at == 8
-    let (name, next_name) = cstr_at(arguments, reader.at)?
+    assert reader.offset == 8
+    let (name, next_name) = cstr_at(arguments, reader.offset)?
     let (new_name, next_new_name) = cstr_at(arguments, next_name)?
     assert next_name <= next_new_name
     assert next_new_name <= arguments.len()
@@ -876,8 +901,8 @@ priv fn parse_rename(arguments: [u8]) -> OperationView fails { RequestError } {
 priv fn parse_link(arguments: [u8]) -> OperationView fails { RequestError } {
     let reader = Reader.new(arguments)
     let ino = bfuser.values.INodeNo { value: reader.u64_le()? }
-    assert reader.at == 8
-    let (new_name, next) = cstr_at(arguments, reader.at)?
+    assert reader.offset == 8
+    let (new_name, next) = cstr_at(arguments, reader.offset)?
     assert next <= arguments.len()
     assert new_name.len() <= arguments.len()
     let result = OperationView.Link { ino, new_name }
@@ -888,8 +913,8 @@ priv fn parse_open(arguments: [u8]) -> OperationView fails { RequestError } {
     let reader = Reader.new(arguments)
     let flags = reader.u32_le()?
     let open_flags = bfuser.flags.OpenInFlags { bits: reader.u32_le()? }
-    assert reader.at == 8
-    assert reader.at <= arguments.len()
+    assert reader.offset == 8
+    assert reader.offset <= arguments.len()
     let result = OperationView.Open {
         flags: bfuser.flags.OpenFlags { bits: signed_bits(flags) },
         kill_suid_gid: open_flags.contains(bfuser.flags.OpenInFlags.FUSE_OPEN_KILL_SUIDGID),
@@ -899,7 +924,7 @@ priv fn parse_open(arguments: [u8]) -> OperationView fails { RequestError } {
 
 priv fn parse_read(header: RequestHeader, arguments: [u8]) -> OperationView fails { RequestError } {
     let reader = Reader.new(arguments)
-    let fh = reader.u64_le()?
+    let file_handle = reader.u64_le()?
     let offset = valid_off_t(reader.u64_le()?)?
     let size = reader.u32_le()?
     let read_flags = bfuser.flags.ReadFlags { bits: reader.u32_le()? }
@@ -912,12 +937,12 @@ priv fn parse_read(header: RequestHeader, arguments: [u8]) -> OperationView fail
     } else {
         .None
     }
-    assert reader.at == 40
-    assert reader.at <= arguments.len()
+    assert reader.offset == 40
+    assert reader.offset <= arguments.len()
     OperationView.Read {
         file: bfuser.filesystem.FilePosition {
             ino: header.nodeid,
-            handle: bfuser.values.FileHandle { value: fh },
+            handle: bfuser.values.FileHandle { value: file_handle },
             offset,
         },
         size,
@@ -931,7 +956,7 @@ priv fn parse_write(
     arguments: [u8],
 ) -> OperationView fails { RequestError } {
     let reader = Reader.new(arguments)
-    let fh = reader.u64_le()?
+    let file_handle = reader.u64_le()?
     let raw_offset = reader.i64_le()?
     if raw_offset < 0 { fail RequestError.InvalidOffset }
     assert raw_offset >= 0
@@ -941,7 +966,7 @@ priv fn parse_write(
     let lock_owner = reader.u64_le()?
     let flags = reader.u32_le()?
     let _padding = reader.u32_le()?
-    let data = rest_at(arguments, reader.at)
+    let data = rest_at(arguments, reader.offset)
     if data.len() != size.to_u64() { fail RequestError.InsufficientData }
     assert data.len() == size.to_u64()
     let owner_value: Option<bfuser.values.LockOwner> =
@@ -953,7 +978,7 @@ priv fn parse_write(
     OperationView.Write {
         file: bfuser.filesystem.FilePosition {
             ino: header.nodeid,
-            handle: bfuser.values.FileHandle { value: fh },
+            handle: bfuser.values.FileHandle { value: file_handle },
             offset,
         },
         data,
@@ -965,7 +990,7 @@ priv fn parse_write(
 
 priv fn parse_release(arguments: [u8]) -> OperationView fails { RequestError } {
     let reader = Reader.new(arguments)
-    let fh = reader.u64_le()?
+    let file_handle = reader.u64_le()?
     let flags = reader.u32_le()?
     let release_flags = bfuser.flags.ReleaseFlags { bits: reader.u32_le()? }
     let lock_owner = reader.u64_le()?
@@ -975,10 +1000,10 @@ priv fn parse_release(arguments: [u8]) -> OperationView fails { RequestError } {
     } else {
         .None
     }
-    assert reader.at == 24
-    assert reader.at <= arguments.len()
+    assert reader.offset == 24
+    assert reader.offset <= arguments.len()
     OperationView.Release {
-        handle: bfuser.values.FileHandle { value: fh },
+        handle: bfuser.values.FileHandle { value: file_handle },
         flags: bfuser.flags.OpenFlags { bits: signed_bits(flags) },
         lock_owner: lock,
         flush: release_flags.contains(bfuser.flags.ReleaseFlags.FUSE_RELEASE_FLUSH),
@@ -987,13 +1012,13 @@ priv fn parse_release(arguments: [u8]) -> OperationView fails { RequestError } {
 
 priv fn parse_fsync(arguments: [u8]) -> OperationView fails { RequestError } {
     let reader = Reader.new(arguments)
-    let fh = reader.u64_le()?
+    let file_handle = reader.u64_le()?
     let fsync_flags = bfuser.flags.FsyncFlags { bits: reader.u32_le()? }
     let _padding = reader.u32_le()?
-    assert reader.at == 16
-    assert reader.at <= arguments.len()
+    assert reader.offset == 16
+    assert reader.offset <= arguments.len()
     OperationView.FSync {
-        handle: bfuser.values.FileHandle { value: fh },
+        handle: bfuser.values.FileHandle { value: file_handle },
         datasync: fsync_flags.contains(bfuser.flags.FsyncFlags.FUSE_FSYNC_FDATASYNC),
     }
 }
@@ -1012,7 +1037,7 @@ priv fn parse_setxattr(
     } else {
         bfuser.flags.SetXattrExtFlags.empty()
     }
-    let (name, next_name) = cstr_at(arguments, reader.at)?
+    let (name, next_name) = cstr_at(arguments, reader.offset)?
     let value = rest_at(arguments, next_name)
     if value.len() != size.to_u64() { fail RequestError.InsufficientData }
     assert value.len() == size.to_u64()
@@ -1030,8 +1055,8 @@ priv fn parse_getxattr(arguments: [u8]) -> OperationView fails { RequestError } 
     let reader = Reader.new(arguments)
     let size = reader.u32_le()?
     let _padding = reader.u32_le()?
-    assert reader.at == 8
-    let (name, next) = cstr_at(arguments, reader.at)?
+    assert reader.offset == 8
+    let (name, next) = cstr_at(arguments, reader.offset)?
     assert next <= arguments.len()
     let result = OperationView.GetXAttr { name, size }
     result
@@ -1041,7 +1066,7 @@ priv fn parse_listxattr(arguments: [u8]) -> OperationView fails { RequestError }
     let reader = Reader.new(arguments)
     let size = reader.u32_le()?
     let _padding = reader.u32_le()?
-    assert reader.at <= arguments.len()
+    assert reader.offset <= arguments.len()
     let result = OperationView.ListXAttr { size }
     assert result is .ListXAttr(_)
     result
@@ -1049,14 +1074,14 @@ priv fn parse_listxattr(arguments: [u8]) -> OperationView fails { RequestError }
 
 priv fn parse_flush(arguments: [u8]) -> OperationView fails { RequestError } {
     let reader = Reader.new(arguments)
-    let fh = reader.u64_le()?
+    let file_handle = reader.u64_le()?
     let _unused = reader.u32_le()?
     let _padding = reader.u32_le()?
     let owner_value = reader.u64_le()?
-    assert reader.at == 24
-    assert reader.at <= arguments.len()
+    assert reader.offset == 24
+    assert reader.offset <= arguments.len()
     OperationView.Flush {
-        handle: bfuser.values.FileHandle { value: fh },
+        handle: bfuser.values.FileHandle { value: file_handle },
         lock_owner: bfuser.values.LockOwner { value: owner_value },
     }
 }
@@ -1092,7 +1117,7 @@ priv fn parse_opendir(arguments: [u8]) -> OperationView fails { RequestError } {
     let reader = Reader.new(arguments)
     let flags = reader.u32_le()?
     let _open_flags = reader.u32_le()?
-    assert reader.at <= arguments.len()
+    assert reader.offset <= arguments.len()
     let result = OperationView.OpenDir {
         flags: bfuser.flags.OpenFlags { bits: signed_bits(flags) },
     }
@@ -1105,19 +1130,19 @@ priv fn parse_readdir(
     arguments: [u8],
 ) -> OperationView fails { RequestError } {
     let reader = Reader.new(arguments)
-    let fh = reader.u64_le()?
+    let file_handle = reader.u64_le()?
     let offset = reader.u64_le()?
     let size = reader.u32_le()?
     let _read_flags = reader.u32_le()?
     let _lock_owner = reader.u64_le()?
     let _flags = reader.u32_le()?
     let _padding = reader.u32_le()?
-    assert reader.at == 40
-    assert reader.at <= arguments.len()
+    assert reader.offset == 40
+    assert reader.offset <= arguments.len()
     OperationView.ReadDir {
         dir: bfuser.filesystem.DirectoryPosition {
             ino: header.nodeid,
-            handle: bfuser.values.FileHandle { value: fh },
+            handle: bfuser.values.FileHandle { value: file_handle },
             cookie: bfuser.filesystem.DirectoryCookie { value: offset },
         },
         size,
@@ -1129,19 +1154,19 @@ priv fn parse_readdir_plus(
     arguments: [u8],
 ) -> OperationView fails { RequestError } {
     let reader = Reader.new(arguments)
-    let fh = reader.u64_le()?
+    let file_handle = reader.u64_le()?
     let offset = reader.u64_le()?
     let size = reader.u32_le()?
     let _read_flags = reader.u32_le()?
     let _lock_owner = reader.u64_le()?
     let _flags = reader.u32_le()?
     let _padding = reader.u32_le()?
-    assert reader.at <= arguments.len()
+    assert reader.offset <= arguments.len()
     assert header.nodeid.value <= std.u64.MAX
     OperationView.ReadDirPlus {
         dir: bfuser.filesystem.DirectoryPosition {
             ino: header.nodeid,
-            handle: bfuser.values.FileHandle { value: fh },
+            handle: bfuser.values.FileHandle { value: file_handle },
             cookie: bfuser.filesystem.DirectoryCookie { value: offset },
         },
         size,
@@ -1150,14 +1175,14 @@ priv fn parse_readdir_plus(
 
 priv fn parse_releasedir(arguments: [u8]) -> OperationView fails { RequestError } {
     let reader = Reader.new(arguments)
-    let fh = reader.u64_le()?
+    let file_handle = reader.u64_le()?
     let flags = reader.u32_le()?
     let _release_flags = reader.u32_le()?
     let _lock_owner = reader.u64_le()?
-    assert reader.at == 24
-    assert reader.at <= arguments.len()
+    assert reader.offset == 24
+    assert reader.offset <= arguments.len()
     let result = OperationView.ReleaseDir {
-        handle: bfuser.values.FileHandle { value: fh },
+        handle: bfuser.values.FileHandle { value: file_handle },
         flags: bfuser.flags.OpenFlags { bits: signed_bits(flags) },
     }
     result
@@ -1165,20 +1190,20 @@ priv fn parse_releasedir(arguments: [u8]) -> OperationView fails { RequestError 
 
 priv fn parse_fsyncdir(arguments: [u8]) -> OperationView fails { RequestError } {
     let reader = Reader.new(arguments)
-    let fh = reader.u64_le()?
+    let file_handle = reader.u64_le()?
     let fsync_flags = bfuser.flags.FsyncFlags { bits: reader.u32_le()? }
     let _padding = reader.u32_le()?
-    assert reader.at == 16
-    assert reader.at <= arguments.len()
+    assert reader.offset == 16
+    assert reader.offset <= arguments.len()
     OperationView.FSyncDir {
-        handle: bfuser.values.FileHandle { value: fh },
+        handle: bfuser.values.FileHandle { value: file_handle },
         datasync: fsync_flags.contains(bfuser.flags.FsyncFlags.FUSE_FSYNC_FDATASYNC),
     }
 }
 
 priv fn parse_getlk(arguments: [u8]) -> OperationView fails { RequestError } {
     let reader = Reader.new(arguments)
-    let fh = reader.u64_le()?
+    let file_handle = reader.u64_le()?
     let owner_value = reader.u64_le()?
     let start = reader.u64_le()?
     let end = reader.u64_le()?
@@ -1191,9 +1216,9 @@ priv fn parse_getlk(arguments: [u8]) -> OperationView fails { RequestError } {
         .None => fail RequestError.InvalidLockType,
     }
     assert lock_type.to_linux() == raw_type
-    assert reader.at <= arguments.len()
+    assert reader.offset <= arguments.len()
     OperationView.GetLk {
-        handle: bfuser.values.FileHandle { value: fh },
+        handle: bfuser.values.FileHandle { value: file_handle },
         owner: bfuser.values.LockOwner { value: owner_value },
         range: bfuser.filesystem.LockRange { start, end },
         lock_type,
@@ -1201,10 +1226,14 @@ priv fn parse_getlk(arguments: [u8]) -> OperationView fails { RequestError } {
 }
 
 priv fn parse_setlk(opcode: Opcode, arguments: [u8]) -> OperationView fails { RequestError } {
-    assert opcode.bits == 32 || opcode.bits == 33
+    if opcode.bits == 32u32 {
+        assert opcode.bits == 32u32
+    } else {
+        assert opcode.bits == 33u32
+    }
     let wait = opcode.bits == 33
     let reader = Reader.new(arguments)
-    let fh = reader.u64_le()?
+    let file_handle = reader.u64_le()?
     let owner_value = reader.u64_le()?
     let start = reader.u64_le()?
     let end = reader.u64_le()?
@@ -1218,7 +1247,7 @@ priv fn parse_setlk(opcode: Opcode, arguments: [u8]) -> OperationView fails { Re
     }
     assert lock_type.to_linux() == raw_type
     OperationView.SetLk {
-        handle: bfuser.values.FileHandle { value: fh },
+        handle: bfuser.values.FileHandle { value: file_handle },
         lock: bfuser.filesystem.SetLock {
             owner: bfuser.values.LockOwner { value: owner_value },
             range: bfuser.filesystem.LockRange { start, end },
@@ -1234,8 +1263,8 @@ priv fn parse_access(arguments: [u8]) -> OperationView fails { RequestError } {
     let reader = Reader.new(arguments)
     let mask = signed_bits(reader.u32_le()?)
     let _padding = reader.u32_le()?
-    assert reader.at == 8
-    assert reader.at <= arguments.len()
+    assert reader.offset == 8
+    assert reader.offset <= arguments.len()
     let result = OperationView.Access { mask: bfuser.flags.AccessFlags { bits: mask } }
     result
 }
@@ -1251,10 +1280,14 @@ priv fn parse_create(
     let mode = reader.u32_le()?
     let umask = reader.u32_le()?
     let open_flags = bfuser.flags.OpenInFlags { bits: reader.u32_le()? }
-    assert reader.at == 16
-    let (name, next) = cstr_at(arguments, reader.at)?
+    assert reader.offset == 16
+    let (name, next) = cstr_at(arguments, reader.offset)?
     assert next <= arguments.len()
-    let contexts = scratch.security_contexts.view_of()
+    let context_count = scratch.security_context_count
+    assert context_count <= scratch.security_contexts_max
+    assert context_count <= 31u64
+    let contexts = scratch.security_contexts[0..context_count]
+    assert contexts.len() == context_count
     let creation = creation_view(header, mode, umask, owner, contexts)
     assert creation.parent == header.nodeid
     OperationView.Create {
@@ -1268,8 +1301,8 @@ priv fn parse_create(
 priv fn parse_interrupt(arguments: [u8]) -> OperationView fails { RequestError } {
     let reader = Reader.new(arguments)
     let value = reader.u64_le()?
-    assert reader.at == 8
-    assert reader.at <= arguments.len()
+    assert reader.offset == 8
+    assert reader.offset <= arguments.len()
     let result = OperationView.Interrupt { target: bfuser.values.RequestId { value } }
     result
 }
@@ -1279,27 +1312,27 @@ priv fn parse_bmap(arguments: [u8]) -> OperationView fails { RequestError } {
     let block = reader.u64_le()?
     let block_size = reader.u32_le()?
     let _padding = reader.u32_le()?
-    assert reader.at == 16
-    assert reader.at <= arguments.len()
+    assert reader.offset == 16
+    assert reader.offset <= arguments.len()
     let result = OperationView.BMap { block_size, block }
     result
 }
 
 priv fn parse_ioctl(arguments: [u8]) -> OperationView fails { RequestError } {
     let reader = Reader.new(arguments)
-    let fh = reader.u64_le()?
+    let file_handle = reader.u64_le()?
     let flags = bfuser.flags.IoctlFlags { bits: reader.u32_le()? }
     let cmd = reader.u32_le()?
     let _arg = reader.u64_le()?
     let in_size = reader.u32_le()?
     let out_size = reader.u32_le()?
-    let data = rest_at(arguments, reader.at)
+    let data = rest_at(arguments, reader.offset)
     if in_size.to_u64() > data.len() { fail RequestError.InsufficientData }
     assert in_size.to_u64() <= data.len()
     let input = data[0..in_size.to_u64()]
     assert input.len() == in_size.to_u64()
     OperationView.IoCtl {
-        handle: bfuser.values.FileHandle { value: fh },
+        handle: bfuser.values.FileHandle { value: file_handle },
         flags,
         cmd,
         input,
@@ -1309,20 +1342,20 @@ priv fn parse_ioctl(arguments: [u8]) -> OperationView fails { RequestError } {
 
 priv fn parse_poll(arguments: [u8]) -> OperationView fails { RequestError } {
     let reader = Reader.new(arguments)
-    let fh = reader.u64_le()?
-    let kh = reader.u64_le()?
+    let file_handle = reader.u64_le()?
+    let poll_wake_handle = reader.u64_le()?
     let flags = bfuser.flags.PollFlags { bits: reader.u32_le()? }
     let events = reader.u32_le()?
     let wake_handle: Option<bfuser.filesystem.PollHandle> =
         if flags.contains(bfuser.flags.PollFlags.FUSE_POLL_SCHEDULE_NOTIFY) {
-            .Some(bfuser.filesystem.PollHandle { value: kh })
+            .Some(bfuser.filesystem.PollHandle { value: poll_wake_handle })
         } else {
             .None
         }
-    assert reader.at == 24
-    assert reader.at <= arguments.len()
+    assert reader.offset == 24
+    assert reader.offset <= arguments.len()
     OperationView.Poll {
-        handle: bfuser.values.FileHandle { value: fh },
+        handle: bfuser.values.FileHandle { value: file_handle },
         events: bfuser.flags.PollEvents { bits: events },
         wake_handle,
     }
@@ -1360,17 +1393,17 @@ priv fn parse_fallocate(
     arguments: [u8],
 ) -> OperationView fails { RequestError } {
     let reader = Reader.new(arguments)
-    let fh = reader.u64_le()?
+    let file_handle = reader.u64_le()?
     let offset = valid_off_t(reader.u64_le()?)?
     let length = valid_off_t(reader.u64_le()?)?
     let mode = signed_bits(reader.u32_le()?)
     let _padding = reader.u32_le()?
-    assert reader.at == 32
-    assert reader.at <= arguments.len()
+    assert reader.offset == 32
+    assert reader.offset <= arguments.len()
     OperationView.FAllocate {
         file: bfuser.filesystem.FilePosition {
             ino: header.nodeid,
-            handle: bfuser.values.FileHandle { value: fh },
+            handle: bfuser.values.FileHandle { value: file_handle },
             offset,
         },
         length,
@@ -1387,8 +1420,8 @@ priv fn parse_rename2(
     let new_parent = bfuser.values.INodeNo { value: reader.u64_le()? }
     let flags = bfuser.flags.RenameFlags { bits: reader.u32_le()? }
     let _padding = reader.u32_le()?
-    assert reader.at == 16
-    let (name, next_name) = cstr_at(arguments, reader.at)?
+    assert reader.offset == 16
+    let (name, next_name) = cstr_at(arguments, reader.offset)?
     let (new_name, next_new_name) = cstr_at(arguments, next_name)?
     assert next_new_name <= arguments.len()
     let whiteout_owner: Option<bfuser.values.Owner> =
@@ -1403,7 +1436,11 @@ priv fn parse_rename2(
         } else {
             .None
         }
-    assert whiteout_owner is .None || flags.contains(bfuser.flags.RenameFlags.RENAME_WHITEOUT)
+    if whiteout_owner is .Some(_) {
+        assert flags.contains(bfuser.flags.RenameFlags.RENAME_WHITEOUT)
+    } else {
+        assert whiteout_owner is .None
+    }
     OperationView.Rename {
         new_parent,
         name,
@@ -1418,7 +1455,7 @@ priv fn parse_lseek(
     arguments: [u8],
 ) -> OperationView fails { RequestError } {
     let reader = Reader.new(arguments)
-    let fh = reader.u64_le()?
+    let file_handle = reader.u64_le()?
     let raw_offset = reader.i64_le()?
     let raw_whence = signed_bits(reader.u32_le()?)
     let _padding = reader.u32_le()?
@@ -1428,11 +1465,11 @@ priv fn parse_lseek(
     }
     if raw_offset < 0 { fail RequestError.NegativeSeekOffset }
     assert raw_offset >= 0
-    assert reader.at == 24
+    assert reader.offset == 24
     OperationView.Lseek {
         file: bfuser.filesystem.FilePosition {
             ino: header.nodeid,
-            handle: bfuser.values.FileHandle { value: fh },
+            handle: bfuser.values.FileHandle { value: file_handle },
             offset: raw_offset.to_u64(),
         },
         whence,
@@ -1478,7 +1515,7 @@ priv fn parse_copy_file_range(
 priv fn parse_syncfs(arguments: [u8]) -> OperationView fails { RequestError } {
     let reader = Reader.new(arguments)
     let _padding = reader.u64_le()?
-    assert reader.at <= arguments.len()
+    assert reader.offset <= arguments.len()
     let result = OperationView.SyncFs
     assert result is .SyncFs
     result
@@ -1495,10 +1532,14 @@ priv fn parse_tmpfile(
     let mode = reader.u32_le()?
     let umask = reader.u32_le()?
     let open_flags = bfuser.flags.OpenInFlags { bits: reader.u32_le()? }
-    let (placeholder, next) = cstr_at(arguments, reader.at)?
+    let (placeholder, next) = cstr_at(arguments, reader.offset)?
     assert next <= arguments.len()
     assert placeholder.len() <= std.u64.MAX
-    let contexts = scratch.security_contexts.view_of()
+    let context_count = scratch.security_context_count
+    assert context_count <= scratch.security_contexts_max
+    assert context_count <= 31u64
+    let contexts = scratch.security_contexts[0..context_count]
+    assert contexts.len() == context_count
     let creation = creation_view(header, mode, umask, owner, contexts)
     assert creation.parent == header.nodeid
     OperationView.TmpFile {
@@ -1512,20 +1553,20 @@ priv fn parse_statx(arguments: [u8]) -> OperationView fails { RequestError } {
     let reader = Reader.new(arguments)
     let flags = reader.u32_le()?
     let _reserved = reader.u32_le()?
-    let fh = reader.u64_le()?
+    let file_handle = reader.u64_le()?
     let _sx_flags = reader.u32_le()?
     let sx_mask = reader.u32_le()?
-    assert reader.at == 24
-    assert reader.at <= arguments.len()
+    assert reader.offset == 24
+    assert reader.offset <= arguments.len()
     OperationView.Statx {
-        handle: decode_open_handle(flags, fh),
+        handle: decode_open_handle(flags, file_handle),
         mask: bfuser.flags.StatxMask { bits: sx_mask },
     }
 }
 
 priv fn parse_single_name(arguments: [u8]) -> [u8] from { arguments } fails { RequestError } {
     let reader = Reader.new(arguments)
-    let (name, next) = cstr_at(arguments, reader.at)?
+    let (name, next) = cstr_at(arguments, reader.offset)?
     assert next <= arguments.len()
     assert name.len() <= arguments.len()
     name
@@ -1534,8 +1575,8 @@ priv fn parse_single_name(arguments: [u8]) -> [u8] from { arguments } fails { Re
 priv fn parse_forget_operation(arguments: [u8]) -> OperationView fails { RequestError } {
     let reader = Reader.new(arguments)
     let lookups = reader.u64_le()?
-    assert reader.at <= arguments.len()
-    assert reader.at == 8
+    assert reader.offset <= arguments.len()
+    assert reader.offset == 8
     OperationView.Forget { lookups }
 }
 
@@ -1658,6 +1699,21 @@ pub fn parse_request_view(
     RequestView { header, context, operation }
 }
 
+/// Owned security context copy for the legacy allocation decode path.
+pub struct OwnedSecurityContext {
+    pub name: Vec<u8>,
+    pub value: Vec<u8>,
+}
+
+/// Owned creation copy for the legacy allocation decode path.
+pub struct OwnedCreation {
+    pub parent: bfuser.values.INodeNo,
+    pub mode: bfuser.flags.Mode,
+    pub umask: bfuser.flags.Mode,
+    pub owner: bfuser.values.Owner,
+    pub security_contexts: Vec<OwnedSecurityContext>,
+}
+
 /// Owned request and operation records retained for the legacy allocation path.
 pub enum Operation {
     Init(InitRequest),
@@ -1678,15 +1734,15 @@ pub enum Operation {
         name: Vec<u8>,
         target: Vec<u8>,
         owner: bfuser.values.Owner,
-        security_contexts: Vec<bfuser.filesystem.SecurityContext>,
+        security_contexts: Vec<OwnedSecurityContext>,
     },
     MkNod {
-        creation: bfuser.filesystem.Creation,
+        creation: OwnedCreation,
         name: Vec<u8>,
         kind: bfuser.values.FileType,
         rdev: u32,
     },
-    MkDir { creation: bfuser.filesystem.Creation, name: Vec<u8> },
+    MkDir { creation: OwnedCreation, name: Vec<u8> },
     Unlink { name: Vec<u8> },
     RmDir { name: Vec<u8> },
     Rename {
@@ -1744,7 +1800,7 @@ pub enum Operation {
     SetLk { handle: bfuser.values.FileHandle, lock: bfuser.filesystem.SetLock, flock: bool },
     Access { mask: bfuser.flags.AccessFlags },
     Create {
-        creation: bfuser.filesystem.Creation,
+        creation: OwnedCreation,
         name: Vec<u8>,
         flags: bfuser.flags.OpenFlags,
         kill_suid_gid: bool,
@@ -1778,7 +1834,7 @@ pub enum Operation {
     },
     SyncFs,
     TmpFile {
-        creation: bfuser.filesystem.Creation,
+        creation: OwnedCreation,
         flags: bfuser.flags.OpenFlags,
         kill_suid_gid: bool,
     },
@@ -1804,13 +1860,15 @@ pub fn Request.nodeid(request: Request) -> bfuser.values.INodeNo {
     nodeid
 }
 
-priv fn own_contexts(contexts: [SecurityContextView]) -> Vec<bfuser.filesystem.SecurityContext> {
-    let out: Vec<bfuser.filesystem.SecurityContext> = Vec.with_capacity(contexts.len())
+priv fn own_contexts(
+    contexts: [bfuser.filesystem.SecurityContext],
+) -> Vec<OwnedSecurityContext> {
+    let out: Vec<OwnedSecurityContext> = Vec.with_capacity(contexts.len())
     let index: u64 = 0
     while index < contexts.len() {
         assert index < contexts.len()
         let context = contexts[index]
-        out.push(bfuser.filesystem.SecurityContext {
+        out.push(OwnedSecurityContext {
             name: context.name.to_vec(),
             value: context.value.to_vec(),
         })
@@ -1821,9 +1879,9 @@ priv fn own_contexts(contexts: [SecurityContextView]) -> Vec<bfuser.filesystem.S
     out
 }
 
-priv fn own_creation(creation: CreationView) -> bfuser.filesystem.Creation {
+priv fn own_creation(creation: bfuser.filesystem.Creation) -> OwnedCreation {
     let contexts = own_contexts(creation.security_contexts)
-    let owned = bfuser.filesystem.Creation {
+    let owned = OwnedCreation {
         parent: creation.parent,
         mode: creation.mode,
         umask: creation.umask,
@@ -2057,11 +2115,11 @@ priv fn legacy_decode_scratch(data: [u8]) -> DecodeScratch {
     } else {
         DECODE_BATCH_FORGET_MAX
     }
-    let scratch = DecodeScratch.with_capacities(
+    let scratch = DecodeScratch.with_capacities(DecodeScratchCapacities {
         groups_max,
-        DECODE_SECURITY_CONTEXTS_MAX,
-        batch_max,
-    )
+        security_contexts_max: DECODE_SECURITY_CONTEXTS_MAX,
+        batch_forget_max: batch_max,
+    })
     assert scratch.groups_max >= DECODE_GROUPS_MAX
     assert scratch.batch_forget_max >= DECODE_BATCH_FORGET_MAX
     scratch
@@ -2177,15 +2235,22 @@ pub struct EncodeScratch {
     priv directory_capacity: u64,
 }
 
+@derive(Copy, Eq)
+pub struct EncodeScratchCapacities {
+    pub payload_bytes_max: u64,
+    pub directory_bytes_max: u64,
+}
+
 pub fn EncodeScratch.with_capacities(
-    payload_bytes_max: u64,
-    directory_bytes_max: u64,
+    capacities: EncodeScratchCapacities,
 ) -> EncodeScratch
-    requires payload_bytes_max >= ENCODE_FIXED_PAYLOAD_BYTES_MIN
-    requires payload_bytes_max <= std.u32.MAX.to_u64()
-    requires directory_bytes_max > 0
-    requires directory_bytes_max <= std.u32.MAX.to_u64()
+    requires capacities.payload_bytes_max >= ENCODE_FIXED_PAYLOAD_BYTES_MIN
+    requires capacities.payload_bytes_max <= std.u32.MAX.to_u64()
+    requires capacities.directory_bytes_max > 0
+    requires capacities.directory_bytes_max <= std.u32.MAX.to_u64()
 {
+    let payload_bytes_max = capacities.payload_bytes_max
+    let directory_bytes_max = capacities.directory_bytes_max
     assert payload_bytes_max >= ENCODE_FIXED_PAYLOAD_BYTES_MIN
     assert payload_bytes_max <= std.u32.MAX.to_u64()
     assert directory_bytes_max > 0
@@ -2210,10 +2275,10 @@ pub fn EncodeScratch.with_capacities(
 }
 
 pub fn EncodeScratch.new() -> EncodeScratch {
-    let scratch = EncodeScratch.with_capacities(
-        ENCODE_PAYLOAD_BYTES_MAX,
-        ENCODE_DIRECTORY_BYTES_MAX,
-    )
+    let scratch = EncodeScratch.with_capacities(EncodeScratchCapacities {
+        payload_bytes_max: ENCODE_PAYLOAD_BYTES_MAX,
+        directory_bytes_max: ENCODE_DIRECTORY_BYTES_MAX,
+    })
     assert scratch.payload_capacity == ENCODE_PAYLOAD_BYTES_MAX
     assert scratch.directory_capacity == ENCODE_DIRECTORY_BYTES_MAX
     scratch
@@ -2225,10 +2290,10 @@ pub fn EncodeScratch.from_limits(limits: bfuser.filesystem.SessionLimits) -> Enc
     requires limits.directory_scratch_bytes_max > 0
     requires limits.directory_scratch_bytes_max <= std.u32.MAX.to_u64()
 {
-    let scratch = EncodeScratch.with_capacities(
-        limits.notification_bytes_max,
-        limits.directory_scratch_bytes_max,
-    )
+    let scratch = EncodeScratch.with_capacities(EncodeScratchCapacities {
+        payload_bytes_max: limits.notification_bytes_max,
+        directory_bytes_max: limits.directory_scratch_bytes_max,
+    })
     assert scratch.payload_capacity == limits.notification_bytes_max
     assert scratch.directory_capacity == limits.directory_scratch_bytes_max
     scratch
@@ -3084,175 +3149,276 @@ pub fn encode_response_scratch(
     frame
 }
 
-priv fn encode_entry_notification_scratch(
-    mut scratch: EncodeScratch,
+/// Borrowed notification record encoded by the single flat notification wire path.
+@derive(Copy)
+pub enum NotificationView {
+    Poll(bfuser.filesystem.PollHandle),
+    InvalidateEntry { parent: bfuser.values.INodeNo, name: [u8] },
+    InvalidateInode {
+        ino: bfuser.values.INodeNo,
+        offset: i64,
+        length: i64,
+    },
+    Store {
+        ino: bfuser.values.INodeNo,
+        offset: u64,
+        data: [u8],
+    },
+    Delete {
+        parent: bfuser.values.INodeNo,
+        child: bfuser.values.INodeNo,
+        name: [u8],
+    },
+    ExpireEntry { parent: bfuser.values.INodeNo, name: [u8] },
+    IncEpoch,
+    Prune([bfuser.values.INodeNo]),
+    Resend,
+}
+
+/// Maximum flattened notification frame bytes: payload plus the 16-byte FUSE header.
+pub const NOTIFICATION_PAYLOAD_BYTES_MAX: u64 = ENCODE_PAYLOAD_BYTES_MAX
+pub const NOTIFICATION_FRAME_BYTES_MAX: u64 =
+    NOTIFICATION_PAYLOAD_BYTES_MAX + REPLY_HEADER_SIZE
+
+priv fn write_notification_header(
+    mut out: [u8],
+    total_bytes: u64,
+    code: NotifyCode,
+) {
+    assert REPLY_HEADER_SIZE == 16
+    assert out.len() >= REPLY_HEADER_SIZE
+    assert total_bytes >= REPLY_HEADER_SIZE
+    assert total_bytes <= out.len()
+    assert total_bytes <= std.u32.MAX.to_u64()
+    std.bytes.store_u32_le_slice(mut out, 0, total_bytes.to_u32())
+    std.bytes.store_u32_le_slice(mut out, 4, code.bits)
+    std.bytes.store_u64_le_slice(mut out, 8, 0)
+    assert std.bytes.load_u32_le(out, 0) == total_bytes.to_u32()
+    assert std.bytes.load_u32_le(out, 4) == code.bits
+    assert std.bytes.load_u64_le(out, 8) == 0
+}
+
+priv fn write_notification_bytes(
+    mut out: [u8],
+    offset: u64,
+    source: [u8],
+) {
+    assert offset <= out.len()
+    assert source.len() <= out.len() - offset
+    let index: u64 = 0
+    while index < source.len() {
+        assert index < source.len()
+        assert offset + index < out.len()
+        out[offset + index] = source[index]
+        index += 1u64
+    }
+    assert index == source.len()
+    assert offset <= out.len()
+}
+
+priv fn encode_notification_entry_flat(
+    mut out: [u8],
     code: NotifyCode,
     parent: bfuser.values.INodeNo,
     name: [u8],
     flags: u32,
-) -> EncodedFrame from { scratch } fails { EncodeError } {
-    if name.len() > std.u32.MAX.to_u64() { fail EncodeError.NameTooLong }
+) -> u64 fails { EncodeError } {
+    if name.len() > std.u32.MAX.to_u64() {
+        fail EncodeError.NameTooLong
+    }
     assert name.len() <= std.u32.MAX.to_u64()
-    let need = 16 + name.len() + 1
-    assert need > 16
-    prepare_payload_variable(mut scratch, need)?
-    scratch.payload.push_u64_le(parent.value)
-    scratch.payload.push_u32_le(name.len().to_u32())
-    scratch.payload.push_u32_le(flags)
-    scratch.payload.push_bytes(name)
-    scratch.payload.push_byte(0)
-    assert scratch.payload.len() == need
-    let error = code.bits.to_i32()
-    assert error.to_u32() == code.bits
-    let unique = bfuser.values.RequestId { value: 0 }
-    let frame = finish_payload_frame(mut scratch, unique, error, need)?
-    assert frame.unique.value == 0
-    frame
+    let total = 16 + 16 + name.len() + 1
+    assert total >= 33
+    if total > out.len() {
+        fail EncodeError.MessageTooLarge
+    }
+    assert total <= out.len()
+    std.bytes.store_u64_le_slice(mut out, 16, parent.value)
+    std.bytes.store_u32_le_slice(mut out, 24, name.len().to_u32())
+    std.bytes.store_u32_le_slice(mut out, 28, flags)
+    write_notification_bytes(mut out, 32, name)
+    std.bytes.store_u32_le_slice(mut out, 32 + name.len(), 0)
+    write_notification_header(mut out, total, code)
+    assert std.bytes.load_u64_le(out, 16) == parent.value
+    assert std.bytes.load_u32_le(out, 0) == total.to_u32()
+    total
 }
 
-priv fn encode_delete_notification_scratch(
-    mut scratch: EncodeScratch,
+priv fn encode_notification_delete_flat(
+    mut out: [u8],
     parent: bfuser.values.INodeNo,
     child: bfuser.values.INodeNo,
     name: [u8],
-) -> EncodedFrame from { scratch } fails { EncodeError } {
-    if name.len() > std.u32.MAX.to_u64() { fail EncodeError.NameTooLong }
+) -> u64 fails { EncodeError } {
+    if name.len() > std.u32.MAX.to_u64() {
+        fail EncodeError.NameTooLong
+    }
     assert name.len() <= std.u32.MAX.to_u64()
-    let need = 24 + name.len() + 1
-    assert need > 24
-    prepare_payload_variable(mut scratch, need)?
-    scratch.payload.push_u64_le(parent.value)
-    scratch.payload.push_u64_le(child.value)
-    scratch.payload.push_u32_le(name.len().to_u32())
-    scratch.payload.push_u32_le(0)
-    scratch.payload.push_bytes(name)
-    scratch.payload.push_byte(0)
-    assert scratch.payload.len() == need
-    let error = NotifyCode.DELETE.bits.to_i32()
-    assert error.to_u32() == NotifyCode.DELETE.bits
-    let unique = bfuser.values.RequestId { value: 0 }
-    let frame = finish_payload_frame(mut scratch, unique, error, need)?
-    assert frame.unique.value == 0
-    frame
+    let total = 16 + 24 + name.len() + 1
+    assert total >= 41
+    if total > out.len() {
+        fail EncodeError.MessageTooLarge
+    }
+    assert total <= out.len()
+    std.bytes.store_u64_le_slice(mut out, 16, parent.value)
+    std.bytes.store_u64_le_slice(mut out, 24, child.value)
+    std.bytes.store_u32_le_slice(mut out, 32, name.len().to_u32())
+    std.bytes.store_u32_le_slice(mut out, 36, 0)
+    write_notification_bytes(mut out, 40, name)
+    std.bytes.store_u32_le_slice(mut out, 40 + name.len(), 0)
+    write_notification_header(mut out, total, NotifyCode.DELETE)
+    assert std.bytes.load_u64_le(out, 16) == parent.value
+    assert std.bytes.load_u32_le(out, 0) == total.to_u32()
+    total
 }
 
-priv fn encode_store_notification_scratch(
-    mut scratch: EncodeScratch,
+priv fn encode_notification_store_flat(
+    mut out: [u8],
     ino: bfuser.values.INodeNo,
     offset: u64,
     data: [u8],
-) -> EncodedFrame from { scratch } fails { EncodeError } {
-    if data.len() > std.u32.MAX.to_u64() { fail EncodeError.MessageTooLarge }
+) -> u64 fails { EncodeError } {
+    if data.len() > std.u32.MAX.to_u64() {
+        fail EncodeError.MessageTooLarge
+    }
     assert data.len() <= std.u32.MAX.to_u64()
-    let need = 24 + data.len()
-    assert need > 24
-    prepare_payload_variable(mut scratch, need)?
-    scratch.payload.push_u64_le(ino.value)
-    scratch.payload.push_u64_le(offset)
-    scratch.payload.push_u32_le(data.len().to_u32())
-    scratch.payload.push_u32_le(0)
-    scratch.payload.push_bytes(data)
-    assert scratch.payload.len() == need
-    let error = NotifyCode.STORE.bits.to_i32()
-    assert error.to_u32() == NotifyCode.STORE.bits
-    let unique = bfuser.values.RequestId { value: 0 }
-    let frame = finish_payload_frame(mut scratch, unique, error, need)?
-    assert frame.unique.value == 0
-    frame
+    let total = 16 + 24 + data.len()
+    assert total >= 40
+    if total > out.len() {
+        fail EncodeError.MessageTooLarge
+    }
+    assert total <= out.len()
+    std.bytes.store_u64_le_slice(mut out, 16, ino.value)
+    std.bytes.store_u64_le_slice(mut out, 24, offset)
+    std.bytes.store_u32_le_slice(mut out, 32, data.len().to_u32())
+    std.bytes.store_u32_le_slice(mut out, 36, 0)
+    write_notification_bytes(mut out, 40, data)
+    write_notification_header(mut out, total, NotifyCode.STORE)
+    assert std.bytes.load_u64_le(out, 16) == ino.value
+    assert std.bytes.load_u32_le(out, 0) == total.to_u32()
+    total
 }
 
-priv fn encode_prune_notification_scratch(
-    mut scratch: EncodeScratch,
+priv fn encode_notification_prune_flat(
+    mut out: [u8],
     inos: [bfuser.values.INodeNo],
-) -> EncodedFrame from { scratch } fails { EncodeError } {
-    if inos.len() > std.u32.MAX.to_u64() { fail EncodeError.TooManyEntries }
+) -> u64 fails { EncodeError } {
+    if inos.len() > std.u32.MAX.to_u64() {
+        fail EncodeError.TooManyEntries
+    }
     assert inos.len() <= std.u32.MAX.to_u64()
-    let need = 16 + inos.len() * 8
-    assert need > 16
-    prepare_payload_variable(mut scratch, need)?
-    scratch.payload.push_u32_le(inos.len().to_u32())
-    scratch.payload.push_u32_le(0)
-    scratch.payload.push_u64_le(0)
+    let total = 16 + 16 + inos.len() * 8
+    assert total >= 32
+    if total > out.len() {
+        fail EncodeError.MessageTooLarge
+    }
+    assert total <= out.len()
+    std.bytes.store_u32_le_slice(mut out, 16, inos.len().to_u32())
+    std.bytes.store_u32_le_slice(mut out, 20, 0)
+    std.bytes.store_u64_le_slice(mut out, 24, 0)
     let index: u64 = 0
     while index < inos.len() {
         assert index < inos.len()
-        scratch.payload.push_u64_le(inos[index].value)
-        index += 1
+        std.bytes.store_u64_le_slice(mut out, 32 + index * 8, inos[index].value)
+        index += 1u64
     }
-    assert scratch.payload.len() == need
-    let error = NotifyCode.PRUNE.bits.to_i32()
-    assert error.to_u32() == NotifyCode.PRUNE.bits
-    let unique = bfuser.values.RequestId { value: 0 }
-    let frame = finish_payload_frame(mut scratch, unique, error, need)?
-    assert frame.unique.value == 0
-    frame
+    write_notification_header(mut out, total, NotifyCode.PRUNE)
+    assert index == inos.len()
+    assert std.bytes.load_u32_le(out, 16) == inos.len().to_u32()
+    total
 }
 
-pub fn encode_notification_scratch(
-    mut scratch: EncodeScratch,
-    notification: bfuser.session.Notification,
-) -> EncodedFrame from { scratch } fails { EncodeError } {
+/// Canonical flat notification encoder. The caller supplies the output buffer; the lone
+/// notification wire layout lives here and every notifier path delegates to it.
+pub fn encode_notification_view_flat(
+    view: NotificationView,
+    mut out: [u8],
+) -> u64 fails { EncodeError } {
     assert REPLY_HEADER_SIZE == 16
-    assert ENCODE_FIXED_PAYLOAD_BYTES_MIN >= INIT_OUT_SIZE
-    let frame = match notification {
+    assert out.len() >= REPLY_HEADER_SIZE
+    assert out.len() <= NOTIFICATION_FRAME_BYTES_MAX
+    match view {
         .Poll(handle) => {
-            clear_payload_fixed(mut scratch, 8)
-            scratch.payload.push_u64_le(handle.value)
-            assert scratch.payload.len() == 8
-            let error = NotifyCode.POLL.bits.to_i32()
-            assert error.to_u32() == NotifyCode.POLL.bits
-            finish_fixed_payload_frame(mut scratch, bfuser.values.RequestId { value: 0 }, error, 8)
+            assert out.len() >= 24
+            std.bytes.store_u64_le_slice(mut out, 16, handle.value)
+            write_notification_header(mut out, 24, NotifyCode.POLL)
+            assert std.bytes.load_u64_le(out, 16) == handle.value
+            24
         },
-        .InvalidateInode { ino, offset, length } => {
-            clear_payload_fixed(mut scratch, 24)
-            scratch.payload.push_u64_le(ino.value)
-            scratch.payload.push_u64_le(offset.to_u64())
-            scratch.payload.push_u64_le(length.to_u64())
-            assert scratch.payload.len() == 24
-            let error = NotifyCode.INVAL_INODE.bits.to_i32()
-            assert error.to_u32() == NotifyCode.INVAL_INODE.bits
-            finish_fixed_payload_frame(mut scratch, bfuser.values.RequestId { value: 0 }, error, 24)
-        },
-        .InvalidateEntry { parent, name } => encode_entry_notification_scratch(
-            mut scratch,
+        .InvalidateEntry { parent, name } => encode_notification_entry_flat(
+            mut out,
             NotifyCode.INVAL_ENTRY,
             parent,
-            name.view_of(),
+            name,
             0,
         )?,
-        .Store { ino, offset, data } => encode_store_notification_scratch(
-            mut scratch,
-            ino,
-            offset,
-            data.view_of(),
-        )?,
-        .Delete { parent, child, name } => encode_delete_notification_scratch(
-            mut scratch,
-            parent,
-            child,
-            name.view_of(),
-        )?,
-        .ExpireEntry { parent, name } => encode_entry_notification_scratch(
-            mut scratch,
+        .InvalidateInode { ino, offset, length } => {
+            assert out.len() >= 40
+            std.bytes.store_u64_le_slice(mut out, 16, ino.value)
+            std.bytes.store_u64_le_slice(mut out, 24, offset.to_u64())
+            std.bytes.store_u64_le_slice(mut out, 32, length.to_u64())
+            write_notification_header(mut out, 40, NotifyCode.INVAL_INODE)
+            assert std.bytes.load_u64_le(out, 16) == ino.value
+            40
+        },
+        .Store { ino, offset, data } => {
+            encode_notification_store_flat(mut out, ino, offset, data)?
+        },
+        .Delete { parent, child, name } => {
+            encode_notification_delete_flat(mut out, parent, child, name)?
+        },
+        .ExpireEntry { parent, name } => encode_notification_entry_flat(
+            mut out,
             NotifyCode.INVAL_ENTRY,
             parent,
-            name.view_of(),
+            name,
             FUSE_EXPIRE_ONLY,
         )?,
         .IncEpoch => {
-            let error = NotifyCode.INC_EPOCH.bits.to_i32()
-            assert error.to_u32() == NotifyCode.INC_EPOCH.bits
-            finish_header_only_frame(mut scratch, bfuser.values.RequestId { value: 0 }, error)
+            write_notification_header(mut out, 16, NotifyCode.INC_EPOCH)
+            16
         },
-        .Prune(inos) => encode_prune_notification_scratch(mut scratch, inos.view_of())?,
+        .Prune(inos) => encode_notification_prune_flat(mut out, inos)?,
         .Resend => {
-            let error = NotifyCode.RESEND.bits.to_i32()
-            assert error.to_u32() == NotifyCode.RESEND.bits
-            finish_header_only_frame(mut scratch, bfuser.values.RequestId { value: 0 }, error)
+            write_notification_header(mut out, 16, NotifyCode.RESEND)
+            16
         },
     }
+}
+
+/// Wrap a flat encoded notification into borrowed header/payload parts for `send_encoded`.
+pub fn notification_frame_from_flat(
+    out: [u8],
+    total_bytes: u64,
+) -> EncodedFrame from { out } {
+    assert REPLY_HEADER_SIZE == 16
+    assert total_bytes >= REPLY_HEADER_SIZE
+    assert total_bytes <= out.len()
+    assert total_bytes <= std.u32.MAX.to_u64()
+    let blank: [u8] = out[0..0]
+    let parts: [[u8]; 1024] = [blank; 1024]
+    parts[0] = out[0..REPLY_HEADER_SIZE]
+    let payload_bytes = total_bytes - REPLY_HEADER_SIZE
+    let part_count = if payload_bytes == 0u64 { 1u64 } else { 2u64 }
+    if payload_bytes != 0u64 {
+        assert REPLY_HEADER_SIZE + payload_bytes == total_bytes
+        parts[1] = out[REPLY_HEADER_SIZE..total_bytes]
+    }
+    let error_bits = std.bytes.load_u32_le(out, 4)
+    assert error_bits <= std.i32.MAX.to_u32()
+    let error = error_bits.to_i32()
+    let total_u32 = total_bytes.to_u32()
+    assert total_u32.to_u64() == total_bytes
+    let frame = EncodedFrame {
+        unique: bfuser.values.RequestId { value: 0 },
+        error,
+        total_len: total_u32,
+        parts,
+        part_count,
+    }
+    assert frame.part_count == part_count
     assert frame.unique.value == 0
-    assert frame.total_len >= REPLY_HEADER_SIZE.to_u32()
+    assert parts[0].len() == REPLY_HEADER_SIZE
     frame
 }
 
@@ -3266,7 +3432,13 @@ pub fn init_out_size(peer_minor: u32, our_minor: u32) -> u32 {
     } else {
         INIT_OUT_SIZE.to_u32()
     }
-    assert size == 8 || size == 24 || size == 64
+    if size == 8u32 {
+        assert size == 8u32
+    } else if size == 24u32 {
+        assert size == 24u32
+    } else {
+        assert size == 64u32
+    }
     assert size.to_u64() <= INIT_OUT_SIZE
     size
 }
@@ -3486,7 +3658,10 @@ pub fn encode_response(
     let directory_capacity = response_directory_capacity(response)
     assert payload_capacity >= ENCODE_FIXED_PAYLOAD_BYTES_MIN
     assert directory_capacity > 0
-    let scratch = EncodeScratch.with_capacities(payload_capacity, directory_capacity)
+    let scratch = EncodeScratch.with_capacities(EncodeScratchCapacities {
+        payload_bytes_max: payload_capacity,
+        directory_bytes_max: directory_capacity,
+    })
     let frame = encode_response_scratch(mut scratch, unique, response)?
     let owned = own_encoded_frame(frame)
     assert owned.unique == unique
@@ -3494,57 +3669,68 @@ pub fn encode_response(
     owned
 }
 
-priv fn notification_payload_capacity(notification: bfuser.session.Notification) -> u64 {
-    let base = ENCODE_FIXED_PAYLOAD_BYTES_MIN
-    assert base >= INIT_OUT_SIZE
-    let need = match notification {
-        .Poll(_) => 8,
-        .InvalidateInode { .. } => 24,
-        .InvalidateEntry { name, .. } => {
-            if name.len() > std.u32.MAX.to_u64() { return base }
-            16 + name.len() + 1
+priv fn owned_notification_view(
+    notification: bfuser.session.Notification,
+) -> NotificationView from { notification } {
+    assert NOTIFICATION_FRAME_BYTES_MAX >= REPLY_HEADER_SIZE
+    match notification {
+        .Poll(handle) => NotificationView.Poll(handle),
+        .InvalidateEntry { parent, name } => NotificationView.InvalidateEntry {
+            parent,
+            name: name.view_of(),
         },
-        .Store { data, .. } => {
-            if data.len() > std.u32.MAX.to_u64() { return base }
-            24 + data.len()
+        .InvalidateInode { ino, offset, length } => NotificationView.InvalidateInode {
+            ino,
+            offset,
+            length,
         },
-        .Delete { name, .. } => {
-            if name.len() > std.u32.MAX.to_u64() { return base }
-            24 + name.len() + 1
+        .Store { ino, offset, data } => NotificationView.Store {
+            ino,
+            offset,
+            data: data.view_of(),
         },
-        .ExpireEntry { name, .. } => {
-            if name.len() > std.u32.MAX.to_u64() { return base }
-            16 + name.len() + 1
+        .Delete { parent, child, name } => NotificationView.Delete {
+            parent,
+            child,
+            name: name.view_of(),
         },
-        .IncEpoch => 0,
-        .Prune(inos) => {
-            if inos.len() > std.u32.MAX.to_u64() { return base }
-            16 + inos.len() * 8
+        .ExpireEntry { parent, name } => NotificationView.ExpireEntry {
+            parent,
+            name: name.view_of(),
         },
-        .Resend => 0,
+        .IncEpoch => NotificationView.IncEpoch,
+        .Prune(inos) => NotificationView.Prune(inos.view_of()),
+        .Resend => NotificationView.Resend,
     }
-    let bounded = if need < base {
-        base
-    } else if need > std.u32.MAX.to_u64() {
-        std.u32.MAX.to_u64()
-    } else {
-        need
-    }
-    assert bounded >= base
-    assert bounded <= std.u32.MAX.to_u64()
-    bounded
 }
 
+/// Legacy owned notification frame encoder. It uses the same flat wire path and copies the
+/// encoded header and payload into owned parts.
 pub fn encode_notification(
     notification: bfuser.session.Notification,
 ) -> ReplyFrame fails { EncodeError } {
-    let payload_capacity = notification_payload_capacity(notification)
-    assert payload_capacity >= ENCODE_FIXED_PAYLOAD_BYTES_MIN
-    let scratch = EncodeScratch.with_capacities(payload_capacity, 1)
-    let frame = encode_notification_scratch(mut scratch, notification)?
-    let owned = own_encoded_frame(frame)
+    let view = owned_notification_view(notification)
+    let out: [u8; 65_552] = [0; 65_552]
+    assert out.len() == NOTIFICATION_FRAME_BYTES_MAX
+    let total_bytes = encode_notification_view_flat(view, mut out)?
+    assert total_bytes >= REPLY_HEADER_SIZE
+    assert total_bytes <= out.len()
+    let parts: Vec<Vec<u8>> = []
+    parts.push(out[0..REPLY_HEADER_SIZE].to_vec())
+    if total_bytes > REPLY_HEADER_SIZE {
+        parts.push(out[REPLY_HEADER_SIZE..total_bytes].to_vec())
+    }
+    let error_bits = std.bytes.load_u32_le(out, 4)
+    assert error_bits <= std.i32.MAX.to_u32()
+    let owned = ReplyFrame {
+        unique: bfuser.values.RequestId { value: 0 },
+        error: error_bits.to_i32(),
+        total_len: total_bytes.to_u32(),
+        parts,
+    }
     assert owned.unique.value == 0
     assert owned.total_len >= REPLY_HEADER_SIZE.to_u32()
+    assert owned.parts.len() >= 1
     owned
 }
 
@@ -3556,7 +3742,10 @@ pub fn encode_init_unsupported(unique: bfuser.values.RequestId) -> ReplyFrame {
 }
 
 pub fn encode_init_version_only(unique: bfuser.values.RequestId) -> ReplyFrame {
-    let scratch = EncodeScratch.with_capacities(ENCODE_FIXED_PAYLOAD_BYTES_MIN, 1)
+    let scratch = EncodeScratch.with_capacities(EncodeScratchCapacities {
+        payload_bytes_max: ENCODE_FIXED_PAYLOAD_BYTES_MIN,
+        directory_bytes_max: 1,
+    })
     let frame = encode_init_version_only_scratch(mut scratch, unique)
     let owned = own_encoded_frame(frame)
     assert owned.unique == unique
@@ -3568,11 +3757,49 @@ pub fn encode_init_reply(
     unique: bfuser.values.RequestId,
     config: bfuser.filesystem.KernelConfig,
 ) -> ReplyFrame {
-    let scratch = EncodeScratch.with_capacities(ENCODE_FIXED_PAYLOAD_BYTES_MIN, 1)
+    let scratch = EncodeScratch.with_capacities(EncodeScratchCapacities {
+        payload_bytes_max: ENCODE_FIXED_PAYLOAD_BYTES_MIN,
+        directory_bytes_max: 1,
+    })
     let frame = encode_init_reply_scratch(mut scratch, unique, config)
     let owned = own_encoded_frame(frame)
     let size = init_out_size(config.version.minor, ABI_VERSION.minor)
     assert owned.unique == unique
     assert owned.total_len == REPLY_HEADER_SIZE.to_u32() + size
     owned
+}
+
+
+/// Recycle decoder scratch between frames. The security-context view table is dropped so
+/// its borrowed frame origins end with the frame; group and batch tables stay preallocated.
+pub fn DecodeScratch.recycle_after_dispatch(
+    move scratch: DecodeScratch,
+) -> DecodeScratch from {} {
+    let DecodeScratch {
+        groups,
+        security_contexts,
+        security_context_count,
+        batch_forget,
+        groups_max,
+        security_contexts_max,
+        batch_forget_max,
+    } = move scratch
+    let _ = security_contexts
+    assert security_context_count <= security_contexts_max
+    let contexts: [bfuser.filesystem.SecurityContext; 31] =
+        [empty_security_context(); 31]
+    let recycled = DecodeScratch {
+        groups,
+        security_contexts: contexts,
+        security_context_count: 0u64,
+        batch_forget,
+        groups_max,
+        security_contexts_max,
+        batch_forget_max,
+    }
+    assert recycled.groups_max == groups_max
+    assert recycled.security_contexts_max == security_contexts_max
+    assert recycled.batch_forget_max == batch_forget_max
+    assert recycled.security_context_count == 0u64
+    recycled
 }

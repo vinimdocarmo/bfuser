@@ -1,5 +1,6 @@
 namespace bfuser.examples.simple_store_tests
 
+
 priv const OWNER_UID: u32 = 1000
 priv const OWNER_GID: u32 = 1000
 
@@ -16,14 +17,18 @@ priv fn owner() -> bfuser.values.Owner {
     bfuser.values.Owner { uid: OWNER_UID, gid: OWNER_GID, supplementary_gid: .None }
 }
 
-priv fn creation(parent: bfuser.values.INodeNo, mode: u32, umask: u32) -> bfuser.filesystem.Creation {
-    let labels: Vec<bfuser.filesystem.SecurityContext> = []
+priv fn creation(
+    parent: bfuser.values.INodeNo,
+    mode: u32,
+    umask: u32,
+    security_contexts: [bfuser.filesystem.SecurityContext],
+) -> bfuser.filesystem.Creation from { security_contexts } {
     bfuser.filesystem.Creation {
         parent,
         mode: bfuser.flags.Mode.permissions_of(mode),
         umask: bfuser.flags.Mode.permissions_of(umask),
         owner: owner(),
-        security_contexts: labels,
+        security_contexts,
     }
 }
 
@@ -48,7 +53,7 @@ priv fn create_replay_padding(req: bfuser.filesystem.RequestContext, root: bfuse
     let empty = bfuser.flags.OpenFlags { bits: 0 }
     for i in 0..32 {
         let name = "pad-${i}"
-        let created = bfuser.filesystem.Filesystem.create(req, creation(root, 0o644, 0), std.bytes.of_str(name), flags, false)?
+        let created = bfuser.filesystem.Filesystem.create(req, creation(root, 0o644, 0, []), std.bytes.of_str(name), flags, false)?
         bfuser.filesystem.Filesystem.release(req, created.entry.attr.ino, created.opened.handle, empty, .None, false)?
     }
 }
@@ -71,13 +76,13 @@ priv fn persistent_write_phase() needs {
         let root = bfuser.values.INodeNo.ROOT
         let docs = bfuser.filesystem.Filesystem.mkdir(
             req,
-            creation(root, 0o755, 0),
+            creation(root, 0o755, 0, []),
             std.bytes.of_str("docs"),
         )?
         let flags = bfuser.flags.OpenFlags { bits: 2 }
         let created = bfuser.filesystem.Filesystem.create(
             req,
-            creation(docs.attr.ino, 0o644, 0),
+            creation(docs.attr.ino, 0o644, 0, []),
             std.bytes.of_str("note.txt"),
             flags,
             false,
@@ -114,7 +119,7 @@ priv fn persistent_write_phase() needs {
 
         let ephemeral = bfuser.filesystem.Filesystem.create(
             req,
-            creation(root, 0o644, 0),
+            creation(root, 0o644, 0, []),
             std.bytes.of_str("ephemeral"),
             flags,
             false,
@@ -200,7 +205,7 @@ priv fn persistent_read_phase() needs {
         let write_flags = bfuser.flags.WriteFlags.empty()
         let after = bfuser.filesystem.Filesystem.create(
             req,
-            creation(root, 0o644, 0),
+            creation(root, 0o644, 0, []),
             std.bytes.of_str("after"),
             bfuser.flags.OpenFlags { bits: 2 },
             false,
@@ -334,7 +339,7 @@ test "persistent simple layer maps log write failures to EIO without mutating me
             let write_flags = bfuser.flags.WriteFlags.empty()
             let keep = bfuser.filesystem.Filesystem.create(
                 req,
-                creation(root, 0o644, 0),
+                creation(root, 0o644, 0, []),
                 std.bytes.of_str("keep.txt"),
                 flags,
                 false,
@@ -377,7 +382,7 @@ test "persistent simple layer maps log write failures to EIO without mutating me
 
             let failed_create = try bfuser.filesystem.Filesystem.create(
                 req,
-                creation(root, 0o644, 0),
+                creation(root, 0o644, 0, []),
                 std.bytes.of_str("leaked"),
                 flags,
                 false,
@@ -432,7 +437,7 @@ test "persistent simple layer maps log write failures to EIO without mutating me
             std.sys.Fs.rename("/fail/log.keep", "/fail/simple-state.log")?
             let fresh = bfuser.filesystem.Filesystem.create(
                 req,
-                creation(root, 0o644, 0),
+                creation(root, 0o644, 0, []),
                 std.bytes.of_str("fresh"),
                 flags,
                 false,
@@ -461,7 +466,7 @@ test "persistent simple store lock rejects a second owner and reopens after rele
                 let flags = bfuser.flags.OpenFlags { bits: 2 }
                 let created = bfuser.filesystem.Filesystem.create(
                     req,
-                    creation(bfuser.values.INodeNo.ROOT, 0o644, 0),
+                    creation(bfuser.values.INodeNo.ROOT, 0o644, 0, []),
                     std.bytes.of_str("owned.txt"),
                     flags,
                     false,
@@ -883,12 +888,12 @@ priv fn persistent_hardlink_write_phase() needs {
         let write_flags = bfuser.flags.WriteFlags.empty()
         let docs = bfuser.filesystem.Filesystem.mkdir(
             req,
-            creation(root, 0o755, 0),
+            creation(root, 0o755, 0, []),
             std.bytes.of_str("docs"),
         )?
         let alpha = bfuser.filesystem.Filesystem.create(
             req,
-            creation(root, 0o644, 0),
+            creation(root, 0o644, 0, []),
             std.bytes.of_str("alpha"),
             flags,
             false,
@@ -943,7 +948,7 @@ priv fn persistent_hardlink_write_phase() needs {
 
         let solo = bfuser.filesystem.Filesystem.create(
             req,
-            creation(root, 0o644, 0),
+            creation(root, 0o644, 0, []),
             std.bytes.of_str("solo"),
             flags,
             false,
@@ -1314,7 +1319,7 @@ test "persistent simple store replays bounded log records across remounts" {
                 let flags = bfuser.flags.OpenFlags { bits: 2 }
                 let empty_flags = bfuser.flags.OpenFlags { bits: 0 }
                 let write_flags = bfuser.flags.WriteFlags.empty()
-                let big = bfuser.filesystem.Filesystem.create(req, creation(root, 0o644, 0), std.bytes.of_str("big"), flags, false)?
+                let big = bfuser.filesystem.Filesystem.create(req, creation(root, 0o644, 0, []), std.bytes.of_str("big"), flags, false)?
                 let big_ino = big.entry.attr.ino
                 let handle = big.opened.handle
                 let large: Vec<u8> = Vec.filled(5000, 0x62)
@@ -1388,7 +1393,7 @@ test "persistent simple store ignores partial log tails and recovers failed appe
                 let empty_flags = bfuser.flags.OpenFlags { bits: 0 }
                 let big = bfuser.filesystem.Filesystem.create(
                     req,
-                    creation(bfuser.values.INodeNo.ROOT, 0o644, 0),
+                    creation(bfuser.values.INodeNo.ROOT, 0o644, 0, []),
                     std.bytes.of_str("big"),
                     flags,
                     false,
@@ -1426,7 +1431,7 @@ test "persistent simple store ignores partial log tails and recovers failed appe
                 let big = bfuser.filesystem.Filesystem.lookup(req, root, std.bytes.of_str("big"))?
                 assert big.attr.size == 5000
                 let flags = bfuser.flags.OpenFlags { bits: 2 }
-                bfuser.filesystem.Filesystem.create(req, creation(root, 0o644, 0), std.bytes.of_str("after"), flags, false)?
+                bfuser.filesystem.Filesystem.create(req, creation(root, 0o644, 0, []), std.bytes.of_str("after"), flags, false)?
             }
         }
         let reopened = bfuser.examples.simple.SimpleState.load_persistent("/log-recover", false)?
@@ -1458,7 +1463,7 @@ test "persistent simple layer maps log append failures to EIO without corrupting
                 let write_flags = bfuser.flags.WriteFlags.empty()
                 let big = bfuser.filesystem.Filesystem.create(
                     req,
-                    creation(root, 0o644, 0),
+                    creation(root, 0o644, 0, []),
                     std.bytes.of_str("big"),
                     flags,
                     false,
@@ -1543,7 +1548,7 @@ test "persistent simple destroy compacts the bounded log into the base snapshot"
             let flags = bfuser.flags.OpenFlags { bits: 2 }
             let big = bfuser.filesystem.Filesystem.create(
                 req,
-                creation(bfuser.values.INodeNo.ROOT, 0o644, 0),
+                creation(bfuser.values.INodeNo.ROOT, 0o644, 0, []),
                 std.bytes.of_str("big"),
                 flags,
                 false,
@@ -1581,17 +1586,17 @@ test "persistent simple layer reloads mknod, xattrs, ACLs, fallocate, copy_file_
                 }
                 let root = bfuser.values.INodeNo.ROOT
                 let rw = bfuser.flags.OpenFlags { bits: 2 }
-                let fifo = bfuser.filesystem.Filesystem.mknod(req, creation(root, 0o640, 0), std.bytes.of_str("fifo"), .NamedPipe, 0)?
+                let fifo = bfuser.filesystem.Filesystem.mknod(req, creation(root, 0o640, 0, []), std.bytes.of_str("fifo"), .NamedPipe, 0)?
                 assert fifo.attr.kind == .NamedPipe
-                let device = bfuser.filesystem.Filesystem.mknod(req, creation(root, 0o600, 0), std.bytes.of_str("char"), .CharDevice, 0x0103)?
+                let device = bfuser.filesystem.Filesystem.mknod(req, creation(root, 0o600, 0, []), std.bytes.of_str("char"), .CharDevice, 0x0103)?
                 assert device.attr.rdev == 0x0103
 
-                let dir = bfuser.filesystem.Filesystem.mkdir(req, creation(root, 0o777, 0), std.bytes.of_str("acl-dir"))?
+                let dir = bfuser.filesystem.Filesystem.mkdir(req, creation(root, 0o777, 0, []), std.bytes.of_str("acl-dir"))?
                 bfuser.filesystem.Filesystem.setxattr(root_req, dir.attr.ino, std.bytes.of_str("system.posix_acl_default"), default_acl, bfuser.flags.XattrFlags.empty(), false)?
-                let child = bfuser.filesystem.Filesystem.create(req, creation(dir.attr.ino, 0o666, 0o022), std.bytes.of_str("child"), rw, false)?
+                let child = bfuser.filesystem.Filesystem.create(req, creation(dir.attr.ino, 0o666, 0o022, []), std.bytes.of_str("child"), rw, false)?
                 assert child.entry.attr.perm.bits == 0o664
 
-                let src = bfuser.filesystem.Filesystem.create(req, creation(root, 0o644, 0), std.bytes.of_str("src"), rw, false)?
+                let src = bfuser.filesystem.Filesystem.create(req, creation(root, 0o644, 0, []), std.bytes.of_str("src"), rw, false)?
                 let src_ino = src.entry.attr.ino
                 let src_handle = src.opened.handle
                 bfuser.filesystem.Filesystem.write(req, file_at(src_ino, src_handle, 0), std.bytes.of_str("abcdef"), bfuser.flags.WriteFlags.empty(), rw, .None)?
@@ -1600,7 +1605,7 @@ test "persistent simple layer reloads mknod, xattrs, ACLs, fallocate, copy_file_
                 bfuser.filesystem.Filesystem.removexattr(req, src_ino, std.bytes.of_str("user.drop"))?
                 bfuser.filesystem.Filesystem.release(req, src_ino, src_handle, bfuser.flags.OpenFlags { bits: 0 }, .None, false)?
 
-                let dst = bfuser.filesystem.Filesystem.create(req, creation(root, 0o644, 0), std.bytes.of_str("dst"), rw, false)?
+                let dst = bfuser.filesystem.Filesystem.create(req, creation(root, 0o644, 0, []), std.bytes.of_str("dst"), rw, false)?
                 let dst_ino = dst.entry.attr.ino
                 let dst_handle = dst.opened.handle
                 let src_ro = bfuser.filesystem.Filesystem.open(req, src_ino, bfuser.flags.OpenFlags { bits: 0 }, false)?
@@ -1611,7 +1616,7 @@ test "persistent simple layer reloads mknod, xattrs, ACLs, fallocate, copy_file_
                 bfuser.filesystem.Filesystem.fallocate(req, file_at(dst_ino, dst_handle, 1), 1, bfuser.flags.FallocateFlags.FALLOC_FL_PUNCH_HOLE.union(bfuser.flags.FallocateFlags.FALLOC_FL_KEEP_SIZE))?
                 bfuser.filesystem.Filesystem.release(req, dst_ino, dst_handle, bfuser.flags.OpenFlags { bits: 0 }, .None, false)?
 
-                let tmp = bfuser.filesystem.Filesystem.tmpfile(req, creation(root, 0o600, 0), rw, false)?
+                let tmp = bfuser.filesystem.Filesystem.tmpfile(req, creation(root, 0o600, 0, []), rw, false)?
                 let tmp_ino = tmp.entry.attr.ino
                 bfuser.filesystem.Filesystem.write(req, file_at(tmp_ino, tmp.opened.handle, 0), std.bytes.of_str("linked-tmp"), bfuser.flags.WriteFlags.empty(), rw, .None)?
                 bfuser.filesystem.Filesystem.link(req, tmp_ino, root, std.bytes.of_str("saved-tmp"))?
@@ -1683,12 +1688,12 @@ test "persistent simple layer fails new mutations atomically when the log cannot
             let root = bfuser.values.INodeNo.ROOT
             let rw = bfuser.flags.OpenFlags { bits: 2 }
             let ro = bfuser.flags.OpenFlags { bits: 0 }
-            let src = bfuser.filesystem.Filesystem.create(req, creation(root, 0o644, 0), std.bytes.of_str("src"), rw, false)?
+            let src = bfuser.filesystem.Filesystem.create(req, creation(root, 0o644, 0, []), std.bytes.of_str("src"), rw, false)?
             let src_ino = src.entry.attr.ino
             let src_handle = src.opened.handle
             bfuser.filesystem.Filesystem.write(req, file_at(src_ino, src_handle, 0), std.bytes.of_str("abcdef"), bfuser.flags.WriteFlags.empty(), rw, .None)?
             bfuser.filesystem.Filesystem.setxattr(req, src_ino, std.bytes.of_str("user.old"), std.bytes.of_str("old"), bfuser.flags.XattrFlags.empty(), false)?
-            let dst = bfuser.filesystem.Filesystem.create(req, creation(root, 0o644, 0), std.bytes.of_str("dst"), rw, false)?
+            let dst = bfuser.filesystem.Filesystem.create(req, creation(root, 0o644, 0, []), std.bytes.of_str("dst"), rw, false)?
             let dst_ino = dst.entry.attr.ino
             let dst_handle = dst.opened.handle
 
@@ -1733,27 +1738,27 @@ test "persistent simple layer replays extended log records after remount" {
                 let root = bfuser.values.INodeNo.ROOT
                 create_replay_padding(req, root)?
                 let rw = bfuser.flags.OpenFlags { bits: 2 }
-                let big = bfuser.filesystem.Filesystem.create(req, creation(root, 0o644, 0), std.bytes.of_str("big"), rw, false)?
+                let big = bfuser.filesystem.Filesystem.create(req, creation(root, 0o644, 0, []), std.bytes.of_str("big"), rw, false)?
                 let big_ino = big.entry.attr.ino
                 let large: Vec<u8> = Vec.filled(5000, 0x61)
                 bfuser.filesystem.Filesystem.write(req, file_at(big_ino, big.opened.handle, 0), large.view_of(), bfuser.flags.WriteFlags.empty(), rw, .None)?
 
-                let fifo = bfuser.filesystem.Filesystem.mknod(req, creation(root, 0o640, 0), std.bytes.of_str("fifo"), .NamedPipe, 0)?
+                let fifo = bfuser.filesystem.Filesystem.mknod(req, creation(root, 0o640, 0, []), std.bytes.of_str("fifo"), .NamedPipe, 0)?
                 assert fifo.attr.kind == .NamedPipe
-                let device = bfuser.filesystem.Filesystem.mknod(req, creation(root, 0o600, 0), std.bytes.of_str("char"), .CharDevice, 0x0103)?
+                let device = bfuser.filesystem.Filesystem.mknod(req, creation(root, 0o600, 0, []), std.bytes.of_str("char"), .CharDevice, 0x0103)?
                 assert device.attr.rdev == 0x0103
 
-                let dir = bfuser.filesystem.Filesystem.mkdir(req, creation(root, 0o777, 0), std.bytes.of_str("acl-dir"))?
+                let dir = bfuser.filesystem.Filesystem.mkdir(req, creation(root, 0o777, 0, []), std.bytes.of_str("acl-dir"))?
                 bfuser.filesystem.Filesystem.setxattr(root_req, dir.attr.ino, std.bytes.of_str("system.posix_acl_default"), default_acl, bfuser.flags.XattrFlags.empty(), false)?
-                let child = bfuser.filesystem.Filesystem.create(req, creation(dir.attr.ino, 0o666, 0o022), std.bytes.of_str("child"), rw, false)?
+                let child = bfuser.filesystem.Filesystem.create(req, creation(dir.attr.ino, 0o666, 0o022, []), std.bytes.of_str("child"), rw, false)?
                 assert child.entry.attr.perm.bits == 0o664
 
-                let src = bfuser.filesystem.Filesystem.create(req, creation(root, 0o644, 0), std.bytes.of_str("src"), rw, false)?
+                let src = bfuser.filesystem.Filesystem.create(req, creation(root, 0o644, 0, []), std.bytes.of_str("src"), rw, false)?
                 let src_ino = src.entry.attr.ino
                 let src_handle = src.opened.handle
                 bfuser.filesystem.Filesystem.write(req, file_at(src_ino, src_handle, 0), std.bytes.of_str("abcdef"), bfuser.flags.WriteFlags.empty(), rw, .None)?
                 bfuser.filesystem.Filesystem.setxattr(req, src_ino, std.bytes.of_str("user.note"), std.bytes.of_str("logged"), bfuser.flags.XattrFlags.empty(), false)?
-                let dst = bfuser.filesystem.Filesystem.create(req, creation(root, 0o644, 0), std.bytes.of_str("dst"), rw, false)?
+                let dst = bfuser.filesystem.Filesystem.create(req, creation(root, 0o644, 0, []), std.bytes.of_str("dst"), rw, false)?
                 let dst_ino = dst.entry.attr.ino
                 let dst_handle = dst.opened.handle
                 let copied = bfuser.filesystem.Filesystem.copy_file_range(req, file_at(src_ino, src_handle, 1), file_at(dst_ino, dst_handle, 1), 3, bfuser.flags.CopyFileRangeFlags.empty())?
@@ -1762,7 +1767,7 @@ test "persistent simple layer replays extended log records after remount" {
                 bfuser.filesystem.Filesystem.release(req, src_ino, src_handle, bfuser.flags.OpenFlags { bits: 0 }, .None, false)?
                 bfuser.filesystem.Filesystem.release(req, dst_ino, dst_handle, bfuser.flags.OpenFlags { bits: 0 }, .None, false)?
 
-                let tmp = bfuser.filesystem.Filesystem.tmpfile(req, creation(root, 0o600, 0), rw, false)?
+                let tmp = bfuser.filesystem.Filesystem.tmpfile(req, creation(root, 0o600, 0, []), rw, false)?
                 let tmp_ino = tmp.entry.attr.ino
                 bfuser.filesystem.Filesystem.write(req, file_at(tmp_ino, tmp.opened.handle, 0), std.bytes.of_str("tmp"), bfuser.flags.WriteFlags.empty(), rw, .None)?
                 bfuser.filesystem.Filesystem.link(req, tmp_ino, root, std.bytes.of_str("saved"))?
@@ -1828,7 +1833,7 @@ test "persistent simple disk backing keeps sparse file and symlink bytes in cont
                 let root = bfuser.values.INodeNo.ROOT
                 let rw = bfuser.flags.OpenFlags { bits: 2 }
                 let ro = bfuser.flags.OpenFlags { bits: 0 }
-                let big = bfuser.filesystem.Filesystem.create(req, creation(root, 0o644, 0), std.bytes.of_str("big"), rw, false)?
+                let big = bfuser.filesystem.Filesystem.create(req, creation(root, 0o644, 0, []), std.bytes.of_str("big"), rw, false)?
                 let big_ino = big.entry.attr.ino
                 assert big_ino == bfuser.values.INodeNo { value: 2 }
                 let sparse_size = 8 * 1024 * 1024 + 7
@@ -1887,12 +1892,12 @@ test "persistent simple store streams large copy_file_range without losing desti
                 let root = bfuser.values.INodeNo.ROOT
                 let rw = bfuser.flags.OpenFlags { bits: 2 }
                 let ro = bfuser.flags.OpenFlags { bits: 0 }
-                let src = bfuser.filesystem.Filesystem.create(req, creation(root, 0o644, 0), std.bytes.of_str("src"), rw, false)?
+                let src = bfuser.filesystem.Filesystem.create(req, creation(root, 0o644, 0, []), std.bytes.of_str("src"), rw, false)?
                 let src_ino = src.entry.attr.ino
                 let src_handle = src.opened.handle
                 let payload: Vec<u8> = Vec.filled(payload_size, 0x5a)
                 bfuser.filesystem.Filesystem.write(req, file_at(src_ino, src_handle, 0), payload.view_of(), bfuser.flags.WriteFlags.empty(), rw, .None)?
-                let dst = bfuser.filesystem.Filesystem.create(req, creation(root, 0o644, 0), std.bytes.of_str("dst"), rw, false)?
+                let dst = bfuser.filesystem.Filesystem.create(req, creation(root, 0o644, 0, []), std.bytes.of_str("dst"), rw, false)?
                 let dst_ino = dst.entry.attr.ino
                 let dst_handle = dst.opened.handle
                 bfuser.filesystem.Filesystem.write(req, file_at(dst_ino, dst_handle, 0), std.bytes.of_str("Z"), bfuser.flags.WriteFlags.empty(), rw, .None)?
@@ -1947,7 +1952,7 @@ test "persistent simple store validates and cleans disk content files" {
                 let req = owner_request()
                 let root = bfuser.values.INodeNo.ROOT
                 let rw = bfuser.flags.OpenFlags { bits: 2 }
-                let created = bfuser.filesystem.Filesystem.create(req, creation(root, 0o644, 0), std.bytes.of_str("f"), rw, false)?
+                let created = bfuser.filesystem.Filesystem.create(req, creation(root, 0o644, 0, []), std.bytes.of_str("f"), rw, false)?
                 let ino = created.entry.attr.ino
                 let handle = created.opened.handle
                 bfuser.filesystem.Filesystem.write(req, file_at(ino, handle, 0), std.bytes.of_str("abc"), bfuser.flags.WriteFlags.empty(), rw, .None)?
@@ -2057,7 +2062,7 @@ test "persistent simple store discards unlinked tmpfiles replayed from the log" 
                 create_replay_padding(req, root)?
                 let rw = bfuser.flags.OpenFlags { bits: 2 }
                 let ro = bfuser.flags.OpenFlags { bits: 0 }
-                let tmp = bfuser.filesystem.Filesystem.tmpfile(req, creation(root, 0o600, 0), rw, false)?
+                let tmp = bfuser.filesystem.Filesystem.tmpfile(req, creation(root, 0o600, 0, []), rw, false)?
                 unlinked_ino = tmp.entry.attr.ino
                 bfuser.filesystem.Filesystem.write(req, file_at(unlinked_ino, tmp.opened.handle, 0), std.bytes.of_str("tmp"), bfuser.flags.WriteFlags.empty(), rw, .None)?
                 bfuser.filesystem.Filesystem.release(req, unlinked_ino, tmp.opened.handle, ro, .None, false)?

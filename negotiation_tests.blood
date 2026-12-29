@@ -385,6 +385,11 @@ test "session limits default to bounded positive capacities and reject zero or o
         ..limits
     }
     assert zero_parked.validate() == .Err(.ParkedInterruptsMax)
+    let huge_parked = bfuser.filesystem.SessionLimits {
+        parked_interrupts_max: std.u32.MAX.to_u64() + 1u64,
+        ..limits
+    }
+    assert huge_parked.validate() == .Err(.ParkedInterruptsMax)
     let zero_workers = bfuser.filesystem.SessionLimits {
         worker_count_max: 0,
         ..limits
@@ -400,6 +405,21 @@ test "session limits default to bounded positive capacities and reject zero or o
         ..limits
     }
     assert zero_notifications.validate() == .Err(.NotificationBytesMax)
+    let tiny_notifications = bfuser.filesystem.SessionLimits {
+        notification_bytes_max: bfuser.protocol.ENCODE_FIXED_PAYLOAD_BYTES_MIN - 1u64,
+        ..limits
+    }
+    assert tiny_notifications.validate() == .Err(.NotificationBytesMax)
+    let huge_notifications = bfuser.filesystem.SessionLimits {
+        notification_bytes_max: std.u32.MAX.to_u64() + 1u64,
+        ..limits
+    }
+    assert huge_notifications.validate() == .Err(.NotificationBytesMax)
+    let huge_directory = bfuser.filesystem.SessionLimits {
+        directory_scratch_bytes_max: std.u32.MAX.to_u64() + 1u64,
+        ..limits
+    }
+    assert huge_directory.validate() == .Err(.DirectoryScratchBytesMax)
 }
 
 test "Tying session limits caps INIT max_background and congestion to in-flight slots" {
@@ -431,4 +451,13 @@ test "Tying session limits caps INIT max_background and congestion to in-flight 
     assert clamped.max_background == 8
     assert clamped.effective_congestion_threshold() == 8
     assert clamped.effective_congestion_threshold() <= clamped.max_background
+
+    let one = bfuser.filesystem.SessionLimits {
+        in_flight_requests_max: 1,
+        ..bfuser.filesystem.SessionLimits.default()
+    }
+    let single = config.tie_session_limits(one)
+    assert single.max_background == 1
+    assert single.effective_congestion_threshold() == 1u16
+    assert single.effective_congestion_threshold() <= single.max_background
 }

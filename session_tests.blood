@@ -1946,7 +1946,7 @@ test "session returns backpressure when deferred reply slots are exhausted" {
     defer link.release()
     let held = za_held_new()
     defer za_held_release(move held)
-    let session = Session.new_with_owner_limits(120, 1000, limits)
+    let session = Session.new_with_owner_limits(120, 1000, limits)?
     defer session.release()
     let scratch = bfuser.protocol.DecodeScratch.new()
     let init_bytes = init_frame(1200, 7, 47, offered_flags().bits)
@@ -2028,6 +2028,25 @@ priv layer LimitCaptureFs(
     }
 }
 
+priv layer AuthorLimitOverrideFs(
+    move captured: std.sync.Shared<std.sync.Mutex<LimitCaptureState>>,
+): SyncFilesystem {
+    fn init(
+        req: bfuser.filesystem.RequestContext,
+        mut config: bfuser.filesystem.KernelConfig,
+    ) -> () fails { bfuser.filesystem.InitError } {
+        let _ = req
+        let _ = config.set_max_background(40)
+        let _ = config.set_congestion_threshold(39)
+        let max_background = config.max_background
+        let threshold = config.effective_congestion_threshold()
+        std.sync.Shared.with_mutex(captured, { mut state =>
+            state.max_background = max_background
+            state.congestion_threshold = threshold
+        })
+    }
+}
+
 test "session limits tie INIT concurrency to in-flight capacity" {
     let limits = bfuser.filesystem.SessionLimits {
         in_flight_requests_max: 3,
@@ -2037,7 +2056,7 @@ test "session limits tie INIT concurrency to in-flight capacity" {
     defer std.sync.Shared.release_mutex(move captured)
     let link = MemoryConnection.new()
     defer link.release()
-    let session = Session.new_with_owner_limits(130, 1000, limits)
+    let session = Session.new_with_owner_limits(130, 1000, limits)?
     defer session.release()
     assert Session.limits(session).in_flight_requests_max == 3u64
     provide {
@@ -2057,4 +2076,38 @@ test "session limits tie INIT concurrency to in-flight capacity" {
     assert snapshot.max_background == 3u16
     assert snapshot.congestion_threshold <= snapshot.max_background
     assert snapshot.congestion_threshold >= 1u16
+}
+
+test "author init overrides cannot exceed session in-flight capacity in the INIT reply" {
+    let limits = bfuser.filesystem.SessionLimits {
+        in_flight_requests_max: 3,
+        ..bfuser.filesystem.SessionLimits.default()
+    }
+    let captured = std.sync.Shared.new_mutex(LimitCaptureState {})
+    defer std.sync.Shared.release_mutex(move captured)
+    let link = MemoryConnection.new()
+    defer link.release()
+    let session = Session.new_with_owner_limits(131, 1000, limits)?
+    defer session.release()
+    provide {
+        Connection.Memory(link.state()),
+        AuthorLimitOverrideFs(captured.share()),
+        std.sys.Stdio.Null,
+    } {
+        let step = Session.handshake_frame(
+            session,
+            init_frame(1310, 7, 47, offered_flags().bits),
+            options(),
+        )?
+        assert step == .Ready
+        assert Session.flush_replies(session).sent == 1u64
+    }
+    let snapshot = std.sync.Shared.with_mutex(captured, { state => state })
+    assert snapshot.max_background == 40u16
+    let sent = link.sent_frames()
+    assert sent.len() == 1
+    let bytes = sent[0].to_bytes()
+    assert bytes.len() >= 36
+    assert bytes[32] == 3 && bytes[33] == 0
+    assert bytes[34] == 3 && bytes[35] == 0
 }

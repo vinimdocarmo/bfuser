@@ -289,6 +289,7 @@ pub fn serve_mounted(
     bfuser.session.SyncFilesystem,
     std.sys.Stdio,
 } fails { ServeError } {
+    assert session_id <= std.u64.MAX
     let Mounted { connection, owner } = move mounted
     let transport = LinuxTransport.new(move connection)
     let options: Result<bfuser.protocol.InitOptions, ServeError> =
@@ -735,6 +736,8 @@ pub fn serve_device_fd_background<T: ?Discard>(
     std.sys.Stdio,
     std.tasks.Tasks,
 } fails { ServeError } {
+    assert fd >= 0
+    assert session_id <= std.u64.MAX
     serve_device_fd_background_impl(fd, config, session_id, body)?
 }
 

@@ -16,18 +16,21 @@ pub struct Forget {
     pub lookups: u64,
 }
 
+@derive(Copy, Eq)
 pub struct SecurityContext {
-    pub name: Vec<u8>,
-    pub value: Vec<u8>,
+    pub name: [u8],
+    pub value: [u8],
 }
 
-/// Shared creation inputs used for both named and unnamed inodes.
+/// Shared creation inputs used for both named and unnamed inodes. Security contexts
+/// borrow the request frame, so an author that keeps them must copy them.
+@derive(Copy, Eq)
 pub struct Creation {
     pub parent: bfuser.values.INodeNo,
     pub mode: bfuser.flags.Mode,
     pub umask: bfuser.flags.Mode,
     pub owner: bfuser.values.Owner,
-    pub security_contexts: Vec<SecurityContext>,
+    pub security_contexts: [SecurityContext],
 }
 
 /// A poll registration is handed out only when the kernel requests wakeups.
@@ -138,9 +141,12 @@ pub fn SessionLimits.default() -> SessionLimits {
     assert limits.in_flight_requests_max <= std.u16.MAX.to_u64()
     assert limits.deferred_replies_max > 0
     assert limits.parked_interrupts_max > 0
+    assert limits.parked_interrupts_max <= std.u32.MAX.to_u64()
     assert limits.worker_count_max > 0
     assert limits.directory_scratch_bytes_max > 0
-    assert limits.notification_bytes_max > 0
+    assert limits.directory_scratch_bytes_max <= std.u32.MAX.to_u64()
+    assert limits.notification_bytes_max >= bfuser.protocol.ENCODE_FIXED_PAYLOAD_BYTES_MIN
+    assert limits.notification_bytes_max <= std.u32.MAX.to_u64()
     limits
 }
 
@@ -164,13 +170,22 @@ pub fn SessionLimits.validate(limits: SessionLimits) -> Result<(), SessionLimits
     if limits.parked_interrupts_max == 0 {
         return .Err(.ParkedInterruptsMax)
     }
+    if limits.parked_interrupts_max > std.u32.MAX.to_u64() {
+        return .Err(.ParkedInterruptsMax)
+    }
     if limits.worker_count_max == 0 {
         return .Err(.WorkerCountMax)
     }
     if limits.directory_scratch_bytes_max == 0 {
         return .Err(.DirectoryScratchBytesMax)
     }
-    if limits.notification_bytes_max == 0 {
+    if limits.directory_scratch_bytes_max > std.u32.MAX.to_u64() {
+        return .Err(.DirectoryScratchBytesMax)
+    }
+    if limits.notification_bytes_max < bfuser.protocol.ENCODE_FIXED_PAYLOAD_BYTES_MIN {
+        return .Err(.NotificationBytesMax)
+    }
+    if limits.notification_bytes_max > std.u32.MAX.to_u64() {
         return .Err(.NotificationBytesMax)
     }
     assert limits.request_bytes_max >= bfuser.protocol.REQUEST_HEADER_SIZE
@@ -179,9 +194,12 @@ pub fn SessionLimits.validate(limits: SessionLimits) -> Result<(), SessionLimits
     assert limits.in_flight_requests_max <= std.u16.MAX.to_u64()
     assert limits.deferred_replies_max > 0
     assert limits.parked_interrupts_max > 0
+    assert limits.parked_interrupts_max <= std.u32.MAX.to_u64()
     assert limits.worker_count_max > 0
     assert limits.directory_scratch_bytes_max > 0
-    assert limits.notification_bytes_max > 0
+    assert limits.directory_scratch_bytes_max <= std.u32.MAX.to_u64()
+    assert limits.notification_bytes_max >= bfuser.protocol.ENCODE_FIXED_PAYLOAD_BYTES_MIN
+    assert limits.notification_bytes_max <= std.u32.MAX.to_u64()
     .Ok(())
 }
 
@@ -224,9 +242,9 @@ pub service Filesystem {
     fn forget(_req: RequestContext, _node: Forget) -> () {}
 
     /// There is no reply to a batch forget.
-    fn batch_forget(req: RequestContext, nodes: [Forget]) -> () {
+    fn batch_forget(request: RequestContext, nodes: [Forget]) -> () {
         for node in nodes {
-            Filesystem.forget(req, node)
+            Filesystem.forget(request, node)
         }
     }
 
@@ -734,23 +752,26 @@ pub fn KernelConfig.effective_congestion_threshold(config: KernelConfig) -> u16 
             let scaled = (config.max_background.to_u32() * 3u32) / 4u32
             assert scaled <= config.max_background.to_u32()
             assert scaled <= std.u16.MAX.to_u32()
-            let threshold = scaled.to_u16()
-            assert threshold.to_u32() == scaled
+            let bounded = if scaled < 1u32 { 1u32 } else { scaled }
+            assert bounded >= 1u32
+            assert bounded.to_u64() <= config.max_background.to_u64()
+            let threshold = bounded.to_u16()
+            assert threshold.to_u32() == bounded
+            assert threshold >= 1u16
             assert threshold <= config.max_background
             threshold
         }
         .Some(value) => {
-            if value < config.max_background {
-                let threshold = value
-                assert threshold == value
-                assert threshold < config.max_background
-                threshold
+            let capped = if value > config.max_background {
+                config.max_background
             } else {
-                let threshold = config.max_background
-                assert threshold == config.max_background
-                assert threshold <= value
-                threshold
+                value
             }
+            assert capped <= config.max_background
+            let threshold = if capped < 1u16 { 1u16 } else { capped }
+            assert threshold >= 1u16
+            assert threshold <= config.max_background
+            threshold
         }
     }
 }
@@ -777,7 +798,13 @@ pub fn KernelConfig.tie_session_limits(
     assert bounded <= previous
     assert bounded <= in_flight_max
     config.max_background = bounded
+    if config.congestion_threshold is .Some(value) {
+        if value > bounded {
+            config.congestion_threshold = .Some(bounded)
+        }
+    }
     let threshold = config.effective_congestion_threshold()
+    assert threshold >= 1u16
     assert threshold <= config.max_background
     assert config.max_background <= limits.in_flight_requests_max
     assert threshold <= limits.in_flight_requests_max

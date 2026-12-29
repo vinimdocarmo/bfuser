@@ -57,7 +57,7 @@ pub shareable extern service Native {
         count: std.ffi.CNfds,
         timeout_ms: i32,
     ) -> i32 fails { std.os.Errno } = "poll";
-    fn read(fd: i32, mut buf: [u8]) -> i64 fails { std.os.Errno } = "read";
+    fn read(fd: i32, mut buffer: [u8]) -> i64 fails { std.os.Errno } = "read";
     fn close(fd: i32) -> i32 fails { std.os.Errno } = "close";
 }
 
@@ -510,9 +510,9 @@ priv fn parse_rights_payload(
         if index >= bounded_total {
             break
         }
-        let at = payload_offset + index * 4
-        assert at + 4 <= control.len()
-        let raw_fd = std.bytes.load_u32_le(control, at)
+        let offset = payload_offset + index * 4
+        assert offset + 4 <= control.len()
+        let raw_fd = std.bytes.load_u32_le(control, offset)
         if raw_fd.to_u64() > std.i32.MAX.to_u64() {
             scan.error_code = bad_message()
         } else {
@@ -646,32 +646,37 @@ priv fn duplicate_inherit_fd(fd: i32) -> i32 needs { Native } fails { std.os.Err
     inherit
 }
 
-priv fn add_spawn_actions(
-    actions: u64,
+@derive(Copy)
+priv struct SpawnActionOptions {
     child_sock: i32,
     inherit: i32,
     stdout_write: i32,
     stderr_write: i32,
     captured: bool,
+}
+
+priv fn add_spawn_actions(
+    actions: u64,
+    options: SpawnActionOptions,
 ) -> () needs { Native } fails { std.os.Errno } {
     assert actions != 0
-    assert child_sock >= 0
-    assert inherit >= 0
-    let action = Native.actions_dup(actions, child_sock, inherit)
+    assert options.child_sock >= 0
+    assert options.inherit >= 0
+    let action = Native.actions_dup(actions, options.child_sock, options.inherit)
     if action != 0 {
         fail std.os.Errno { code: action }
     }
-    if captured {
+    if options.captured {
         let destinations: [i32; 2] = [1, 2]
-        let sources: [i32; 2] = [stdout_write, stderr_write]
+        let sources: [i32; 2] = [options.stdout_write, options.stderr_write]
         assert sources[0] >= 0
         assert sources[1] >= 0
         for index in 0..2 {
             let source_fd = sources[index]
             let destination_fd = destinations[index]
-            let rc = Native.actions_dup(actions, source_fd, destination_fd)
-            if rc != 0 {
-                fail std.os.Errno { code: rc }
+            let result_code = Native.actions_dup(actions, source_fd, destination_fd)
+            if result_code != 0 {
+                fail std.os.Errno { code: result_code }
             }
             if source_fd != destination_fd {
                 let close_rc = Native.actions_close(actions, source_fd)
@@ -854,7 +859,14 @@ priv fn spawn_common(
     defer {
         let _ = Native.actions_destroy(actions)
     }
-    add_spawn_actions(actions, child_sock, inherit, stdout.write, stderr.write, captured)?
+    let spawn_actions = SpawnActionOptions {
+        child_sock,
+        inherit,
+        stdout_write: stdout.write,
+        stderr_write: stderr.write,
+        captured,
+    }
+    add_spawn_actions(actions, spawn_actions)?
     let pid = std.sys.SpawnPid { value: 0 }
     let spawned = Native.spawn_attrs(mut pid, helper, actions, 0, argv, environment.envp)
     if spawned != 0 {
@@ -1252,20 +1264,20 @@ pub fn drain_nonblocking(fd: i32) -> Vec<u8> needs { Native } {
         return []
     }
     assert fd >= 0
-    let buf = std.Vec.zeroed_u8(CAPTURE_BYTES_MAX)
-    assert buf.len() == CAPTURE_BYTES_MAX
-    let count = Native.read(fd, mut buf.view_of_mut()) catch {
+    let buffer = std.Vec.zeroed_u8(CAPTURE_BYTES_MAX)
+    assert buffer.len() == CAPTURE_BYTES_MAX
+    let count = Native.read(fd, mut buffer.view_of_mut()) catch {
         std.os.Errno { .. } => -1,
     }
     if count <= 0 {
-        buf.truncate(0)
-        return buf
+        buffer.truncate(0)
+        return buffer
     }
     let read_count = count.to_u64()
     assert read_count <= CAPTURE_BYTES_MAX
-    buf.truncate(read_count)
-    assert buf.len() == read_count
-    buf
+    buffer.truncate(read_count)
+    assert buffer.len() == read_count
+    buffer
 }
 
 priv fn set_nonblocking(fd: i32) -> bool needs { Native } {
@@ -1304,9 +1316,9 @@ pub fn reap_async(pid: i32) -> () needs { Native } fails { std.os.Errno } {
         fail std.os.Errno { code: std.os.EIO }
     }
     assert !std.ffi.CFn.is_null(entry)
-    let rc = Native.pthread_create(mut thread, 0, entry, pid.to_u64())
-    if rc != 0 {
-        fail std.os.Errno { code: rc }
+    let result_code = Native.pthread_create(mut thread, 0, entry, pid.to_u64())
+    if result_code != 0 {
+        fail std.os.Errno { code: result_code }
     }
     assert thread[0] != 0
     let detached = Native.pthread_detach(thread[0])

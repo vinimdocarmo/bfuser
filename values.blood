@@ -95,10 +95,16 @@ pub fn FileType.from_linux_mode(raw_mode: u32) -> Option<FileType>
             .None
         },
     }
-    assert result is .Some(.RegularFile) || result is .None ||
-        result is .Some(.NamedPipe) || result is .Some(.CharDevice) ||
-        result is .Some(.BlockDevice) || result is .Some(.Directory) ||
-        result is .Some(.Symlink) || result is .Some(.Socket)
+    match result {
+        .None => (),
+        .Some(.RegularFile) => (),
+        .Some(.NamedPipe) => (),
+        .Some(.CharDevice) => (),
+        .Some(.BlockDevice) => (),
+        .Some(.Directory) => (),
+        .Some(.Symlink) => (),
+        .Some(.Socket) => (),
+    }
     result
 }
 

@@ -25,8 +25,8 @@ pub linear struct LinuxTransport {
 }
 
 pub fn LinuxTransport.new(move connection: LinuxConnection) -> LinuxTransport {
-    assert connection.max_request_bytes >= FUSE_IN_HEADER_BYTES
-    assert connection.max_request_bytes <= MAX_REQUEST_BYTES
+    assert connection.request_bytes_max >= FUSE_IN_HEADER_BYTES
+    assert connection.request_bytes_max <= MAX_REQUEST_BYTES
     let transport = LinuxTransport {
         state: std.sync.Shared.new_mutex(LinuxTransportState {
             connection: .Some(move connection),
@@ -72,8 +72,8 @@ priv fn release_state(
         let LinuxTransportState { connection } = move current
         match move connection {
             .Some(owned) => {
-                assert owned.max_request_bytes >= FUSE_IN_HEADER_BYTES
-                assert owned.max_request_bytes <= MAX_REQUEST_BYTES
+                assert owned.request_bytes_max >= FUSE_IN_HEADER_BYTES
+                assert owned.request_bytes_max <= MAX_REQUEST_BYTES
                 LinuxConnection.close(move owned)
             },
             .None => (),
@@ -99,8 +99,8 @@ pub fn LinuxTransport.take_connection(
         taken
     })
     if connection is .Some(owned) {
-        assert owned.max_request_bytes >= FUSE_IN_HEADER_BYTES
-        assert owned.max_request_bytes <= MAX_REQUEST_BYTES
+        assert owned.request_bytes_max >= FUSE_IN_HEADER_BYTES
+        assert owned.request_bytes_max <= MAX_REQUEST_BYTES
     }
     release_state(move state)
     connection
@@ -114,7 +114,7 @@ pub fn LinuxTransport.close(move transport: LinuxTransport) -> () needs { Kernel
     let connection: Option<LinuxConnection> = LinuxTransport.take_connection(move transport)
     match move connection {
         .Some(owned) => {
-            assert owned.max_request_bytes >= FUSE_IN_HEADER_BYTES
+            assert owned.request_bytes_max >= FUSE_IN_HEADER_BYTES
             owned.close()
         },
         .None => (),
@@ -159,8 +159,8 @@ priv fn receive_event(
     let .Some(connection) = shared else {
         return .Disconnected
     };
-    assert connection.max_request_bytes >= FUSE_IN_HEADER_BYTES
-    assert connection.max_request_bytes <= MAX_REQUEST_BYTES
+    assert connection.request_bytes_max >= FUSE_IN_HEADER_BYTES
+    assert connection.request_bytes_max <= MAX_REQUEST_BYTES
     defer LinuxConnection.close(move connection)
     let outcome: ReadEvent = connection.read_request()?
     outcome
@@ -175,14 +175,77 @@ priv fn receive_timeout_event(
     let .Some(connection) = shared else {
         return .Incoming(.Disconnected)
     };
-    assert connection.max_request_bytes >= FUSE_IN_HEADER_BYTES
-    assert connection.max_request_bytes <= MAX_REQUEST_BYTES
+    assert connection.request_bytes_max >= FUSE_IN_HEADER_BYTES
+    assert connection.request_bytes_max <= MAX_REQUEST_BYTES
     defer LinuxConnection.close(move connection)
     let timed: Option<ReadEvent> = connection.read_request_timeout(timeout_ns)?
     match timed {
         .Some(event) => .Incoming(incoming_from_event(move event)),
         .None => .Timeout,
     }
+}
+
+priv fn receive_event_into(
+    state: view std.sync.Shared<std.sync.Mutex<LinuxTransportState>>,
+    mut destination: Vec<u8>,
+) -> bfuser.session.ReceiveIntoResult needs { Kernel } fails { bfuser.errno.Errno } {
+    assert std.sync.Shared.strong_count(state) >= 1
+    let shared = shared_connection(state)
+    let .Some(connection) = shared else {
+        return .Disconnected
+    };
+    assert connection.request_bytes_max >= FUSE_IN_HEADER_BYTES
+    assert connection.request_bytes_max <= MAX_REQUEST_BYTES
+    defer LinuxConnection.close(move connection)
+    let outcome = connection.read_request_into(mut destination)?
+    match outcome {
+        .Request(length) => .Request(length),
+        .EndOfStream => .EndOfStream,
+        .Disconnected => .Disconnected,
+    }
+}
+
+priv fn receive_timeout_event_into(
+    state: view std.sync.Shared<std.sync.Mutex<LinuxTransportState>>,
+    timeout_ns: u64,
+    mut destination: Vec<u8>,
+) -> bfuser.session.ReceiveIntoResult needs { Kernel } fails { bfuser.errno.Errno } {
+    assert std.sync.Shared.strong_count(state) >= 1
+    let shared = shared_connection(state)
+    let .Some(connection) = shared else {
+        return .Disconnected
+    };
+    assert connection.request_bytes_max >= FUSE_IN_HEADER_BYTES
+    assert connection.request_bytes_max <= MAX_REQUEST_BYTES
+    defer LinuxConnection.close(move connection)
+    let timed = connection.read_request_timeout_into(timeout_ns, mut destination)?
+    match timed {
+        .Some(.Request(length)) => .Request(length),
+        .Some(.EndOfStream) => .EndOfStream,
+        .Some(.Disconnected) => .Disconnected,
+        .None => .Timeout,
+    }
+}
+
+priv fn send_encoded_verified(
+    state: view std.sync.Shared<std.sync.Mutex<LinuxTransportState>>,
+    frame: bfuser.protocol.EncodedFrame,
+) -> () needs { Kernel } fails { bfuser.errno.Errno } {
+    assert std.sync.Shared.strong_count(state) >= 1
+    assert frame.part_count() >= 1u64
+    let shared = shared_connection(state)
+    let .Some(connection) = shared else {
+        fail bfuser.errno.Errno.EBADF
+    };
+    defer LinuxConnection.close(move connection)
+    let expected = frame.total_len.to_u64()
+    let written: u64 = connection.write_encoded_frame(frame)?
+    assert written <= expected
+    if written != expected {
+        fail bfuser.errno.Errno.EIO
+    }
+    assert written == expected
+    ()
 }
 
 priv fn send_frame(
@@ -226,6 +289,8 @@ pub layer bfuser.session.Connection.Linux(
     defer release_state(move state)
 
     fn receive() -> bfuser.session.Incoming fails { bfuser.errno.Errno } {
+        assert std.sync.Shared.strong_count(state) >= 1
+        assert std.sync.Shared.strong_count(state) >= 1
         let outcome: ReadEvent = receive_event(state)?
         incoming_from_event(move outcome)
     }
@@ -233,11 +298,42 @@ pub layer bfuser.session.Connection.Linux(
     fn receive_timeout(
         timeout_ns: u64,
     ) -> bfuser.session.ReceiveResult fails { bfuser.errno.Errno } {
+        assert std.sync.Shared.strong_count(state) >= 1
+        assert std.sync.Shared.strong_count(state) >= 1
         receive_timeout_event(state, timeout_ns)?
     }
 
+    fn receive_into(
+        mut buffer: Vec<u8>,
+    ) -> bfuser.session.ReceiveIntoResult fails { bfuser.errno.Errno } {
+        assert std.sync.Shared.strong_count(state) >= 1
+        assert std.sync.Shared.strong_count(state) >= 1
+        receive_event_into(state, mut buffer)?
+    }
+
+    fn receive_timeout_into(
+        timeout_ns: u64,
+        mut buffer: Vec<u8>,
+    ) -> bfuser.session.ReceiveIntoResult fails { bfuser.errno.Errno } {
+        assert std.sync.Shared.strong_count(state) >= 1
+        assert std.sync.Shared.strong_count(state) >= 1
+        receive_timeout_event_into(state, timeout_ns, mut buffer)?
+    }
+
     fn send(move frame: bfuser.protocol.ReplyFrame) fails { bfuser.errno.Errno } {
+        assert std.sync.Shared.strong_count(state) >= 1
+        assert std.sync.Shared.strong_count(state) >= 1
         send_verified_frame(state, frame)?
+    }
+
+    fn send_encoded(
+        route: u64,
+        frame: bfuser.protocol.EncodedFrame,
+    ) fails { bfuser.errno.Errno } {
+        assert std.sync.Shared.strong_count(state) >= 1
+        assert std.sync.Shared.strong_count(state) >= 1
+        let _ = route
+        send_encoded_verified(state, frame)?
     }
 }
 
@@ -251,11 +347,11 @@ pub fn LinuxTransport.clone_connection(
     let .Some(connection) = shared else {
         fail bfuser.errno.Errno.EBADF
     };
-    assert connection.max_request_bytes >= FUSE_IN_HEADER_BYTES
-    assert connection.max_request_bytes <= MAX_REQUEST_BYTES
+    assert connection.request_bytes_max >= FUSE_IN_HEADER_BYTES
+    assert connection.request_bytes_max <= MAX_REQUEST_BYTES
     defer LinuxConnection.close(move connection)
     let cloned = LinuxConnection.clone_fd(connection)?
-    assert cloned.max_request_bytes == connection.max_request_bytes
+    assert cloned.request_bytes_max == connection.request_bytes_max
     cloned
 }
 
@@ -440,6 +536,8 @@ pub layer bfuser.session.Connection.LinuxWorkerPool(
     defer release_worker_pool(move pool)
 
     fn receive() -> bfuser.session.Incoming fails { bfuser.errno.Errno } {
+        assert std.sync.Shared.strong_count(pool) >= 1
+        assert std.sync.Shared.strong_count(pool) >= 1
         let resolved = resolve_worker_transport(pool)
         let .Some(state) = resolved else {
             return .Disconnected
@@ -452,6 +550,8 @@ pub layer bfuser.session.Connection.LinuxWorkerPool(
     fn receive_timeout(
         timeout_ns: u64,
     ) -> bfuser.session.ReceiveResult fails { bfuser.errno.Errno } {
+        assert std.sync.Shared.strong_count(pool) >= 1
+        assert std.sync.Shared.strong_count(pool) >= 1
         let resolved = resolve_worker_transport(pool)
         let .Some(state) = resolved else {
             return .Incoming(.Disconnected)
@@ -461,7 +561,36 @@ pub layer bfuser.session.Connection.LinuxWorkerPool(
         result
     }
 
+    fn receive_into(
+        mut buffer: Vec<u8>,
+    ) -> bfuser.session.ReceiveIntoResult fails { bfuser.errno.Errno } {
+        assert std.sync.Shared.strong_count(pool) >= 1
+        assert std.sync.Shared.strong_count(pool) >= 1
+        let resolved = resolve_worker_transport(pool)
+        let .Some(state) = resolved else {
+            return .Disconnected
+        };
+        defer release_state(move state)
+        receive_event_into(state, mut buffer)?
+    }
+
+    fn receive_timeout_into(
+        timeout_ns: u64,
+        mut buffer: Vec<u8>,
+    ) -> bfuser.session.ReceiveIntoResult fails { bfuser.errno.Errno } {
+        assert std.sync.Shared.strong_count(pool) >= 1
+        assert std.sync.Shared.strong_count(pool) >= 1
+        let resolved = resolve_worker_transport(pool)
+        let .Some(state) = resolved else {
+            return .Disconnected
+        };
+        defer release_state(move state)
+        receive_timeout_event_into(state, timeout_ns, mut buffer)?
+    }
+
     fn send(move frame: bfuser.protocol.ReplyFrame) fails { bfuser.errno.Errno } {
+        assert std.sync.Shared.strong_count(pool) >= 1
+        assert std.sync.Shared.strong_count(pool) >= 1
         let resolved = resolve_worker_transport(pool)
         let .Some(state) = resolved else {
             fail bfuser.errno.Errno.EBADF
@@ -474,6 +603,8 @@ pub layer bfuser.session.Connection.LinuxWorkerPool(
         route: u64,
         move frame: bfuser.protocol.ReplyFrame,
     ) fails { bfuser.errno.Errno } {
+        assert std.sync.Shared.strong_count(pool) >= 1
+        assert std.sync.Shared.strong_count(pool) >= 1
         let resolved = if route == 0u64 {
             resolve_worker_transport(pool)
         } else {
@@ -484,5 +615,23 @@ pub layer bfuser.session.Connection.LinuxWorkerPool(
         };
         defer release_state(move state)
         send_verified_frame(state, frame)?
+    }
+
+    fn send_encoded(
+        route: u64,
+        frame: bfuser.protocol.EncodedFrame,
+    ) fails { bfuser.errno.Errno } {
+        assert std.sync.Shared.strong_count(pool) >= 1
+        assert std.sync.Shared.strong_count(pool) >= 1
+        let resolved = if route == 0u64 {
+            resolve_worker_transport(pool)
+        } else {
+            lookup_worker_transport(pool, route)
+        }
+        let .Some(state) = resolved else {
+            fail bfuser.errno.Errno.EBADF
+        };
+        defer release_state(move state)
+        send_encoded_verified(state, frame)?
     }
 }

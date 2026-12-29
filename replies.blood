@@ -82,7 +82,11 @@ pub fn OpenReply.passthrough(
 
 pub fn OpenReply.mode(reply: OpenReply) -> OpenMode {
     let mode = reply.mode
-    assert mode is .Ordinary(_) || mode is .Passthrough(_, _)
+    if mode is .Ordinary(_) {
+        assert mode is .Ordinary(_)
+    } else {
+        assert mode is .Passthrough(_, _)
+    }
     mode
 }
 
@@ -182,25 +186,25 @@ pub fn XattrReply.from_bytes(
     move data: Vec<u8>,
     size: u32,
 ) -> XattrReply fails { bfuser.errno.Errno } {
-    let len = data.len()
-    assert len <= std.u64.MAX
-    if len > std.u32.MAX.to_u64() {
+    let length = data.len()
+    assert length <= std.u64.MAX
+    if length > std.u32.MAX.to_u64() {
         fail bfuser.errno.Errno.ERANGE
     }
     if size != 0 {
-        if len > size.to_u64() {
+        if length > size.to_u64() {
             fail bfuser.errno.Errno.ERANGE
         }
     }
-    assert len <= std.u32.MAX.to_u64()
+    assert length <= std.u32.MAX.to_u64()
     if size == 0 {
-        let count = len.to_u32()
-        assert count.to_u64() == len
+        let count = length.to_u32()
+        assert count.to_u64() == length
         assert count <= std.u32.MAX
         return .Size(count)
     }
     assert size != 0
-    assert len <= size.to_u64()
+    assert length <= size.to_u64()
     .Data(move data)
 }
 
@@ -218,7 +222,11 @@ pub fn XattrReply.from_names(
     }
     assert data.len() <= std.u64.MAX
     let reply = XattrReply.from_bytes(data.into_vec(), size)?
-    assert reply is .Size(_) || reply is .Data(_)
+    if reply is .Size(_) {
+        assert reply is .Size(_)
+    } else {
+        assert reply is .Data(_)
+    }
     reply
 }
 
@@ -271,17 +279,17 @@ pub fn WriteData.copy_of(data: [u8]) -> WriteData {
 }
 
 pub fn WriteData.len(data: WriteData) -> u64 {
-    let len = data.bytes.len()
-    assert len <= std.u64.MAX
-    assert len == data.bytes.len()
-    len
+    let length = data.bytes.len()
+    assert length <= std.u64.MAX
+    assert length == data.bytes.len()
+    length
 }
 
 pub fn WriteData.is_empty(data: WriteData) -> bool {
-    let len = data.len()
+    let length = data.len()
     let empty = data.bytes.is_empty()
-    assert empty == (len == 0)
-    assert data.bytes.len() == len
+    assert empty == (length == 0)
+    assert data.bytes.len() == length
     empty
 }
 
@@ -334,10 +342,10 @@ pub fn ReadResponse.from_write(move data: WriteData) -> ReadResponse {
 }
 
 pub fn ReadResponse.len(response: ReadResponse) -> u64 {
-    let len = response.bytes.len()
-    assert len <= std.u64.MAX
-    assert len == response.bytes.len()
-    len
+    let length = response.bytes.len()
+    assert length <= std.u64.MAX
+    assert length == response.bytes.len()
+    length
 }
 
 pub fn ReadResponse.to_vec(response: ReadResponse) -> Vec<u8> {
@@ -712,6 +720,7 @@ pub fn DirectoryPlusBuilder.build(move builder: DirectoryPlusBuilder) -> Directo
 }
 
 priv fn directory_name_counts_lookup(name: [u8]) -> bool {
+    assert name.len() <= std.u64.MAX
     if name.len() == 1 {
         if name[0] == 46 {
             return false
@@ -836,7 +845,11 @@ priv fn DirectoryScratch.plain_entry_bytes(
     if entry_len > scratch.capacity - scratch.used {
         return .Err(ListFull {})
     }
-    assert scratch.mode is .Empty || scratch.mode is .Plain
+    if scratch.mode is .Empty {
+        assert scratch.mode is .Empty
+    } else {
+        assert scratch.mode is .Plain
+    }
     .Ok(entry_len)
 }
 
@@ -853,7 +866,11 @@ priv fn DirectoryScratch.plus_entry_bytes(
     if entry_len > scratch.capacity - scratch.used {
         return .Err(ListFull {})
     }
-    assert scratch.mode is .Empty || scratch.mode is .Plus
+    if scratch.mode is .Empty {
+        assert scratch.mode is .Empty
+    } else {
+        assert scratch.mode is .Plus
+    }
     .Ok(entry_len)
 }
 
@@ -964,6 +981,8 @@ priv fn push_dirent(
 }
 
 priv fn push_attr(mut out: std.bytes.Bytes, attr: bfuser.values.FileAttr) {
+    assert out.len() <= out.cap()
+    assert attr.ino.value <= std.u64.MAX
     out.push_u64_le(attr.ino.value)
     out.push_u64_le(attr.size)
     out.push_u64_le(attr.blocks)

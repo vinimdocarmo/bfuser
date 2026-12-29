@@ -1180,13 +1180,138 @@ priv fn transport_hot_path_no_alloc(
     true
 }
 
-/// Budget wrapper: send one pre-encoded ReplyFrame through the worker pool layer.
+/// Budget wrapper: exercise the real Session receive -> borrowed dispatch -> flush path
+/// through `Connection.Linux` without touching the heap.
 @budget(max_heap_allocs: 0)
-priv fn transport_worker_send_no_alloc(
-    move frame: bfuser.protocol.ReplyFrame,
+priv fn transport_serving_hot_path_no_alloc(
+    session: bfuser.session.Session,
+    mut scratch: bfuser.protocol.DecodeScratch,
+    mut destination: Vec<u8>,
+    now_ns: u64,
+) -> bool needs {
+    bfuser.session.SyncFilesystem,
+    bfuser.session.Connection,
+    std.sys.Stdio,
+} fails { bfuser.session.SessionFrameError } {
+    let received: Result<bfuser.session.ReceiveIntoResult, bfuser.errno.Errno> = try {
+        bfuser.session.Connection.receive_into(mut destination)?
+    }
+    let length = match received {
+        .Ok(.Request(length)) => length,
+        .Ok(.EndOfStream) => return false,
+        .Ok(.Disconnected) => return false,
+        .Ok(.Timeout) => return false,
+        .Err(_) => return false,
+    }
+    if length != destination.len() { return false }
+    let dispatched = bfuser.session.Session.dispatch_frame_zero_alloc(
+        session,
+        mut scratch,
+        destination.view_of(),
+        now_ns,
+    )?
+    if dispatched != .Dispatched { return false }
+    let report = bfuser.session.Session.flush_replies(session)
+    report.sent == 1u64
+}
+
+/// Budget wrapper: receive into a preallocated buffer and send a borrowed encoded frame
+/// through the worker pool layer without allocating.
+@budget(max_heap_allocs: 0)
+priv fn transport_worker_hot_path_no_alloc(
+    mut destination: Vec<u8>,
+    frame: bfuser.protocol.EncodedFrame,
 ) -> bool needs { bfuser.session.Connection } fails { bfuser.errno.Errno } {
-    bfuser.session.Connection.send(move frame)?
+    let received = bfuser.session.Connection.receive_into(mut destination)?
+    let length = match received {
+        .Request(length) => length,
+        .EndOfStream => return false,
+        .Disconnected => return false,
+        .Timeout => return false,
+    }
+    if length != destination.len() { return false }
+    bfuser.session.Connection.send_encoded(0u64, frame)?
     true
+}
+
+@budget(max_heap_allocs: 0)
+priv fn transport_serving_scoped_hot_path_no_alloc(
+    session: bfuser.session.Session,
+    mut scratch: bfuser.protocol.DecodeScratch,
+    mut destination: Vec<u8>,
+    now_ns: u64,
+) -> bool needs { bfuser.session.Connection } {
+    let result = provide {
+        bfuser.session.SyncFilesystem.Default,
+        std.sys.Stdio.Null,
+    } {
+        let outcome: Result<bool, bfuser.session.SessionFrameError> = try {
+            transport_serving_hot_path_no_alloc(
+                session,
+                mut scratch,
+                mut destination,
+                now_ns,
+            )?
+        }
+        match outcome {
+            .Ok(value) => value,
+            .Err(_) => false,
+        }
+    }
+    result
+}
+
+test "Session serving through Connection.Linux receive, dispatch, and send allocates nothing" {
+    let request = transport_lookup_frame(5031)
+    let input: Vec<u8> = []
+    input.push_bytes(request.view_of())
+    let state = Shared.new_mutex(TransportBudgetKernelState {
+        input,
+        offset: 0u64,
+        writes: 0u64,
+        written_bytes: 0u64,
+        closes: 0u64,
+    })
+    defer Shared.release_mutex(move state)
+    let link = bfuser.session.MemoryConnection.new()
+    defer link.release()
+    let session = bfuser.session.Session.new_with_owner(5030, 1000)
+    defer session.release()
+    provide {
+        bfuser.session.Connection.Memory(link.state()),
+        bfuser.session.SyncFilesystem.Default,
+        std.sys.Stdio.Null,
+    } {
+        let step = bfuser.session.Session.handshake_frame(
+            session,
+            transport_init_frame(5030),
+            transport_init_options(),
+        )?
+        assert step == .Ready
+        assert bfuser.session.Session.flush_replies(session).sent == 1u64
+    }
+    let scratch = bfuser.protocol.DecodeScratch.new()
+    let destination = Vec.with_capacity(128)
+    provide { Kernel.TransportBudget(Shared.share(state)) } {
+        let transport = LinuxTransport.new(LinuxConnection.from_external_fd_with_limit(33, 128))
+        let layer_state = transport.state()
+        defer LinuxTransport.close(move transport)
+        let before = std.perf.heap_allocs()
+        let ok = provide { bfuser.session.Connection.Linux(layer_state) } {
+            transport_serving_scoped_hot_path_no_alloc(
+                session,
+                mut scratch,
+                mut destination,
+                1_000u64,
+            )
+        }
+        let after = std.perf.heap_allocs()
+        assert ok
+        assert after == before
+    }
+    assert Shared.with_mutex(state, { s => s.writes }) == 1u64
+    assert Shared.with_mutex(state, { s => s.written_bytes }) == 16u64
+    assert Shared.with_mutex(state, { s => s.closes }) == 1u64
 }
 
 test "Linux transport read framing and encoded write allocate nothing after init" {
@@ -1226,8 +1351,11 @@ test "Linux transport read framing and encoded write allocate nothing after init
 }
 
 test "Linux transport worker pool assignment and vectored send allocate nothing after init" {
+    let request = transport_lookup_frame(5032)
+    let input: Vec<u8> = []
+    input.push_bytes(request.view_of())
     let state = Shared.new_mutex(TransportBudgetKernelState {
-        input: [],
+        input,
         offset: 0u64,
         writes: 0u64,
         written_bytes: 0u64,
@@ -1238,12 +1366,18 @@ test "Linux transport worker pool assignment and vectored send allocate nothing 
         let connection = LinuxConnection.from_external_fd_with_limit(32, 128)
         let transport = LinuxTransport.new(move connection)
         defer LinuxTransport.close(move transport)
+        let encode_scratch = bfuser.protocol.EncodeScratch.new()
+        let frame = bfuser.protocol.encode_response_scratch(
+            mut encode_scratch,
+            bfuser.values.RequestId { value: 5 },
+            .Empty,
+        )?
         let pool = LinuxWorkerConnections.new_with_max(1)
         LinuxWorkerConnections.add(pool, transport.state())
-        let frame = bfuser.protocol.encode_empty(bfuser.values.RequestId { value: 5 })
+        let destination = Vec.with_capacity(128)
         provide { bfuser.session.Connection.LinuxWorkerPool(pool) } {
             let before = std.perf.heap_allocs()
-            let ok = transport_worker_send_no_alloc(move frame)?
+            let ok = transport_worker_hot_path_no_alloc(mut destination, frame)?
             let after = std.perf.heap_allocs()
             assert ok
             assert after == before

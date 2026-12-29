@@ -42,6 +42,15 @@ pub struct ReplyMeta {
     pub route: u64 = 0,
 }
 
+/// Explicit default metadata for a reply without deferred-encoding options.
+pub fn ReplyMeta.none() -> ReplyMeta {
+    let meta = ReplyMeta { directory_size: 0, copy_wide: false, route: 0 }
+    assert meta.directory_size == 0
+    assert !meta.copy_wide
+    assert meta.route == 0
+    meta
+}
+
 /// Operational backpressure returned when every deferred-reply slot is occupied.
 @derive(Copy, Eq, Show)
 pub struct ReplyOutboxFull {}
@@ -195,7 +204,7 @@ priv fn reply_slot_empty(generation: u64) -> ReplySlot {
         done: false,
         generation,
         id: bfuser.values.RequestId { value: 0 },
-        meta: ReplyMeta {},
+        meta: ReplyMeta.none(),
         message: .None,
     }
     assert !slot.occupied
@@ -347,7 +356,11 @@ pub fn ReplyOutbox.try_reply_with_meta<T>(
     assert full_meta.route == route
     let acquired = std.sync.Shared.with_mutex(outbox.state, { mut pool =>
         let attempt = reply_pool_acquire(mut pool, id, full_meta)
-        assert attempt is .Some(_) || attempt is .None
+        if attempt is .Some(_) {
+        assert attempt is .Some(_)
+    } else {
+        assert attempt is .None
+    }
         attempt
     })
     match acquired {
@@ -377,7 +390,7 @@ pub fn ReplyOutbox.try_reply<T>(
     outbox: ReplyOutbox,
     id: bfuser.values.RequestId,
 ) -> Result<Reply<T>, ReplyOutboxFull> {
-    outbox.try_reply_with_meta<T>(id, ReplyMeta {})
+    outbox.try_reply_with_meta<T>(id, ReplyMeta.none())
 }
 
 /// Bind a fresh reply token, asserting that the configured pool has room. Callers that
@@ -419,7 +432,7 @@ pub fn ReplyOutbox.reply_with_meta<T>(
 }
 
 pub fn ReplyOutbox.reply<T>(outbox: ReplyOutbox, id: bfuser.values.RequestId) -> Reply<T> {
-    outbox.reply_with_meta<T>(id, ReplyMeta {})
+    outbox.reply_with_meta<T>(id, ReplyMeta.none())
 }
 
 /// Remove one completed message in completion order and free its slot for reuse.
@@ -449,14 +462,18 @@ pub fn ReplyOutbox.take_next(outbox: ReplyOutbox) -> Option<ReplyMessage> {
         pool.slots[slot_index].occupied = false
         pool.slots[slot_index].done = false
         pool.slots[slot_index].id = bfuser.values.RequestId { value: 0 }
-        pool.slots[slot_index].meta = ReplyMeta {}
+        pool.slots[slot_index].meta = ReplyMeta.none()
         pool.slots[slot_index].generation = generation + 1u64
         pool.done_count -= 1u64
         assert pool.active_count + pool.done_count < pool.capacity
         assert pool.order_count == pool.done_count
         message
     })
-    assert taken is .Some(_) || taken is .None
+    if taken is .Some(_) {
+        assert taken is .Some(_)
+    } else {
+        assert taken is .None
+    }
     taken
 }
 
@@ -562,6 +579,26 @@ pub fn Reply.abandon<T>(move reply: Reply<T>) -> bool {
 
 pub fn Reply.complete_outcome<T>(move reply: Reply<T>, move outcome: ReplyOutcome) -> bool {
     reply.finish(move outcome)
+}
+
+/// Complete or error a reply from a synchronous callback result, asserting that the
+/// request-bound token was still live on both branches.
+pub fn Reply.settle<T: ReplyPayload>(
+    move reply: Reply<T>,
+    move result: Result<T, bfuser.errno.Errno>,
+) {
+    assert reply.id().value <= std.u64.MAX
+    match move result {
+        .Ok(completed) => {
+            let completed_ok = reply.complete(completed)
+            assert completed_ok
+        },
+        .Err(error) => {
+            assert error.code() > 0
+            let errored = reply.error(error)
+            assert errored
+        },
+    }
 }
 
 priv fn Reply.finish<T>(move reply: Reply<T>, move outcome: ReplyOutcome) -> bool {

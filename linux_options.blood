@@ -62,13 +62,13 @@ pub fn check_option_conflicts(config: view Config) -> () fails { bfuser.errno.Er
     let options = config.mount_options.view_of()
     let count = options.len()
     assert count == config.mount_options.len()
-    for i in 0..count {
-        assert i < count
-        let opposite = conflicts_with(options[i])
+    for index in 0..count {
+        assert index < count
+        let opposite = conflicts_with(options[index])
         if opposite is .Some(other) {
-            for j in 0..count {
-                assert j < count
-                if options[j] == other {
+            for inner_index in 0..count {
+                assert inner_index < count
+                if options[inner_index] == other {
                     fail bfuser.errno.Errno.EINVAL
                 }
             }
@@ -81,10 +81,10 @@ pub fn check_option_conflicts(config: view Config) -> () fails { bfuser.errno.Er
 priv fn has_byte(value: str, wanted: u8) -> bool {
     let count = value.len()
     assert count == value.len()
-    for i in 0..count {
-        assert i < count
-        if value.byte(i) == wanted {
-            assert i < count
+    for index in 0..count {
+        assert index < count
+        if value.byte(index) == wanted {
+            assert index < count
             return true
         }
     }
@@ -92,19 +92,26 @@ priv fn has_byte(value: str, wanted: u8) -> bool {
     false
 }
 
+@derive(Copy, Eq)
+priv enum OptionValuePolicy {
+    Plain,
+    ForbidCommaAndBackslash,
+}
+
 /// Check one named option value for NUL and, when required, list separators.
 priv fn check_option_value(
     value: str,
-    comma_and_backslash: bool,
+    policy: OptionValuePolicy,
 ) -> () fails { bfuser.errno.Errno } {
     if has_byte(value, BYTE_NUL) {
         fail bfuser.errno.Errno.EINVAL
     }
     assert !has_byte(value, BYTE_NUL)
-    if !comma_and_backslash {
+    if policy is .Plain {
         assert !has_byte(value, BYTE_NUL)
         return ()
     }
+    assert policy is .ForbidCommaAndBackslash
     if has_byte(value, BYTE_COMMA) {
         fail bfuser.errno.Errno.EINVAL
     }
@@ -122,12 +129,12 @@ priv fn check_option_value(
 pub fn check_option_values(options: [MountOption]) -> () fails { bfuser.errno.Errno } {
     let count = options.len()
     assert count == options.len()
-    for i in 0..count {
-        assert i < count
-        match options[i] {
-            .FsName(value) => check_option_value(value, false)?,
-            .Subtype(value) => check_option_value(value, true)?,
-            .Custom(value) => check_option_value(value, true)?,
+    for index in 0..count {
+        assert index < count
+        match options[index] {
+            .FsName(value) => check_option_value(value, .Plain)?,
+            .Subtype(value) => check_option_value(value, .ForbidCommaAndBackslash)?,
+            .Custom(value) => check_option_value(value, .ForbidCommaAndBackslash)?,
             _ => {}
         }
     }
