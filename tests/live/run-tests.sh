@@ -273,8 +273,15 @@ case "${1:-}" in
         printf 'blood 0.0.26 (test)\n'
         ;;
     test)
-        if [ -n "${MOCK_BLOOD_TEST_OUTPUT:-}" ]; then
-            printf '%s\n' "$MOCK_BLOOD_TEST_OUTPUT"
+        output="${MOCK_BLOOD_TEST_OUTPUT:-}"
+        case " $* " in
+            *" --list "*)
+                output="${output% native}"
+                output="${output% vm}"
+                ;;
+        esac
+        if [ -n "$output" ]; then
+            printf '%s\n' "$output"
         fi
         if [ -n "${MOCK_BLOOD_TEST_SUMMARY:-}" ]; then
             printf '%s\n' "$MOCK_BLOOD_TEST_SUMMARY"
@@ -1575,8 +1582,8 @@ assert_contains "$(cat "$ci_unpriv_ok_logs/unprivileged-metadata.txt")" "test_se
 assert_contains "$(cat "$ci_unpriv_ok_logs/unprivileged-metadata.txt")" "test_selection_skipped=0" "unprivileged skipped count metadata"
 assert_contains "$(cat "$ci_unpriv_ok_logs/unprivileged-metadata.txt")" "test_selection_native=yes" "unprivileged native selection metadata"
 assert_contains "$(cat "$ci_unpriv_ok_logs/unprivileged-metadata.txt")" "posix_suites_status=pjdfstest-separate;fuse-xfstests-not-run" "unprivileged POSIX status separate"
-assert_contains "$(cat "$ci_unpriv_ok_logs/unprivileged-results.tsv")" $'unprivileged-helper-tests\tblood test --no-color --show-output --engine native --tag live-unprivileged\tpass\t0' "unprivileged result row"
-assert_contains "$(cat "$MOCK_BLOOD_LOG")" "test --no-color --show-output --engine native --tag live-unprivileged" "unprivileged test command"
+assert_contains "$(cat "$ci_unpriv_ok_logs/unprivileged-results.tsv")" $'unprivileged-helper-tests\tblood test --no-color --format=tty --show-output --engine native --tag live-unprivileged\tpass\t0' "unprivileged result row"
+assert_contains "$(cat "$MOCK_BLOOD_LOG")" "test --no-color --format=tty --show-output --engine native --tag live-unprivileged" "unprivileged test command"
 assert_no_file "$ci_unpriv_ok_logs/metadata.txt"
 MOCK_BLOOD_TEST_OUTPUT=""
 MOCK_BLOOD_TEST_SUMMARY=""
@@ -1600,7 +1607,7 @@ assert_contains "$(cat "$ci_unpriv_euid0_logs/unprivileged-metadata.txt")" "outc
 assert_contains "$(cat "$ci_unpriv_euid0_logs/unprivileged-metadata.txt")" "non_root_check=failed" "euid 0 check failed"
 assert_contains "$(cat "$ci_unpriv_euid0_logs/unprivileged-metadata.txt")" "privilege=uid=1001 euid=0" "euid 0 recorded"
 assert_contains "$(cat "$ci_unpriv_euid0_logs/unprivileged-metadata.txt")" "outcome_reason=missing prerequisite: real non-root uid/euid" "euid 0 reason"
-assert_contains "$(cat "$ci_unpriv_euid0_logs/unprivileged-results.tsv")" $'unprivileged-helper-tests\tblood test --no-color --show-output --engine native --tag live-unprivileged\tnot-verified' "euid 0 result not-verified"
+assert_contains "$(cat "$ci_unpriv_euid0_logs/unprivileged-results.tsv")" $'unprivileged-helper-tests\tblood test --no-color --format=tty --show-output --engine native --tag live-unprivileged\tnot-verified' "euid 0 result not-verified"
 assert_not_contains "$(cat "$MOCK_BLOOD_LOG")" "test" "euid 0 does not run blood test"
 ok "live CI unprivileged case requires a real non-root effective UID"
 
@@ -1657,7 +1664,7 @@ if [ "$status" -eq 0 ]; then
 fi
 assert_contains "$(cat "$ci_unpriv_skip_logs/unprivileged-metadata.txt")" "outcome=not-verified" "unprivileged skipped outcome"
 assert_contains "$(cat "$ci_unpriv_skip_logs/unprivileged-metadata.txt")" "test_selection_skipped=1" "unprivileged skipped count"
-assert_contains "$(cat "$ci_unpriv_skip_logs/unprivileged-results.tsv")" $'unprivileged-helper-tests\tblood test --no-color --show-output --engine native --tag live-unprivileged\tnot-verified' "unprivileged skipped result not-verified"
+assert_contains "$(cat "$ci_unpriv_skip_logs/unprivileged-results.tsv")" $'unprivileged-helper-tests\tblood test --no-color --format=tty --show-output --engine native --tag live-unprivileged\tnot-verified' "unprivileged skipped result not-verified"
 MOCK_BLOOD_TEST_OUTPUT=""
 MOCK_BLOOD_TEST_SUMMARY=""
 ok "live CI unprivileged case never passes a skipped selection"
@@ -1678,7 +1685,7 @@ if [ "$status" -eq 0 ]; then
 fi
 assert_contains "$(cat "$ci_unpriv_empty_logs/unprivileged-metadata.txt")" "outcome=fail" "unprivileged empty outcome fail"
 assert_contains "$(cat "$ci_unpriv_empty_logs/unprivileged-metadata.txt")" "test_selection_picked=0" "unprivileged empty picked count"
-assert_contains "$(cat "$ci_unpriv_empty_logs/unprivileged-results.tsv")" $'unprivileged-helper-tests\tblood test --no-color --show-output --engine native --tag live-unprivileged\tfail' "unprivileged empty result fail"
+assert_contains "$(cat "$ci_unpriv_empty_logs/unprivileged-results.tsv")" $'unprivileged-helper-tests\tblood test --no-color --format=tty --show-output --engine native --tag live-unprivileged\tfail' "unprivileged empty result fail"
 MOCK_BLOOD_TEST_SUMMARY=""
 ok "live CI unprivileged case rejects an empty test selection"
 
@@ -1700,7 +1707,7 @@ if [ "$status" -eq 0 ]; then
 fi
 assert_contains "$(cat "$ci_unpriv_vm_logs/unprivileged-metadata.txt")" "outcome=fail" "unprivileged non-native outcome"
 assert_contains "$(cat "$ci_unpriv_vm_logs/unprivileged-metadata.txt")" "test_selection_native=no" "unprivileged non-native metadata"
-assert_contains "$(cat "$ci_unpriv_vm_logs/unprivileged-results.tsv")" $'unprivileged-helper-tests\tblood test --no-color --show-output --engine native --tag live-unprivileged\tfail' "unprivileged non-native result fail"
+assert_contains "$(cat "$ci_unpriv_vm_logs/unprivileged-results.tsv")" $'unprivileged-helper-tests\tblood test --no-color --format=tty --show-output --engine native --tag live-unprivileged\tfail' "unprivileged non-native result fail"
 ok "live CI unprivileged case requires a native test selection"
 
 PJDFS_HELPER_DIR="$TMP_ROOT/pjdfs-bin"

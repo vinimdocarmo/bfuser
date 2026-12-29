@@ -19,7 +19,7 @@ LIVE_UID_MAP="${BFUSER_LIVE_UID_MAP:-/proc/self/uid_map}"
 LIVE_GID_MAP="${BFUSER_LIVE_GID_MAP:-/proc/self/gid_map}"
 LIVE_FUSE_CONF="${BFUSER_LIVE_FUSE_CONF:-/etc/fuse.conf}"
 
-TEST_CMD="blood test --no-color --show-output --engine native --tag live-unprivileged"
+TEST_CMD="blood test --no-color --format=tty --show-output --engine native --tag live-unprivileged"
 
 usage() {
     cat <<'EOF'
@@ -352,7 +352,7 @@ meta workers "1 (unprivileged helper test uses default single worker)"
 meta descriptor_mode "shared (unprivileged helper test uses clone_fd false)"
 meta connection_kind "owned mount through bfuser.linux.mount"
 meta suite_revisions "bfuser ${repo_revision} live-unprivileged helper test; pinned pjdfstest and fuse-xfstests not run"
-meta filters_and_exclusions "blood test --no-color --show-output --engine native --tag live-unprivileged; pinned POSIX suites excluded separately"
+meta filters_and_exclusions "$TEST_CMD; pinned POSIX suites excluded separately"
 meta posix_suites_status "pjdfstest-separate;fuse-xfstests-not-run"
 meta posix_suites_reason "pjdfstest bound in the separate pjdfstest CI step; fuse-xfstests pending --idmap/--posix-acl and extended callbacks"
 meta command "$0 --log-dir $LOG_DIR"
@@ -376,8 +376,9 @@ run_unprivileged_tests() {
     local list_log="$LOG_DIR/unprivileged-list.log"
     local list_cmd="blood test --no-color --list --tag live-unprivileged"
     local log="$LOG_DIR/unprivileged-helper-tests.log"
-    local list_rc list_summary list_picked list_skipped list_failed list_refused list_native
+    local list_rc list_summary list_picked list_skipped list_failed list_refused
     local rc summary picked executed passed failed skipped refused outcome notes
+    local selection_native
     printf '=== unprivileged-helper-tests list: %s\n' "$list_cmd"
     (cd "$REPO_ROOT" && blood test --no-color --list --tag live-unprivileged) >"$list_log" 2>&1
     list_rc=$?
@@ -393,12 +394,7 @@ run_unprivileged_tests() {
         list_failed=$(parse_summary_field "$list_summary" failed)
         list_refused=$(parse_summary_field "$list_summary" refused)
     fi
-    list_native=no
-    if grep -Eq '\(depth [0-9]+, [^)]*\) native$' "$list_log" 2>/dev/null; then
-        list_native=yes
-    fi
     meta test_selection_listed_command "$list_cmd"
-    meta test_selection_native "$list_native"
     outcome=pass
     notes=""
     if [ "$list_rc" -ne 0 ]; then
@@ -416,9 +412,6 @@ run_unprivileged_tests() {
     elif [ "$list_picked" -lt 1 ]; then
         outcome=fail
         notes="empty live-unprivileged test selection (picked=0)"
-    elif [ "$list_native" != "yes" ]; then
-        outcome=fail
-        notes="live-unprivileged test selection did not report the native engine"
     fi
     if [ "$outcome" != "pass" ]; then
         meta test_selection_picked "$list_picked"
@@ -427,13 +420,14 @@ run_unprivileged_tests() {
         meta test_selection_failed "$list_failed"
         meta test_selection_skipped "$list_skipped"
         meta test_selection_refused "$list_refused"
+        meta test_selection_native no
         record_result "unprivileged-helper-tests" "$TEST_CMD" "$outcome" "$list_rc" "$notes"
         meta outcome_reason "$notes"
         print_and_finish "$outcome" 1
     fi
 
     printf '=== unprivileged-helper-tests: %s\n' "$TEST_CMD"
-    (cd "$REPO_ROOT" && blood test --no-color --show-output --engine native --tag live-unprivileged) >"$log" 2>&1
+    (cd "$REPO_ROOT" && $TEST_CMD) >"$log" 2>&1
     rc=$?
     cat "$log" || true
     summary=$(grep -E '^(ok )?listed=[0-9]+ picked=[0-9]+ executed=[0-9]+ passed=[0-9]+ failed=[0-9]+ skipped=[0-9]+ refused=[0-9]+$' "$log" | tail -n 1 || true)
@@ -451,12 +445,18 @@ run_unprivileged_tests() {
         skipped=$(parse_summary_field "$summary" skipped)
         refused=$(parse_summary_field "$summary" refused)
     fi
+    selection_native=no
+    if grep -Eq '\(depth [0-9]+, [^)]*\) native$' "$log" 2>/dev/null &&
+       ! grep -Eq '\(depth [0-9]+, [^)]*\) vm$' "$log" 2>/dev/null; then
+        selection_native=yes
+    fi
     meta test_selection_picked "$picked"
     meta test_selection_executed "$executed"
     meta test_selection_passed "$passed"
     meta test_selection_failed "$failed"
     meta test_selection_skipped "$skipped"
     meta test_selection_refused "$refused"
+    meta test_selection_native "$selection_native"
     outcome=pass
     notes="unprivileged helper live tests passed: picked=$picked executed=$executed skipped=0 native=yes"
     if [ "$rc" -ne 0 ]; then
@@ -477,6 +477,9 @@ run_unprivileged_tests() {
     elif [ "$executed" -ne "$picked" ] || [ "$passed" -ne "$picked" ]; then
         outcome=fail
         notes="expected picked=executed=passed>=1; picked=$picked executed=$executed passed=$passed"
+    elif [ "$selection_native" != "yes" ]; then
+        outcome=fail
+        notes="live-unprivileged test selection did not run on the native engine"
     fi
     record_result "unprivileged-helper-tests" "$TEST_CMD" "$outcome" "$rc" "$notes"
     if [ "$outcome" != "pass" ]; then

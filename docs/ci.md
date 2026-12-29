@@ -46,7 +46,7 @@ It does not use a container, CPU emulation, or a self-hosted runner.
 The workflow first runs a distinct unprivileged helper case as the non-root
 runner user, before the root lane can create root-owned build state. It
 requires a real non-root uid/euid, opens `/dev/fuse`, detects the helper, and
-runs `blood test --no-color --show-output --engine native --tag live-unprivileged`.
+runs `blood test --no-color --format=tty --show-output --engine native --tag live-unprivileged`.
 It requires a nonempty, no-skip native test selection and
 records uid, capability, helper, and per-case outcome separately in
 `unprivileged-metadata.txt` and `unprivileged-results.tsv`. It does not modify
