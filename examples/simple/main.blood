@@ -54,7 +54,7 @@ priv fn load_state(args: view bfuser.examples.simple_cli.SimpleArgs) -> (bfuser.
     match args.data_dir {
         .None => {
             let state = bfuser.examples.simple.SimpleState.new_with(args.direct_io)
-            let state = bfuser.examples.simple.SimpleState.configure_mount_features(state, args.idmap, args.posix_acl)
+            let state = bfuser.examples.simple.SimpleState.configure_mount_features(state, bfuser.examples.simple.SimpleMountFeatures { idmapped: args.idmap, posix_acl: args.posix_acl })
             let state = bfuser.examples.simple.SimpleState.configure_suid_support(state, args.suid)
             let state = bfuser.examples.simple.SimpleState.configure_wall_clock(state)
             (state, .None)
@@ -62,7 +62,7 @@ priv fn load_state(args: view bfuser.examples.simple_cli.SimpleArgs) -> (bfuser.
         .Some(data_dir) => {
             let opened = bfuser.examples.simple.SimpleState.load_persistent(data_dir, args.direct_io)?
             let (state, lock) = opened
-            let state = bfuser.examples.simple.SimpleState.configure_mount_features(state, args.idmap, args.posix_acl)
+            let state = bfuser.examples.simple.SimpleState.configure_mount_features(state, bfuser.examples.simple.SimpleMountFeatures { idmapped: args.idmap, posix_acl: args.posix_acl })
             let state = bfuser.examples.simple.SimpleState.configure_suid_support(state, args.suid)
             let state = bfuser.examples.simple.SimpleState.configure_wall_clock(state)
             (state, .Some(move lock))
