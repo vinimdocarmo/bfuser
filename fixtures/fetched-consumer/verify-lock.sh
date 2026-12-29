@@ -4,7 +4,8 @@
 set -euo pipefail
 
 CANONICAL_URL="https://github.com/vinimdocarmo/bfuser.git"
-CAPS_LINE="[.Env, .Fs, .Process, .Stdio]"
+CAPS_LINE="[.Clock, .Env, .Fs, .Process, .Scheduler, .Stdio]"
+CALLBACKS_LINE='["bfuser_mount_helper_reap_entry"]'
 DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
 
 usage() {
@@ -132,6 +133,7 @@ commit="$(lock_field commit)"
 hash="$(lock_field hash)"
 caps="$(lock_field caps)"
 allow_ffi="$(lock_field allow_ffi)"
+allow_callbacks="$(lock_field allow_callbacks)"
 
 [ "$name" = "bfuser" ] || fail "lock name is '$name'"
 [ "$url" = "$expected_url" ] || fail "lock url is '$url', expected '$expected_url'"
@@ -140,6 +142,7 @@ allow_ffi="$(lock_field allow_ffi)"
 [[ "$hash" =~ ^blake3:[0-9a-f]{64}$ ]] || fail "lock hash is not blake3 followed by 64 lowercase hex digits: '$hash'"
 [ "$caps" = "$CAPS_LINE" ] || fail "lock caps are '$caps', expected only needed '$CAPS_LINE'"
 [ "$allow_ffi" = "true" ] || fail "lock allow_ffi is '$allow_ffi', expected true"
+[ "$allow_callbacks" = "$CALLBACKS_LINE" ] || fail "lock allow_callbacks are '$allow_callbacks', expected '$CALLBACKS_LINE'"
 
 ref_present="$(grep -cE '^[[:space:]]+ref:' package.lock || true)"
 if [ "$selector_kind" = "tag" ]; then

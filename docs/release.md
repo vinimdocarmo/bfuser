@@ -41,8 +41,9 @@ Dep {
         url: "https://github.com/vinimdocarmo/bfuser.git"
         // exactly one of: tag: "vX.Y.Z" or rev: "<40-lower-hex>"
     }
-    caps: [.Env, .Fs, .Process, .Stdio]
+    caps: [.Clock, .Env, .Fs, .Process, .Scheduler, .Stdio]
     allow_ffi: true
+    allow_callbacks: ["bfuser_mount_helper_reap_entry"]
 }
 ```
 
@@ -74,8 +75,9 @@ Check `package.lock` after locking or fetching a consumer. It must contain:
 | `version` | The `version` in the bfuser package manifest |
 | `commit` | 40-character lowercase SHA-1 that matches the tag or pinned commit |
 | `hash` | `blake3:` followed by a 64-character lowercase hex digest |
-| `caps` | `[.Env, .Fs, .Process, .Stdio]`, the only capabilities this consumer call path reaches |
+| `caps` | `[.Clock, .Env, .Fs, .Process, .Scheduler, .Stdio]` for the fetched definitions Blood checks |
 | `allow_ffi` | `true` for the FFI dependency |
+| `allow_callbacks` | `["bfuser_mount_helper_reap_entry"]` for the detached helper reaper callback |
 | `path` | The package subdirectory when the package is not at the repository root |
 
 A materialized consumer generates its lock once with `./lock.sh` (copied from
@@ -124,15 +126,14 @@ not link libfuse or use `std.Unsafe`.
 The standalone fixture grants authority in its `Dep` and provides the exported
 services at the root:
 
-- Set `allow_ffi: true` on the bfuser `Dep`. Blood requires this for external
-  FFI dependencies, including indirect ones. With `allow_ffi`, a `main` or test
-  can `provide` a direct dependency's service without holding `ffi`.
-- Grant only the capabilities the fixture's call path reaches. The landed
-  bfuser manifest has no `caps` restriction, and its `MountHelperHost.Live`
-  and session/entrypoint path need `.Env`, `.Fs`, `.Process`, and `.Stdio`.
-  The fixture's `Dep` therefore uses `caps: [.Env, .Fs, .Process, .Stdio]`
-  and no others; `blood check` rejects the package if any listed capability is
-  removed.
+- Set `allow_ffi: true` and `allow_callbacks: ["bfuser_mount_helper_reap_entry"]`
+  on the bfuser `Dep`. Blood requires `allow_ffi` for external FFI dependencies
+  (including indirect ones) and `allow_callbacks` for exported `@c_fn` entry
+  points such as the detached mount-helper reaper. With `allow_ffi`, a `main` or
+  test can `provide` a direct dependency's service without holding `ffi`.
+- Grant `.Env`, `.Fs`, `.Process`, and `.Stdio` for the fixture's mount-helper
+  and session path. Blood also checks fetched bfuser definitions outside that
+  call path: background serving needs `.Scheduler`, and examples need `.Clock`.
 - Root-provide the exported `extern service` tokens and production layers:
   `std.sys.Host`, `std.os.Libc`, `bfuser.linux.NativeMountSyscalls`,
   `bfuser.linux.NativeWritevSys`, `bfuser.linux.NativeProcessIdentity`,
