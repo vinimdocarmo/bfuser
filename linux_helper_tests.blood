@@ -1327,3 +1327,21 @@ test "helper unmount propagates liveness failure and keeps the owner retryable" 
     }
     assert umounts == 1
 }
+
+test "empty mountpoint is rejected before resolve or syscalls" {
+    let kernel_state = Shared.new_mutex(HelperKernelState {})
+    let helper_state = Shared.new_mutex(FakeHelperState {})
+    defer Shared.release_mutex(move kernel_state)
+    defer Shared.release_mutex(move helper_state)
+    provide {
+        Kernel.HelperFake(Shared.share(kernel_state)),
+        MountHelperHost.Fake(Shared.share(helper_state)),
+    } {
+        assert helper_mount_error("", helper_config([], .Owner)) ==
+            .Some(bfuser.errno.Errno.EINVAL)
+        assert helper_mount_through_error("", helper_config([], .Owner)) ==
+            .Some(bfuser.errno.Errno.EINVAL)
+    }
+    assert helper_kernel_calls(kernel_state).len() == 0
+    assert helper_calls(helper_state).len() == 0
+}
