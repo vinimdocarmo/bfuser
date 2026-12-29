@@ -9,8 +9,11 @@ pub const INTERRUPT_AGAIN_MAX_NS: u64 = 1_000_000_000
 /// How long an interrupt for a request not yet seen by the session is retained.
 pub const INTERRUPT_PARKED_FOR_NS: u64 = 1_000_000_000
 
-/// The bounded number of early interrupts retained.
+/// The bounded number of early interrupts retained by the default tracker.
 pub const INTERRUPT_PARKED_MAX: u64 = 256
+
+/// The bounded number of in-flight requests tracked by the default tracker.
+pub const INTERRUPT_IN_FLIGHT_MAX: u64 = 1024
 
 @derive(Copy, Eq)
 pub struct InterruptNotice {
@@ -55,22 +58,30 @@ priv struct PendingInterrupt {
     delay_ns: u64 = INTERRUPT_AGAIN_FIRST_NS,
 }
 
-priv struct TrackedRequest {
+priv struct TrackedSlot {
+    occupied: bool,
     id: u64,
-    route: u64 = 0,
-    interrupt: Option<PendingInterrupt> = .None,
+    route: u64,
+    interrupt: Option<PendingInterrupt>,
 }
 
 @derive(Copy)
-priv struct ParkedInterrupt {
+priv struct ParkedSlot {
+    occupied: bool,
     notice: InterruptNotice,
     at_ns: u64,
 }
 
+@derive(Copy)
+priv struct DispatchSlot {
+    occupied: bool,
+    id: u64,
+}
+
 priv struct InterruptState {
-    tracked: Vec<TrackedRequest>,
-    parked: Vec<ParkedInterrupt>,
-    dispatching: Vec<u64>,
+    tracked: Vec<TrackedSlot>,
+    parked: Vec<ParkedSlot>,
+    dispatching: Vec<DispatchSlot>,
     supported: bool,
     unsupported: bool,
     off: bool,
@@ -81,12 +92,67 @@ pub linear struct InterruptTracker {
     priv state: std.sync.Shared<std.sync.Mutex<InterruptState>>,
 }
 
-pub fn InterruptTracker.new() -> InterruptTracker {
+priv fn empty_notice() -> InterruptNotice {
+    let result = InterruptNotice {
+        context: bfuser.filesystem.RequestContext {
+            id: bfuser.values.RequestId { value: 0 },
+            pid: 0,
+        },
+        target: bfuser.values.RequestId { value: 0 },
+    }
+    assert result.context.id.value == 0
+    assert result.context.pid == 0
+    assert result.target.value == 0
+    result
+}
+
+priv fn tracked_slot_empty() -> TrackedSlot {
+    let result = TrackedSlot {
+        occupied: false,
+        id: 0,
+        route: 0,
+        interrupt: .None,
+    }
+    assert !result.occupied
+    assert result.id == 0
+    assert result.interrupt is .None
+    result
+}
+
+priv fn parked_slot_empty() -> ParkedSlot {
+    let result = ParkedSlot {
+        occupied: false,
+        notice: empty_notice(),
+        at_ns: 0,
+    }
+    assert !result.occupied
+    assert result.at_ns == 0
+    result
+}
+
+priv fn dispatch_slot_empty() -> DispatchSlot {
+    let result = DispatchSlot { occupied: false, id: 0 }
+    assert !result.occupied
+    assert result.id == 0
+    result
+}
+
+/// Construct a tracker with explicit fixed in-flight and parked capacities.
+pub fn InterruptTracker.new_with_limits(
+    in_flight_requests_max: u64,
+    parked_interrupts_max: u64,
+) -> InterruptTracker {
+    let tracked = Vec.filled(in_flight_requests_max, tracked_slot_empty())
+    let parked = Vec.filled(parked_interrupts_max, parked_slot_empty())
+    let dispatching = Vec.filled(in_flight_requests_max, dispatch_slot_empty())
+    assert tracked.len() == in_flight_requests_max
+    assert parked.len() == parked_interrupts_max
+    assert dispatching.len() == in_flight_requests_max
     InterruptTracker {
         state: std.sync.Shared.new_mutex(InterruptState {
-            tracked: [],
-            parked: [],
-            dispatching: [],
+            tracked,
+            parked,
+            dispatching,
             supported: false,
             unsupported: false,
             off: false,
@@ -95,250 +161,579 @@ pub fn InterruptTracker.new() -> InterruptTracker {
     }
 }
 
+/// Construct a tracker with the default fixed capacities.
+pub fn InterruptTracker.new() -> InterruptTracker {
+    assert INTERRUPT_AGAIN_FIRST_NS > 0
+    assert INTERRUPT_AGAIN_FIRST_NS <= INTERRUPT_AGAIN_MAX_NS
+    assert INTERRUPT_PARKED_MAX > 0
+    assert INTERRUPT_IN_FLIGHT_MAX > 0
+    InterruptTracker.new_with_limits(INTERRUPT_IN_FLIGHT_MAX, INTERRUPT_PARKED_MAX)
+}
+
 /// Additional tracker handle over the same request/interrupt state for another session worker.
 pub fn InterruptTracker.share(tracker: InterruptTracker) -> InterruptTracker {
-    InterruptTracker { state: tracker.state.share() }
+    assert std.sync.Shared.strong_count(tracker.state) >= 1
+    let state = tracker.state.share()
+    assert std.sync.Shared.strong_count(state) >= 2
+    InterruptTracker { state }
 }
 
 pub fn InterruptTracker.release(move tracker: InterruptTracker) {
+    assert std.sync.Shared.strong_count(tracker.state) >= 1
     let InterruptTracker { state } = move tracker
+    assert std.sync.Shared.strong_count(state) >= 1
     std.sync.Shared.release_mutex(move state)
 }
 
-priv fn find_tracked(items: Vec<TrackedRequest>, id: u64) -> Option<u64> {
-    for i in 0..items.len() {
-        if items[i].id == id {
-            return .Some(i)
+priv fn find_tracked_slot(state: view InterruptState, id: u64) -> Option<u64> {
+    assert state.tracked.len() == state.dispatching.len()
+    for index in 0..state.tracked.len() {
+        if state.tracked[index].occupied {
+            if state.tracked[index].id == id {
+                assert index < state.tracked.len()
+                assert state.tracked[index].occupied
+                return .Some(index)
+            }
         }
     }
+    assert state.tracked.len() == state.dispatching.len()
     .None
 }
 
-priv fn remove_id(move items: Vec<u64>, id: u64) -> Vec<u64> {
-    let out = items
-    for i in 0..out.len() {
-        if out[i] == id {
-            let _ = out.remove(i) ?? 0u64
-            return out
+priv fn find_free_tracked_slot(state: view InterruptState) -> Option<u64> {
+    assert state.tracked.len() == state.dispatching.len()
+    for index in 0..state.tracked.len() {
+        if !state.tracked[index].occupied {
+            assert index < state.tracked.len()
+            assert !state.tracked[index].occupied
+            return .Some(index)
         }
     }
-    out
+    assert state.tracked.len() == state.dispatching.len()
+    .None
 }
 
-priv fn has_dispatching(items: Vec<u64>, id: u64) -> bool {
-    for item in items {
-        if item == id {
-            return true
+priv fn find_free_dispatch_slot(state: view InterruptState) -> Option<u64> {
+    assert state.tracked.len() == state.dispatching.len()
+    for index in 0..state.dispatching.len() {
+        if !state.dispatching[index].occupied {
+            assert index < state.dispatching.len()
+            assert !state.dispatching[index].occupied
+            return .Some(index)
         }
     }
-    false
+    assert state.tracked.len() == state.dispatching.len()
+    .None
+}
+
+priv fn find_free_parked_slot(state: view InterruptState) -> Option<u64> {
+    assert state.parked.len() <= std.u64.MAX
+    for index in 0..state.parked.len() {
+        if !state.parked[index].occupied {
+            assert index < state.parked.len()
+            assert !state.parked[index].occupied
+            return .Some(index)
+        }
+    }
+    assert state.parked.len() <= std.u64.MAX
+    .None
+}
+
+priv fn find_dispatching_slot(state: view InterruptState, id: u64) -> Option<u64> {
+    assert state.tracked.len() == state.dispatching.len()
+    for index in 0..state.dispatching.len() {
+        let slot = state.dispatching[index]
+        if slot.occupied {
+            if slot.id == id {
+                assert index < state.dispatching.len()
+                assert state.dispatching[index].occupied
+                return .Some(index)
+            }
+        }
+    }
+    assert state.tracked.len() == state.dispatching.len()
+    .None
+}
+
+priv fn find_parked_target(state: view InterruptState, target: u64) -> Option<u64> {
+    assert state.parked.len() <= std.u64.MAX
+    for index in 0..state.parked.len() {
+        let slot = state.parked[index]
+        if slot.occupied {
+            if slot.notice.target.value == target {
+                assert index < state.parked.len()
+                assert state.parked[index].occupied
+                return .Some(index)
+            }
+        }
+    }
+    assert state.parked.len() <= std.u64.MAX
+    .None
 }
 
 priv fn tracked_route(state: view InterruptState, target: u64) -> Option<u64> {
-    let index = match find_tracked(state.tracked, target) {
-        .Some(index) => index,
-        .None => return .None,
+    let found = find_tracked_slot(state, target)
+    let .Some(index) = found else {
+        assert found is .None
+        return .None
     }
+    assert index < state.tracked.len()
+    assert state.tracked[index].occupied
+    assert state.tracked[index].id == target
     .Some(state.tracked[index].route)
+}
+
+priv fn clear_tracked_slot(mut state: InterruptState, index: u64) {
+    assert index < state.tracked.len()
+    assert state.tracked[index].occupied
+    state.tracked[index] = tracked_slot_empty()
+    assert !state.tracked[index].occupied
+    assert state.tracked[index].interrupt is .None
+}
+
+priv fn clear_parked_slot(mut state: InterruptState, index: u64) {
+    assert index < state.parked.len()
+    assert state.parked[index].occupied
+    state.parked[index] = parked_slot_empty()
+    assert !state.parked[index].occupied
+    assert state.parked[index].at_ns == 0
+}
+
+priv fn interrupts_inactive(state: view InterruptState) -> bool {
+    if state.unsupported {
+        assert state.unsupported
+        return true
+    }
+    if state.off {
+        assert state.off
+        return true
+    }
+    if state.ended {
+        assert state.ended
+        return true
+    }
+    assert !state.unsupported
+    assert !state.off
+    assert !state.ended
+    false
+}
+
+/// Try to mark `id` as read from the connection and awaiting dispatch. Returns false when
+/// the dispatching slot table is saturated; saturation is backpressure, not a crash.
+pub fn InterruptTracker.try_dispatching(
+    tracker: InterruptTracker,
+    id: bfuser.values.RequestId,
+) -> bool {
+    std.sync.Shared.with_mutex(tracker.state, { mut state =>
+        if find_dispatching_slot(state, id.value) is .Some(index) {
+            assert index < state.dispatching.len()
+            assert state.dispatching[index].occupied
+            return true
+        }
+        let free = find_free_dispatch_slot(state)
+        let .Some(index) = free else {
+            assert free is .None
+            return false
+        }
+        assert index < state.dispatching.len()
+        state.dispatching[index] = DispatchSlot { occupied: true, id: id.value }
+        assert state.dispatching[index].occupied
+        assert state.dispatching[index].id == id.value
+        true
+    })
 }
 
 /// The event loop has read `id` and is deciding whether to dispatch it. An early interrupt
 /// for it is no longer stale while this marker is present.
 pub fn InterruptTracker.dispatching(tracker: InterruptTracker, id: bfuser.values.RequestId) {
-    std.sync.Shared.with_mutex(tracker.state, { mut state =>
-        if !has_dispatching(state.dispatching, id.value) {
-            state.dispatching.push(id.value)
-        }
-    })
+    let _ = tracker.try_dispatching(id)
 }
 
 pub fn InterruptTracker.dispatched(tracker: InterruptTracker, id: bfuser.values.RequestId) {
     std.sync.Shared.with_mutex(tracker.state, { mut state =>
-        state.dispatching = remove_id(move state.dispatching, id.value)
+        let found = find_dispatching_slot(state, id.value)
+        if found is .Some(index) {
+            assert index < state.dispatching.len()
+            assert state.dispatching[index].occupied
+            state.dispatching[index] = dispatch_slot_empty()
+            assert !state.dispatching[index].occupied
+        } else {
+            assert found is .None
+        }
+        assert find_dispatching_slot(state, id.value) is .None
     })
+}
+
+priv fn take_parked_notice(
+    mut state: InterruptState,
+    target: u64,
+) -> Option<InterruptNotice> {
+    let found = find_parked_target(state, target)
+    let .Some(index) = found else {
+        assert found is .None
+        return .None
+    }
+    assert index < state.parked.len()
+    let slot = state.parked[index]
+    assert slot.occupied
+    assert slot.notice.target.value == target
+    clear_parked_slot(mut state, index)
+    assert find_parked_target(state, target) is .None
+    .Some(slot.notice)
+}
+
+priv fn install_early_interrupt(
+    mut state: InterruptState,
+    index: u64,
+    notice: InterruptNotice,
+    now_ns: u64,
+) -> DispatchDecision {
+    assert index < state.tracked.len()
+    assert state.tracked[index].occupied
+    if state.unsupported {
+        let pending = PendingInterrupt {
+            notice,
+            retry_at: .None,
+            delay_ns: INTERRUPT_AGAIN_FIRST_NS,
+        }
+        state.tracked[index].interrupt = .Some(pending)
+        let stored = state.tracked[index].interrupt
+        match stored {
+            .Some(value) => {
+                assert value.delay_ns == INTERRUPT_AGAIN_FIRST_NS
+                assert value.retry_at is .None
+            },
+            .None => {
+                assert stored is .Some(_)
+            },
+        }
+        return DispatchDecision { tracked: true, early_retry_at: .None }
+    }
+    let retry_at = now_ns + INTERRUPT_AGAIN_FIRST_NS
+    assert retry_at >= now_ns
+    let pending = PendingInterrupt {
+        notice,
+        retry_at: .Some(retry_at),
+        delay_ns: INTERRUPT_AGAIN_FIRST_NS * 2,
+    }
+    state.tracked[index].interrupt = .Some(pending)
+    let stored = state.tracked[index].interrupt
+    match stored {
+        .Some(value) => {
+            assert value.retry_at == .Some(retry_at)
+            assert value.notice.target == notice.target
+        },
+        .None => {
+            assert stored is .Some(_)
+        },
+    }
+    DispatchDecision { tracked: true, early_retry_at: .Some(retry_at) }
 }
 
 /// Pass the request to its handler. Returns whether its reply must untrack it, and the
 /// retry time for an interrupt that arrived before dispatch.
-pub fn InterruptTracker.begin_dispatch(tracker: InterruptTracker, id: bfuser.values.RequestId, now_ns: u64) -> DispatchDecision {
+pub fn InterruptTracker.begin_dispatch(
+    tracker: InterruptTracker,
+    id: bfuser.values.RequestId,
+    now_ns: u64,
+) -> DispatchDecision {
     std.sync.Shared.with_mutex(tracker.state, { mut state =>
         if state.off {
+            assert state.off
             return DispatchDecision { tracked: false, early_retry_at: .None }
         }
         expire_parked(mut state, now_ns)
-        let early: Option<InterruptNotice> = .None
-        let parked_index: Option<u64> = .None
-        for i in 0..state.parked.len() {
-            if state.parked[i].notice.target.value == id.value {
-                parked_index = .Some(i)
-                break
-            }
+        let existing = find_tracked_slot(state, id.value)
+        let slot: Option<u64> = match existing {
+            .Some(index) => .Some(index),
+            .None => find_free_tracked_slot(state),
         }
-        if parked_index is .Some(index) {
-            let parked = state.parked.remove(index) ?? ParkedInterrupt {
-                notice: InterruptNotice {
-                    context: bfuser.filesystem.RequestContext { id: bfuser.values.RequestId { value: 0 }, pid: 0 },
-                    target: bfuser.values.RequestId { value: 0 },
-                },
-                at_ns: 0,
-            }
-            early = .Some(parked.notice)
+        let .Some(index) = slot else {
+            assert existing is .None
+            assert find_free_tracked_slot(state) is .None
+            return DispatchDecision { tracked: false, early_retry_at: .None }
         }
-        let entry = TrackedRequest { id: id.value, route: std.tasks.job_id(), interrupt: .None }
-        match find_tracked(state.tracked, id.value) {
-            .Some(index) => state.tracked[index] = entry,
-            .None => state.tracked.push(entry),
+        assert index < state.tracked.len()
+        state.tracked[index] = TrackedSlot {
+            occupied: true,
+            id: id.value,
+            route: std.tasks.job_id(),
+            interrupt: .None,
         }
-        let idx = find_tracked(state.tracked, id.value) ?? 0
+        assert state.tracked[index].occupied
+        assert state.tracked[index].id == id.value
+        let early = take_parked_notice(mut state, id.value)
         if early is .Some(notice) {
-            if state.unsupported {
-                state.tracked[idx].interrupt = .Some(PendingInterrupt {
-                    notice,
-                    retry_at: .None,
-                    delay_ns: INTERRUPT_AGAIN_FIRST_NS,
-                })
-                return DispatchDecision { tracked: true, early_retry_at: .None }
-            }
-            let retry_at = now_ns + INTERRUPT_AGAIN_FIRST_NS
-            state.tracked[idx].interrupt = .Some(PendingInterrupt {
-                notice,
-                retry_at: .Some(retry_at),
-                delay_ns: INTERRUPT_AGAIN_FIRST_NS * 2,
-            })
-            return DispatchDecision { tracked: true, early_retry_at: .Some(retry_at) }
+            return install_early_interrupt(mut state, index, notice, now_ns)
         }
+        assert early is .None
+        assert state.tracked[index].interrupt is .None
         DispatchDecision { tracked: true, early_retry_at: .None }
     })
 }
 
 priv fn expire_parked(mut state: InterruptState, now_ns: u64) {
-    let i = 0u64
-    while i < state.parked.len() {
-        let parked = state.parked[i]
-        if now_ns - parked.at_ns > INTERRUPT_PARKED_FOR_NS && !has_dispatching(state.dispatching, parked.notice.target.value) {
-            let _ = state.parked.remove(i) ?? parked
-        } else {
-            i += 1
+    assert state.tracked.len() == state.dispatching.len()
+    for index in 0..state.parked.len() {
+        let slot = state.parked[index]
+        if slot.occupied {
+            if now_ns >= slot.at_ns {
+                let elapsed_ns = now_ns - slot.at_ns
+                if elapsed_ns > INTERRUPT_PARKED_FOR_NS {
+                    if find_dispatching_slot(state, slot.notice.target.value) is .None {
+                        clear_parked_slot(mut state, index)
+                    }
+                }
+            }
         }
     }
+    assert state.tracked.len() == state.dispatching.len()
+}
+
+priv fn evict_parked(mut state: InterruptState) -> Option<u64> {
+    assert state.tracked.len() == state.dispatching.len()
+    for index in 0..state.parked.len() {
+        let slot = state.parked[index]
+        if slot.occupied {
+            if find_dispatching_slot(state, slot.notice.target.value) is .None {
+                assert index < state.parked.len()
+                clear_parked_slot(mut state, index)
+                assert !state.parked[index].occupied
+                return .Some(index)
+            }
+        }
+    }
+    assert state.tracked.len() == state.dispatching.len()
+    .None
+}
+
+priv fn park_interrupt(
+    mut state: InterruptState,
+    notice: InterruptNotice,
+    now_ns: u64,
+) -> bool {
+    let free = find_free_parked_slot(state)
+    if free is .Some(index) {
+        assert index < state.parked.len()
+        state.parked[index] = ParkedSlot { occupied: true, notice, at_ns: now_ns }
+        assert state.parked[index].occupied
+        assert state.parked[index].notice.target == notice.target
+        return true
+    }
+    let evicted = evict_parked(mut state)
+    if evicted is .Some(index) {
+        assert index < state.parked.len()
+        assert !state.parked[index].occupied
+        state.parked[index] = ParkedSlot { occupied: true, notice, at_ns: now_ns }
+        assert state.parked[index].occupied
+        assert state.parked[index].at_ns == now_ns
+        return true
+    }
+    assert evicted is .None
+    false
+}
+
+priv fn install_tracked_interrupt(
+    mut state: InterruptState,
+    index: u64,
+    notice: InterruptNotice,
+) {
+    assert index < state.tracked.len()
+    assert state.tracked[index].occupied
+    let existing = state.tracked[index].interrupt
+    match existing {
+        .Some(pending) => {
+            state.tracked[index].interrupt = .Some(PendingInterrupt {
+                notice,
+                retry_at: pending.retry_at,
+                delay_ns: pending.delay_ns,
+            })
+        },
+        .None => {
+            state.tracked[index].interrupt = .Some(PendingInterrupt {
+                notice,
+                retry_at: .None,
+                delay_ns: INTERRUPT_AGAIN_FIRST_NS,
+            })
+        },
+    }
+    let stored = state.tracked[index].interrupt
+    match stored {
+        .Some(value) => {
+            assert value.notice.target == notice.target
+            assert value.notice.context == notice.context
+        },
+        .None => {
+            assert stored is .Some(_)
+        },
+    }
+}
+
+priv fn answer_enosys_decision(
+    state: view InterruptState,
+    notice: InterruptNotice,
+) -> InterruptDecision {
+    let tracked = tracked_route(state, notice.target.value)
+    let route = tracked ?? std.tasks.job_id()
+    assert route <= std.u64.MAX
+    assert notice.target.value <= std.u64.MAX
+    if tracked is .Some(found_route) {
+        assert found_route == route
+    }
+    InterruptDecision.AnswerEnosys(notice.context.id, route)
 }
 
 /// Deliver an interrupt decoded for `target`. The caller passes on a `PassOn` notice to the
 /// filesystem; `Held` waits for dispatch, `AnswerEnosys` answers the interrupt request when
 /// the filesystem has disabled interrupts, and `Dropped` has no effect.
-pub fn InterruptTracker.on_interrupt(tracker: InterruptTracker, notice: InterruptNotice, now_ns: u64) -> InterruptDecision {
+pub fn InterruptTracker.on_interrupt(
+    tracker: InterruptTracker,
+    notice: InterruptNotice,
+    now_ns: u64,
+) -> InterruptDecision {
     std.sync.Shared.with_mutex(tracker.state, { mut state =>
-        if state.unsupported || state.off {
-            let route = tracked_route(state, notice.target.value) ?? std.tasks.job_id()
-            return InterruptDecision.AnswerEnosys(notice.context.id, route)
+        if state.unsupported {
+            assert state.unsupported
+            return answer_enosys_decision(state, notice)
+        }
+        if state.off {
+            assert state.off
+            return answer_enosys_decision(state, notice)
         }
         if state.ended {
+            assert state.ended
             return InterruptDecision.Dropped
         }
-        if find_tracked(state.tracked, notice.target.value) is .Some(index) {
-            let existing = state.tracked[index].interrupt
-            match existing {
-                .Some(pending) => state.tracked[index].interrupt = .Some(PendingInterrupt {
-                    notice,
-                    retry_at: pending.retry_at,
-                    delay_ns: pending.delay_ns,
-                }),
-                .None => state.tracked[index].interrupt = .Some(PendingInterrupt {
-                    notice,
-                    retry_at: .None,
-                    delay_ns: INTERRUPT_AGAIN_FIRST_NS,
-                }),
-            }
+        let found = find_tracked_slot(state, notice.target.value)
+        if found is .Some(index) {
+            assert index < state.tracked.len()
+            install_tracked_interrupt(mut state, index, notice)
             return InterruptDecision.PassOn(notice)
         }
         expire_parked(mut state, now_ns)
-        if state.parked.len() >= INTERRUPT_PARKED_MAX {
-            let removed = false
-            let i = 0u64
-            while i < state.parked.len() && !removed {
-                if !has_dispatching(state.dispatching, state.parked[i].notice.target.value) {
-                    let parked = state.parked[i]
-                    let _ = state.parked.remove(i) ?? parked
-                    removed = true
-                } else {
-                    i += 1
-                }
-            }
+        let parked = park_interrupt(mut state, notice, now_ns)
+        if parked {
+            assert parked
+            return InterruptDecision.Held
         }
-        state.parked.push(ParkedInterrupt { notice, at_ns: now_ns })
-        InterruptDecision.Held
+        assert !parked
+        InterruptDecision.Dropped
     })
 }
 
 /// The handler returned without answering yet. An interrupt held for it is passed on now,
 /// because the handler may not have recorded the request before returning.
-pub fn InterruptTracker.returned(tracker: InterruptTracker, id: bfuser.values.RequestId) -> Option<InterruptNotice> {
+pub fn InterruptTracker.returned(
+    tracker: InterruptTracker,
+    id: bfuser.values.RequestId,
+) -> Option<InterruptNotice> {
     std.sync.Shared.with_mutex(tracker.state, { state =>
-        if state.unsupported || state.off || state.ended {
+        if interrupts_inactive(state) {
+            assert interrupts_inactive(state)
             return .None
         }
-        let index = match find_tracked(state.tracked, id.value) {
-            .Some(index) => index,
-            .None => return .None,
+        let found = find_tracked_slot(state, id.value)
+        let .Some(index) = found else {
+            assert found is .None
+            return .None
         }
+        assert index < state.tracked.len()
+        assert state.tracked[index].occupied
         match state.tracked[index].interrupt {
-            .Some(pending) => .Some(pending.notice),
-            .None => .None,
+            .Some(pending) => {
+                assert pending.notice.target.value == id.value
+                .Some(pending.notice)
+            },
+            .None => {
+                assert state.tracked[index].interrupt is .None
+                .None
+            },
         }
     })
 }
 
-/// Take the next interrupt whose retry delay has elapsed.
-pub fn InterruptTracker.next_due(tracker: InterruptTracker, now_ns: u64) -> Option<InterruptNotice> {
-    std.sync.Shared.with_mutex(tracker.state, { mut state =>
-        if state.unsupported || state.off || state.ended {
-            return .None
-        }
-        let best: Option<u64> = .None
-        let best_at = u64.MAX
-        for i in 0..state.tracked.len() {
-            if state.tracked[i].interrupt is .Some(pending) {
+priv fn find_due_index(state: view InterruptState, now_ns: u64) -> Option<u64> {
+    assert state.tracked.len() == state.dispatching.len()
+    let best: Option<u64> = .None
+    let best_at = u64.MAX
+    for index in 0..state.tracked.len() {
+        if state.tracked[index].occupied {
+            let interrupt = state.tracked[index].interrupt
+            if interrupt is .Some(pending) {
                 if pending.retry_at is .Some(at) {
-                    if at <= now_ns && at < best_at {
-                        best_at = at
-                        best = .Some(i)
+                    if at <= now_ns {
+                        if at < best_at {
+                            best_at = at
+                            best = .Some(index)
+                        }
                     }
                 }
             }
         }
-        let index = match best {
-            .Some(index) => index,
-            .None => return .None,
+    }
+    if best is .Some(index) {
+        assert index < state.tracked.len()
+        assert best_at <= now_ns
+        return .Some(index)
+    }
+    assert best is .None
+    .None
+}
+
+/// Take the next interrupt whose retry delay has elapsed.
+pub fn InterruptTracker.next_due(
+    tracker: InterruptTracker,
+    now_ns: u64,
+) -> Option<InterruptNotice> {
+    std.sync.Shared.with_mutex(tracker.state, { mut state =>
+        if interrupts_inactive(state) {
+            assert interrupts_inactive(state)
+            return .None
         }
-        let pending = state.tracked[index].interrupt ?? PendingInterrupt {
-            notice: InterruptNotice {
-                context: bfuser.filesystem.RequestContext { id: bfuser.values.RequestId { value: 0 }, pid: 0 },
-                target: bfuser.values.RequestId { value: 0 },
+        let found = find_due_index(state, now_ns)
+        let .Some(index) = found else {
+            assert found is .None
+            return .None
+        }
+        assert index < state.tracked.len()
+        assert state.tracked[index].occupied
+        let existing = state.tracked[index].interrupt
+        let pending = match existing {
+            .Some(value) => value,
+            .None => {
+                assert existing is .Some(_)
+                return .None
             },
-            retry_at: .None,
-            delay_ns: INTERRUPT_AGAIN_FIRST_NS,
         }
-        state.tracked[index].interrupt = .Some(PendingInterrupt {
+        assert pending.retry_at is .Some(_)
+        let cleared = PendingInterrupt {
             notice: pending.notice,
             retry_at: .None,
             delay_ns: pending.delay_ns,
-        })
-        return .Some(pending.notice)
+        }
+        state.tracked[index].interrupt = .Some(cleared)
+        let stored = state.tracked[index].interrupt
+        match stored {
+            .Some(value) => {
+                assert value.retry_at is .None
+                assert value.notice == pending.notice
+            },
+            .None => {
+                assert stored is .Some(_)
+            },
+        }
+        .Some(pending.notice)
     })
 }
 
-/// Earliest scheduled retry time among tracked interrupts, if any. The serve loop uses
-/// this to choose a timed-receive deadline instead of blocking past a due retry.
-pub fn InterruptTracker.next_retry_at(tracker: InterruptTracker, now_ns: u64) -> Option<u64> {
-    let _ = now_ns
-    std.sync.Shared.with_mutex(tracker.state, { state =>
-        if state.unsupported || state.off || state.ended {
-            return .None
-        }
-        let best: Option<u64> = .None
-        let best_at = u64.MAX
-        for i in 0..state.tracked.len() {
-            if state.tracked[i].interrupt is .Some(pending) {
+priv fn find_next_retry_at(state: view InterruptState) -> Option<u64> {
+    assert state.tracked.len() == state.dispatching.len()
+    let best: Option<u64> = .None
+    let best_at = u64.MAX
+    for index in 0..state.tracked.len() {
+        if state.tracked[index].occupied {
+            let interrupt = state.tracked[index].interrupt
+            if interrupt is .Some(pending) {
                 if pending.retry_at is .Some(at) {
                     if at < best_at {
                         best_at = at
@@ -347,61 +742,175 @@ pub fn InterruptTracker.next_retry_at(tracker: InterruptTracker, now_ns: u64) ->
                 }
             }
         }
-        best
+    }
+    if best is .Some(at) {
+        assert best_at == at
+        assert at <= u64.MAX
+        return .Some(at)
+    }
+    assert best is .None
+    .None
+}
+
+/// Earliest scheduled retry time among tracked interrupts, if any. The serve loop uses
+/// this to choose a timed-receive deadline instead of blocking past a due retry.
+pub fn InterruptTracker.next_retry_at(
+    tracker: InterruptTracker,
+    now_ns: u64,
+) -> Option<u64> {
+    let _ = now_ns
+    std.sync.Shared.with_mutex(tracker.state, { state =>
+        if interrupts_inactive(state) {
+            assert interrupts_inactive(state)
+            return .None
+        }
+        let retry = find_next_retry_at(state)
+        if retry is .Some(at) {
+            assert at <= u64.MAX
+            return .Some(at)
+        }
+        assert retry is .None
+        .None
     })
 }
 
-/// Record the filesystem's answer to a passed-on interrupt and decide what follows.
-pub fn InterruptTracker.complete_interrupt(tracker: InterruptTracker, notice: InterruptNotice, result: InterruptResult, now_ns: u64) -> InterruptFollowup {
-    std.sync.Shared.with_mutex(tracker.state, { mut state =>
-        if result is .Unsupported {
-            state.unsupported = true
-            let index = find_tracked(state.tracked, notice.target.value)
-            if index is .Some(value) {
-                let route = state.tracked[value].route
-                return InterruptFollowup.AnswerEnosys(notice.context.id, route)
-            }
+priv fn complete_unsupported(
+    mut state: InterruptState,
+    notice: InterruptNotice,
+) -> InterruptFollowup {
+    state.unsupported = true
+    assert state.unsupported
+    let found = find_tracked_slot(state, notice.target.value)
+    let .Some(index) = found else {
+        assert found is .None
+        return InterruptFollowup.Done
+    }
+    assert index < state.tracked.len()
+    let route = state.tracked[index].route
+    assert state.tracked[index].occupied
+    assert route <= std.u64.MAX
+    InterruptFollowup.AnswerEnosys(notice.context.id, route)
+}
+
+priv fn complete_again(
+    mut state: InterruptState,
+    notice: InterruptNotice,
+    now_ns: u64,
+) -> InterruptFollowup {
+    state.supported = true
+    assert state.supported
+    let found = find_tracked_slot(state, notice.target.value)
+    let .Some(index) = found else {
+        assert found is .None
+        return InterruptFollowup.Done
+    }
+    assert index < state.tracked.len()
+    let existing = state.tracked[index].interrupt
+    let pending = match existing {
+        .Some(value) => value,
+        .None => {
+            assert existing is .Some(_)
             return InterruptFollowup.Done
+        },
+    }
+    if pending.retry_at is .Some(at) {
+        assert pending.notice.target.value == notice.target.value
+        return InterruptFollowup.RetryScheduled(at)
+    }
+    assert pending.delay_ns <= INTERRUPT_AGAIN_MAX_NS
+    let retry_at = now_ns + pending.delay_ns
+    assert retry_at >= now_ns
+    let next_delay = std.num.min(pending.delay_ns * 2, INTERRUPT_AGAIN_MAX_NS)
+    assert next_delay <= INTERRUPT_AGAIN_MAX_NS
+    let updated = PendingInterrupt {
+        notice: pending.notice,
+        retry_at: .Some(retry_at),
+        delay_ns: next_delay,
+    }
+    state.tracked[index].interrupt = .Some(updated)
+    let stored = state.tracked[index].interrupt
+    match stored {
+        .Some(value) => {
+            assert value.retry_at == .Some(retry_at)
+            assert value.delay_ns == next_delay
+        },
+        .None => {
+            assert stored is .Some(_)
+        },
+    }
+    InterruptFollowup.RetryScheduled(retry_at)
+}
+
+priv fn complete_accepted(
+    mut state: InterruptState,
+    notice: InterruptNotice,
+) -> InterruptFollowup {
+    state.supported = true
+    assert state.supported
+    let found = find_tracked_slot(state, notice.target.value)
+    let .Some(index) = found else {
+        assert found is .None
+        return InterruptFollowup.Done
+    }
+    assert index < state.tracked.len()
+    let existing = state.tracked[index].interrupt
+    match existing {
+        .Some(pending) => {
+            let cleared = PendingInterrupt {
+                notice: pending.notice,
+                retry_at: .None,
+                delay_ns: pending.delay_ns,
+            }
+            state.tracked[index].interrupt = .Some(cleared)
+            let stored = state.tracked[index].interrupt
+            match stored {
+                .Some(value) => {
+                    assert value.retry_at is .None
+                    assert value.notice == pending.notice
+                },
+                .None => {
+                    assert stored is .Some(_)
+                },
+            }
+        },
+        .None => {
+            assert state.tracked[index].interrupt is .None
+        },
+    }
+    InterruptFollowup.Done
+}
+
+/// Record the filesystem's answer to a passed-on interrupt and decide what follows.
+pub fn InterruptTracker.complete_interrupt(
+    tracker: InterruptTracker,
+    notice: InterruptNotice,
+    result: InterruptResult,
+    now_ns: u64,
+) -> InterruptFollowup {
+    std.sync.Shared.with_mutex(tracker.state, { mut state =>
+        match result {
+            .Unsupported => complete_unsupported(mut state, notice),
+            .Again => complete_again(mut state, notice, now_ns),
+            .Taken => complete_accepted(mut state, notice),
+            .Other => complete_accepted(mut state, notice),
         }
-        if result is .Again {
-            state.supported = true
-            let index = match find_tracked(state.tracked, notice.target.value) {
-                .Some(index) => index,
-                .None => return InterruptFollowup.Done,
-            }
-            let pending = match state.tracked[index].interrupt {
-                .Some(pending) => pending,
-                .None => return InterruptFollowup.Done,
-            }
-            if pending.retry_at is .Some(at) {
-                return InterruptFollowup.RetryScheduled(at)
-            }
-            let at = now_ns + pending.delay_ns
-            pending.retry_at = .Some(at)
-            pending.delay_ns = std.num.min(pending.delay_ns * 2, INTERRUPT_AGAIN_MAX_NS)
-            state.tracked[index].interrupt = .Some(pending)
-            return InterruptFollowup.RetryScheduled(at)
-        }
-        state.supported = true
-        if find_tracked(state.tracked, notice.target.value) is .Some(index) {
-            if state.tracked[index].interrupt is .Some(pending) {
-                state.tracked[index].interrupt = .Some(PendingInterrupt {
-                    notice: pending.notice,
-                    retry_at: .None,
-                    delay_ns: pending.delay_ns,
-                })
-            }
-        }
-        InterruptFollowup.Done
     })
 }
 
 /// The request has been answered. Drop its interrupt state; a later interrupt is stale.
-pub fn InterruptTracker.answered(tracker: InterruptTracker, id: bfuser.values.RequestId) {
+pub fn InterruptTracker.answered(
+    tracker: InterruptTracker,
+    id: bfuser.values.RequestId,
+) {
     std.sync.Shared.with_mutex(tracker.state, { mut state =>
-        if find_tracked(state.tracked, id.value) is .Some(index) {
-            let _ = state.tracked.remove(index) ?? TrackedRequest { id: 0, route: 0 }
+        let found = find_tracked_slot(state, id.value)
+        if found is .Some(index) {
+            assert index < state.tracked.len()
+            clear_tracked_slot(mut state, index)
+        } else {
+            assert found is .None
         }
+        assert find_tracked_slot(state, id.value) is .None
     })
 }
 
@@ -409,8 +918,19 @@ pub fn InterruptTracker.answered(tracker: InterruptTracker, id: bfuser.values.Re
 pub fn InterruptTracker.kernel_took_enosys(tracker: InterruptTracker) {
     std.sync.Shared.with_mutex(tracker.state, { mut state =>
         state.off = true
-        state.tracked.clear()
-        state.parked.clear()
+        assert state.off
+        for index in 0..state.tracked.len() {
+            if state.tracked[index].occupied {
+                clear_tracked_slot(mut state, index)
+            }
+        }
+        for index in 0..state.parked.len() {
+            if state.parked[index].occupied {
+                clear_parked_slot(mut state, index)
+            }
+        }
+        assert state.tracked.len() == state.dispatching.len()
+        assert state.parked.len() <= std.u64.MAX
     })
 }
 
@@ -418,21 +938,59 @@ pub fn InterruptTracker.kernel_took_enosys(tracker: InterruptTracker) {
 pub fn InterruptTracker.finish(tracker: InterruptTracker) {
     std.sync.Shared.with_mutex(tracker.state, { mut state =>
         state.ended = true
+        assert state.ended
+        assert state.tracked.len() == state.dispatching.len()
     })
 }
 
 pub fn InterruptTracker.is_unsupported(tracker: InterruptTracker) -> bool {
-    std.sync.Shared.with_mutex(tracker.state, { state => state.unsupported })
+    std.sync.Shared.with_mutex(tracker.state, { state =>
+        if state.unsupported {
+            assert state.unsupported
+            return true
+        }
+        assert !state.unsupported
+        false
+    })
 }
 
 pub fn InterruptTracker.is_off(tracker: InterruptTracker) -> bool {
-    std.sync.Shared.with_mutex(tracker.state, { state => state.off })
+    std.sync.Shared.with_mutex(tracker.state, { state =>
+        if state.off {
+            assert state.off
+            return true
+        }
+        assert !state.off
+        false
+    })
 }
 
-pub fn InterruptTracker.is_tracked(tracker: InterruptTracker, id: bfuser.values.RequestId) -> bool {
-    std.sync.Shared.with_mutex(tracker.state, { state => find_tracked(state.tracked, id.value).is_some() })
+pub fn InterruptTracker.is_tracked(
+    tracker: InterruptTracker,
+    id: bfuser.values.RequestId,
+) -> bool {
+    std.sync.Shared.with_mutex(tracker.state, { state =>
+        let found = find_tracked_slot(state, id.value)
+        if found is .Some(index) {
+            assert index < state.tracked.len()
+            assert state.tracked[index].id == id.value
+            return true
+        }
+        assert found is .None
+        false
+    })
 }
 
 pub fn InterruptTracker.parked_count(tracker: InterruptTracker) -> u64 {
-    std.sync.Shared.with_mutex(tracker.state, { state => state.parked.len() })
+    std.sync.Shared.with_mutex(tracker.state, { state =>
+        let count = 0u64
+        for index in 0..state.parked.len() {
+            if state.parked[index].occupied {
+                count += 1
+            }
+        }
+        assert count <= state.parked.len()
+        assert state.tracked.len() == state.dispatching.len()
+        count
+    })
 }

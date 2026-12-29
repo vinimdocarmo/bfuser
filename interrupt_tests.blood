@@ -155,3 +155,192 @@ test "interrupt state can complete the original request with EINTR without a sec
     assert tracker.on_interrupt(notice(109, 16), 1) == InterruptDecision.Held
     assert tracker.next_due(INTERRUPT_AGAIN_MAX_NS) is .None
 }
+
+@budget(max_heap_allocs: 0)
+priv fn interrupt_hot_path_no_alloc(tracker: InterruptTracker, now_ns: u64) -> bool {
+    let marked = tracker.try_dispatching(req(21))
+    if !marked { return false }
+    let duplicate = tracker.try_dispatching(req(21))
+    if !duplicate { return false }
+    tracker.dispatching(req(21))
+    tracker.dispatched(req(21))
+    if tracker.parked_count() != 0 { return false }
+
+    let early = tracker.on_interrupt(notice(201, 22), now_ns)
+    if early != InterruptDecision.Held { return false }
+    if tracker.parked_count() != 1 { return false }
+    if tracker.next_due(now_ns) is .Some(_) { return false }
+    let first_retry = now_ns + INTERRUPT_AGAIN_FIRST_NS
+    let began = tracker.begin_dispatch(req(22), now_ns)
+    if !began.tracked { return false }
+    if began.early_retry_at != .Some(first_retry) { return false }
+    if tracker.parked_count() != 0 { return false }
+    if !tracker.is_tracked(req(22)) { return false }
+
+    let tracked_interrupt = tracker.on_interrupt(notice(202, 22), now_ns + 1)
+    let .PassOn(received) = tracked_interrupt else { return false }
+    if received.target != req(22) { return false }
+    let returned = tracker.returned(req(22))
+    let .Some(returned_notice) = returned else { return false }
+    if returned_notice.target != req(22) { return false }
+    if tracker.next_retry_at(now_ns + 1) != .Some(first_retry) { return false }
+    let due = tracker.next_due(first_retry)
+    let .Some(first) = due else { return false }
+    let first_again = tracker.complete_interrupt(first, .Again, first_retry)
+    let .RetryScheduled(next_retry) = first_again else { return false }
+    if tracker.next_due(next_retry - 1) is .Some(_) { return false }
+    let second = tracker.next_due(next_retry)
+    let .Some(retry_notice) = second else { return false }
+    let taken = tracker.complete_interrupt(retry_notice, .Taken, next_retry)
+    if taken != InterruptFollowup.Done { return false }
+    tracker.answered(req(22))
+    if tracker.is_tracked(req(22)) { return false }
+    if tracker.returned(req(22)) is .Some(_) { return false }
+
+    tracker.kernel_took_enosys()
+    if !tracker.is_off() { return false }
+    let off_answer = tracker.on_interrupt(notice(203, 23), now_ns + 2)
+    match off_answer {
+        .AnswerEnosys(interrupt_id, _route) => {
+            if interrupt_id != req(203) { return false }
+        },
+        _ => return false,
+    }
+    tracker.finish()
+    true
+}
+
+@budget(max_heap_allocs: 0)
+priv fn interrupt_saturated_path_no_alloc(tracker: InterruptTracker, now_ns: u64) -> bool {
+    let first_mark = tracker.try_dispatching(req(31))
+    if !first_mark { return false }
+    let full_mark = tracker.try_dispatching(req(32))
+    if full_mark { return false }
+    tracker.dispatched(req(31))
+    let free_mark = tracker.try_dispatching(req(32))
+    if !free_mark { return false }
+    tracker.dispatched(req(32))
+
+    let begun = tracker.begin_dispatch(req(33), now_ns)
+    if !begun.tracked { return false }
+    let saturated = tracker.begin_dispatch(req(34), now_ns)
+    if saturated.tracked { return false }
+    if tracker.is_tracked(req(34)) { return false }
+
+    let held = tracker.on_interrupt(notice(301, 35), now_ns)
+    if held != InterruptDecision.Held { return false }
+    let mark_35 = tracker.try_dispatching(req(35))
+    if !mark_35 { return false }
+    let dropped = tracker.on_interrupt(notice(302, 36), now_ns)
+    if dropped != InterruptDecision.Dropped { return false }
+    if tracker.parked_count() != 1 { return false }
+    tracker.dispatched(req(35))
+    let evicted = tracker.on_interrupt(notice(303, 37), now_ns)
+    if evicted != InterruptDecision.Held { return false }
+    if tracker.parked_count() != 1 { return false }
+
+    tracker.answered(req(33))
+    let retried = tracker.begin_dispatch(req(34), now_ns)
+    if !retried.tracked { return false }
+    tracker.answered(req(34))
+    tracker.kernel_took_enosys()
+    if tracker.parked_count() != 0 { return false }
+    tracker.finish()
+    true
+}
+
+test "the interrupt hot path performs no heap allocations after initialization" {
+    let tracker = InterruptTracker.new_with_limits(4, 4)
+    defer tracker.release()
+    let before = std.perf.heap_allocs()
+    let ok = interrupt_hot_path_no_alloc(tracker, 1_000)
+    let after = std.perf.heap_allocs()
+    assert ok
+    assert after == before
+}
+
+test "the saturated interrupt hot path performs no heap allocations after initialization" {
+    let tracker = InterruptTracker.new_with_limits(1, 1)
+    defer tracker.release()
+    let before = std.perf.heap_allocs()
+    let ok = interrupt_saturated_path_no_alloc(tracker, 1_000)
+    let after = std.perf.heap_allocs()
+    assert ok
+    assert after == before
+}
+
+test "a full in-flight table refuses tracking until an answer frees a slot" {
+    let tracker = InterruptTracker.new_with_limits(1, 2)
+    defer tracker.release()
+    assert tracker.try_dispatching(req(40))
+    assert tracker.try_dispatching(req(40))
+    assert !tracker.try_dispatching(req(41))
+    tracker.dispatched(req(40))
+    assert tracker.try_dispatching(req(41))
+    tracker.dispatched(req(41))
+
+    let first = tracker.begin_dispatch(req(40), 0)
+    assert first.tracked
+    let saturated = tracker.begin_dispatch(req(41), 0)
+    assert !saturated.tracked
+    assert saturated.early_retry_at is .None
+    assert tracker.is_tracked(req(40))
+    assert !tracker.is_tracked(req(41))
+    tracker.answered(req(40))
+    let recovered = tracker.begin_dispatch(req(41), 0)
+    assert recovered.tracked
+    assert tracker.is_tracked(req(41))
+}
+
+test "a saturated tracked table keeps a parked early interrupt for the later retry" {
+    let tracker = InterruptTracker.new_with_limits(1, 1)
+    defer tracker.release()
+    assert tracker.begin_dispatch(req(42), 0).tracked
+    assert tracker.on_interrupt(notice(401, 43), 0) == InterruptDecision.Held
+    assert tracker.parked_count() == 1
+    let saturated = tracker.begin_dispatch(req(43), 0)
+    assert !saturated.tracked
+    assert saturated.early_retry_at is .None
+    assert tracker.parked_count() == 1
+    tracker.answered(req(42))
+    let retried = tracker.begin_dispatch(req(43), 0)
+    assert retried.tracked
+    assert retried.early_retry_at == .Some(INTERRUPT_AGAIN_FIRST_NS)
+    assert tracker.parked_count() == 0
+}
+
+test "a full parked table evicts an evictable interrupt and drops an unevictable one" {
+    let tracker = InterruptTracker.new_with_limits(2, 1)
+    defer tracker.release()
+    assert tracker.on_interrupt(notice(402, 44), 0) == InterruptDecision.Held
+    assert tracker.on_interrupt(notice(403, 45), 1) == InterruptDecision.Held
+    assert tracker.parked_count() == 1
+    assert tracker.try_dispatching(req(45))
+    assert tracker.on_interrupt(notice(404, 46), 2) == InterruptDecision.Dropped
+    assert tracker.parked_count() == 1
+    tracker.dispatched(req(45))
+    assert tracker.on_interrupt(notice(405, 47), 3) == InterruptDecision.Held
+    assert tracker.parked_count() == 1
+    let begun = tracker.begin_dispatch(req(47), 3)
+    assert begun.tracked
+    assert begun.early_retry_at == .Some(3 + INTERRUPT_AGAIN_FIRST_NS)
+    assert tracker.parked_count() == 0
+}
+
+test "zero capacity limits saturate every interrupt table without crashing" {
+    let tracker = InterruptTracker.new_with_limits(0, 0)
+    defer tracker.release()
+    assert !tracker.try_dispatching(req(50))
+    let begun = tracker.begin_dispatch(req(50), 0)
+    assert !begun.tracked
+    assert begun.early_retry_at is .None
+    assert tracker.on_interrupt(notice(501, 51), 0) == InterruptDecision.Dropped
+    assert tracker.parked_count() == 0
+    assert tracker.next_due(INTERRUPT_AGAIN_MAX_NS) is .None
+    assert tracker.next_retry_at(0) is .None
+    assert tracker.complete_interrupt(notice(501, 51), .Again, 0) == InterruptFollowup.Done
+    tracker.answered(req(50))
+    tracker.kernel_took_enosys()
+    assert tracker.is_off()
+    tracker.finish()
+}
