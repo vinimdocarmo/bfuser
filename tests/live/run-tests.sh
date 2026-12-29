@@ -270,7 +270,7 @@ cat > "$MOCKBIN/blood" <<'EOF'
 printf '%s\n' "$*" >> "${MOCK_BLOOD_LOG:-/dev/null}"
 case "${1:-}" in
     --version)
-        printf 'blood 0.0.25 (test)\n'
+        printf 'blood 0.0.26 (test)\n'
         ;;
     test)
         if [ -n "${MOCK_BLOOD_TEST_OUTPUT:-}" ]; then
@@ -1137,7 +1137,7 @@ run_live_ci() {
         GITHUB_SHA=testsha \
         EXPECTED_MACHINE="${CI_EXPECTED_MACHINE:-x86_64}" \
         EXPECTED_TARGET="${CI_EXPECTED_TARGET:-linux-x64}" \
-        EXPECTED_BLOOD_VERSION=0.0.25 \
+        EXPECTED_BLOOD_VERSION=0.0.26 \
         RUNNER_LABEL=ubuntu-24.04 \
         RUNNER_NAME=test-runner \
         RUNNER_OS=Linux \
@@ -1173,7 +1173,7 @@ run_live_ci_unprivileged() {
         GITHUB_SHA=testsha \
         EXPECTED_MACHINE="${CI_EXPECTED_MACHINE:-x86_64}" \
         EXPECTED_TARGET="${CI_EXPECTED_TARGET:-linux-x64}" \
-        EXPECTED_BLOOD_VERSION=0.0.25 \
+        EXPECTED_BLOOD_VERSION=0.0.26 \
         RUNNER_LABEL=ubuntu-24.04 \
         RUNNER_NAME=test-runner \
         RUNNER_OS=Linux \
@@ -1770,7 +1770,7 @@ run_live_pjdfs() {
         GITHUB_SHA=testsha \
         EXPECTED_MACHINE="${CI_EXPECTED_MACHINE:-x86_64}" \
         EXPECTED_TARGET="${CI_EXPECTED_TARGET:-linux-x64}" \
-        EXPECTED_BLOOD_VERSION=0.0.25 \
+        EXPECTED_BLOOD_VERSION=0.0.26 \
         RUNNER_LABEL=ubuntu-24.04 \
         RUNNER_NAME=test-runner \
         RUNNER_OS=Linux \
@@ -1960,8 +1960,8 @@ fi
 assert_contains "$(cat "$WORKFLOW")" "workflow_dispatch:" "live workflow dispatch trigger"
 assert_contains "$(cat "$WORKFLOW")" "- task/parity-integration" "live workflow integration-branch trigger"
 assert_contains "$(cat "$WORKFLOW")" "ubuntu-24.04-arm" "live workflow arm64 runner"
-assert_contains "$(cat "$WORKFLOW")" "0c5e90877eda2a174500dbe02f37b35b0c5e771a7e60919b3eb42cb517fd7e84" "live workflow x64 Blood checksum"
-assert_contains "$(cat "$WORKFLOW")" "68a0dd09f4386ee8a39c4120857e015fc94afa1830ca98341bb7a0fb294b2249" "live workflow arm64 Blood checksum"
+assert_contains "$(cat "$WORKFLOW")" "48d8559540831112ae35d5699db990eec5176566eee8e3ac29505fd34e62c1e6" "live workflow x64 Blood checksum"
+assert_contains "$(cat "$WORKFLOW")" "5dfb7513c951b806aa32caf6c2bfedefd07e509571634624f5f27062ad219870" "live workflow arm64 Blood checksum"
 assert_contains "$(cat "$WORKFLOW")" "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1" "live workflow checkout pin"
 assert_contains "$(cat "$WORKFLOW")" "sudo -n env" "live workflow privileged root lane"
 assert_contains "$(cat "$WORKFLOW")" "run-live-ci-unprivileged.sh" "live workflow unprivileged case"

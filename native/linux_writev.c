@@ -6,7 +6,7 @@
 #include <sys/uio.h>
 
 /*
- * Blood v0.0.25 cannot pass a `[[u8]]` slice to an extern service from package
+ * Blood v0.0.26 cannot pass a `[[u8]]` slice to an extern service from package
  * code, and package code cannot take the address of a slice without std.Unsafe.
  * These two functions are the narrow bridge: each input slice produces a
  * descriptor holding its existing backing pointer, and writev receives the
