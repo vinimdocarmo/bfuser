@@ -41,7 +41,7 @@ Each feature file starts with an H1 title and one paragraph describing the user-
 
 ## Features
 
-- [Mount-free library suite](./mount-free-suite.md) covers typecheck, lint, protocol/session/callback tests, and example CLI parsing on any host.
+- [Mount-free library suite](./mount-free-suite.md) covers typecheck, lint, protocol/session/callback/simulation tests, zero-allocation budget proofs, the mechanical TigerStyle checker, and example CLI parsing on any host.
 - [Runnable example filesystems](./example-filesystems.md) covers hello, async_hello, and null mounts, worker flags, AutoUnmount, and external teardown on GNU/Linux or the Docker lane.
 - [Simple filesystem persistence](./simple-persistence.md) covers simple mount operations, durable `--data-dir` snapshots and locking, symlinks, and hard links.
 - [Kernel effects](./kernel-effects.md) covers restricted ioctl, poll wakeup/client, and inode/entry notification examples and live tests.

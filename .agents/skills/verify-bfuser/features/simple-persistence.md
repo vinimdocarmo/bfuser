@@ -5,8 +5,8 @@ A user can mount the `simple` example filesystem to create, write, append, trunc
 ## Sub-features
 
 - `simple-memory` exercises file and directory operations through a real mount with default `nosuid,nodev`.
-- `simple-flags` maps `--suid`, `--dev`, `--direct-io`, `--async`, `--n-threads N`, `--clone-fd`, `--auto-unmount`, and `-o/--option` to observable mount/worker behavior.
-- `simple-persist` writes `--data-dir` snapshots, log, lock, and per-inode content files, rejects a second server with `persistent simple store is already locked`, and reads/writes across remounts.
+- `simple-flags` maps `--suid`, `--dev`, `--direct-io`, `--async`, `--n-threads N`, `--clone-fd`, `--auto-unmount`, and `-o/--option` to observable mount/worker behavior; the parser and README also accept `--idmap` and `--posix-acl` for kernel capability/ACL negotiation.
+- `simple-persist` writes `--data-dir` version 3 `simple-state.json` snapshots, `simple-state.log` mutations, the `.simple-state.json.lock` sentinel, and per-inode `contents/<ino>` files, rejects a second server with `persistent simple store is already locked`, and reads/writes across remounts.
 - `simple-symlink` creates raw-byte symlink targets, reads them with `readlink`, renames/unlinks, and persists targets across remounts.
 - `simple-hardlink` links entries in the same and different directories, shares data/inode, renames, persists, and cleans up on the last name removal.
 - `simple-cli-errors` rejects `--fsck`, verbosity flags, `--n-threads 0`, and invalid worker counts with exit `2`; permission-denied mount also exits `2` while other mount/serve errors exit `1`.
@@ -16,7 +16,7 @@ A user can mount the `simple` example filesystem to create, write, append, trunc
 - Run `bash examples/simple/smoke.sh` with `--direct-io`, `--async`, `--n-threads 2`, `--n-threads 2 --clone-fd`, `--suid --dev`, or `--auto-unmount`.
 - Run `bash examples/simple/persistence_smoke.sh` (add `--async` for the session-thread adapter).
 - Run `bash examples/simple/symlink_smoke.sh` and `bash examples/simple/hardlink_smoke.sh` (add `--async`).
-- Build and run directly: `blood build bfuser_example_simple.main -o <path>` then `<path> [--data-dir DIR] --mount-point <dir>`; flags and persistence layout are documented in [`examples/simple/README.md`](../../../../examples/simple/README.md).
+- Build and run directly: `blood build bfuser_example_simple.main -o <path>` then `<path> [--data-dir DIR] --mount-point <dir>`, including `--idmap` or `--posix-acl` on kernels offering those capabilities; flags and persistence layout are documented in [`examples/simple/README.md`](../../../../examples/simple/README.md).
 - Run mount-free parser/store tests: `blood test examples/simple_cli_tests.blood examples/simple_store_tests.blood`.
 
 ## Driving it with control-bfuser
@@ -31,7 +31,7 @@ Preconditions:
 - Non-root `--auto-unmount` mounts with `allow_other`, requiring active `user_allow_other` in host `/etc/fuse.conf`.
 - Use a fresh disposable `$SCRATCH_ROOT`; never point `--data-dir` at an existing store or a mountpoint owned by another run. Stop and report blocked when neither host GNU/Linux nor the Docker lane is available.
 
-- **Build once.** Run `.agents/skills/verify-bfuser/scripts/control-bfuser capture --feature simple-persistence --label build -- blood build bfuser_example_simple.main -o "$SCRATCH_ROOT/bfuser-example-simple"`. Exit code `0`; executable exists.
+- **Build once.** Run `.agents/skills/verify-bfuser/scripts/control-bfuser capture --feature simple-persistence --label build -- bash -c 'mkdir -p "$SCRATCH_ROOT" && blood build bfuser_example_simple.main -o "$SCRATCH_ROOT/bfuser-example-simple" && test -x "$SCRATCH_ROOT/bfuser-example-simple"'`. Exit code `0`; executable exists (host-live runs create the scratch root here; Docker runs have it pre-created inside the container).
 - **In-memory operations smoke.** Run `.agents/skills/verify-bfuser/scripts/control-bfuser capture --feature simple-persistence --label memory -- bash examples/simple/smoke.sh`. Exit code `0`; output ends with `simple smoke passed: mount flags, worker descriptors, create, write, append, truncate, chmod, mkdir, rename, readdir, unlink, rmdir, external unmount`.
 - **Direct I/O variant.** Run `control-bfuser capture --feature simple-persistence --label direct-io -- bash examples/simple/smoke.sh --direct-io`. Exit code `0`; same `simple smoke passed:` line.
 - **Async variant.** Run `control-bfuser capture --feature simple-persistence --label async -- bash examples/simple/smoke.sh --async`. Exit code `0`; same `simple smoke passed:` line.
