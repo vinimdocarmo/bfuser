@@ -1032,3 +1032,191 @@ test "unmount keeps the mount attached when liveness poll fails" {
     assert calls[7] == FakeCall.Umount2 { target: "/mnt/poll-retry", flags: MNT_DETACH }
     assert calls[8] == FakeCall.Close { fd: 11 }
 }
+
+struct AdapterBudgetKernelState {
+    input: Vec<u8>,
+    offset: u64,
+    writes: u64,
+    written_bytes: u64,
+    closes: u64,
+}
+
+/// Allocation-free kernel used only by the zero-allocation budget proof. Its read and
+/// writev paths copy bytes and sum lengths without building any temporary collections.
+priv layer Kernel.AdapterBudget(
+    move state: Shared<Mutex<AdapterBudgetKernelState>>,
+): Kernel {
+    fn open(_path: str, _flags: i32, _mode: u32) -> i32 fails { std.os.Errno } {
+        fail std.os.Errno { code: bfuser.errno.Errno.ENOENT.code() }
+    }
+
+    fn close(fd: i32) -> () fails { std.os.Errno } {
+        let _ = fd
+        Shared.with_mutex(state, { mut s => s.closes += 1u64 })
+        ()
+    }
+
+    fn read(fd: i32, mut buf: [u8]) -> u64 fails { std.os.Errno } {
+        let _ = fd
+        Shared.with_mutex(state, { mut s => {
+            let remaining = s.input.len() - s.offset
+            let capacity = buf.len()
+            let count = if remaining < capacity { remaining } else { capacity }
+            let index = 0u64
+            while index < count {
+                assert index < count
+                buf[index] = s.input[s.offset + index]
+                index += 1u64
+            }
+            s.offset += count
+            count
+        } })
+    }
+
+    fn writev(fd: i32, parts: [[u8]]) -> u64 fails { std.os.Errno } {
+        let _ = fd
+        let total = Shared.with_mutex(state, { mut s => {
+            let sum: u64 = 0
+            let count = parts.len()
+            let index = 0u64
+            while index < count {
+                assert index < count
+                let part_len = parts[index].len()
+                assert part_len <= std.u64.MAX - sum
+                sum += part_len
+                index += 1u64
+            }
+            s.writes += 1u64
+            s.written_bytes += sum
+            sum
+        } })
+        total
+    }
+
+    fn fstat_mode(fd: i32) -> u32 fails { std.os.Errno } {
+        let _ = fd
+        0o40755
+    }
+
+    fn poll_events(fd: i32, timeout_ms: i32) -> i16 fails { std.os.Errno } {
+        let _ = (fd, timeout_ms)
+        0
+    }
+
+    fn poll_read(fd: i32, timeout_ms: i32) -> i16 fails { std.os.Errno } {
+        let _ = (fd, timeout_ms)
+        std.os.POLLIN
+    }
+
+    fn ioctl_clone(target_fd: i32, source_fd: i32) -> () fails { std.os.Errno } {
+        let _ = (target_fd, source_fd)
+        fail std.os.Errno { code: std.os.ENOSYS }
+    }
+
+    fn ioctl_backing_open(
+        device_fd: i32,
+        backing_fd: i32,
+        flags: u32,
+        padding: u64,
+    ) -> u32 fails { std.os.Errno } {
+        let _ = (device_fd, backing_fd, flags, padding)
+        fail std.os.Errno { code: std.os.ENOSYS }
+    }
+
+    fn ioctl_backing_close(device_fd: i32, backing_id: u32) -> () fails { std.os.Errno } {
+        let _ = (device_fd, backing_id)
+        fail std.os.Errno { code: std.os.ENOSYS }
+    }
+
+    fn getuid() -> u32 {
+        1000
+    }
+
+    fn getgid() -> u32 {
+        2000
+    }
+
+    fn page_size() -> u32 fails { std.os.Errno } {
+        4096
+    }
+
+    fn mount(
+        _source: Option<str>,
+        _target: str,
+        _fstype: str,
+        _flags: u64,
+        _data: Option<str>,
+    ) -> () fails { std.os.Errno } {
+        ()
+    }
+
+    fn umount2(_target: str, _flags: i32) -> () fails { std.os.Errno } {
+        ()
+    }
+}
+
+/// Budget wrapper: exercise buffered and timed read framing plus vectored EncodedFrame
+/// writing on an initialized connection without touching the heap.
+@budget(max_heap_allocs: 0)
+priv fn adapter_hot_path_no_alloc(
+    mut connection: LinuxConnection,
+    mut destination: Vec<u8>,
+    frame: bfuser.protocol.EncodedFrame,
+) -> bool needs { Kernel } fails { bfuser.errno.Errno } {
+    let first = connection.read_request_into(mut destination)?
+    let first_len = match first {
+        .Request(length) => length,
+        .EndOfStream => return false,
+        .Disconnected => return false,
+    }
+    if destination.len() != first_len { return false }
+    if first_len < FUSE_IN_HEADER_BYTES { return false }
+    let second = connection.read_request_timeout_into(0u64, mut destination)?
+    let second_len = match second {
+        .Some(.Request(length)) => length,
+        .Some(.EndOfStream) => return false,
+        .Some(.Disconnected) => return false,
+        .None => return false,
+    }
+    if destination.len() != second_len { return false }
+    if second_len < FUSE_IN_HEADER_BYTES { return false }
+    let written = connection.write_encoded_frame(frame)?
+    if written != frame.total_len.to_u64() { return false }
+    true
+}
+
+test "Linux adapter read framing and encoded write allocate nothing after init" {
+    let first = fake_request_frame([1, 2, 3])
+    let second = fake_request_frame([9])
+    let input: Vec<u8> = []
+    input.push_bytes(first.view_of())
+    input.push_bytes(second.view_of())
+    let state = Shared.new_mutex(AdapterBudgetKernelState {
+        input,
+        offset: 0u64,
+        writes: 0u64,
+        written_bytes: 0u64,
+        closes: 0u64,
+    })
+    defer Shared.release_mutex(move state)
+    provide { Kernel.AdapterBudget(Shared.share(state)) } {
+        let connection = LinuxConnection.from_external_fd_with_limit(21, 128)
+        defer LinuxConnection.close(move connection)
+        let destination = Vec.with_capacity(128)
+        let encode_scratch = bfuser.protocol.EncodeScratch.new()
+        let frame = bfuser.protocol.encode_response_scratch(
+            mut encode_scratch,
+            bfuser.values.RequestId { value: 7 },
+            .Empty,
+        )?
+        let before = std.perf.heap_allocs()
+        let ok = adapter_hot_path_no_alloc(mut connection, mut destination, frame)?
+        let after = std.perf.heap_allocs()
+        assert ok
+        assert after == before
+        assert Shared.with_mutex(state, { s => s.writes }) == 1u64
+        assert Shared.with_mutex(state, { s => s.written_bytes }) == 16u64
+        assert Shared.with_mutex(state, { s => s.closes }) == 0u64
+    }
+    assert Shared.with_mutex(state, { s => s.closes }) == 1u64
+}
