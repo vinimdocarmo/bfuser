@@ -19,10 +19,21 @@ pub const FUSE_MAX_NR_SECCTX: u32 = 31
 pub const FUSE_EXT_GROUPS: u32 = 32
 pub const FUSE_LK_FLOCK: u32 = 1 << 0
 pub const FUSE_EXPIRE_ONLY: u32 = 1 << 0
-pub const FUSE_NOTIFY_INC_EPOCH_VERSION: bfuser.values.Version = bfuser.values.Version { major: 7, minor: 44 }
-pub const FUSE_NOTIFY_PRUNE_VERSION: bfuser.values.Version = bfuser.values.Version { major: 7, minor: 45 }
+pub const FUSE_NOTIFY_INC_EPOCH_VERSION: bfuser.values.Version =
+    bfuser.values.Version { major: 7, minor: 44 }
+pub const FUSE_NOTIFY_PRUNE_VERSION: bfuser.values.Version =
+    bfuser.values.Version { major: 7, minor: 45 }
 pub const ABI_VERSION: bfuser.values.Version = bfuser.values.Version { major: 7, minor: 47 }
 pub const MINIMUM_ABI_VERSION: bfuser.values.Version = bfuser.values.Version { major: 7, minor: 6 }
+/// Default bounded decode table capacities, allocated once at initialization.
+pub const DECODE_GROUPS_MAX: u64 = 256
+pub const DECODE_SECURITY_CONTEXTS_MAX: u64 = 31
+pub const DECODE_BATCH_FORGET_MAX: u64 = 4096
+/// Smallest fixed-payload scratch covers the largest fixed FUSE reply (`statx_out`).
+pub const ENCODE_FIXED_PAYLOAD_BYTES_MIN: u64 = 288
+/// Default bounded payload and directory scratch capacities, allocated at initialization.
+pub const ENCODE_PAYLOAD_BYTES_MAX: u64 = 65_536
+pub const ENCODE_DIRECTORY_BYTES_MAX: u64 = 262_144
 
 /// FUSE request opcode from the input header.
 @derive(Copy, Eq, Show)
@@ -106,15 +117,34 @@ pub enum RequestError {
     InvalidTimestamp,
     InvalidOffset,
     NegativeSeekOffset,
+    TooManyGroups,
+    TooManySecurityContexts,
+    TooManyBatchForget,
 }
 
 pub fn RequestError.errno(error: RequestError) -> bfuser.errno.Errno {
-    match error {
-        .ShortReadHeader | .ShortRead | .InvalidHeaderLength | .UnknownOpcode(_) => bfuser.errno.Errno.ENOSYS,
+    assert error is .ShortReadHeader || error is .ShortRead ||
+        error is .InvalidHeaderLength || error is .UnknownOpcode(_) ||
+        error is .InsufficientData || error is .MalformedExtensions ||
+        error is .InvalidFileType || error is .InvalidLockType ||
+        error is .InvalidWhence || error is .InvalidTimestamp ||
+        error is .InvalidOffset || error is .NegativeSeekOffset ||
+        error is .TooManyGroups || error is .TooManySecurityContexts ||
+        error is .TooManyBatchForget
+    let result = match error {
+        .ShortReadHeader | .ShortRead => bfuser.errno.Errno.ENOSYS,
+        .InvalidHeaderLength | .UnknownOpcode(_) => bfuser.errno.Errno.ENOSYS,
         .InsufficientData | .MalformedExtensions => bfuser.errno.Errno.ENOSYS,
-        .InvalidFileType | .InvalidLockType | .InvalidWhence | .InvalidTimestamp | .InvalidOffset => bfuser.errno.Errno.EINVAL,
+        .TooManyGroups | .TooManySecurityContexts => bfuser.errno.Errno.ENOSYS,
+        .TooManyBatchForget => bfuser.errno.Errno.ENOSYS,
+        .InvalidFileType | .InvalidLockType => bfuser.errno.Errno.EINVAL,
+        .InvalidWhence | .InvalidTimestamp => bfuser.errno.Errno.EINVAL,
+        .InvalidOffset => bfuser.errno.Errno.EINVAL,
         .NegativeSeekOffset => bfuser.errno.Errno.ENXIO,
     }
+    assert result.value > 0
+    assert result.code() > 0
+    result
 }
 
 @derive(Copy, Eq, Show)
@@ -139,7 +169,8 @@ pub struct RequestHeader {
 
 pub fn RequestHeader.decode(data: [u8]) -> RequestHeader fails { RequestError } {
     if data.len() < REQUEST_HEADER_SIZE { fail RequestError.ShortReadHeader }
-    RequestHeader {
+    assert data.len() >= REQUEST_HEADER_SIZE
+    let header = RequestHeader {
         len: std.bytes.load_u32_le(data, 0),
         opcode: Opcode { bits: std.bytes.load_u32_le(data, 4) },
         unique: bfuser.values.RequestId { value: std.bytes.load_u64_le(data, 8) },
@@ -150,9 +181,96 @@ pub fn RequestHeader.decode(data: [u8]) -> RequestHeader fails { RequestError } 
         total_extlen: std.bytes.load_u16_le(data, 36),
         padding: std.bytes.load_u16_le(data, 38),
     }
+    assert header.unique.value == std.bytes.load_u64_le(data, 8)
+    assert header.nodeid.value == std.bytes.load_u64_le(data, 16)
+    header
 }
 
-/// Byte cursor over one request frame.
+/// Pre-allocated bounded tables reused by borrowed request decoding.
+/// Names and values remain borrowed slices of the request frame.
+pub struct DecodeScratch {
+    priv groups: Vec<u32>,
+    priv security_contexts: Vec<SecurityContextView>,
+    priv batch_forget: Vec<bfuser.filesystem.Forget>,
+    priv groups_max: u64,
+    priv security_contexts_max: u64,
+    priv batch_forget_max: u64,
+}
+
+pub fn DecodeScratch.with_capacities(
+    groups_max: u64,
+    security_contexts_max: u64,
+    batch_forget_max: u64,
+) -> DecodeScratch
+    requires groups_max > 0
+    requires security_contexts_max > 0
+    requires batch_forget_max > 0
+{
+    assert groups_max > 0
+    assert security_contexts_max > 0
+    assert batch_forget_max > 0
+    let groups: Vec<u32> = Vec.with_capacity(groups_max)
+    let contexts: Vec<SecurityContextView> = Vec.with_capacity(security_contexts_max)
+    let batch: Vec<bfuser.filesystem.Forget> = Vec.with_capacity(batch_forget_max)
+    let scratch = DecodeScratch {
+        groups,
+        security_contexts: contexts,
+        batch_forget: batch,
+        groups_max,
+        security_contexts_max,
+        batch_forget_max,
+    }
+    assert scratch.groups.len() == 0
+    assert scratch.security_contexts.len() == 0
+    assert scratch.batch_forget.len() == 0
+    assert scratch.groups.cap() >= groups_max
+    scratch
+}
+
+pub fn DecodeScratch.new() -> DecodeScratch {
+    assert DECODE_GROUPS_MAX > 0
+    assert DECODE_SECURITY_CONTEXTS_MAX == FUSE_MAX_NR_SECCTX.to_u64()
+    assert DECODE_BATCH_FORGET_MAX > 0
+    let scratch = DecodeScratch.with_capacities(
+        DECODE_GROUPS_MAX,
+        DECODE_SECURITY_CONTEXTS_MAX,
+        DECODE_BATCH_FORGET_MAX,
+    )
+    assert scratch.groups.len() == 0
+    assert scratch.security_contexts_max == DECODE_SECURITY_CONTEXTS_MAX
+    scratch
+}
+
+pub fn DecodeScratch.reset(mut scratch: DecodeScratch) {
+    assert scratch.groups.len() <= scratch.groups_max
+    assert scratch.security_contexts.len() <= scratch.security_contexts_max
+    assert scratch.batch_forget.len() <= scratch.batch_forget_max
+    scratch.groups.clear()
+    scratch.security_contexts.clear()
+    scratch.batch_forget.clear()
+    assert scratch.groups.len() == 0
+    assert scratch.security_contexts.len() == 0
+    assert scratch.batch_forget.len() == 0
+}
+
+/// Borrowed security context record: both slices point into the request frame.
+@derive(Copy, Eq)
+pub struct SecurityContextView {
+    pub name: [u8],
+    pub value: [u8],
+}
+
+/// Borrowed creation fields for named and unnamed inode creation requests.
+@derive(Copy, Eq)
+pub struct CreationView {
+    pub parent: bfuser.values.INodeNo,
+    pub mode: bfuser.flags.Mode,
+    pub umask: bfuser.flags.Mode,
+    pub owner: bfuser.values.Owner,
+    pub security_contexts: [SecurityContextView],
+}
+
+/// Byte cursor over one request frame for fixed-width fields.
 @derive(Copy)
 priv struct Reader {
     data: [u8],
@@ -160,158 +278,259 @@ priv struct Reader {
 }
 
 priv fn Reader.new(data: [u8]) -> Reader {
-    Reader { data, at: 0 }
+    let reader = Reader { data, at: 0 }
+    assert reader.at == 0
+    assert reader.at <= reader.data.len()
+    reader
 }
 
 priv fn Reader.remaining(r: Reader) -> u64 {
-    r.data.len() - r.at
+    assert r.at <= r.data.len()
+    let remaining = r.data.len() - r.at
+    assert remaining <= r.data.len()
+    remaining
 }
 
 priv fn Reader.u32_le(mut r: Reader) -> u32 fails { RequestError } {
-    if r.data.len() - r.at < 4 { fail RequestError.InsufficientData }
+    assert r.at <= r.data.len()
+    if r.remaining() < 4 { fail RequestError.InsufficientData }
     let value = std.bytes.load_u32_le(r.data, r.at)
     r.at += 4
+    assert r.at <= r.data.len()
     value
 }
 
 priv fn Reader.u64_le(mut r: Reader) -> u64 fails { RequestError } {
-    if r.data.len() - r.at < 8 { fail RequestError.InsufficientData }
+    assert r.at <= r.data.len()
+    if r.remaining() < 8 { fail RequestError.InsufficientData }
     let value = std.bytes.load_u64_le(r.data, r.at)
     r.at += 8
+    assert r.at <= r.data.len()
     value
 }
 
 priv fn Reader.i64_le(mut r: Reader) -> i64 fails { RequestError } {
-    if r.data.len() - r.at < 8 { fail RequestError.InsufficientData }
+    assert r.at <= r.data.len()
+    if r.remaining() < 8 { fail RequestError.InsufficientData }
     let value = std.bytes.load_i64_le(r.data, r.at)
     r.at += 8
+    assert r.at <= r.data.len()
     value
 }
 
-priv fn Reader.cstr(mut r: Reader) -> Vec<u8> fails { RequestError } {
-    let out: Vec<u8> = []
-    loop (i: u64 = r.at) {
-        if i >= r.data.len() { fail RequestError.InsufficientData }
-        let byte = r.data[i]
-        if byte == 0 {
-            r.at = i + 1
-            break out
+priv fn cstr_at(data: [u8], at: u64) -> ([u8], u64) from { data } fails { RequestError } {
+    assert at <= data.len()
+    let index = at
+    while index < data.len() {
+        assert index < data.len()
+        if data[index] == 0 {
+            let next = index + 1
+            assert next <= data.len()
+            return (data[at..index], next)
         }
-        out.push(byte)
-        continue(i + 1)
+        index += 1
     }
+    fail RequestError.InsufficientData
 }
 
-priv fn Reader.rest(mut r: Reader) -> Vec<u8> {
-    let out = r.data[r.at..].to_vec()
-    r.at = r.data.len()
-    out
+priv fn rest_at(data: [u8], at: u64) -> [u8] from { data } {
+    assert at <= data.len()
+    let rest = data[at..]
+    assert rest.len() == data.len() - at
+    rest
 }
 
-priv fn Reader.take(mut r: Reader, count: u64) -> Vec<u8> fails { RequestError } {
-    if count > r.remaining() { fail RequestError.InsufficientData }
-    let out = r.data[r.at..r.at + count].to_vec()
-    r.at += count
-    out
+priv fn take_at(
+    data: [u8],
+    at: u64,
+    count: u64,
+) -> ([u8], u64) from { data } fails { RequestError } {
+    assert at <= data.len()
+    if count > data.len() - at { fail RequestError.InsufficientData }
+    assert count <= data.len() - at
+    let next = at + count
+    assert next <= data.len()
+    let taken = data[at..next]
+    assert taken.len() == count
+    (taken, next)
+}
+
+priv fn signed_bits(value: u32) -> i32 {
+    let signed = value.to_i32()
+    assert signed.to_u32() == value
+    assert signed.to_u64() == value.to_u64()
+    signed
 }
 
 priv fn timestamp(seconds: i64, nanoseconds: u32) -> bfuser.values.Timestamp {
     let clamped = if nanoseconds > 999_999_999 { 999_999_999 } else { nanoseconds }
+    assert clamped <= 999_999_999
+    assert clamped == nanoseconds || clamped == 999_999_999
     bfuser.values.Timestamp { seconds, nanoseconds: std.time.Nano(clamped) }
 }
 
 priv fn valid_off_t(value: u64) -> u64 fails { RequestError } {
     if value > std.i64.MAX.to_u64() { fail RequestError.InvalidOffset }
+    assert value <= std.i64.MAX.to_u64()
+    assert value.to_i64() >= 0
     value
 }
 
-priv struct ParsedExtensions {
-    groups: Vec<u32>,
-    contexts: Vec<bfuser.filesystem.SecurityContext>,
+priv fn align8_bytes(value: u64) -> u64 fails { RequestError } {
+    if value > std.u64.MAX - 7 { fail RequestError.MalformedExtensions }
+    let aligned = ((value + 7) / 8) * 8
+    assert aligned >= value
+    assert aligned % 8 == 0
+    aligned
 }
 
-priv fn parse_security_contexts(body: [u8], count: u32) -> Vec<bfuser.filesystem.SecurityContext> fails { RequestError } {
-    let out: Vec<bfuser.filesystem.SecurityContext> = []
-    let r = Reader.new(body)
-    loop (i: u32 = 0) {
-        if i >= count { break }
-        let record_size = match try r.u32_le() {
-            .Ok(value) => value,
-            .Err(_) => fail RequestError.MalformedExtensions,
-        }
-        let _padding = match try r.u32_le() {
-            .Ok(value) => value,
-            .Err(_) => fail RequestError.MalformedExtensions,
-        }
-        let name = match try r.cstr() {
-            .Ok(value) => value,
-            .Err(_) => fail RequestError.MalformedExtensions,
-        }
-        let value = match try r.take(record_size.to_u64()) {
-            .Ok(value) => value,
-            .Err(_) => fail RequestError.MalformedExtensions,
-        }
+priv fn malformed_u32(mut r: Reader) -> u32 fails { RequestError } {
+    assert r.at <= r.data.len()
+    let result: Result<u32, RequestError> = try r.u32_le()
+    match result {
+        .Ok(value) => {
+            assert value <= std.u32.MAX
+            value
+        },
+        .Err(_) => fail RequestError.MalformedExtensions,
+    }
+}
+
+priv fn malformed_cstr(data: [u8], at: u64) -> ([u8], u64) from { data } fails { RequestError } {
+    assert at <= data.len()
+    let result: Result<([u8], u64), RequestError> = try cstr_at(data, at)
+    match result {
+        .Ok(value) => {
+            assert value.1 <= data.len()
+            value
+        },
+        .Err(_) => fail RequestError.MalformedExtensions,
+    }
+}
+
+priv fn malformed_take(
+    data: [u8],
+    at: u64,
+    count: u64,
+) -> ([u8], u64) from { data } fails { RequestError } {
+    assert at <= data.len()
+    assert count <= std.u64.MAX
+    let result: Result<([u8], u64), RequestError> = try take_at(data, at, count)
+    match result {
+        .Ok(value) => value,
+        .Err(_) => fail RequestError.MalformedExtensions,
+    }
+}
+
+priv fn parse_security_contexts(
+    body: [u8],
+    count: u32,
+    mut scratch: DecodeScratch,
+    store: bool,
+) -> () fails { RequestError } {
+    let before = scratch.security_contexts.len()
+    assert before <= scratch.security_contexts_max
+    let required = count.to_u64()
+    if store {
+        let remaining_capacity = scratch.security_contexts_max - before
+        if required > remaining_capacity { fail RequestError.TooManySecurityContexts }
+        assert required <= remaining_capacity
+    }
+    let reader = Reader.new(body)
+    let index: u32 = 0
+    while index < count {
+        assert index < count
+        let record_size = malformed_u32(mut reader)?
+        let _padding = malformed_u32(mut reader)?
+        let (name, next_name) = malformed_cstr(body, reader.at)?
+        reader.at = next_name
+        assert reader.at <= body.len()
+        let (value, next_value) = malformed_take(body, reader.at, record_size.to_u64())?
+        reader.at = next_value
+        assert reader.at <= body.len()
         let consumed = 8 + name.len() + 1 + value.len()
-        let skip = align8(consumed) - consumed
+        assert consumed >= 9
+        let aligned = align8_bytes(consumed)?
+        let skip = aligned - consumed
         if skip > 0 {
-            if r.remaining() >= skip {
-                let _pad = match try r.take(skip) {
-                    .Ok(value) => value,
-                    .Err(_) => fail RequestError.MalformedExtensions,
-                }
+            if reader.remaining() >= skip {
+                reader.at += skip
             } else {
-                if i + 1 < count { fail RequestError.MalformedExtensions }
-                r.at = r.data.len()
+                if index + 1 < count { fail RequestError.MalformedExtensions }
+                reader.at = body.len()
             }
         }
-        out.push(bfuser.filesystem.SecurityContext { name: move name, value: move value })
-        continue(i + 1)
+        assert reader.at <= body.len()
+        if store {
+            assert scratch.security_contexts.len() < scratch.security_contexts_max
+            scratch.security_contexts.push(SecurityContextView { name, value })
+        }
+        index += 1
     }
-    out
+    assert reader.at <= body.len()
+    if store { assert scratch.security_contexts.len() == before + required }
 }
 
-priv fn align8(value: u64) -> u64 {
-    ((value + 7) / 8) * 8
+priv fn parse_groups(body: [u8], mut scratch: DecodeScratch) -> () fails { RequestError } {
+    assert scratch.groups.len() <= scratch.groups_max
+    if body.len() < 4 { return }
+    let count = std.bytes.load_u32_le(body, 0).to_u64()
+    let available = body.len() - 4
+    if count > available / 4 { return }
+    let before = scratch.groups.len()
+    if count > scratch.groups_max - before { fail RequestError.TooManyGroups }
+    assert count <= scratch.groups_max - before
+    let index: u64 = 0
+    while index < count {
+        assert index < count
+        let offset = 4 + index * 4
+        assert offset + 4 <= body.len()
+        scratch.groups.push(std.bytes.load_u32_le(body, offset))
+        index += 1
+    }
+    assert scratch.groups.len() == before + count
+    assert scratch.groups.len() <= scratch.groups_max
 }
 
-priv fn parse_extensions(extensions: [u8]) -> ParsedExtensions fails { RequestError } {
-    let groups: Vec<u32> = []
-    let contexts: Vec<bfuser.filesystem.SecurityContext> = []
-    let seen_secctx = false
+priv fn parse_extensions(
+    extensions: [u8],
+    mut scratch: DecodeScratch,
+) -> () fails { RequestError } {
+    scratch.groups.clear()
+    scratch.security_contexts.clear()
+    assert scratch.groups.len() == 0
+    assert scratch.security_contexts.len() == 0
+    let seen_security = false
     let seen_groups = false
     let at: u64 = 0
-    loop (at: u64 = at) {
-        if at >= extensions.len() { break }
+    while at < extensions.len() {
+        assert at < extensions.len()
         let remaining = extensions.len() - at
         if remaining < 8 { fail RequestError.MalformedExtensions }
         let size = std.bytes.load_u32_le(extensions, at).to_u64()
         let type_ = std.bytes.load_u32_le(extensions, at + 4)
-        if size < 8 || size > remaining { fail RequestError.MalformedExtensions }
-        let next = align8(size)
+        if size < 8 { fail RequestError.MalformedExtensions }
+        if size > remaining { fail RequestError.MalformedExtensions }
+        let next = align8_bytes(size)?
         if next > remaining { fail RequestError.MalformedExtensions }
         let body = extensions[at + 8..at + size]
         if type_ <= FUSE_MAX_NR_SECCTX {
-            let parsed = parse_security_contexts(body, type_)?
-            if !seen_secctx {
-                for context in move parsed { contexts.push(context) }
-                seen_secctx = true
-            }
+            let store = !seen_security
+            parse_security_contexts(body, type_, mut scratch, store)?
+            if store { seen_security = true }
         } else if type_ == FUSE_EXT_GROUPS {
             if !seen_groups {
                 seen_groups = true
-                if body.len() >= 4 {
-                    let count = std.bytes.load_u32_le(body, 0).to_u64()
-                    if count * 4 <= body.len() - 4 {
-                        for i in 0..count {
-                            groups.push(std.bytes.load_u32_le(body, 4 + i * 4))
-                        }
-                    }
-                }
+                parse_groups(body, mut scratch)?
             }
         }
-        continue(at + next)
+        assert next >= 8
+        let next_at = at + next
+        assert next_at <= extensions.len()
+        at = next_at
     }
-    ParsedExtensions { groups: move groups, contexts: move contexts }
+    assert at == extensions.len()
+    assert scratch.security_contexts.len() <= scratch.security_contexts_max
 }
 
 @derive(Copy, Eq)
@@ -321,6 +540,1125 @@ pub struct InitRequest {
     pub offered: bfuser.flags.InitFlags,
 }
 
+pub enum OperationView {
+    Init(InitRequest),
+    Destroy,
+    Interrupt { target: bfuser.values.RequestId },
+    Forget { lookups: u64 },
+    BatchForget { nodes: [bfuser.filesystem.Forget] },
+    Lookup { name: [u8] },
+    GetAttr { handle: Option<bfuser.values.FileHandle> },
+    SetAttr {
+        handle: Option<bfuser.values.FileHandle>,
+        changes: bfuser.values.SetAttr,
+        kill_suid_gid: bool,
+    },
+    Statx { handle: Option<bfuser.values.FileHandle>, mask: bfuser.flags.StatxMask },
+    ReadLink,
+    SymLink {
+        name: [u8],
+        target: [u8],
+        owner: bfuser.values.Owner,
+        security_contexts: [SecurityContextView],
+    },
+    MkNod { creation: CreationView, name: [u8], kind: bfuser.values.FileType, rdev: u32 },
+    MkDir { creation: CreationView, name: [u8] },
+    Unlink { name: [u8] },
+    RmDir { name: [u8] },
+    Rename {
+        new_parent: bfuser.values.INodeNo,
+        name: [u8],
+        new_name: [u8],
+        flags: bfuser.flags.RenameFlags,
+        owner: Option<bfuser.values.Owner>,
+    },
+    Link { ino: bfuser.values.INodeNo, new_name: [u8] },
+    Open { flags: bfuser.flags.OpenFlags, kill_suid_gid: bool },
+    Read {
+        file: bfuser.filesystem.FilePosition,
+        size: u32,
+        flags: bfuser.flags.OpenFlags,
+        lock_owner: Option<bfuser.values.LockOwner>,
+    },
+    Write {
+        file: bfuser.filesystem.FilePosition,
+        data: [u8],
+        write_flags: bfuser.flags.WriteFlags,
+        flags: bfuser.flags.OpenFlags,
+        lock_owner: Option<bfuser.values.LockOwner>,
+    },
+    Flush { handle: bfuser.values.FileHandle, lock_owner: bfuser.values.LockOwner },
+    Release {
+        handle: bfuser.values.FileHandle,
+        flags: bfuser.flags.OpenFlags,
+        lock_owner: Option<bfuser.values.LockOwner>,
+        flush: bool,
+    },
+    FSync { handle: bfuser.values.FileHandle, datasync: bool },
+    StatFs,
+    SetXAttr {
+        name: [u8],
+        value: [u8],
+        flags: bfuser.flags.XattrFlags,
+        ext_flags: bfuser.flags.SetXattrExtFlags,
+        kill_sgid: bool,
+    },
+    GetXAttr { name: [u8], size: u32 },
+    ListXAttr { size: u32 },
+    RemoveXAttr { name: [u8] },
+    OpenDir { flags: bfuser.flags.OpenFlags },
+    ReadDir { dir: bfuser.filesystem.DirectoryPosition, size: u32 },
+    ReadDirPlus { dir: bfuser.filesystem.DirectoryPosition, size: u32 },
+    ReleaseDir { handle: bfuser.values.FileHandle, flags: bfuser.flags.OpenFlags },
+    FSyncDir { handle: bfuser.values.FileHandle, datasync: bool },
+    GetLk {
+        handle: bfuser.values.FileHandle,
+        owner: bfuser.values.LockOwner,
+        range: bfuser.filesystem.LockRange,
+        lock_type: bfuser.flags.LockType,
+    },
+    SetLk { handle: bfuser.values.FileHandle, lock: bfuser.filesystem.SetLock, flock: bool },
+    Access { mask: bfuser.flags.AccessFlags },
+    Create {
+        creation: CreationView,
+        name: [u8],
+        flags: bfuser.flags.OpenFlags,
+        kill_suid_gid: bool,
+    },
+    BMap { block_size: u32, block: u64 },
+    IoCtl {
+        handle: bfuser.values.FileHandle,
+        flags: bfuser.flags.IoctlFlags,
+        cmd: u32,
+        input: [u8],
+        out_size: u32,
+    },
+    Poll {
+        handle: bfuser.values.FileHandle,
+        events: bfuser.flags.PollEvents,
+        wake_handle: Option<bfuser.filesystem.PollHandle>,
+    },
+    NotifyReply { data: [u8] },
+    FAllocate {
+        file: bfuser.filesystem.FilePosition,
+        length: u64,
+        mode: bfuser.flags.FallocateFlags,
+    },
+    Lseek { file: bfuser.filesystem.FilePosition, whence: bfuser.flags.Whence },
+    CopyFileRange {
+        source: bfuser.filesystem.FilePosition,
+        destination: bfuser.filesystem.FilePosition,
+        length: u64,
+        flags: bfuser.flags.CopyFileRangeFlags,
+        wide: bool,
+    },
+    SyncFs,
+    TmpFile {
+        creation: CreationView,
+        flags: bfuser.flags.OpenFlags,
+        kill_suid_gid: bool,
+    },
+}
+
+/// Borrowed request view whose payload slices point into the source frame or decode scratch.
+pub struct RequestView {
+    pub header: RequestHeader,
+    pub context: bfuser.filesystem.RequestContext,
+    pub operation: OperationView,
+}
+
+pub fn RequestView.id(request: RequestView) -> bfuser.values.RequestId {
+    let id = request.header.unique
+    assert id == request.context.id
+    assert request.header.unique == request.context.id
+    id
+}
+
+pub fn RequestView.nodeid(request: RequestView) -> bfuser.values.INodeNo {
+    let nodeid = request.header.nodeid
+    assert nodeid == request.header.nodeid
+    assert nodeid.value <= std.u64.MAX
+    nodeid
+}
+
+priv fn owner_for(header: RequestHeader, groups: [u32]) -> bfuser.values.Owner {
+    assert groups.len() <= std.u64.MAX
+    let supplementary: Option<u32> = if groups.len() > 0 { .Some(groups[0]) } else { .None }
+    if supplementary is .Some(group) { assert group == groups[0] }
+    let owner = bfuser.values.Owner {
+        uid: header.uid,
+        gid: header.gid,
+        supplementary_gid: supplementary,
+    }
+    assert owner.uid == header.uid
+    assert owner.gid == header.gid
+    owner
+}
+
+priv fn creation_view(
+    header: RequestHeader,
+    mode: u32,
+    umask: u32,
+    owner: bfuser.values.Owner,
+    contexts: [SecurityContextView],
+) -> CreationView from { contexts } {
+    assert contexts.len() <= DECODE_SECURITY_CONTEXTS_MAX
+    let creation = CreationView {
+        parent: header.nodeid,
+        mode: bfuser.flags.Mode.permissions_of(mode),
+        umask: bfuser.flags.Mode.permissions_of(umask),
+        owner,
+        security_contexts: contexts,
+    }
+    assert creation.parent == header.nodeid
+    assert creation.security_contexts.len() == contexts.len()
+    creation
+}
+
+priv fn decode_open_handle(flags: u32, fh: u64) -> Option<bfuser.values.FileHandle> {
+    let getattr = bfuser.flags.GetattrFlags { bits: flags }
+    let has_handle = getattr.contains(bfuser.flags.GetattrFlags.FUSE_GETATTR_FH)
+    let handle: Option<bfuser.values.FileHandle> = if has_handle {
+        .Some(bfuser.values.FileHandle { value: fh })
+    } else {
+        .None
+    }
+    assert handle.is_some() == has_handle
+    if handle is .Some(value) { assert value.value == fh }
+    handle
+}
+
+priv fn parse_getattr(arguments: [u8]) -> OperationView fails { RequestError } {
+    let reader = Reader.new(arguments)
+    let flags = reader.u32_le()?
+    let _dummy = reader.u32_le()?
+    let fh = reader.u64_le()?
+    assert reader.at == 16
+    assert reader.at <= arguments.len()
+    let result = OperationView.GetAttr { handle: decode_open_handle(flags, fh) }
+    assert result is .GetAttr(_)
+    result
+}
+
+priv fn parse_setattr(arguments: [u8]) -> OperationView fails { RequestError } {
+    let reader = Reader.new(arguments)
+    let valid = bfuser.flags.FattrFlags { bits: reader.u32_le()? }
+    let _padding = reader.u32_le()?
+    let fh = reader.u64_le()?
+    let size = reader.u64_le()?
+    let _lock_owner = reader.u64_le()?
+    let atime_sec = reader.i64_le()?
+    let mtime_sec = reader.i64_le()?
+    let ctime_sec = reader.i64_le()?
+    let atime_nsec = reader.u32_le()?
+    let mtime_nsec = reader.u32_le()?
+    let ctime_nsec = reader.u32_le()?
+    let mode = reader.u32_le()?
+    let _unused4 = reader.u32_le()?
+    let uid = reader.u32_le()?
+    let gid = reader.u32_le()?
+    let _unused5 = reader.u32_le()?
+    let changes = bfuser.values.SetAttr.default()
+    if valid.contains(bfuser.flags.FattrFlags.FATTR_MODE) {
+        changes.mode = .Some(bfuser.flags.Mode.permissions_of(mode))
+    }
+    if valid.contains(bfuser.flags.FattrFlags.FATTR_UID) { changes.uid = .Some(uid) }
+    if valid.contains(bfuser.flags.FattrFlags.FATTR_GID) { changes.gid = .Some(gid) }
+    if valid.contains(bfuser.flags.FattrFlags.FATTR_SIZE) { changes.size = .Some(size) }
+    if valid.contains(bfuser.flags.FattrFlags.FATTR_ATIME) {
+        if valid.contains(bfuser.flags.FattrFlags.FATTR_ATIME_NOW) {
+            changes.atime = .Some(.Now)
+        } else {
+            changes.atime = .Some(.SpecificTime(timestamp(atime_sec, atime_nsec)))
+        }
+    }
+    if valid.contains(bfuser.flags.FattrFlags.FATTR_MTIME) {
+        if valid.contains(bfuser.flags.FattrFlags.FATTR_MTIME_NOW) {
+            changes.mtime = .Some(.Now)
+        } else {
+            changes.mtime = .Some(.SpecificTime(timestamp(mtime_sec, mtime_nsec)))
+        }
+    }
+    if valid.contains(bfuser.flags.FattrFlags.FATTR_CTIME) {
+        changes.ctime = .Some(timestamp(ctime_sec, ctime_nsec))
+    }
+    let handle: Option<bfuser.values.FileHandle> =
+        if valid.contains(bfuser.flags.FattrFlags.FATTR_FH) {
+        Option.Some(bfuser.values.FileHandle { value: fh })
+    } else {
+        Option.None
+    }
+    let kill_suid_gid = valid.contains(bfuser.flags.FattrFlags.FATTR_KILL_SUIDGID)
+    assert reader.at == 88
+    assert reader.at <= arguments.len()
+    OperationView.SetAttr { handle, changes, kill_suid_gid }
+}
+
+priv fn parse_symlink(
+    arguments: [u8],
+    owner: bfuser.values.Owner,
+    mut scratch: DecodeScratch,
+) -> OperationView from { arguments, scratch } fails { RequestError } {
+    let reader = Reader.new(arguments)
+    assert reader.at == 0
+    let (name, next_name) = cstr_at(arguments, reader.at)?
+    let (target, next_target) = cstr_at(arguments, next_name)?
+    assert next_name <= next_target
+    assert next_target <= arguments.len()
+    let contexts = scratch.security_contexts.view_of()
+    assert contexts.len() <= scratch.security_contexts_max
+    OperationView.SymLink { name, target, owner, security_contexts: contexts }
+}
+
+priv fn parse_mknod(
+    header: RequestHeader,
+    arguments: [u8],
+    owner: bfuser.values.Owner,
+    mut scratch: DecodeScratch,
+) -> OperationView from { arguments, scratch } fails { RequestError } {
+    let reader = Reader.new(arguments)
+    let mode = reader.u32_le()?
+    let rdev = reader.u32_le()?
+    let umask = reader.u32_le()?
+    let _padding = reader.u32_le()?
+    assert reader.at == 16
+    let (name, next) = cstr_at(arguments, reader.at)?
+    assert next <= arguments.len()
+    let kind = match bfuser.values.FileType.from_linux_mode(mode) {
+        .Some(kind) => kind,
+        .None => fail RequestError.InvalidFileType,
+    }
+    let type_bits = mode & 0xffff_f000
+    if type_bits != 0 { assert kind.to_linux_mode() == type_bits }
+    let contexts = scratch.security_contexts.view_of()
+    let creation = creation_view(header, mode, umask, owner, contexts)
+    assert creation.parent == header.nodeid
+    OperationView.MkNod { creation, name, kind, rdev }
+}
+
+priv fn parse_mkdir(
+    header: RequestHeader,
+    arguments: [u8],
+    owner: bfuser.values.Owner,
+    mut scratch: DecodeScratch,
+) -> OperationView from { arguments, scratch } fails { RequestError } {
+    let reader = Reader.new(arguments)
+    let mode = reader.u32_le()?
+    let umask = reader.u32_le()?
+    assert reader.at == 8
+    let (name, next) = cstr_at(arguments, reader.at)?
+    assert next <= arguments.len()
+    let contexts = scratch.security_contexts.view_of()
+    let creation = creation_view(header, mode, umask, owner, contexts)
+    assert creation.parent == header.nodeid
+    assert creation.security_contexts.len() == contexts.len()
+    OperationView.MkDir { creation, name }
+}
+
+priv fn parse_rename(arguments: [u8]) -> OperationView fails { RequestError } {
+    let reader = Reader.new(arguments)
+    let new_parent = bfuser.values.INodeNo { value: reader.u64_le()? }
+    assert reader.at == 8
+    let (name, next_name) = cstr_at(arguments, reader.at)?
+    let (new_name, next_new_name) = cstr_at(arguments, next_name)?
+    assert next_name <= next_new_name
+    assert next_new_name <= arguments.len()
+    let result = OperationView.Rename {
+        new_parent,
+        name,
+        new_name,
+        flags: bfuser.flags.RenameFlags.empty(),
+        owner: .None,
+    }
+    result
+}
+
+priv fn parse_link(arguments: [u8]) -> OperationView fails { RequestError } {
+    let reader = Reader.new(arguments)
+    let ino = bfuser.values.INodeNo { value: reader.u64_le()? }
+    assert reader.at == 8
+    let (new_name, next) = cstr_at(arguments, reader.at)?
+    assert next <= arguments.len()
+    assert new_name.len() <= arguments.len()
+    let result = OperationView.Link { ino, new_name }
+    result
+}
+
+priv fn parse_open(arguments: [u8]) -> OperationView fails { RequestError } {
+    let reader = Reader.new(arguments)
+    let flags = reader.u32_le()?
+    let open_flags = bfuser.flags.OpenInFlags { bits: reader.u32_le()? }
+    assert reader.at == 8
+    assert reader.at <= arguments.len()
+    let result = OperationView.Open {
+        flags: bfuser.flags.OpenFlags { bits: signed_bits(flags) },
+        kill_suid_gid: open_flags.contains(bfuser.flags.OpenInFlags.FUSE_OPEN_KILL_SUIDGID),
+    }
+    result
+}
+
+priv fn parse_read(header: RequestHeader, arguments: [u8]) -> OperationView fails { RequestError } {
+    let reader = Reader.new(arguments)
+    let fh = reader.u64_le()?
+    let offset = valid_off_t(reader.u64_le()?)?
+    let size = reader.u32_le()?
+    let read_flags = bfuser.flags.ReadFlags { bits: reader.u32_le()? }
+    let lock_owner = reader.u64_le()?
+    let flags = reader.u32_le()?
+    let _padding = reader.u32_le()?
+    let owner_value: Option<bfuser.values.LockOwner> =
+        if read_flags.contains(bfuser.flags.ReadFlags.FUSE_READ_LOCKOWNER) {
+        .Some(bfuser.values.LockOwner { value: lock_owner })
+    } else {
+        .None
+    }
+    assert reader.at == 40
+    assert reader.at <= arguments.len()
+    OperationView.Read {
+        file: bfuser.filesystem.FilePosition {
+            ino: header.nodeid,
+            handle: bfuser.values.FileHandle { value: fh },
+            offset,
+        },
+        size,
+        flags: bfuser.flags.OpenFlags { bits: signed_bits(flags) },
+        lock_owner: owner_value,
+    }
+}
+
+priv fn parse_write(
+    header: RequestHeader,
+    arguments: [u8],
+) -> OperationView fails { RequestError } {
+    let reader = Reader.new(arguments)
+    let fh = reader.u64_le()?
+    let raw_offset = reader.i64_le()?
+    if raw_offset < 0 { fail RequestError.InvalidOffset }
+    assert raw_offset >= 0
+    let offset = valid_off_t(raw_offset.to_u64())?
+    let size = reader.u32_le()?
+    let write_flags = bfuser.flags.WriteFlags { bits: reader.u32_le()? }
+    let lock_owner = reader.u64_le()?
+    let flags = reader.u32_le()?
+    let _padding = reader.u32_le()?
+    let data = rest_at(arguments, reader.at)
+    if data.len() != size.to_u64() { fail RequestError.InsufficientData }
+    assert data.len() == size.to_u64()
+    let owner_value: Option<bfuser.values.LockOwner> =
+        if write_flags.contains(bfuser.flags.WriteFlags.FUSE_WRITE_LOCKOWNER) {
+        .Some(bfuser.values.LockOwner { value: lock_owner })
+    } else {
+        .None
+    }
+    OperationView.Write {
+        file: bfuser.filesystem.FilePosition {
+            ino: header.nodeid,
+            handle: bfuser.values.FileHandle { value: fh },
+            offset,
+        },
+        data,
+        write_flags,
+        flags: bfuser.flags.OpenFlags { bits: signed_bits(flags) },
+        lock_owner: owner_value,
+    }
+}
+
+priv fn parse_release(arguments: [u8]) -> OperationView fails { RequestError } {
+    let reader = Reader.new(arguments)
+    let fh = reader.u64_le()?
+    let flags = reader.u32_le()?
+    let release_flags = bfuser.flags.ReleaseFlags { bits: reader.u32_le()? }
+    let lock_owner = reader.u64_le()?
+    let lock: Option<bfuser.values.LockOwner> =
+        if release_flags.contains(bfuser.flags.ReleaseFlags.FUSE_RELEASE_FLOCK_UNLOCK) {
+        .Some(bfuser.values.LockOwner { value: lock_owner })
+    } else {
+        .None
+    }
+    assert reader.at == 24
+    assert reader.at <= arguments.len()
+    OperationView.Release {
+        handle: bfuser.values.FileHandle { value: fh },
+        flags: bfuser.flags.OpenFlags { bits: signed_bits(flags) },
+        lock_owner: lock,
+        flush: release_flags.contains(bfuser.flags.ReleaseFlags.FUSE_RELEASE_FLUSH),
+    }
+}
+
+priv fn parse_fsync(arguments: [u8]) -> OperationView fails { RequestError } {
+    let reader = Reader.new(arguments)
+    let fh = reader.u64_le()?
+    let fsync_flags = bfuser.flags.FsyncFlags { bits: reader.u32_le()? }
+    let _padding = reader.u32_le()?
+    assert reader.at == 16
+    assert reader.at <= arguments.len()
+    OperationView.FSync {
+        handle: bfuser.values.FileHandle { value: fh },
+        datasync: fsync_flags.contains(bfuser.flags.FsyncFlags.FUSE_FSYNC_FDATASYNC),
+    }
+}
+
+priv fn parse_setxattr(
+    arguments: [u8],
+    negotiated: bfuser.flags.InitFlags,
+) -> OperationView fails { RequestError } {
+    let reader = Reader.new(arguments)
+    let size = reader.u32_le()?
+    let flags = reader.u32_le()?
+    let ext_flags = if negotiated.contains(bfuser.flags.InitFlags.FUSE_SETXATTR_EXT) {
+        let bits = reader.u32_le()?
+        let _padding = reader.u32_le()?
+        bfuser.flags.SetXattrExtFlags { bits }
+    } else {
+        bfuser.flags.SetXattrExtFlags.empty()
+    }
+    let (name, next_name) = cstr_at(arguments, reader.at)?
+    let value = rest_at(arguments, next_name)
+    if value.len() != size.to_u64() { fail RequestError.InsufficientData }
+    assert value.len() == size.to_u64()
+    assert next_name <= arguments.len()
+    OperationView.SetXAttr {
+        name,
+        value,
+        flags: bfuser.flags.XattrFlags { bits: signed_bits(flags) },
+        ext_flags,
+        kill_sgid: ext_flags.contains(bfuser.flags.SetXattrExtFlags.FUSE_SETXATTR_ACL_KILL_SGID),
+    }
+}
+
+priv fn parse_getxattr(arguments: [u8]) -> OperationView fails { RequestError } {
+    let reader = Reader.new(arguments)
+    let size = reader.u32_le()?
+    let _padding = reader.u32_le()?
+    assert reader.at == 8
+    let (name, next) = cstr_at(arguments, reader.at)?
+    assert next <= arguments.len()
+    let result = OperationView.GetXAttr { name, size }
+    result
+}
+
+priv fn parse_listxattr(arguments: [u8]) -> OperationView fails { RequestError } {
+    let reader = Reader.new(arguments)
+    let size = reader.u32_le()?
+    let _padding = reader.u32_le()?
+    assert reader.at <= arguments.len()
+    let result = OperationView.ListXAttr { size }
+    assert result is .ListXAttr(_)
+    result
+}
+
+priv fn parse_flush(arguments: [u8]) -> OperationView fails { RequestError } {
+    let reader = Reader.new(arguments)
+    let fh = reader.u64_le()?
+    let _unused = reader.u32_le()?
+    let _padding = reader.u32_le()?
+    let owner_value = reader.u64_le()?
+    assert reader.at == 24
+    assert reader.at <= arguments.len()
+    OperationView.Flush {
+        handle: bfuser.values.FileHandle { value: fh },
+        lock_owner: bfuser.values.LockOwner { value: owner_value },
+    }
+}
+
+priv fn parse_init(arguments: [u8]) -> OperationView fails { RequestError } {
+    if arguments.len() < INIT_IN_MIN_SIZE { fail RequestError.InsufficientData }
+    assert arguments.len() >= INIT_IN_MIN_SIZE
+    let major = std.bytes.load_u32_le(arguments, 0)
+    let minor = std.bytes.load_u32_le(arguments, 4)
+    let max_readahead = std.bytes.load_u32_le(arguments, 8)
+    let flags = std.bytes.load_u32_le(arguments, 12)
+    let flags2 = if arguments.len() >= 20 {
+        std.bytes.load_u32_le(arguments, 16)
+    } else {
+        0
+    }
+    let low = bfuser.flags.InitFlags { bits: flags.to_u64() }
+    let offered = if low.contains(bfuser.flags.InitFlags.FUSE_INIT_EXT) {
+        bfuser.flags.InitFlags { bits: flags.to_u64() | (flags2.to_u64() << 32) }
+    } else {
+        low
+    }
+    assert offered.contains(low)
+    assert max_readahead <= std.u32.MAX
+    OperationView.Init(InitRequest {
+        version: bfuser.values.Version { major, minor },
+        max_readahead,
+        offered,
+    })
+}
+
+priv fn parse_opendir(arguments: [u8]) -> OperationView fails { RequestError } {
+    let reader = Reader.new(arguments)
+    let flags = reader.u32_le()?
+    let _open_flags = reader.u32_le()?
+    assert reader.at <= arguments.len()
+    let result = OperationView.OpenDir {
+        flags: bfuser.flags.OpenFlags { bits: signed_bits(flags) },
+    }
+    assert result is .OpenDir(_)
+    result
+}
+
+priv fn parse_readdir(
+    header: RequestHeader,
+    arguments: [u8],
+) -> OperationView fails { RequestError } {
+    let reader = Reader.new(arguments)
+    let fh = reader.u64_le()?
+    let offset = reader.u64_le()?
+    let size = reader.u32_le()?
+    let _read_flags = reader.u32_le()?
+    let _lock_owner = reader.u64_le()?
+    let _flags = reader.u32_le()?
+    let _padding = reader.u32_le()?
+    assert reader.at == 40
+    assert reader.at <= arguments.len()
+    OperationView.ReadDir {
+        dir: bfuser.filesystem.DirectoryPosition {
+            ino: header.nodeid,
+            handle: bfuser.values.FileHandle { value: fh },
+            cookie: bfuser.filesystem.DirectoryCookie { value: offset },
+        },
+        size,
+    }
+}
+
+priv fn parse_readdir_plus(
+    header: RequestHeader,
+    arguments: [u8],
+) -> OperationView fails { RequestError } {
+    let reader = Reader.new(arguments)
+    let fh = reader.u64_le()?
+    let offset = reader.u64_le()?
+    let size = reader.u32_le()?
+    let _read_flags = reader.u32_le()?
+    let _lock_owner = reader.u64_le()?
+    let _flags = reader.u32_le()?
+    let _padding = reader.u32_le()?
+    assert reader.at <= arguments.len()
+    assert header.nodeid.value <= std.u64.MAX
+    OperationView.ReadDirPlus {
+        dir: bfuser.filesystem.DirectoryPosition {
+            ino: header.nodeid,
+            handle: bfuser.values.FileHandle { value: fh },
+            cookie: bfuser.filesystem.DirectoryCookie { value: offset },
+        },
+        size,
+    }
+}
+
+priv fn parse_releasedir(arguments: [u8]) -> OperationView fails { RequestError } {
+    let reader = Reader.new(arguments)
+    let fh = reader.u64_le()?
+    let flags = reader.u32_le()?
+    let _release_flags = reader.u32_le()?
+    let _lock_owner = reader.u64_le()?
+    assert reader.at == 24
+    assert reader.at <= arguments.len()
+    let result = OperationView.ReleaseDir {
+        handle: bfuser.values.FileHandle { value: fh },
+        flags: bfuser.flags.OpenFlags { bits: signed_bits(flags) },
+    }
+    result
+}
+
+priv fn parse_fsyncdir(arguments: [u8]) -> OperationView fails { RequestError } {
+    let reader = Reader.new(arguments)
+    let fh = reader.u64_le()?
+    let fsync_flags = bfuser.flags.FsyncFlags { bits: reader.u32_le()? }
+    let _padding = reader.u32_le()?
+    assert reader.at == 16
+    assert reader.at <= arguments.len()
+    OperationView.FSyncDir {
+        handle: bfuser.values.FileHandle { value: fh },
+        datasync: fsync_flags.contains(bfuser.flags.FsyncFlags.FUSE_FSYNC_FDATASYNC),
+    }
+}
+
+priv fn parse_getlk(arguments: [u8]) -> OperationView fails { RequestError } {
+    let reader = Reader.new(arguments)
+    let fh = reader.u64_le()?
+    let owner_value = reader.u64_le()?
+    let start = reader.u64_le()?
+    let end = reader.u64_le()?
+    let raw_type = signed_bits(reader.u32_le()?)
+    let _pid = reader.u32_le()?
+    let _lk_flags = reader.u32_le()?
+    let _padding = reader.u32_le()?
+    let lock_type = match bfuser.flags.LockType.from_linux(raw_type) {
+        .Some(lock_type) => lock_type,
+        .None => fail RequestError.InvalidLockType,
+    }
+    assert lock_type.to_linux() == raw_type
+    assert reader.at <= arguments.len()
+    OperationView.GetLk {
+        handle: bfuser.values.FileHandle { value: fh },
+        owner: bfuser.values.LockOwner { value: owner_value },
+        range: bfuser.filesystem.LockRange { start, end },
+        lock_type,
+    }
+}
+
+priv fn parse_setlk(opcode: Opcode, arguments: [u8]) -> OperationView fails { RequestError } {
+    assert opcode.bits == 32 || opcode.bits == 33
+    let wait = opcode.bits == 33
+    let reader = Reader.new(arguments)
+    let fh = reader.u64_le()?
+    let owner_value = reader.u64_le()?
+    let start = reader.u64_le()?
+    let end = reader.u64_le()?
+    let raw_type = signed_bits(reader.u32_le()?)
+    let pid = reader.u32_le()?
+    let lk_flags = reader.u32_le()?
+    let _padding = reader.u32_le()?
+    let lock_type = match bfuser.flags.LockType.from_linux(raw_type) {
+        .Some(lock_type) => lock_type,
+        .None => fail RequestError.InvalidLockType,
+    }
+    assert lock_type.to_linux() == raw_type
+    OperationView.SetLk {
+        handle: bfuser.values.FileHandle { value: fh },
+        lock: bfuser.filesystem.SetLock {
+            owner: bfuser.values.LockOwner { value: owner_value },
+            range: bfuser.filesystem.LockRange { start, end },
+            lock_type,
+            pid,
+            wait,
+        },
+        flock: (lk_flags & FUSE_LK_FLOCK) != 0,
+    }
+}
+
+priv fn parse_access(arguments: [u8]) -> OperationView fails { RequestError } {
+    let reader = Reader.new(arguments)
+    let mask = signed_bits(reader.u32_le()?)
+    let _padding = reader.u32_le()?
+    assert reader.at == 8
+    assert reader.at <= arguments.len()
+    let result = OperationView.Access { mask: bfuser.flags.AccessFlags { bits: mask } }
+    result
+}
+
+priv fn parse_create(
+    header: RequestHeader,
+    arguments: [u8],
+    owner: bfuser.values.Owner,
+    mut scratch: DecodeScratch,
+) -> OperationView from { arguments, scratch } fails { RequestError } {
+    let reader = Reader.new(arguments)
+    let flags = signed_bits(reader.u32_le()?)
+    let mode = reader.u32_le()?
+    let umask = reader.u32_le()?
+    let open_flags = bfuser.flags.OpenInFlags { bits: reader.u32_le()? }
+    assert reader.at == 16
+    let (name, next) = cstr_at(arguments, reader.at)?
+    assert next <= arguments.len()
+    let contexts = scratch.security_contexts.view_of()
+    let creation = creation_view(header, mode, umask, owner, contexts)
+    assert creation.parent == header.nodeid
+    OperationView.Create {
+        creation,
+        name,
+        flags: bfuser.flags.OpenFlags { bits: flags },
+        kill_suid_gid: open_flags.contains(bfuser.flags.OpenInFlags.FUSE_OPEN_KILL_SUIDGID),
+    }
+}
+
+priv fn parse_interrupt(arguments: [u8]) -> OperationView fails { RequestError } {
+    let reader = Reader.new(arguments)
+    let value = reader.u64_le()?
+    assert reader.at == 8
+    assert reader.at <= arguments.len()
+    let result = OperationView.Interrupt { target: bfuser.values.RequestId { value } }
+    result
+}
+
+priv fn parse_bmap(arguments: [u8]) -> OperationView fails { RequestError } {
+    let reader = Reader.new(arguments)
+    let block = reader.u64_le()?
+    let block_size = reader.u32_le()?
+    let _padding = reader.u32_le()?
+    assert reader.at == 16
+    assert reader.at <= arguments.len()
+    let result = OperationView.BMap { block_size, block }
+    result
+}
+
+priv fn parse_ioctl(arguments: [u8]) -> OperationView fails { RequestError } {
+    let reader = Reader.new(arguments)
+    let fh = reader.u64_le()?
+    let flags = bfuser.flags.IoctlFlags { bits: reader.u32_le()? }
+    let cmd = reader.u32_le()?
+    let _arg = reader.u64_le()?
+    let in_size = reader.u32_le()?
+    let out_size = reader.u32_le()?
+    let data = rest_at(arguments, reader.at)
+    if in_size.to_u64() > data.len() { fail RequestError.InsufficientData }
+    assert in_size.to_u64() <= data.len()
+    let input = data[0..in_size.to_u64()]
+    assert input.len() == in_size.to_u64()
+    OperationView.IoCtl {
+        handle: bfuser.values.FileHandle { value: fh },
+        flags,
+        cmd,
+        input,
+        out_size,
+    }
+}
+
+priv fn parse_poll(arguments: [u8]) -> OperationView fails { RequestError } {
+    let reader = Reader.new(arguments)
+    let fh = reader.u64_le()?
+    let kh = reader.u64_le()?
+    let flags = bfuser.flags.PollFlags { bits: reader.u32_le()? }
+    let events = reader.u32_le()?
+    let wake_handle: Option<bfuser.filesystem.PollHandle> =
+        if flags.contains(bfuser.flags.PollFlags.FUSE_POLL_SCHEDULE_NOTIFY) {
+            .Some(bfuser.filesystem.PollHandle { value: kh })
+        } else {
+            .None
+        }
+    assert reader.at == 24
+    assert reader.at <= arguments.len()
+    OperationView.Poll {
+        handle: bfuser.values.FileHandle { value: fh },
+        events: bfuser.flags.PollEvents { bits: events },
+        wake_handle,
+    }
+}
+
+priv fn parse_batch_forget(
+    arguments: [u8],
+    mut scratch: DecodeScratch,
+) -> OperationView from { arguments, scratch } fails { RequestError } {
+    let reader = Reader.new(arguments)
+    let count = reader.u32_le()?
+    let _dummy = reader.u32_le()?
+    let required = count.to_u64()
+    if required > scratch.batch_forget_max { fail RequestError.TooManyBatchForget }
+    assert required <= scratch.batch_forget_max
+    scratch.batch_forget.clear()
+    assert scratch.batch_forget.len() == 0
+    let index: u64 = 0
+    while index < required {
+        assert index < required
+        let ino = bfuser.values.INodeNo { value: reader.u64_le()? }
+        let lookups = reader.u64_le()?
+        assert scratch.batch_forget.len() < scratch.batch_forget_max
+        scratch.batch_forget.push(bfuser.filesystem.Forget { ino, lookups })
+        index += 1
+    }
+    assert scratch.batch_forget.len() == required
+    let nodes = scratch.batch_forget.view_of()
+    assert nodes.len() == required
+    OperationView.BatchForget { nodes }
+}
+
+priv fn parse_fallocate(
+    header: RequestHeader,
+    arguments: [u8],
+) -> OperationView fails { RequestError } {
+    let reader = Reader.new(arguments)
+    let fh = reader.u64_le()?
+    let offset = valid_off_t(reader.u64_le()?)?
+    let length = valid_off_t(reader.u64_le()?)?
+    let mode = signed_bits(reader.u32_le()?)
+    let _padding = reader.u32_le()?
+    assert reader.at == 32
+    assert reader.at <= arguments.len()
+    OperationView.FAllocate {
+        file: bfuser.filesystem.FilePosition {
+            ino: header.nodeid,
+            handle: bfuser.values.FileHandle { value: fh },
+            offset,
+        },
+        length,
+        mode: bfuser.flags.FallocateFlags { bits: mode },
+    }
+}
+
+priv fn parse_rename2(
+    header: RequestHeader,
+    arguments: [u8],
+    owner: bfuser.values.Owner,
+) -> OperationView fails { RequestError } {
+    let reader = Reader.new(arguments)
+    let new_parent = bfuser.values.INodeNo { value: reader.u64_le()? }
+    let flags = bfuser.flags.RenameFlags { bits: reader.u32_le()? }
+    let _padding = reader.u32_le()?
+    assert reader.at == 16
+    let (name, next_name) = cstr_at(arguments, reader.at)?
+    let (new_name, next_new_name) = cstr_at(arguments, next_name)?
+    assert next_new_name <= arguments.len()
+    let whiteout_owner: Option<bfuser.values.Owner> =
+        if flags.contains(bfuser.flags.RenameFlags.RENAME_WHITEOUT) {
+            if header.uid == std.u32.MAX {
+                .None
+            } else if header.gid == std.u32.MAX {
+                .None
+            } else {
+                .Some(owner)
+            }
+        } else {
+            .None
+        }
+    assert whiteout_owner is .None || flags.contains(bfuser.flags.RenameFlags.RENAME_WHITEOUT)
+    OperationView.Rename {
+        new_parent,
+        name,
+        new_name,
+        flags,
+        owner: whiteout_owner,
+    }
+}
+
+priv fn parse_lseek(
+    header: RequestHeader,
+    arguments: [u8],
+) -> OperationView fails { RequestError } {
+    let reader = Reader.new(arguments)
+    let fh = reader.u64_le()?
+    let raw_offset = reader.i64_le()?
+    let raw_whence = signed_bits(reader.u32_le()?)
+    let _padding = reader.u32_le()?
+    let whence = match bfuser.flags.Whence.from_linux(raw_whence) {
+        .Some(whence) => whence,
+        .None => fail RequestError.InvalidWhence,
+    }
+    if raw_offset < 0 { fail RequestError.NegativeSeekOffset }
+    assert raw_offset >= 0
+    assert reader.at == 24
+    OperationView.Lseek {
+        file: bfuser.filesystem.FilePosition {
+            ino: header.nodeid,
+            handle: bfuser.values.FileHandle { value: fh },
+            offset: raw_offset.to_u64(),
+        },
+        whence,
+    }
+}
+
+priv fn parse_copy_file_range(
+    header: RequestHeader,
+    opcode: Opcode,
+    arguments: [u8],
+) -> OperationView fails { RequestError } {
+    let reader = Reader.new(arguments)
+    let fh_in = reader.u64_le()?
+    let raw_off_in = reader.i64_le()?
+    let nodeid_out = bfuser.values.INodeNo { value: reader.u64_le()? }
+    let fh_out = reader.u64_le()?
+    let raw_off_out = reader.i64_le()?
+    let length = reader.u64_le()?
+    let flags = reader.u64_le()?
+    if raw_off_in < 0 { fail RequestError.InvalidOffset }
+    if raw_off_out < 0 { fail RequestError.InvalidOffset }
+    assert raw_off_in >= 0
+    assert raw_off_out >= 0
+    let off_in = valid_off_t(raw_off_in.to_u64())?
+    let off_out = valid_off_t(raw_off_out.to_u64())?
+    OperationView.CopyFileRange {
+        source: bfuser.filesystem.FilePosition {
+            ino: header.nodeid,
+            handle: bfuser.values.FileHandle { value: fh_in },
+            offset: off_in,
+        },
+        destination: bfuser.filesystem.FilePosition {
+            ino: nodeid_out,
+            handle: bfuser.values.FileHandle { value: fh_out },
+            offset: off_out,
+        },
+        length,
+        flags: bfuser.flags.CopyFileRangeFlags { bits: flags },
+        wide: opcode.bits == 53,
+    }
+}
+
+priv fn parse_syncfs(arguments: [u8]) -> OperationView fails { RequestError } {
+    let reader = Reader.new(arguments)
+    let _padding = reader.u64_le()?
+    assert reader.at <= arguments.len()
+    let result = OperationView.SyncFs
+    assert result is .SyncFs
+    result
+}
+
+priv fn parse_tmpfile(
+    header: RequestHeader,
+    arguments: [u8],
+    owner: bfuser.values.Owner,
+    mut scratch: DecodeScratch,
+) -> OperationView from { arguments, scratch } fails { RequestError } {
+    let reader = Reader.new(arguments)
+    let flags = signed_bits(reader.u32_le()?)
+    let mode = reader.u32_le()?
+    let umask = reader.u32_le()?
+    let open_flags = bfuser.flags.OpenInFlags { bits: reader.u32_le()? }
+    let (placeholder, next) = cstr_at(arguments, reader.at)?
+    assert next <= arguments.len()
+    assert placeholder.len() <= std.u64.MAX
+    let contexts = scratch.security_contexts.view_of()
+    let creation = creation_view(header, mode, umask, owner, contexts)
+    assert creation.parent == header.nodeid
+    OperationView.TmpFile {
+        creation,
+        flags: bfuser.flags.OpenFlags { bits: flags },
+        kill_suid_gid: open_flags.contains(bfuser.flags.OpenInFlags.FUSE_OPEN_KILL_SUIDGID),
+    }
+}
+
+priv fn parse_statx(arguments: [u8]) -> OperationView fails { RequestError } {
+    let reader = Reader.new(arguments)
+    let flags = reader.u32_le()?
+    let _reserved = reader.u32_le()?
+    let fh = reader.u64_le()?
+    let _sx_flags = reader.u32_le()?
+    let sx_mask = reader.u32_le()?
+    assert reader.at == 24
+    assert reader.at <= arguments.len()
+    OperationView.Statx {
+        handle: decode_open_handle(flags, fh),
+        mask: bfuser.flags.StatxMask { bits: sx_mask },
+    }
+}
+
+priv fn parse_single_name(arguments: [u8]) -> [u8] from { arguments } fails { RequestError } {
+    let reader = Reader.new(arguments)
+    let (name, next) = cstr_at(arguments, reader.at)?
+    assert next <= arguments.len()
+    assert name.len() <= arguments.len()
+    name
+}
+
+priv fn parse_forget_operation(arguments: [u8]) -> OperationView fails { RequestError } {
+    let reader = Reader.new(arguments)
+    let lookups = reader.u64_le()?
+    assert reader.at <= arguments.len()
+    assert reader.at == 8
+    OperationView.Forget { lookups }
+}
+
+priv fn parse_operation(
+    header: RequestHeader,
+    opcode: Opcode,
+    arguments: [u8],
+    negotiated: bfuser.flags.InitFlags,
+    owner: bfuser.values.Owner,
+    mut scratch: DecodeScratch,
+) -> OperationView from { arguments, scratch } fails { RequestError } {
+    let result = match opcode.bits {
+        1 => OperationView.Lookup { name: parse_single_name(arguments)? },
+        2 => parse_forget_operation(arguments)?,
+        3 => parse_getattr(arguments)?,
+        4 => parse_setattr(arguments)?,
+        5 => OperationView.ReadLink,
+        6 => parse_symlink(arguments, owner, mut scratch)?,
+        8 => parse_mknod(header, arguments, owner, mut scratch)?,
+        9 => parse_mkdir(header, arguments, owner, mut scratch)?,
+        10 => OperationView.Unlink { name: parse_single_name(arguments)? },
+        11 => OperationView.RmDir { name: parse_single_name(arguments)? },
+        12 => parse_rename(arguments)?,
+        13 => parse_link(arguments)?,
+        14 => parse_open(arguments)?,
+        15 => parse_read(header, arguments)?,
+        16 => parse_write(header, arguments)?,
+        17 => OperationView.StatFs,
+        18 => parse_release(arguments)?,
+        20 => parse_fsync(arguments)?,
+        21 => parse_setxattr(arguments, negotiated)?,
+        22 => parse_getxattr(arguments)?,
+        23 => parse_listxattr(arguments)?,
+        24 => OperationView.RemoveXAttr { name: parse_single_name(arguments)? },
+        25 => parse_flush(arguments)?,
+        26 => parse_init(arguments)?,
+        27 => parse_opendir(arguments)?,
+        28 => parse_readdir(header, arguments)?,
+        29 => parse_releasedir(arguments)?,
+        30 => parse_fsyncdir(arguments)?,
+        31 => parse_getlk(arguments)?,
+        32 | 33 => parse_setlk(opcode, arguments)?,
+        34 => parse_access(arguments)?,
+        35 => parse_create(header, arguments, owner, mut scratch)?,
+        36 => parse_interrupt(arguments)?,
+        37 => parse_bmap(arguments)?,
+        38 => OperationView.Destroy,
+        39 => parse_ioctl(arguments)?,
+        40 => parse_poll(arguments)?,
+        41 => OperationView.NotifyReply { data: rest_at(arguments, 0) },
+        42 => parse_batch_forget(arguments, mut scratch)?,
+        43 => parse_fallocate(header, arguments)?,
+        44 => parse_readdir_plus(header, arguments)?,
+        45 => parse_rename2(header, arguments, owner)?,
+        46 => parse_lseek(header, arguments)?,
+        47 | 53 => parse_copy_file_range(header, opcode, arguments)?,
+        50 => parse_syncfs(arguments)?,
+        51 => parse_tmpfile(header, arguments, owner, mut scratch)?,
+        52 => parse_statx(arguments)?,
+        _ => fail RequestError.UnknownOpcode(opcode.bits),
+    }
+    assert header.len >= REQUEST_HEADER_SIZE.to_u32()
+    assert arguments.len() <= std.u64.MAX
+    result
+}
+
+/// Decode one request without heap allocation, borrowing payload slices from `data`
+/// and fixed scratch tables for groups, security contexts, and batch forget records.
+pub fn parse_request_view(
+    data: [u8],
+    negotiated: bfuser.flags.InitFlags,
+    mut scratch: DecodeScratch,
+) -> RequestView from { data, scratch } fails { RequestError } {
+    let header = RequestHeader.decode(data)?
+    if header.len < REQUEST_HEADER_SIZE.to_u32() { fail RequestError.InvalidHeaderLength }
+    let frame_len = header.len.to_u64()
+    assert frame_len >= REQUEST_HEADER_SIZE
+    if data.len() < frame_len { fail RequestError.ShortRead }
+    assert frame_len <= data.len()
+    let payload = data[REQUEST_HEADER_SIZE..frame_len]
+    let extension_len = header.total_extlen.to_u64() * 8
+    if extension_len > payload.len() { fail RequestError.MalformedExtensions }
+    assert extension_len <= payload.len()
+    let argument_len = payload.len() - extension_len
+    let arguments = payload[0..argument_len]
+    let extensions = payload[argument_len..]
+    scratch.reset()
+    parse_extensions(extensions, mut scratch)?
+    let owner = owner_for(header, scratch.groups.view_of())
+    let hidden = negotiated.contains(bfuser.flags.InitFlags.FUSE_ALLOW_IDMAP)
+    let uid: Option<u32> = if hidden {
+        .None
+    } else if header.uid == std.u32.MAX {
+        .None
+    } else {
+        .Some(header.uid)
+    }
+    let gid: Option<u32> = if hidden {
+        .None
+    } else if header.gid == std.u32.MAX {
+        .None
+    } else {
+        .Some(header.gid)
+    }
+    let context = bfuser.filesystem.RequestContext {
+        id: header.unique,
+        uid,
+        gid,
+        pid: header.pid,
+    }
+    assert context.id == header.unique
+    let operation = parse_operation(
+        header,
+        header.opcode,
+        arguments,
+        negotiated,
+        owner,
+        mut scratch,
+    )?
+    RequestView { header, context, operation }
+}
+
+/// Owned request and operation records retained for the legacy allocation path.
 pub enum Operation {
     Init(InitRequest),
     Destroy,
@@ -329,7 +1667,11 @@ pub enum Operation {
     BatchForget { nodes: Vec<bfuser.filesystem.Forget> },
     Lookup { name: Vec<u8> },
     GetAttr { handle: Option<bfuser.values.FileHandle> },
-    SetAttr { handle: Option<bfuser.values.FileHandle>, changes: bfuser.values.SetAttr, kill_suid_gid: bool },
+    SetAttr {
+        handle: Option<bfuser.values.FileHandle>,
+        changes: bfuser.values.SetAttr,
+        kill_suid_gid: bool,
+    },
     Statx { handle: Option<bfuser.values.FileHandle>, mask: bfuser.flags.StatxMask },
     ReadLink,
     SymLink {
@@ -338,7 +1680,12 @@ pub enum Operation {
         owner: bfuser.values.Owner,
         security_contexts: Vec<bfuser.filesystem.SecurityContext>,
     },
-    MkNod { creation: bfuser.filesystem.Creation, name: Vec<u8>, kind: bfuser.values.FileType, rdev: u32 },
+    MkNod {
+        creation: bfuser.filesystem.Creation,
+        name: Vec<u8>,
+        kind: bfuser.values.FileType,
+        rdev: u32,
+    },
     MkDir { creation: bfuser.filesystem.Creation, name: Vec<u8> },
     Unlink { name: Vec<u8> },
     RmDir { name: Vec<u8> },
@@ -444,648 +1791,297 @@ pub struct Request {
 }
 
 pub fn Request.id(request: Request) -> bfuser.values.RequestId {
-    request.header.unique
+    let id = request.header.unique
+    assert id == request.context.id
+    assert request.header.unique == request.context.id
+    id
 }
 
 pub fn Request.nodeid(request: Request) -> bfuser.values.INodeNo {
-    request.header.nodeid
+    let nodeid = request.header.nodeid
+    assert nodeid == request.header.nodeid
+    assert nodeid.value <= std.u64.MAX
+    nodeid
 }
 
-priv fn owner_for(header: RequestHeader, groups: [u32]) -> bfuser.values.Owner {
-    let supplementary: Option<u32> = if groups.len() > 0 { .Some(groups[0]) } else { .None }
-    bfuser.values.Owner { uid: header.uid, gid: header.gid, supplementary_gid: supplementary }
-}
-
-priv fn creation_for(
-    header: RequestHeader,
-    mode: u32,
-    umask: u32,
-    owner: bfuser.values.Owner,
-    move contexts: Vec<bfuser.filesystem.SecurityContext>,
-) -> bfuser.filesystem.Creation {
-    bfuser.filesystem.Creation {
-        parent: header.nodeid,
-        mode: bfuser.flags.Mode.permissions_of(mode),
-        umask: bfuser.flags.Mode.permissions_of(umask),
-        owner,
-        security_contexts: move contexts,
+priv fn own_contexts(contexts: [SecurityContextView]) -> Vec<bfuser.filesystem.SecurityContext> {
+    let out: Vec<bfuser.filesystem.SecurityContext> = Vec.with_capacity(contexts.len())
+    let index: u64 = 0
+    while index < contexts.len() {
+        assert index < contexts.len()
+        let context = contexts[index]
+        out.push(bfuser.filesystem.SecurityContext {
+            name: context.name.to_vec(),
+            value: context.value.to_vec(),
+        })
+        index += 1
     }
+    assert out.len() == contexts.len()
+    assert out.len() <= std.u64.MAX
+    out
 }
 
-priv fn decode_open_handle(flags: u32, fh: u64) -> Option<bfuser.values.FileHandle> {
-    let getattr = bfuser.flags.GetattrFlags { bits: flags }
-    if getattr.contains(bfuser.flags.GetattrFlags.FUSE_GETATTR_FH) {
-        Option.Some(bfuser.values.FileHandle { value: fh })
-    } else {
-        Option.None
+priv fn own_creation(creation: CreationView) -> bfuser.filesystem.Creation {
+    let contexts = own_contexts(creation.security_contexts)
+    let owned = bfuser.filesystem.Creation {
+        parent: creation.parent,
+        mode: creation.mode,
+        umask: creation.umask,
+        owner: creation.owner,
+        security_contexts: contexts,
     }
+    assert owned.parent == creation.parent
+    assert owned.security_contexts.len() == creation.security_contexts.len()
+    owned
 }
 
-priv fn parse_operation(
-    header: RequestHeader,
-    opcode: Opcode,
-    arguments: [u8],
-    negotiated: bfuser.flags.InitFlags,
-    groups: [u32],
-    move contexts: Vec<bfuser.filesystem.SecurityContext>,
-) -> Operation fails { RequestError } {
-    let r = Reader.new(arguments)
-    let owner = owner_for(header, groups)
-    match opcode.bits {
-        1 => Operation.Lookup { name: r.cstr()? },
-        2 => Operation.Forget { lookups: r.u64_le()? },
-        3 => {
-            let flags = r.u32_le()?
-            let _dummy = r.u32_le()?
-            let fh = r.u64_le()?
-            Operation.GetAttr { handle: decode_open_handle(flags, fh) }
-        }
-        4 => {
-            let valid = bfuser.flags.FattrFlags { bits: r.u32_le()? }
-            let _padding = r.u32_le()?
-            let fh = r.u64_le()?
-            let size = r.u64_le()?
-            let _lock_owner = r.u64_le()?
-            let atime_sec = r.i64_le()?
-            let mtime_sec = r.i64_le()?
-            let ctime_sec = r.i64_le()?
-            let atime_nsec = r.u32_le()?
-            let mtime_nsec = r.u32_le()?
-            let ctime_nsec = r.u32_le()?
-            let mode = r.u32_le()?
-            let _unused4 = r.u32_le()?
-            let uid = r.u32_le()?
-            let gid = r.u32_le()?
-            let _unused5 = r.u32_le()?
-            let changes = bfuser.values.SetAttr.default()
-            if valid.contains(bfuser.flags.FattrFlags.FATTR_MODE) {
-                changes.mode = .Some(bfuser.flags.Mode.permissions_of(mode))
-            }
-            if valid.contains(bfuser.flags.FattrFlags.FATTR_UID) { changes.uid = .Some(uid) }
-            if valid.contains(bfuser.flags.FattrFlags.FATTR_GID) { changes.gid = .Some(gid) }
-            if valid.contains(bfuser.flags.FattrFlags.FATTR_SIZE) { changes.size = .Some(size) }
-            if valid.contains(bfuser.flags.FattrFlags.FATTR_ATIME) {
-                if valid.contains(bfuser.flags.FattrFlags.FATTR_ATIME_NOW) {
-                    changes.atime = .Some(.Now)
-                } else {
-                    changes.atime = .Some(.SpecificTime(timestamp(atime_sec, atime_nsec)))
-                }
-            }
-            if valid.contains(bfuser.flags.FattrFlags.FATTR_MTIME) {
-                if valid.contains(bfuser.flags.FattrFlags.FATTR_MTIME_NOW) {
-                    changes.mtime = .Some(.Now)
-                } else {
-                    changes.mtime = .Some(.SpecificTime(timestamp(mtime_sec, mtime_nsec)))
-                }
-            }
-            if valid.contains(bfuser.flags.FattrFlags.FATTR_CTIME) {
-                changes.ctime = .Some(timestamp(ctime_sec, ctime_nsec))
-            }
-            let handle: Option<bfuser.values.FileHandle> =
-                if valid.contains(bfuser.flags.FattrFlags.FATTR_FH) {
-                    Option.Some(bfuser.values.FileHandle { value: fh })
-                } else {
-                    Option.None
-                }
-            Operation.SetAttr {
-                handle,
-                changes,
-                kill_suid_gid: valid.contains(bfuser.flags.FattrFlags.FATTR_KILL_SUIDGID),
-            }
-        }
-        5 => Operation.ReadLink,
-        6 => {
-            let name = r.cstr()?
-            let target = r.cstr()?
-            Operation.SymLink {
-                name: move name,
-                target: move target,
+priv fn own_forgets(nodes: [bfuser.filesystem.Forget]) -> Vec<bfuser.filesystem.Forget> {
+    let out: Vec<bfuser.filesystem.Forget> = Vec.with_capacity(nodes.len())
+    let index: u64 = 0
+    while index < nodes.len() {
+        assert index < nodes.len()
+        out.push(nodes[index])
+        index += 1
+    }
+    assert out.len() == nodes.len()
+    assert out.len() <= std.u64.MAX
+    out
+}
+
+priv fn own_namespace_operation(view: OperationView) -> Option<Operation> {
+    match view {
+        .Lookup { name } => {
+            let copied = name.to_vec()
+            assert copied.len() == name.len()
+            .Some(Operation.Lookup { name: copied })
+        },
+        .GetAttr { handle } => .Some(Operation.GetAttr { handle }),
+        .SetAttr { handle, changes, kill_suid_gid } => .Some(Operation.SetAttr {
+            handle,
+            changes: changes.clone(),
+            kill_suid_gid,
+        }),
+        .Statx { handle, mask } => .Some(Operation.Statx { handle, mask }),
+        .ReadLink => .Some(Operation.ReadLink),
+        .SymLink { name, target, owner, security_contexts } => {
+            assert name.len() <= std.u64.MAX
+            assert target.len() <= std.u64.MAX
+            .Some(Operation.SymLink {
+                name: name.to_vec(),
+                target: target.to_vec(),
                 owner,
-                security_contexts: move contexts,
-            }
-        }
-        8 => {
-            let mode = r.u32_le()?
-            let rdev = r.u32_le()?
-            let umask = r.u32_le()?
-            let _padding = r.u32_le()?
-            let name = r.cstr()?
-            let kind = match bfuser.values.FileType.from_linux_mode(mode) {
-                .Some(kind) => kind,
-                .None => fail RequestError.InvalidFileType,
-            }
-            Operation.MkNod {
-                creation: creation_for(header, mode, umask, owner, move contexts),
-                name: move name,
-                kind,
-                rdev,
-            }
-        }
-        9 => {
-            let mode = r.u32_le()?
-            let umask = r.u32_le()?
-            let name = r.cstr()?
-            Operation.MkDir {
-                creation: creation_for(header, mode, umask, owner, move contexts),
-                name: move name,
-            }
-        }
-        10 => Operation.Unlink { name: r.cstr()? },
-        11 => Operation.RmDir { name: r.cstr()? },
-        12 => {
-            let new_parent = bfuser.values.INodeNo { value: r.u64_le()? }
-            let name = r.cstr()?
-            let new_name = r.cstr()?
-            Operation.Rename {
-                new_parent,
-                name: move name,
-                new_name: move new_name,
-                flags: bfuser.flags.RenameFlags.empty(),
-                owner: .None,
-            }
-        }
-        13 => {
-            let ino = bfuser.values.INodeNo { value: r.u64_le()? }
-            let new_name = r.cstr()?
-            Operation.Link { ino, new_name: move new_name }
-        }
-        14 => {
-            let flags = r.u32_le()?
-            let open_flags = bfuser.flags.OpenInFlags { bits: r.u32_le()? }
-            Operation.Open {
-                flags: bfuser.flags.OpenFlags { bits: flags.to_i32() },
-                kill_suid_gid: open_flags.contains(bfuser.flags.OpenInFlags.FUSE_OPEN_KILL_SUIDGID),
-            }
-        }
-        15 => {
-            let fh = r.u64_le()?
-            let offset = valid_off_t(r.u64_le()?)?
-            let size = r.u32_le()?
-            let read_flags = bfuser.flags.ReadFlags { bits: r.u32_le()? }
-            let lock_owner = r.u64_le()?
-            let flags = r.u32_le()?
-            let _padding = r.u32_le()?
-            let owner_value: Option<bfuser.values.LockOwner> =
-                if read_flags.contains(bfuser.flags.ReadFlags.FUSE_READ_LOCKOWNER) {
-                    .Some(bfuser.values.LockOwner { value: lock_owner })
-                } else {
-                    .None
-                }
-            Operation.Read {
-                file: bfuser.filesystem.FilePosition {
-                    ino: header.nodeid,
-                    handle: bfuser.values.FileHandle { value: fh },
-                    offset,
-                },
-                size,
-                flags: bfuser.flags.OpenFlags { bits: flags.to_i32() },
-                lock_owner: owner_value,
-            }
-        }
-        16 => {
-            let fh = r.u64_le()?
-            let raw_offset = r.i64_le()?
-            if raw_offset < 0 { fail RequestError.InvalidOffset }
-            let offset = valid_off_t(raw_offset.to_u64())?
-            let size = r.u32_le()?
-            let write_flags = bfuser.flags.WriteFlags { bits: r.u32_le()? }
-            let lock_owner = r.u64_le()?
-            let flags = r.u32_le()?
-            let _padding = r.u32_le()?
-            let data = r.rest()
-            if data.len() != size.to_u64() { fail RequestError.InsufficientData }
-            let owner_value: Option<bfuser.values.LockOwner> =
-                if write_flags.contains(bfuser.flags.WriteFlags.FUSE_WRITE_LOCKOWNER) {
-                    .Some(bfuser.values.LockOwner { value: lock_owner })
-                } else {
-                    .None
-                }
-            Operation.Write {
-                file: bfuser.filesystem.FilePosition {
-                    ino: header.nodeid,
-                    handle: bfuser.values.FileHandle { value: fh },
-                    offset,
-                },
-                data,
-                write_flags,
-                flags: bfuser.flags.OpenFlags { bits: flags.to_i32() },
-                lock_owner: owner_value,
-            }
-        }
-        17 => Operation.StatFs,
-        18 => {
-            let fh = r.u64_le()?
-            let flags = r.u32_le()?
-            let release_flags = bfuser.flags.ReleaseFlags { bits: r.u32_le()? }
-            let lock_owner = r.u64_le()?
-            let lock: Option<bfuser.values.LockOwner> =
-                if release_flags.contains(bfuser.flags.ReleaseFlags.FUSE_RELEASE_FLOCK_UNLOCK) {
-                    .Some(bfuser.values.LockOwner { value: lock_owner })
-                } else {
-                    .None
-                }
-            Operation.Release {
-                handle: bfuser.values.FileHandle { value: fh },
-                flags: bfuser.flags.OpenFlags { bits: flags.to_i32() },
-                lock_owner: lock,
-                flush: release_flags.contains(bfuser.flags.ReleaseFlags.FUSE_RELEASE_FLUSH),
-            }
-        }
-        20 => {
-            let fh = r.u64_le()?
-            let fsync_flags = bfuser.flags.FsyncFlags { bits: r.u32_le()? }
-            let _padding = r.u32_le()?
-            Operation.FSync {
-                handle: bfuser.values.FileHandle { value: fh },
-                datasync: fsync_flags.contains(bfuser.flags.FsyncFlags.FUSE_FSYNC_FDATASYNC),
-            }
-        }
-        21 => {
-            let size = r.u32_le()?
-            let flags = r.u32_le()?
-            let ext_flags = if negotiated.contains(bfuser.flags.InitFlags.FUSE_SETXATTR_EXT) {
-                let bits = r.u32_le()?
-                let _padding = r.u32_le()?
-                bfuser.flags.SetXattrExtFlags { bits }
-            } else {
-                bfuser.flags.SetXattrExtFlags.empty()
-            }
-            let name = r.cstr()?
-            let value = r.rest()
-            if value.len() != size.to_u64() { fail RequestError.InsufficientData }
-            Operation.SetXAttr {
-                name: move name,
-                value: move value,
-                flags: bfuser.flags.XattrFlags { bits: flags.to_i32() },
-                ext_flags,
-                kill_sgid: ext_flags.contains(bfuser.flags.SetXattrExtFlags.FUSE_SETXATTR_ACL_KILL_SGID),
-            }
-        }
-        22 => {
-            let size = r.u32_le()?
-            let _padding = r.u32_le()?
-            let name = r.cstr()?
-            Operation.GetXAttr { name: move name, size }
-        }
-        23 => {
-            let size = r.u32_le()?
-            let _padding = r.u32_le()?
-            Operation.ListXAttr { size }
-        }
-        24 => Operation.RemoveXAttr { name: r.cstr()? },
-        25 => {
-            let fh = r.u64_le()?
-            let _unused = r.u32_le()?
-            let _padding = r.u32_le()?
-            let owner_value = r.u64_le()?
-            Operation.Flush {
-                handle: bfuser.values.FileHandle { value: fh },
-                lock_owner: bfuser.values.LockOwner { value: owner_value },
-            }
-        }
-        26 => {
-            if arguments.len() < INIT_IN_MIN_SIZE { fail RequestError.InsufficientData }
-            let major = std.bytes.load_u32_le(arguments, 0)
-            let minor = std.bytes.load_u32_le(arguments, 4)
-            let max_readahead = std.bytes.load_u32_le(arguments, 8)
-            let flags = std.bytes.load_u32_le(arguments, 12)
-            let flags2 = if arguments.len() >= 20 {
-                std.bytes.load_u32_le(arguments, 16)
-            } else {
-                0
-            }
-            let low = bfuser.flags.InitFlags { bits: flags.to_u64() }
-            let offered = if low.contains(bfuser.flags.InitFlags.FUSE_INIT_EXT) {
-                bfuser.flags.InitFlags { bits: flags.to_u64() | (flags2.to_u64() << 32) }
-            } else {
-                low
-            }
-            Operation.Init(InitRequest {
-                version: bfuser.values.Version { major, minor },
-                max_readahead,
-                offered,
+                security_contexts: own_contexts(security_contexts),
             })
-        }
-        27 => {
-            let flags = r.u32_le()?
-            let _open_flags = r.u32_le()?
-            Operation.OpenDir { flags: bfuser.flags.OpenFlags { bits: flags.to_i32() } }
-        }
-        28 => {
-            let fh = r.u64_le()?
-            let offset = r.u64_le()?
-            let size = r.u32_le()?
-            let _read_flags = r.u32_le()?
-            let _lock_owner = r.u64_le()?
-            let _flags = r.u32_le()?
-            let _padding = r.u32_le()?
-            Operation.ReadDir {
-                dir: bfuser.filesystem.DirectoryPosition {
-                    ino: header.nodeid,
-                    handle: bfuser.values.FileHandle { value: fh },
-                    cookie: bfuser.filesystem.DirectoryCookie { value: offset },
-                },
-                size,
-            }
-        }
-        29 => {
-            let fh = r.u64_le()?
-            let flags = r.u32_le()?
-            let _release_flags = r.u32_le()?
-            let _lock_owner = r.u64_le()?
-            Operation.ReleaseDir {
-                handle: bfuser.values.FileHandle { value: fh },
-                flags: bfuser.flags.OpenFlags { bits: flags.to_i32() },
-            }
-        }
-        30 => {
-            let fh = r.u64_le()?
-            let fsync_flags = bfuser.flags.FsyncFlags { bits: r.u32_le()? }
-            let _padding = r.u32_le()?
-            Operation.FSyncDir {
-                handle: bfuser.values.FileHandle { value: fh },
-                datasync: fsync_flags.contains(bfuser.flags.FsyncFlags.FUSE_FSYNC_FDATASYNC),
-            }
-        }
-        31 => {
-            let fh = r.u64_le()?
-            let owner_value = r.u64_le()?
-            let start = r.u64_le()?
-            let end = r.u64_le()?
-            let raw_type = r.u32_le()?.to_i32()
-            let _pid = r.u32_le()?
-            let _lk_flags = r.u32_le()?
-            let _padding = r.u32_le()?
-            let lock_type = match bfuser.flags.LockType.from_linux(raw_type) {
-                .Some(lock_type) => lock_type,
-                .None => fail RequestError.InvalidLockType,
-            }
-            Operation.GetLk {
-                handle: bfuser.values.FileHandle { value: fh },
-                owner: bfuser.values.LockOwner { value: owner_value },
-                range: bfuser.filesystem.LockRange { start, end },
-                lock_type,
-            }
-        }
-        32 | 33 => {
-            let wait = opcode.bits == 33
-            let fh = r.u64_le()?
-            let owner_value = r.u64_le()?
-            let start = r.u64_le()?
-            let end = r.u64_le()?
-            let raw_type = r.u32_le()?.to_i32()
-            let pid = r.u32_le()?
-            let lk_flags = r.u32_le()?
-            let _padding = r.u32_le()?
-            let lock_type = match bfuser.flags.LockType.from_linux(raw_type) {
-                .Some(lock_type) => lock_type,
-                .None => fail RequestError.InvalidLockType,
-            }
-            Operation.SetLk {
-                handle: bfuser.values.FileHandle { value: fh },
-                lock: bfuser.filesystem.SetLock {
-                    owner: bfuser.values.LockOwner { value: owner_value },
-                    range: bfuser.filesystem.LockRange { start, end },
-                    lock_type,
-                    pid,
-                    wait,
-                },
-                flock: (lk_flags & FUSE_LK_FLOCK) != 0,
-            }
-        }
-        34 => {
-            let mask = r.u32_le()?.to_i32()
-            let _padding = r.u32_le()?
-            Operation.Access { mask: bfuser.flags.AccessFlags { bits: mask } }
-        }
-        35 => {
-            let flags = r.u32_le()?.to_i32()
-            let mode = r.u32_le()?
-            let umask = r.u32_le()?
-            let open_flags = bfuser.flags.OpenInFlags { bits: r.u32_le()? }
-            let name = r.cstr()?
-            Operation.Create {
-                creation: creation_for(header, mode, umask, owner, move contexts),
-                name: move name,
-                flags: bfuser.flags.OpenFlags { bits: flags },
-                kill_suid_gid: open_flags.contains(bfuser.flags.OpenInFlags.FUSE_OPEN_KILL_SUIDGID),
-            }
-        }
-        36 => Operation.Interrupt { target: bfuser.values.RequestId { value: r.u64_le()? } },
-        37 => {
-            let block = r.u64_le()?
-            let block_size = r.u32_le()?
-            let _padding = r.u32_le()?
-            Operation.BMap { block_size, block }
-        }
-        38 => Operation.Destroy,
-        39 => {
-            let fh = r.u64_le()?
-            let flags = bfuser.flags.IoctlFlags { bits: r.u32_le()? }
-            let cmd = r.u32_le()?
-            let _arg = r.u64_le()?
-            let in_size = r.u32_le()?
-            let out_size = r.u32_le()?
-            let data = r.rest()
-            if in_size.to_u64() > data.len() { fail RequestError.InsufficientData }
-            let input = data[0..in_size.to_u64()].to_vec()
-            Operation.IoCtl {
-                handle: bfuser.values.FileHandle { value: fh },
+        },
+        .MkNod { creation, name, kind, rdev } => .Some(Operation.MkNod {
+            creation: own_creation(creation),
+            name: name.to_vec(),
+            kind,
+            rdev,
+        }),
+        .MkDir { creation, name } => .Some(Operation.MkDir {
+            creation: own_creation(creation),
+            name: name.to_vec(),
+        }),
+        .Unlink { name } => .Some(Operation.Unlink { name: name.to_vec() }),
+        .RmDir { name } => .Some(Operation.RmDir { name: name.to_vec() }),
+        .Rename { new_parent, name, new_name, flags, owner } => .Some(Operation.Rename {
+            new_parent,
+            name: name.to_vec(),
+            new_name: new_name.to_vec(),
+            flags,
+            owner,
+        }),
+        .Link { ino, new_name } => .Some(Operation.Link { ino, new_name: new_name.to_vec() }),
+        _ => .None,
+    }
+}
+
+priv fn own_io_operation(view: OperationView) -> Option<Operation> {
+    match view {
+        .Init(init) => .Some(Operation.Init(init)),
+        .Destroy => .Some(Operation.Destroy),
+        .Interrupt { target } => .Some(Operation.Interrupt { target }),
+        .Forget { lookups } => .Some(Operation.Forget { lookups }),
+        .BatchForget { nodes } => .Some(Operation.BatchForget { nodes: own_forgets(nodes) }),
+        .Open { flags, kill_suid_gid } => .Some(Operation.Open { flags, kill_suid_gid }),
+        .Read { file, size, flags, lock_owner } => .Some(Operation.Read {
+            file,
+            size,
+            flags,
+            lock_owner,
+        }),
+        .Write { file, data, write_flags, flags, lock_owner } => {
+            let copied = data.to_vec()
+            assert copied.len() == data.len()
+            assert copied.len() <= std.u64.MAX
+            .Some(Operation.Write {
+                file,
+                data: copied,
+                write_flags,
+                flags,
+                lock_owner,
+            })
+        },
+        .Flush { handle, lock_owner } => .Some(Operation.Flush { handle, lock_owner }),
+        .Release { handle, flags, lock_owner, flush } => .Some(Operation.Release {
+            handle,
+            flags,
+            lock_owner,
+            flush,
+        }),
+        .FSync { handle, datasync } => .Some(Operation.FSync { handle, datasync }),
+        .StatFs => .Some(Operation.StatFs),
+        .SetXAttr { name, value, flags, ext_flags, kill_sgid } => {
+            let copied_name = name.to_vec()
+            let copied_value = value.to_vec()
+            assert copied_name.len() == name.len()
+            assert copied_value.len() == value.len()
+            .Some(Operation.SetXAttr {
+                name: copied_name,
+                value: copied_value,
+                flags,
+                ext_flags,
+                kill_sgid,
+            })
+        },
+        .GetXAttr { name, size } => .Some(Operation.GetXAttr { name: name.to_vec(), size }),
+        .ListXAttr { size } => .Some(Operation.ListXAttr { size }),
+        .RemoveXAttr { name } => .Some(Operation.RemoveXAttr { name: name.to_vec() }),
+        .OpenDir { flags } => .Some(Operation.OpenDir { flags }),
+        .ReadDir { dir, size } => .Some(Operation.ReadDir { dir, size }),
+        .ReadDirPlus { dir, size } => .Some(Operation.ReadDirPlus { dir, size }),
+        .ReleaseDir { handle, flags } => .Some(Operation.ReleaseDir { handle, flags }),
+        .FSyncDir { handle, datasync } => .Some(Operation.FSyncDir { handle, datasync }),
+        _ => .None,
+    }
+}
+
+priv fn own_misc_operation(view: OperationView) -> Option<Operation> {
+    match view {
+        .GetLk { handle, owner, range, lock_type } => .Some(Operation.GetLk {
+            handle,
+            owner,
+            range,
+            lock_type,
+        }),
+        .SetLk { handle, lock, flock } => .Some(Operation.SetLk { handle, lock, flock }),
+        .Access { mask } => .Some(Operation.Access { mask }),
+        .Create { creation, name, flags, kill_suid_gid } => .Some(Operation.Create {
+            creation: own_creation(creation),
+            name: name.to_vec(),
+            flags,
+            kill_suid_gid,
+        }),
+        .BMap { block_size, block } => .Some(Operation.BMap { block_size, block }),
+        .IoCtl { handle, flags, cmd, input, out_size } => {
+            let copied = input.to_vec()
+            assert copied.len() == input.len()
+            assert copied.len() <= std.u64.MAX
+            .Some(Operation.IoCtl {
+                handle,
                 flags,
                 cmd,
-                input: move input,
+                input: copied,
                 out_size,
-            }
-        }
-        40 => {
-            let fh = r.u64_le()?
-            let kh = r.u64_le()?
-            let flags = bfuser.flags.PollFlags { bits: r.u32_le()? }
-            let events = r.u32_le()?
-            let wake_handle: Option<bfuser.filesystem.PollHandle> =
-                if flags.contains(bfuser.flags.PollFlags.FUSE_POLL_SCHEDULE_NOTIFY) {
-                    .Some(bfuser.filesystem.PollHandle { value: kh })
-                } else {
-                    .None
-                }
-            Operation.Poll {
-                handle: bfuser.values.FileHandle { value: fh },
-                events: bfuser.flags.PollEvents { bits: events },
-                wake_handle,
-            }
-        }
-        41 => Operation.NotifyReply { data: r.rest() },
-        42 => {
-            let count = r.u32_le()?
-            let _dummy = r.u32_le()?
-            let nodes: Vec<bfuser.filesystem.Forget> = []
-            for _ in 0..count {
-                let ino = bfuser.values.INodeNo { value: r.u64_le()? }
-                let lookups = r.u64_le()?
-                nodes.push(bfuser.filesystem.Forget { ino, lookups })
-            }
-            Operation.BatchForget { nodes: move nodes }
-        }
-        43 => {
-            let fh = r.u64_le()?
-            let offset = valid_off_t(r.u64_le()?)?
-            let length = valid_off_t(r.u64_le()?)?
-            let mode = r.u32_le()?.to_i32()
-            let _padding = r.u32_le()?
-            Operation.FAllocate {
-                file: bfuser.filesystem.FilePosition {
-                    ino: header.nodeid,
-                    handle: bfuser.values.FileHandle { value: fh },
-                    offset,
-                },
+            })
+        },
+        .Poll { handle, events, wake_handle } => .Some(Operation.Poll {
+            handle,
+            events,
+            wake_handle,
+        }),
+        .NotifyReply { data } => {
+            let copied = data.to_vec()
+            assert copied.len() == data.len()
+            assert copied.len() <= std.u64.MAX
+            .Some(Operation.NotifyReply { data: copied })
+        },
+        .FAllocate { file, length, mode } => .Some(Operation.FAllocate { file, length, mode }),
+        .Lseek { file, whence } => .Some(Operation.Lseek { file, whence }),
+        .CopyFileRange { source, destination, length, flags, wide } => {
+            .Some(Operation.CopyFileRange {
+                source,
+                destination,
                 length,
-                mode: bfuser.flags.FallocateFlags { bits: mode },
-            }
-        }
-        44 => {
-            let fh = r.u64_le()?
-            let offset = r.u64_le()?
-            let size = r.u32_le()?
-            let _read_flags = r.u32_le()?
-            let _lock_owner = r.u64_le()?
-            let _flags = r.u32_le()?
-            let _padding = r.u32_le()?
-            Operation.ReadDirPlus {
-                dir: bfuser.filesystem.DirectoryPosition {
-                    ino: header.nodeid,
-                    handle: bfuser.values.FileHandle { value: fh },
-                    cookie: bfuser.filesystem.DirectoryCookie { value: offset },
-                },
-                size,
-            }
-        }
-        45 => {
-            let new_parent = bfuser.values.INodeNo { value: r.u64_le()? }
-            let flags = bfuser.flags.RenameFlags { bits: r.u32_le()? }
-            let _padding = r.u32_le()?
-            let name = r.cstr()?
-            let new_name = r.cstr()?
-            let whiteout_owner: Option<bfuser.values.Owner> =
-                if flags.contains(bfuser.flags.RenameFlags.RENAME_WHITEOUT)
-                    && header.uid != std.u32.MAX
-                    && header.gid != std.u32.MAX
-                {
-                    .Some(owner)
-                } else {
-                    .None
-                }
-            Operation.Rename {
-                new_parent,
-                name: move name,
-                new_name: move new_name,
                 flags,
-                owner: whiteout_owner,
-            }
-        }
-        46 => {
-            let fh = r.u64_le()?
-            let raw_offset = r.i64_le()?
-            let raw_whence = r.u32_le()?.to_i32()
-            let _padding = r.u32_le()?
-            let whence = match bfuser.flags.Whence.from_linux(raw_whence) {
-                .Some(whence) => whence,
-                .None => fail RequestError.InvalidWhence,
-            }
-            if raw_offset < 0 { fail RequestError.NegativeSeekOffset }
-            Operation.Lseek {
-                file: bfuser.filesystem.FilePosition {
-                    ino: header.nodeid,
-                    handle: bfuser.values.FileHandle { value: fh },
-                    offset: raw_offset.to_u64(),
-                },
-                whence,
-            }
-        }
-        47 | 53 => {
-            let fh_in = r.u64_le()?
-            let raw_off_in = r.i64_le()?
-            let nodeid_out = bfuser.values.INodeNo { value: r.u64_le()? }
-            let fh_out = r.u64_le()?
-            let raw_off_out = r.i64_le()?
-            let length = r.u64_le()?
-            let flags = r.u64_le()?
-            if raw_off_in < 0 || raw_off_out < 0 { fail RequestError.InvalidOffset }
-            let off_in = valid_off_t(raw_off_in.to_u64())?
-            let off_out = valid_off_t(raw_off_out.to_u64())?
-            Operation.CopyFileRange {
-                source: bfuser.filesystem.FilePosition {
-                    ino: header.nodeid,
-                    handle: bfuser.values.FileHandle { value: fh_in },
-                    offset: off_in,
-                },
-                destination: bfuser.filesystem.FilePosition {
-                    ino: nodeid_out,
-                    handle: bfuser.values.FileHandle { value: fh_out },
-                    offset: off_out,
-                },
-                length,
-                flags: bfuser.flags.CopyFileRangeFlags { bits: flags },
-                wide: opcode.bits == 53,
-            }
-        }
-        50 => {
-            let _padding = r.u64_le()?
-            Operation.SyncFs
-        }
-        51 => {
-            let flags = r.u32_le()?.to_i32()
-            let mode = r.u32_le()?
-            let umask = r.u32_le()?
-            let open_flags = bfuser.flags.OpenInFlags { bits: r.u32_le()? }
-            let _placeholder = r.cstr()?
-            Operation.TmpFile {
-                creation: creation_for(header, mode, umask, owner, move contexts),
-                flags: bfuser.flags.OpenFlags { bits: flags },
-                kill_suid_gid: open_flags.contains(bfuser.flags.OpenInFlags.FUSE_OPEN_KILL_SUIDGID),
-            }
-        }
-        52 => {
-            let flags = r.u32_le()?
-            let _reserved = r.u32_le()?
-            let fh = r.u64_le()?
-            let _sx_flags = r.u32_le()?
-            let sx_mask = r.u32_le()?
-            Operation.Statx {
-                handle: decode_open_handle(flags, fh),
-                mask: bfuser.flags.StatxMask { bits: sx_mask },
-            }
-        }
-        _ => fail RequestError.UnknownOpcode(opcode.bits),
+                wide,
+            })
+        },
+        .SyncFs => .Some(Operation.SyncFs),
+        .TmpFile { creation, flags, kill_suid_gid } => .Some(Operation.TmpFile {
+            creation: own_creation(creation),
+            flags,
+            kill_suid_gid,
+        }),
+        _ => .None,
     }
 }
 
-pub fn parse_request(data: [u8], negotiated: bfuser.flags.InitFlags) -> Request fails { RequestError } {
-    let header = RequestHeader.decode(data)?
-    if header.len < REQUEST_HEADER_SIZE.to_u32() { fail RequestError.InvalidHeaderLength }
-    if data.len() < header.len.to_u64() { fail RequestError.ShortRead }
-    let payload = data[REQUEST_HEADER_SIZE..header.len.to_u64()]
-    let extension_len = header.total_extlen.to_u64() * 8
-    if extension_len > payload.len() { fail RequestError.MalformedExtensions }
-    let argument_len = payload.len() - extension_len
-    let arguments = payload[0..argument_len]
-    let extension_bytes = payload[argument_len..]
-    let parsed = parse_extensions(extension_bytes)?
-    let groups = parsed.groups
-    let contexts = parsed.contexts
-    let hidden = negotiated.contains(bfuser.flags.InitFlags.FUSE_ALLOW_IDMAP)
-    let uid: Option<u32> = if hidden || header.uid == std.u32.MAX { .None } else { .Some(header.uid) }
-    let gid: Option<u32> = if hidden || header.gid == std.u32.MAX { .None } else { .Some(header.gid) }
-    let context = bfuser.filesystem.RequestContext {
-        id: header.unique,
-        uid,
-        gid,
-        pid: header.pid,
+priv fn own_operation(view: OperationView) -> Operation {
+    assert DECODE_GROUPS_MAX >= FUSE_EXT_GROUPS.to_u64()
+    assert ENCODE_FIXED_PAYLOAD_BYTES_MIN >= INIT_OUT_SIZE
+    match own_namespace_operation(view) {
+        .Some(operation) => return operation,
+        .None => (),
     }
-    let operation = parse_operation(header, header.opcode, arguments, negotiated, groups, move contexts)?
-    Request { header, context, operation: move operation }
+    match own_io_operation(view) {
+        .Some(operation) => return operation,
+        .None => (),
+    }
+    match own_misc_operation(view) {
+        .Some(operation) => return operation,
+        .None => (),
+    }
+    assert false
+    Operation.Destroy
 }
 
-/// One framed output message. `parts[0]` is the 16-byte header; the rest are
+priv fn own_request(view: RequestView) -> Request {
+    let header = view.header
+    let context = view.context
+    let operation = own_operation(view.operation)
+    let request = Request { header, context, operation }
+    assert request.header.unique == request.context.id
+    assert request.header.pid == request.context.pid
+    request
+}
+
+priv fn legacy_decode_scratch(data: [u8]) -> DecodeScratch {
+    let length = data.len()
+    let group_bound = length / 4 + 1
+    let batch_bound = length / 16 + 1
+    let groups_max = if group_bound > DECODE_GROUPS_MAX { group_bound } else { DECODE_GROUPS_MAX }
+    let batch_max = if batch_bound > DECODE_BATCH_FORGET_MAX {
+        batch_bound
+    } else {
+        DECODE_BATCH_FORGET_MAX
+    }
+    let scratch = DecodeScratch.with_capacities(
+        groups_max,
+        DECODE_SECURITY_CONTEXTS_MAX,
+        batch_max,
+    )
+    assert scratch.groups_max >= DECODE_GROUPS_MAX
+    assert scratch.batch_forget_max >= DECODE_BATCH_FORGET_MAX
+    scratch
+}
+
+/// Legacy owned decode retained for downstream modules until they switch to
+/// `parse_request_view` with an init-time `DecodeScratch`.
+pub fn parse_request(
+    data: [u8],
+    negotiated: bfuser.flags.InitFlags,
+) -> Request fails { RequestError } {
+    let scratch = legacy_decode_scratch(data)
+    let view = parse_request_view(data, negotiated, mut scratch)?
+    let request = own_request(view)
+    assert request.header.len <= std.u32.MAX
+    assert request.header.unique == request.context.id
+    request
+}
+
+/// One framed owned output message. `parts[0]` is the 16-byte header; the rest are
 /// payload slices for vectored writes.
 pub struct ReplyFrame {
     pub unique: bfuser.values.RequestId,
@@ -1095,68 +2091,20 @@ pub struct ReplyFrame {
 }
 
 pub fn ReplyFrame.to_bytes(frame: ReplyFrame) -> Vec<u8> {
-    let out = Vec.with_capacity(frame.total_len.to_u64())
-    for part in frame.parts {
-        for byte in part { out.push(byte) }
+    assert frame.parts.len() >= 1
+    let total: u64 = 0
+    for index in 0..frame.parts.len() {
+        assert index < frame.parts.len()
+        total += frame.parts[index].len()
     }
+    assert total >= REPLY_HEADER_SIZE
+    let out = Vec.with_capacity(total)
+    for index in 0..frame.parts.len() {
+        assert index < frame.parts.len()
+        out.push_bytes(frame.parts[index].view_of())
+    }
+    assert out.len() == total
     out
-}
-
-priv fn make_frame(
-    unique: bfuser.values.RequestId,
-    error: i32,
-    move payloads: Vec<Vec<u8>>,
-) -> ReplyFrame fails { EncodeError } {
-    let payload_len: u64 = 0
-    for payload in payloads { payload_len += payload.len() }
-    if payload_len > std.u32.MAX.to_u64() - REPLY_HEADER_SIZE { fail EncodeError.MessageTooLarge }
-    let total = REPLY_HEADER_SIZE + payload_len
-    let header = std.bytes.Bytes.new()
-    header.push_u32_le(total.to_u32())
-    header.push_u32_le(error.to_u32())
-    header.push_u64_le(unique.value)
-    let parts: Vec<Vec<u8>> = []
-    parts.push(header.into_vec())
-    for payload in move payloads { parts.push(payload) }
-    ReplyFrame { unique, error, total_len: total.to_u32(), parts: move parts }
-}
-
-priv fn single_frame(
-    unique: bfuser.values.RequestId,
-    error: i32,
-    move payload: Vec<u8>,
-) -> ReplyFrame fails { EncodeError } {
-    let payloads: Vec<Vec<u8>> = []
-    payloads.push(payload)
-    make_frame(unique, error, move payloads)?
-}
-
-priv fn small_frame(
-    unique: bfuser.values.RequestId,
-    error: i32,
-    move payloads: Vec<Vec<u8>>,
-) -> ReplyFrame {
-    let payload_len: u64 = 0
-    for payload in payloads { payload_len += payload.len() }
-    let total = REPLY_HEADER_SIZE + payload_len
-    let header = std.bytes.Bytes.new()
-    header.push_u32_le(total.to_u32())
-    header.push_u32_le(error.to_u32())
-    header.push_u64_le(unique.value)
-    let parts: Vec<Vec<u8>> = []
-    parts.push(header.into_vec())
-    for payload in move payloads { parts.push(payload) }
-    ReplyFrame { unique, error, total_len: total.to_u32(), parts: move parts }
-}
-
-pub fn encode_error(unique: bfuser.values.RequestId, error: bfuser.errno.Errno) -> ReplyFrame {
-    let payloads: Vec<Vec<u8>> = []
-    small_frame(unique, 0 - error.code(), move payloads)
-}
-
-pub fn encode_empty(unique: bfuser.values.RequestId) -> ReplyFrame {
-    let payloads: Vec<Vec<u8>> = []
-    small_frame(unique, 0, move payloads)
 }
 
 pub enum Response {
@@ -1181,15 +2129,171 @@ pub enum Response {
     DirectoryPlus { reply: bfuser.filesystem.DirectoryPlusReply, size: u32 },
 }
 
-priv fn push_zero_bytes(mut out: std.bytes.Bytes, count: u64) {
-    loop (i: u64 = 0) {
-        if i >= count { break }
-        out.push_byte(0)
-        continue(i + 1)
+/// Zero-allocation encoded frame: every part slice points into pre-allocated scratch or
+/// borrowed response data. The scratch must not be reused until the frame is sent.
+pub struct EncodedFrame {
+    pub unique: bfuser.values.RequestId,
+    pub error: i32,
+    pub total_len: u32,
+    priv parts: [[u8]; 1024],
+    priv part_count: u64,
+}
+
+pub fn EncodedFrame.part_count(frame: EncodedFrame) -> u64 {
+    assert frame.part_count >= 1
+    assert frame.part_count <= MAX_IOVECS
+    frame.part_count
+}
+
+pub fn EncodedFrame.parts(frame: EncodedFrame) -> [[u8]] from { frame } {
+    let count = frame.part_count
+    assert count >= 1
+    assert count <= MAX_IOVECS
+    let parts = frame.parts[0..count]
+    assert parts.len() == count
+    parts
+}
+
+pub fn EncodedFrame.to_bytes(frame: EncodedFrame) -> Vec<u8> {
+    let count = frame.part_count
+    assert count >= 1
+    assert count <= MAX_IOVECS
+    let parts = frame.parts()
+    let out = Vec.with_capacity(frame.total_len.to_u64())
+    for index in 0..count {
+        assert index < count
+        out.push_bytes(parts[index])
     }
+    assert out.len() == frame.total_len.to_u64()
+    out
+}
+
+/// Pre-allocated scratch for zero-copy reply and notification encoding.
+pub struct EncodeScratch {
+    priv header: [u8; 16],
+    priv payload: std.bytes.Bytes,
+    priv payload_capacity: u64,
+    priv directory: std.bytes.Bytes,
+    priv directory_capacity: u64,
+}
+
+pub fn EncodeScratch.with_capacities(
+    payload_bytes_max: u64,
+    directory_bytes_max: u64,
+) -> EncodeScratch
+    requires payload_bytes_max >= ENCODE_FIXED_PAYLOAD_BYTES_MIN
+    requires payload_bytes_max <= std.u32.MAX.to_u64()
+    requires directory_bytes_max > 0
+    requires directory_bytes_max <= std.u32.MAX.to_u64()
+{
+    assert payload_bytes_max >= ENCODE_FIXED_PAYLOAD_BYTES_MIN
+    assert payload_bytes_max <= std.u32.MAX.to_u64()
+    assert directory_bytes_max > 0
+    assert directory_bytes_max <= std.u32.MAX.to_u64()
+    assert REPLY_HEADER_SIZE == 16
+    assert MAX_IOVECS == 1024
+    let header: [u8; 16] = [0; 16]
+    let payload = std.bytes.Bytes.with_capacity(payload_bytes_max)
+    let directory = std.bytes.Bytes.with_capacity(directory_bytes_max)
+    let scratch = EncodeScratch {
+        header,
+        payload,
+        payload_capacity: payload_bytes_max,
+        directory,
+        directory_capacity: directory_bytes_max,
+    }
+    assert scratch.header.len() == REPLY_HEADER_SIZE
+    assert scratch.payload.len() == 0
+    assert scratch.directory.len() == 0
+    assert scratch.payload.cap() >= payload_bytes_max
+    scratch
+}
+
+pub fn EncodeScratch.new() -> EncodeScratch {
+    let scratch = EncodeScratch.with_capacities(
+        ENCODE_PAYLOAD_BYTES_MAX,
+        ENCODE_DIRECTORY_BYTES_MAX,
+    )
+    assert scratch.payload_capacity == ENCODE_PAYLOAD_BYTES_MAX
+    assert scratch.directory_capacity == ENCODE_DIRECTORY_BYTES_MAX
+    scratch
+}
+
+pub fn EncodeScratch.from_limits(limits: bfuser.filesystem.SessionLimits) -> EncodeScratch
+    requires limits.notification_bytes_max >= ENCODE_FIXED_PAYLOAD_BYTES_MIN
+    requires limits.notification_bytes_max <= std.u32.MAX.to_u64()
+    requires limits.directory_scratch_bytes_max > 0
+    requires limits.directory_scratch_bytes_max <= std.u32.MAX.to_u64()
+{
+    let scratch = EncodeScratch.with_capacities(
+        limits.notification_bytes_max,
+        limits.directory_scratch_bytes_max,
+    )
+    assert scratch.payload_capacity == limits.notification_bytes_max
+    assert scratch.directory_capacity == limits.directory_scratch_bytes_max
+    scratch
+}
+
+pub fn EncodeScratch.reset(mut scratch: EncodeScratch) {
+    assert scratch.payload.len() <= scratch.payload_capacity
+    assert scratch.directory.len() <= scratch.directory_capacity
+    scratch.payload.clear()
+    scratch.directory.clear()
+    assert scratch.payload.len() == 0
+    assert scratch.directory.len() == 0
+}
+
+priv fn write_reply_header(
+    mut scratch: EncodeScratch,
+    total_len: u32,
+    error: i32,
+    unique: bfuser.values.RequestId,
+) {
+    assert scratch.header.len() == REPLY_HEADER_SIZE
+    assert error.to_u32().to_i32() == error
+    std.bytes.store_u32_le_slice(mut scratch.header[0..16], 0, total_len)
+    std.bytes.store_u32_le_slice(mut scratch.header[0..16], 4, error.to_u32())
+    std.bytes.store_u64_le_slice(mut scratch.header[0..16], 8, unique.value)
+    assert std.bytes.load_u32_le(scratch.header[0..16], 0) == total_len
+    assert std.bytes.load_u32_le(scratch.header[0..16], 4) == error.to_u32()
+    assert std.bytes.load_u64_le(scratch.header[0..16], 8) == unique.value
+}
+
+priv fn clear_payload_fixed(mut scratch: EncodeScratch, need: u64) {
+    assert need <= ENCODE_FIXED_PAYLOAD_BYTES_MIN
+    assert scratch.payload_capacity >= need
+    assert scratch.payload.cap() >= need
+    scratch.payload.clear()
+    assert scratch.payload.len() == 0
+}
+
+priv fn prepare_payload_variable(
+    mut scratch: EncodeScratch,
+    need: u64,
+) -> () fails { EncodeError } {
+    if need > scratch.payload_capacity { fail EncodeError.MessageTooLarge }
+    assert need <= scratch.payload_capacity
+    assert scratch.payload.cap() >= need
+    scratch.payload.clear()
+    assert scratch.payload.len() == 0
+}
+
+priv fn push_zero_bytes(mut out: std.bytes.Bytes, count: u64) {
+    assert out.len() <= out.cap()
+    let index: u64 = 0
+    while index < count {
+        assert index < count
+        assert out.len() < out.cap()
+        out.push_byte(0)
+        index += 1
+    }
+    assert index == count
+    assert out.len() <= out.cap()
 }
 
 priv fn push_attr(mut out: std.bytes.Bytes, attr: bfuser.values.FileAttr) {
+    let before = out.len()
+    assert out.cap() >= before + 88
     out.push_u64_le(attr.ino.value)
     out.push_u64_le(attr.size)
     out.push_u64_le(attr.blocks)
@@ -1206,9 +2310,13 @@ priv fn push_attr(mut out: std.bytes.Bytes, attr: bfuser.values.FileAttr) {
     out.push_u32_le(attr.rdev)
     out.push_u32_le(attr.blksize)
     out.push_u32_le(0)
+    assert out.len() == before + 88
+    assert out.len() <= out.cap()
 }
 
 priv fn push_entry_out(mut out: std.bytes.Bytes, entry: bfuser.filesystem.EntryReply) {
+    let before = out.len()
+    assert out.cap() >= before + 128
     out.push_u64_le(entry.attr.ino.value)
     out.push_u64_le(entry.generation.value)
     out.push_u64_le(entry.entry_ttl.seconds)
@@ -1216,33 +2324,41 @@ priv fn push_entry_out(mut out: std.bytes.Bytes, entry: bfuser.filesystem.EntryR
     out.push_u32_le(entry.entry_ttl.nanoseconds)
     out.push_u32_le(entry.attr_ttl.nanoseconds)
     push_attr(mut out, entry.attr)
+    assert out.len() == before + 128
+    assert out.len() <= out.cap()
 }
 
-/// Linux `OPEN` and `CREATE` replies share `struct fuse_open_out`; from ABI 7.40 its
-/// trailing `backing_id` field carries the passthrough registration. `CREATE` prepends
-/// `struct fuse_entry_out` (128 bytes) before this 16-byte open record.
 priv fn push_open_out(mut out: std.bytes.Bytes, opened: bfuser.filesystem.OpenReply) {
+    let before = out.len()
+    assert out.cap() >= before + 16
     out.push_u64_le(opened.handle.value)
     match opened.mode() {
         .Ordinary(flags) => {
             out.push_u32_le(flags.bits)
             out.push_u32_le(0)
-        }
+        },
         .Passthrough(flags, backing) => {
             out.push_u32_le(flags.bits)
             out.push_u32_le(backing.raw)
-        }
+        },
     }
+    assert out.len() == before + 16
+    assert out.len() <= out.cap()
 }
 
 priv fn push_sx_time(mut out: std.bytes.Bytes, time: bfuser.values.Timestamp) {
+    let before = out.len()
+    assert out.cap() >= before + 16
     out.push_u64_le(time.seconds.to_u64())
     out.push_u32_le(time.nanoseconds)
     out.push_u32_le(0)
+    assert out.len() == before + 16
+    assert out.len() <= out.cap()
 }
 
-priv fn payload_statx(reply: bfuser.filesystem.StatxReply) -> Vec<u8> {
-    let out = std.bytes.Bytes.with_capacity(288)
+priv fn write_statx_payload(mut out: std.bytes.Bytes, reply: bfuser.filesystem.StatxReply) {
+    let before = out.len()
+    assert out.cap() >= before + 288
     out.push_u64_le(reply.ttl.seconds)
     out.push_u32_le(reply.ttl.nanoseconds)
     out.push_u32_le(0)
@@ -1259,6 +2375,7 @@ priv fn payload_statx(reply: bfuser.filesystem.StatxReply) -> Vec<u8> {
     out.push_u32_le(attr.attr.nlink)
     out.push_u32_le(attr.attr.uid)
     out.push_u32_le(attr.attr.gid)
+    assert raw_mode <= std.u16.MAX.to_u32()
     out.push_u16_le(raw_mode.to_u16())
     out.push_u16_le(0)
     out.push_u64_le(attr.attr.ino.value)
@@ -1269,10 +2386,10 @@ priv fn payload_statx(reply: bfuser.filesystem.StatxReply) -> Vec<u8> {
     match attr.btime {
         .Some(time) => {
             push_sx_time(mut out, time)
-        }
+        },
         .None => {
             push_sx_time(mut out, bfuser.values.Timestamp.EPOCH)
-        }
+        },
     }
     push_sx_time(mut out, attr.attr.ctime)
     push_sx_time(mut out, attr.attr.mtime)
@@ -1281,11 +2398,12 @@ priv fn payload_statx(reply: bfuser.filesystem.StatxReply) -> Vec<u8> {
     out.push_u32_le(0)
     out.push_u32_le(0)
     push_zero_bytes(mut out, 14 * 8)
-    out.into_vec()
+    assert out.len() == before + 288
 }
 
-priv fn payload_statfs(stats: bfuser.filesystem.StatfsReply) -> Vec<u8> {
-    let out = std.bytes.Bytes.with_capacity(80)
+priv fn write_statfs_payload(mut out: std.bytes.Bytes, stats: bfuser.filesystem.StatfsReply) {
+    let before = out.len()
+    assert out.cap() >= before + 80
     out.push_u64_le(stats.blocks)
     out.push_u64_le(stats.blocks_free)
     out.push_u64_le(stats.blocks_available)
@@ -1296,277 +2414,861 @@ priv fn payload_statfs(stats: bfuser.filesystem.StatfsReply) -> Vec<u8> {
     out.push_u32_le(stats.fragment_size)
     out.push_u32_le(0)
     push_zero_bytes(mut out, 24)
-    out.into_vec()
+    assert out.len() == before + 80
 }
 
-priv fn payload_lock(lock: bfuser.filesystem.LockReply) -> Vec<u8> {
-    let out = std.bytes.Bytes.with_capacity(24)
+priv fn write_lock_payload(mut out: std.bytes.Bytes, lock: bfuser.filesystem.LockReply) {
+    let before = out.len()
+    assert out.cap() >= before + 24
     out.push_u64_le(lock.start)
     out.push_u64_le(lock.end)
     out.push_u32_le(lock.lock_type.to_linux().to_u32())
     out.push_u32_le(lock.pid)
-    out.into_vec()
+    assert out.len() == before + 24
 }
 
-priv fn push_dirent(
+priv fn write_dirent(
     mut out: std.bytes.Bytes,
     ino: bfuser.values.INodeNo,
     cookie: bfuser.filesystem.DirectoryCookie,
     kind: bfuser.values.FileType,
     name: [u8],
 ) {
+    let before = out.len()
+    assert out.cap() >= before + 24
+    assert name.len() <= std.u32.MAX.to_u64()
+    let name_len = name.len().to_u32()
+    assert name_len.to_u64() == name.len()
     out.push_u64_le(ino.value)
     out.push_u64_le(cookie.value)
-    out.push_u32_le(name.len().to_u32())
+    out.push_u32_le(name_len)
     out.push_u32_le(kind.to_linux_mode() >> 12)
+    assert out.len() == before + 24
 }
 
-priv fn encode_directory_payload(reply: bfuser.filesystem.DirectoryReply, size: u32) -> Vec<u8> fails { EncodeError } {
-    let out = std.bytes.Bytes.new()
-    let limit = size.to_u64()
+priv fn write_init_out_payload(mut out: std.bytes.Bytes, config: bfuser.filesystem.KernelConfig) {
+    let before = out.len()
+    assert out.cap() >= before + INIT_OUT_SIZE
+    let flags = config.reply_flags()
+    let low = (flags.bits & 0xffff_ffff).to_u32()
+    let high = (flags.bits >> 32).to_u32()
+    out.push_u32_le(ABI_VERSION.major)
+    out.push_u32_le(ABI_VERSION.minor)
+    out.push_u32_le(config.max_readahead)
+    out.push_u32_le(low)
+    out.push_u16_le(config.max_background)
+    out.push_u16_le(config.effective_congestion_threshold())
+    out.push_u32_le(config.max_write)
+    out.push_u32_le(config.time_granularity_ns)
+    out.push_u16_le(config.max_pages())
+    out.push_u16_le(0)
+    out.push_u32_le(high)
+    let stack_depth = if flags.contains(bfuser.flags.InitFlags.FUSE_PASSTHROUGH) {
+        config.max_stack_depth
+    } else {
+        0
+    }
+    let timeout = if flags.contains(bfuser.flags.InitFlags.FUSE_REQUEST_TIMEOUT) {
+        config.request_timeout_seconds
+    } else {
+        0
+    }
+    out.push_u32_le(stack_depth)
+    out.push_u16_le(timeout)
+    push_zero_bytes(mut out, 11 * 2)
+    assert out.len() == before + INIT_OUT_SIZE
+}
+
+priv fn finish_header_only_frame(
+    mut scratch: EncodeScratch,
+    unique: bfuser.values.RequestId,
+    error: i32,
+) -> EncodedFrame from { scratch } {
+    let total = REPLY_HEADER_SIZE.to_u32()
+    assert total == 16
+    write_reply_header(mut scratch, total, error, unique)
+    let blank: [u8] = scratch.header[0..0]
+    let parts: [[u8]; 1024] = [blank; 1024]
+    parts[0] = scratch.header[0..16]
+    let frame = EncodedFrame {
+        unique,
+        error,
+        total_len: total,
+        parts,
+        part_count: 1,
+    }
+    assert frame.part_count == 1
+    assert frame.total_len == REPLY_HEADER_SIZE.to_u32()
+    frame
+}
+
+priv fn finish_fixed_payload_frame(
+    mut scratch: EncodeScratch,
+    unique: bfuser.values.RequestId,
+    error: i32,
+    payload_len: u64,
+) -> EncodedFrame from { scratch } {
+    assert payload_len <= ENCODE_FIXED_PAYLOAD_BYTES_MIN
+    assert scratch.payload.len() == payload_len
+    assert scratch.payload_capacity >= payload_len
+    let total_u64 = REPLY_HEADER_SIZE + payload_len
+    assert total_u64 <= std.u32.MAX.to_u64()
+    let total = total_u64.to_u32()
+    assert total.to_u64() == total_u64
+    write_reply_header(mut scratch, total, error, unique)
+    let blank: [u8] = scratch.header[0..0]
+    let parts: [[u8]; 1024] = [blank; 1024]
+    parts[0] = scratch.header[0..16]
+    parts[1] = scratch.payload.view_range(0, payload_len)
+    assert parts[0].len() == REPLY_HEADER_SIZE
+    assert parts[1].len() == payload_len
+    let frame = EncodedFrame { unique, error, total_len: total, parts, part_count: 2 }
+    assert frame.part_count == 2
+    assert frame.total_len.to_u64() == total_u64
+    frame
+}
+
+priv fn finish_payload_frame(
+    mut scratch: EncodeScratch,
+    unique: bfuser.values.RequestId,
+    error: i32,
+    payload_len: u64,
+) -> EncodedFrame from { scratch } fails { EncodeError } {
+    assert payload_len <= scratch.payload.len()
+    if payload_len > std.u32.MAX.to_u64() - REPLY_HEADER_SIZE {
+        fail EncodeError.MessageTooLarge
+    }
+    assert payload_len <= std.u32.MAX.to_u64() - REPLY_HEADER_SIZE
+    let total_u64 = REPLY_HEADER_SIZE + payload_len
+    let total = total_u64.to_u32()
+    assert total.to_u64() == total_u64
+    write_reply_header(mut scratch, total, error, unique)
+    let blank: [u8] = scratch.header[0..0]
+    let parts: [[u8]; 1024] = [blank; 1024]
+    parts[0] = scratch.header[0..16]
+    parts[1] = scratch.payload.view_range(0, payload_len)
+    let frame = EncodedFrame { unique, error, total_len: total, parts, part_count: 2 }
+    assert frame.part_count == 2
+    assert parts[0].len() == REPLY_HEADER_SIZE
+    frame
+}
+
+priv fn finish_directory_frame(
+    mut scratch: EncodeScratch,
+    unique: bfuser.values.RequestId,
+    error: i32,
+    payload_len: u64,
+) -> EncodedFrame from { scratch } fails { EncodeError } {
+    assert payload_len <= scratch.directory.len()
+    if payload_len > std.u32.MAX.to_u64() - REPLY_HEADER_SIZE {
+        fail EncodeError.MessageTooLarge
+    }
+    assert payload_len <= std.u32.MAX.to_u64() - REPLY_HEADER_SIZE
+    let total_u64 = REPLY_HEADER_SIZE + payload_len
+    let total = total_u64.to_u32()
+    assert total.to_u64() == total_u64
+    write_reply_header(mut scratch, total, error, unique)
+    let blank: [u8] = scratch.header[0..0]
+    let parts: [[u8]; 1024] = [blank; 1024]
+    parts[0] = scratch.header[0..16]
+    parts[1] = scratch.directory.view_range(0, payload_len)
+    let frame = EncodedFrame { unique, error, total_len: total, parts, part_count: 2 }
+    assert frame.part_count == 2
+    assert parts[1].len() == payload_len
+    frame
+}
+
+priv fn finish_data_frame(
+    mut scratch: EncodeScratch,
+    unique: bfuser.values.RequestId,
+    error: i32,
+    data: [u8],
+) -> EncodedFrame from { scratch, data } fails { EncodeError } {
+    let limit = std.u32.MAX.to_u64() - REPLY_HEADER_SIZE
+    if data.len() > limit { fail EncodeError.MessageTooLarge }
+    assert data.len() <= limit
+    let total_u64 = REPLY_HEADER_SIZE + data.len()
+    let total = total_u64.to_u32()
+    assert total.to_u64() == total_u64
+    write_reply_header(mut scratch, total, error, unique)
+    let blank: [u8] = scratch.header[0..0]
+    let parts: [[u8]; 1024] = [blank; 1024]
+    parts[0] = scratch.header[0..16]
+    let count: u64 = 1
+    if data.len() > 0 {
+        parts[1] = data
+        count = 2
+    }
+    assert count >= 1
+    assert count <= 2
+    let frame = EncodedFrame { unique, error, total_len: total, parts, part_count: count }
+    assert frame.part_count == count
+    frame
+}
+
+priv fn finish_ioctl_frame(
+    mut scratch: EncodeScratch,
+    unique: bfuser.values.RequestId,
+    data: [u8],
+) -> EncodedFrame from { scratch, data } fails { EncodeError } {
+    let limit = std.u32.MAX.to_u64() - REPLY_HEADER_SIZE - 16
+    if data.len() > limit { fail EncodeError.MessageTooLarge }
+    assert data.len() <= limit
+    let total_u64 = REPLY_HEADER_SIZE + 16 + data.len()
+    let total = total_u64.to_u32()
+    assert total.to_u64() == total_u64
+    write_reply_header(mut scratch, total, 0, unique)
+    let blank: [u8] = scratch.header[0..0]
+    let parts: [[u8]; 1024] = [blank; 1024]
+    parts[0] = scratch.header[0..16]
+    parts[1] = scratch.payload.view_range(0, 16)
+    parts[2] = data
+    let frame = EncodedFrame { unique, error: 0, total_len: total, parts, part_count: 3 }
+    assert frame.part_count == 3
+    assert parts[1].len() == 16
+    frame
+}
+
+priv fn finish_vectored_frame(
+    mut scratch: EncodeScratch,
+    unique: bfuser.values.RequestId,
+    segments: [Vec<u8>],
+) -> EncodedFrame from { scratch, segments } fails { EncodeError } {
+    let count = segments.len()
+    if count < MAX_IOVECS {
+        let limit = std.u32.MAX.to_u64() - REPLY_HEADER_SIZE
+        let total: u64 = 0
+        let index: u64 = 0
+        while index < count {
+            assert index < count
+            let segment_len = segments[index].len()
+            if segment_len > limit - total { fail EncodeError.MessageTooLarge }
+            total += segment_len
+            index += 1
+        }
+        assert total <= limit
+        let total_u64 = REPLY_HEADER_SIZE + total
+        let total_u32 = total_u64.to_u32()
+        assert total_u32.to_u64() == total_u64
+        write_reply_header(mut scratch, total_u32, 0, unique)
+        let blank: [u8] = scratch.header[0..0]
+        let parts: [[u8]; 1024] = [blank; 1024]
+        parts[0] = scratch.header[0..16]
+        let fill: u64 = 0
+        while fill < count {
+            assert fill < count
+            parts[fill + 1] = segments[fill].view_of()
+            fill += 1
+        }
+        let part_count = count + 1
+        assert part_count <= MAX_IOVECS
+        assert parts[0].len() == REPLY_HEADER_SIZE
+        let frame = EncodedFrame { unique, error: 0, total_len: total_u32, parts, part_count }
+        assert frame.part_count == part_count
+        return frame
+    }
+    let limit = std.u32.MAX.to_u64() - REPLY_HEADER_SIZE
+    let total: u64 = 0
+    let index: u64 = 0
+    while index < count {
+        assert index < count
+        let segment_len = segments[index].len()
+        if segment_len > limit - total { fail EncodeError.MessageTooLarge }
+        total += segment_len
+        index += 1
+    }
+    assert total <= limit
+    prepare_payload_variable(mut scratch, total)?
+    let fill: u64 = 0
+    while fill < count {
+        assert fill < count
+        assert scratch.payload.len() + segments[fill].len() <= scratch.payload_capacity
+        scratch.payload.push_bytes(segments[fill].view_of())
+        fill += 1
+    }
+    assert scratch.payload.len() == total
+    if total == 0 { return finish_header_only_frame(mut scratch, unique, 0) }
+    finish_payload_frame(mut scratch, unique, 0, total)?
+}
+
+priv fn encode_entry_scratch(
+    mut scratch: EncodeScratch,
+    unique: bfuser.values.RequestId,
+    entry: bfuser.filesystem.EntryReply,
+) -> EncodedFrame from { scratch } {
+    clear_payload_fixed(mut scratch, 128)
+    push_entry_out(mut scratch.payload, entry)
+    assert scratch.payload.len() == 128
+    let frame = finish_fixed_payload_frame(mut scratch, unique, 0, 128)
+    assert frame.total_len == 144
+    frame
+}
+
+priv fn encode_attr_scratch(
+    mut scratch: EncodeScratch,
+    unique: bfuser.values.RequestId,
+    reply: bfuser.filesystem.AttrReply,
+) -> EncodedFrame from { scratch } {
+    clear_payload_fixed(mut scratch, 104)
+    scratch.payload.push_u64_le(reply.ttl.seconds)
+    scratch.payload.push_u32_le(reply.ttl.nanoseconds)
+    scratch.payload.push_u32_le(0)
+    push_attr(mut scratch.payload, reply.attr)
+    assert scratch.payload.len() == 104
+    let frame = finish_fixed_payload_frame(mut scratch, unique, 0, 104)
+    assert frame.total_len == 120
+    frame
+}
+
+priv fn encode_statx_scratch(
+    mut scratch: EncodeScratch,
+    unique: bfuser.values.RequestId,
+    reply: bfuser.filesystem.StatxReply,
+) -> EncodedFrame from { scratch } {
+    clear_payload_fixed(mut scratch, 288)
+    write_statx_payload(mut scratch.payload, reply)
+    assert scratch.payload.len() == 288
+    let frame = finish_fixed_payload_frame(mut scratch, unique, 0, 288)
+    assert frame.total_len == 304
+    frame
+}
+
+priv fn encode_open_scratch(
+    mut scratch: EncodeScratch,
+    unique: bfuser.values.RequestId,
+    opened: bfuser.filesystem.OpenReply,
+) -> EncodedFrame from { scratch } {
+    clear_payload_fixed(mut scratch, 16)
+    push_open_out(mut scratch.payload, opened)
+    assert scratch.payload.len() == 16
+    let frame = finish_fixed_payload_frame(mut scratch, unique, 0, 16)
+    assert frame.total_len == 32
+    frame
+}
+
+priv fn encode_create_scratch(
+    mut scratch: EncodeScratch,
+    unique: bfuser.values.RequestId,
+    reply: bfuser.filesystem.CreateReply,
+) -> EncodedFrame from { scratch } {
+    clear_payload_fixed(mut scratch, 144)
+    push_entry_out(mut scratch.payload, reply.entry)
+    push_open_out(mut scratch.payload, reply.opened)
+    assert scratch.payload.len() == 144
+    let frame = finish_fixed_payload_frame(mut scratch, unique, 0, 144)
+    assert frame.total_len == 160
+    frame
+}
+
+priv fn encode_write_scratch(
+    mut scratch: EncodeScratch,
+    unique: bfuser.values.RequestId,
+    reply: bfuser.filesystem.WriteReply,
+) -> EncodedFrame from { scratch } {
+    clear_payload_fixed(mut scratch, 8)
+    scratch.payload.push_u32_le(reply.count)
+    scratch.payload.push_u32_le(0)
+    assert scratch.payload.len() == 8
+    let frame = finish_fixed_payload_frame(mut scratch, unique, 0, 8)
+    assert frame.total_len == 24
+    frame
+}
+
+priv fn encode_copy_scratch(
+    mut scratch: EncodeScratch,
+    unique: bfuser.values.RequestId,
+    reply: bfuser.filesystem.CopyReply,
+    wide: bool,
+) -> EncodedFrame from { scratch } {
+    clear_payload_fixed(mut scratch, 8)
+    if wide {
+        scratch.payload.push_u64_le(reply.count)
+    } else {
+        let count = if reply.count > std.u32.MAX.to_u64() {
+            std.u32.MAX
+        } else {
+            reply.count.to_u32()
+        }
+        assert count.to_u64() <= reply.count
+        scratch.payload.push_u32_le(count)
+        scratch.payload.push_u32_le(0)
+    }
+    assert scratch.payload.len() == 8
+    let frame = finish_fixed_payload_frame(mut scratch, unique, 0, 8)
+    assert frame.total_len == 24
+    frame
+}
+
+priv fn encode_statfs_scratch(
+    mut scratch: EncodeScratch,
+    unique: bfuser.values.RequestId,
+    reply: bfuser.filesystem.StatfsReply,
+) -> EncodedFrame from { scratch } {
+    clear_payload_fixed(mut scratch, 80)
+    write_statfs_payload(mut scratch.payload, reply)
+    assert scratch.payload.len() == 80
+    let frame = finish_fixed_payload_frame(mut scratch, unique, 0, 80)
+    assert frame.total_len == 96
+    frame
+}
+
+priv fn encode_lock_scratch(
+    mut scratch: EncodeScratch,
+    unique: bfuser.values.RequestId,
+    reply: bfuser.filesystem.LockReply,
+) -> EncodedFrame from { scratch } {
+    clear_payload_fixed(mut scratch, 24)
+    write_lock_payload(mut scratch.payload, reply)
+    assert scratch.payload.len() == 24
+    let frame = finish_fixed_payload_frame(mut scratch, unique, 0, 24)
+    assert frame.total_len == 40
+    frame
+}
+
+priv fn encode_block_scratch(
+    mut scratch: EncodeScratch,
+    unique: bfuser.values.RequestId,
+    reply: bfuser.filesystem.BlockReply,
+) -> EncodedFrame from { scratch } {
+    clear_payload_fixed(mut scratch, 8)
+    scratch.payload.push_u64_le(reply.block)
+    assert scratch.payload.len() == 8
+    let frame = finish_fixed_payload_frame(mut scratch, unique, 0, 8)
+    assert frame.total_len == 24
+    frame
+}
+
+priv fn encode_poll_scratch(
+    mut scratch: EncodeScratch,
+    unique: bfuser.values.RequestId,
+    events: bfuser.flags.PollEvents,
+) -> EncodedFrame from { scratch } {
+    clear_payload_fixed(mut scratch, 8)
+    scratch.payload.push_u32_le(events.bits)
+    scratch.payload.push_u32_le(0)
+    assert scratch.payload.len() == 8
+    let frame = finish_fixed_payload_frame(mut scratch, unique, 0, 8)
+    assert frame.total_len == 24
+    frame
+}
+
+priv fn encode_seek_scratch(
+    mut scratch: EncodeScratch,
+    unique: bfuser.values.RequestId,
+    reply: bfuser.filesystem.SeekReply,
+) -> EncodedFrame from { scratch } {
+    if reply.offset > std.i64.MAX.to_u64() {
+        let frame = encode_error_scratch(mut scratch, unique, bfuser.errno.Errno.EOVERFLOW)
+        assert frame.error == 0 - bfuser.errno.Errno.EOVERFLOW.code()
+        return frame
+    }
+    assert reply.offset <= std.i64.MAX.to_u64()
+    clear_payload_fixed(mut scratch, 8)
+    scratch.payload.push_u64_le(reply.offset)
+    assert scratch.payload.len() == 8
+    let frame = finish_fixed_payload_frame(mut scratch, unique, 0, 8)
+    assert frame.total_len == 24
+    frame
+}
+
+priv fn write_plain_directory_payload(
+    mut scratch: EncodeScratch,
+    reply: bfuser.filesystem.DirectoryReply,
+    size: u32,
+) -> () fails { EncodeError } {
+    scratch.directory.clear()
+    assert scratch.directory.len() == 0
+    let requested = size.to_u64()
+    let limit = if requested < scratch.directory_capacity {
+        requested
+    } else {
+        scratch.directory_capacity
+    }
+    assert limit <= scratch.directory_capacity
     for entry in reply.entries {
         let name_len = entry.name.len()
         if name_len > std.u32.MAX.to_u64() { fail EncodeError.NameTooLong }
         let entry_len = entry.serialized_len()
-        if out.len() + entry_len > limit { break }
-        push_dirent(mut out, entry.ino, entry.next_cookie, entry.kind, entry.name)
-        out.push_bytes(entry.name)
-        push_zero_bytes(mut out, entry_len - bfuser.filesystem.DIRECTORY_ENTRY_HEADER_SIZE - name_len)
+        assert entry_len >= bfuser.filesystem.DIRECTORY_ENTRY_MIN_BYTES
+        assert scratch.directory.len() <= limit
+        if entry_len > limit - scratch.directory.len() { break }
+        write_dirent(
+            mut scratch.directory,
+            entry.ino,
+            entry.next_cookie,
+            entry.kind,
+            entry.name.view_of(),
+        )
+        scratch.directory.push_bytes(entry.name.view_of())
+        let padding = entry_len - bfuser.filesystem.DIRECTORY_ENTRY_HEADER_SIZE - name_len
+        push_zero_bytes(mut scratch.directory, padding)
+        assert scratch.directory.len() <= limit
     }
-    out.into_vec()
+    assert scratch.directory.len() <= limit
+    assert scratch.directory.cap() >= limit
 }
 
-priv fn encode_directory_plus_payload(reply: bfuser.filesystem.DirectoryPlusReply, size: u32) -> Vec<u8> fails { EncodeError } {
-    let out = std.bytes.Bytes.new()
-    let limit = size.to_u64()
+priv fn write_plus_directory_payload(
+    mut scratch: EncodeScratch,
+    reply: bfuser.filesystem.DirectoryPlusReply,
+    size: u32,
+) -> () fails { EncodeError } {
+    scratch.directory.clear()
+    assert scratch.directory.len() == 0
+    let requested = size.to_u64()
+    let limit = if requested < scratch.directory_capacity {
+        requested
+    } else {
+        scratch.directory_capacity
+    }
+    assert limit <= scratch.directory_capacity
     for item in reply.entries {
+        let name_len = match item {
+            .WithoutAttr(entry) => entry.name.len(),
+            .WithAttr { name, .. } => name.len(),
+        }
+        if name_len > std.u32.MAX.to_u64() { fail EncodeError.NameTooLong }
+        let entry_len = item.serialized_len()
+        assert entry_len >= bfuser.filesystem.DIRECTORY_PLUS_ENTRY_MIN_BYTES
+        assert scratch.directory.len() <= limit
+        if entry_len > limit - scratch.directory.len() { break }
         match item {
             .WithoutAttr(entry) => {
-                let name_len = entry.name.len()
-                if name_len > std.u32.MAX.to_u64() { fail EncodeError.NameTooLong }
-                let entry_len = item.serialized_len()
-                if out.len() + entry_len > limit { break }
-                push_zero_bytes(mut out, 128)
-                push_dirent(mut out, entry.ino, entry.next_cookie, entry.kind, entry.name)
-                out.push_bytes(entry.name)
-                push_zero_bytes(mut out, entry_len - bfuser.filesystem.DIRECTORY_PLUS_ENTRY_HEADER_SIZE - name_len)
-            }
+                push_zero_bytes(mut scratch.directory, 128)
+                write_dirent(
+                    mut scratch.directory,
+                    entry.ino,
+                    entry.next_cookie,
+                    entry.kind,
+                    entry.name.view_of(),
+                )
+                scratch.directory.push_bytes(entry.name.view_of())
+                let header = bfuser.filesystem.DIRECTORY_PLUS_ENTRY_HEADER_SIZE
+                let padding = entry_len - header - name_len
+                push_zero_bytes(mut scratch.directory, padding)
+            },
             .WithAttr { name, next_cookie, entry } => {
-                let name_len = name.len()
-                if name_len > std.u32.MAX.to_u64() { fail EncodeError.NameTooLong }
-                let entry_len = item.serialized_len()
-                if out.len() + entry_len > limit { break }
-                push_entry_out(mut out, entry)
-                push_dirent(mut out, entry.attr.ino, next_cookie, entry.attr.kind, name)
-                out.push_bytes(name)
-                push_zero_bytes(mut out, entry_len - bfuser.filesystem.DIRECTORY_PLUS_ENTRY_HEADER_SIZE - name_len)
-            }
+                push_entry_out(mut scratch.directory, entry)
+                write_dirent(
+                    mut scratch.directory,
+                    entry.attr.ino,
+                    next_cookie,
+                    entry.attr.kind,
+                    name.view_of(),
+                )
+                scratch.directory.push_bytes(name.view_of())
+                let header = bfuser.filesystem.DIRECTORY_PLUS_ENTRY_HEADER_SIZE
+                let padding = entry_len - header - name_len
+                push_zero_bytes(mut scratch.directory, padding)
+            },
         }
+        assert scratch.directory.len() <= limit
     }
-    out.into_vec()
+    assert scratch.directory.len() <= limit
+    assert scratch.directory.cap() >= limit
 }
 
-pub fn encode_response(unique: bfuser.values.RequestId, move response: Response) -> ReplyFrame fails { EncodeError } {
-    match move response {
-        .Empty => encode_empty(unique),
-        .Error(error) => encode_error(unique, error),
-        .Data(data) => match move data {
+priv fn encode_directory_scratch(
+    mut scratch: EncodeScratch,
+    unique: bfuser.values.RequestId,
+    reply: bfuser.filesystem.DirectoryReply,
+    size: u32,
+) -> EncodedFrame from { scratch } fails { EncodeError } {
+    write_plain_directory_payload(mut scratch, reply, size)?
+    let payload_len = scratch.directory.len()
+    let frame = finish_directory_frame(mut scratch, unique, 0, payload_len)?
+    assert frame.part_count == 2
+    assert scratch.directory.len() == payload_len
+    frame
+}
+
+priv fn encode_directory_plus_scratch(
+    mut scratch: EncodeScratch,
+    unique: bfuser.values.RequestId,
+    reply: bfuser.filesystem.DirectoryPlusReply,
+    size: u32,
+) -> EncodedFrame from { scratch } fails { EncodeError } {
+    write_plus_directory_payload(mut scratch, reply, size)?
+    let payload_len = scratch.directory.len()
+    let frame = finish_directory_frame(mut scratch, unique, 0, payload_len)?
+    assert frame.part_count == 2
+    assert scratch.directory.len() == payload_len
+    frame
+}
+
+pub fn encode_empty_scratch(
+    mut scratch: EncodeScratch,
+    unique: bfuser.values.RequestId,
+) -> EncodedFrame from { scratch } {
+    let frame = finish_header_only_frame(mut scratch, unique, 0)
+    assert frame.error == 0
+    assert frame.total_len == REPLY_HEADER_SIZE.to_u32()
+    frame
+}
+
+pub fn encode_error_scratch(
+    mut scratch: EncodeScratch,
+    unique: bfuser.values.RequestId,
+    error: bfuser.errno.Errno,
+) -> EncodedFrame from { scratch } {
+    let code = 0 - error.code()
+    assert code < 0
+    let frame = finish_header_only_frame(mut scratch, unique, code)
+    assert frame.error == code
+    assert frame.total_len == REPLY_HEADER_SIZE.to_u32()
+    frame
+}
+
+pub fn encode_response_scratch(
+    mut scratch: EncodeScratch,
+    unique: bfuser.values.RequestId,
+    response: Response,
+) -> EncodedFrame from { scratch, response } fails { EncodeError } {
+    let frame = match response {
+        .Empty => encode_empty_scratch(mut scratch, unique),
+        .Error(error) => encode_error_scratch(mut scratch, unique, error),
+        .Data(data) => match data {
             .Bytes(bytes) => {
-                if bytes.len() == 0 {
-                    make_frame(unique, 0, [])?
-                } else {
-                    single_frame(unique, 0, move bytes)?
-                }
-            }
+                let view = bytes.view_of()
+                finish_data_frame(mut scratch, unique, 0, view)?
+            },
             .Vectored(segments) => {
-                let parts: Vec<Vec<u8>> = []
-                if segments.len() < MAX_IOVECS {
-                    for segment in move segments { parts.push(segment) }
-                } else {
-                    let joined = std.bytes.Bytes.new()
-                    for segment in segments { joined.push_bytes(segment) }
-                    if joined.len() > 0 { parts.push(joined.into_vec()) }
-                }
-                make_frame(unique, 0, move parts)?
-            }
+                let views = segments.view_of()
+                finish_vectored_frame(mut scratch, unique, views)?
+            },
         },
-        .Entry(entry) => {
-            let out = std.bytes.Bytes.with_capacity(128)
-            push_entry_out(mut out, entry)
-            single_frame(unique, 0, out.into_vec())?
-        }
-        .Attr(reply) => {
-            let out = std.bytes.Bytes.with_capacity(104)
-            out.push_u64_le(reply.ttl.seconds)
-            out.push_u32_le(reply.ttl.nanoseconds)
-            out.push_u32_le(0)
-            push_attr(mut out, reply.attr)
-            single_frame(unique, 0, out.into_vec())?
-        }
-        .Statx(reply) => single_frame(unique, 0, payload_statx(reply))?,
-        .Open(opened) => {
-            let out = std.bytes.Bytes.with_capacity(16)
-            push_open_out(mut out, opened)
-            single_frame(unique, 0, out.into_vec())?
-        }
-        .Create(reply) => {
-            let out = std.bytes.Bytes.with_capacity(144)
-            push_entry_out(mut out, reply.entry)
-            push_open_out(mut out, reply.opened)
-            single_frame(unique, 0, out.into_vec())?
-        }
-        .Write(reply) => {
-            let out = std.bytes.Bytes.with_capacity(8)
-            out.push_u32_le(reply.count)
-            out.push_u32_le(0)
-            single_frame(unique, 0, out.into_vec())?
-        }
-        .Copy { reply, wide } => {
-            let out = std.bytes.Bytes.with_capacity(8)
-            if wide {
-                out.push_u64_le(reply.count)
-            } else {
-                let count = if reply.count > std.u32.MAX.to_u64() { std.u32.MAX } else { reply.count.to_u32() }
-                out.push_u32_le(count)
-                out.push_u32_le(0)
-            }
-            single_frame(unique, 0, out.into_vec())?
-        }
-        .Statfs(reply) => single_frame(unique, 0, payload_statfs(reply))?,
-        .Lock(reply) => single_frame(unique, 0, payload_lock(reply))?,
-        .Block(reply) => {
-            let out = std.bytes.Bytes.with_capacity(8)
-            out.push_u64_le(reply.block)
-            single_frame(unique, 0, out.into_vec())?
-        }
+        .Entry(entry) => encode_entry_scratch(mut scratch, unique, entry),
+        .Attr(reply) => encode_attr_scratch(mut scratch, unique, reply),
+        .Statx(reply) => encode_statx_scratch(mut scratch, unique, reply),
+        .Open(reply) => encode_open_scratch(mut scratch, unique, reply),
+        .Create(reply) => encode_create_scratch(mut scratch, unique, reply),
+        .Write(reply) => encode_write_scratch(mut scratch, unique, reply),
+        .Copy { reply, wide } => encode_copy_scratch(mut scratch, unique, reply, wide),
+        .Statfs(reply) => encode_statfs_scratch(mut scratch, unique, reply),
+        .Lock(reply) => encode_lock_scratch(mut scratch, unique, reply),
+        .Block(reply) => encode_block_scratch(mut scratch, unique, reply),
         .Ioctl(reply) => {
-            let out = std.bytes.Bytes.with_capacity(40)
-            out.push_u32_le(reply.result.to_u32())
-            out.push_u32_le(0)
-            out.push_u32_le(1)
-            out.push_u32_le(1)
-            let payloads: Vec<Vec<u8>> = []
-            payloads.push(out.into_vec())
-            payloads.push(reply.data)
-            make_frame(unique, 0, move payloads)?
-        }
-        .Poll(events) => {
-            let out = std.bytes.Bytes.with_capacity(8)
-            out.push_u32_le(events.bits)
-            out.push_u32_le(0)
-            single_frame(unique, 0, out.into_vec())?
-        }
-        .Seek(reply) => {
-            if reply.offset > std.i64.MAX.to_u64() {
-                encode_error(unique, bfuser.errno.Errno.EOVERFLOW)
-            } else {
-                let out = std.bytes.Bytes.with_capacity(8)
-                out.push_u64_le(reply.offset)
-                single_frame(unique, 0, out.into_vec())?
-            }
-        }
-        .Xattr(reply) => match move reply {
-            .Size(size) => {
-                let out = std.bytes.Bytes.with_capacity(8)
-                out.push_u32_le(size)
-                out.push_u32_le(0)
-                single_frame(unique, 0, out.into_vec())?
-            }
-            .Data(bytes) => {
-                if bytes.len() == 0 {
-                    make_frame(unique, 0, [])?
-                } else {
-                    single_frame(unique, 0, move bytes)?
-                }
-            }
+            clear_payload_fixed(mut scratch, 16)
+            assert reply.result.to_u32().to_i32() == reply.result
+            scratch.payload.push_u32_le(reply.result.to_u32())
+            scratch.payload.push_u32_le(0)
+            scratch.payload.push_u32_le(1)
+            scratch.payload.push_u32_le(1)
+            assert scratch.payload.len() == 16
+            let data = reply.data.view_of()
+            finish_ioctl_frame(mut scratch, unique, data)?
         },
-        .Directory { reply, size } => single_frame(unique, 0, encode_directory_payload(reply, size)?)?,
-        .DirectoryPlus { reply, size } => single_frame(unique, 0, encode_directory_plus_payload(reply, size)?)?,
+        .Poll(events) => encode_poll_scratch(mut scratch, unique, events),
+        .Seek(reply) => encode_seek_scratch(mut scratch, unique, reply),
+        .Xattr(reply) => match reply {
+            .Size(size) => {
+                clear_payload_fixed(mut scratch, 8)
+                scratch.payload.push_u32_le(size)
+                scratch.payload.push_u32_le(0)
+                assert scratch.payload.len() == 8
+                finish_fixed_payload_frame(mut scratch, unique, 0, 8)
+            },
+            .Data(bytes) => {
+                let data = bytes.view_of()
+                finish_data_frame(mut scratch, unique, 0, data)?
+            },
+        },
+        .Directory { reply, size } => encode_directory_scratch(mut scratch, unique, reply, size)?,
+        .DirectoryPlus { reply, size } => {
+            encode_directory_plus_scratch(mut scratch, unique, reply, size)?
+        },
     }
+    assert frame.unique == unique
+    assert frame.part_count >= 1
+    assert frame.part_count <= MAX_IOVECS
+    frame
 }
 
-pub fn encode_notification(notification: bfuser.session.Notification) -> ReplyFrame fails { EncodeError } {
-    match notification {
-        .Poll(handle) => {
-            let out = std.bytes.Bytes.with_capacity(8)
-            out.push_u64_le(handle.value)
-            notification_frame(NotifyCode.POLL, out.into_vec())?
-        }
-        .InvalidateInode { ino, offset, length } => {
-            let out = std.bytes.Bytes.with_capacity(24)
-            out.push_u64_le(ino.value)
-            out.push_u64_le(offset.to_u64())
-            out.push_u64_le(length.to_u64())
-            notification_frame(NotifyCode.INVAL_INODE, out.into_vec())?
-        }
-        .InvalidateEntry { parent, name } => encode_entry_notification(NotifyCode.INVAL_ENTRY, parent, name, 0)?,
-        .Store { ino, offset, data } => {
-            if data.len() > std.u32.MAX.to_u64() { fail EncodeError.MessageTooLarge }
-            let out = std.bytes.Bytes.with_capacity(24 + data.len())
-            out.push_u64_le(ino.value)
-            out.push_u64_le(offset)
-            out.push_u32_le(data.len().to_u32())
-            out.push_u32_le(0)
-            out.push_bytes(data)
-            notification_frame(NotifyCode.STORE, out.into_vec())?
-        }
-        .Delete { parent, child, name } => {
-            if name.len() > std.u32.MAX.to_u64() { fail EncodeError.NameTooLong }
-            let out = std.bytes.Bytes.with_capacity(24 + name.len() + 1)
-            out.push_u64_le(parent.value)
-            out.push_u64_le(child.value)
-            out.push_u32_le(name.len().to_u32())
-            out.push_u32_le(0)
-            out.push_bytes(name)
-            out.push_byte(0)
-            notification_frame(NotifyCode.DELETE, out.into_vec())?
-        }
-        .ExpireEntry { parent, name } => encode_entry_notification(NotifyCode.INVAL_ENTRY, parent, name, FUSE_EXPIRE_ONLY)?,
-        .IncEpoch => notification_frame(NotifyCode.INC_EPOCH, [])?,
-        .Prune(inos) => {
-            if inos.len() > std.u32.MAX.to_u64() { fail EncodeError.TooManyEntries }
-            let out = std.bytes.Bytes.with_capacity(16 + inos.len() * 8)
-            out.push_u32_le(inos.len().to_u32())
-            out.push_u32_le(0)
-            out.push_u64_le(0)
-            for ino in inos { out.push_u64_le(ino.value) }
-            notification_frame(NotifyCode.PRUNE, out.into_vec())?
-        }
-        .Resend => notification_frame(NotifyCode.RESEND, [])?,
-    }
-}
-
-priv fn encode_entry_notification(
+priv fn encode_entry_notification_scratch(
+    mut scratch: EncodeScratch,
     code: NotifyCode,
     parent: bfuser.values.INodeNo,
     name: [u8],
     flags: u32,
-) -> ReplyFrame fails { EncodeError } {
+) -> EncodedFrame from { scratch } fails { EncodeError } {
     if name.len() > std.u32.MAX.to_u64() { fail EncodeError.NameTooLong }
-    let out = std.bytes.Bytes.with_capacity(16 + name.len() + 1)
-    out.push_u64_le(parent.value)
-    out.push_u32_le(name.len().to_u32())
-    out.push_u32_le(flags)
-    out.push_bytes(name)
-    out.push_byte(0)
-    notification_frame(code, out.into_vec())?
+    assert name.len() <= std.u32.MAX.to_u64()
+    let need = 16 + name.len() + 1
+    assert need > 16
+    prepare_payload_variable(mut scratch, need)?
+    scratch.payload.push_u64_le(parent.value)
+    scratch.payload.push_u32_le(name.len().to_u32())
+    scratch.payload.push_u32_le(flags)
+    scratch.payload.push_bytes(name)
+    scratch.payload.push_byte(0)
+    assert scratch.payload.len() == need
+    let error = code.bits.to_i32()
+    assert error.to_u32() == code.bits
+    let unique = bfuser.values.RequestId { value: 0 }
+    let frame = finish_payload_frame(mut scratch, unique, error, need)?
+    assert frame.unique.value == 0
+    frame
 }
 
-priv fn notification_frame(code: NotifyCode, move payload: Vec<u8>) -> ReplyFrame fails { EncodeError } {
-    let payloads: Vec<Vec<u8>> = []
-    if payload.len() > 0 { payloads.push(payload) }
-    make_frame(bfuser.values.RequestId { value: 0 }, code.bits.to_i32(), move payloads)?
+priv fn encode_delete_notification_scratch(
+    mut scratch: EncodeScratch,
+    parent: bfuser.values.INodeNo,
+    child: bfuser.values.INodeNo,
+    name: [u8],
+) -> EncodedFrame from { scratch } fails { EncodeError } {
+    if name.len() > std.u32.MAX.to_u64() { fail EncodeError.NameTooLong }
+    assert name.len() <= std.u32.MAX.to_u64()
+    let need = 24 + name.len() + 1
+    assert need > 24
+    prepare_payload_variable(mut scratch, need)?
+    scratch.payload.push_u64_le(parent.value)
+    scratch.payload.push_u64_le(child.value)
+    scratch.payload.push_u32_le(name.len().to_u32())
+    scratch.payload.push_u32_le(0)
+    scratch.payload.push_bytes(name)
+    scratch.payload.push_byte(0)
+    assert scratch.payload.len() == need
+    let error = NotifyCode.DELETE.bits.to_i32()
+    assert error.to_u32() == NotifyCode.DELETE.bits
+    let unique = bfuser.values.RequestId { value: 0 }
+    let frame = finish_payload_frame(mut scratch, unique, error, need)?
+    assert frame.unique.value == 0
+    frame
+}
+
+priv fn encode_store_notification_scratch(
+    mut scratch: EncodeScratch,
+    ino: bfuser.values.INodeNo,
+    offset: u64,
+    data: [u8],
+) -> EncodedFrame from { scratch } fails { EncodeError } {
+    if data.len() > std.u32.MAX.to_u64() { fail EncodeError.MessageTooLarge }
+    assert data.len() <= std.u32.MAX.to_u64()
+    let need = 24 + data.len()
+    assert need > 24
+    prepare_payload_variable(mut scratch, need)?
+    scratch.payload.push_u64_le(ino.value)
+    scratch.payload.push_u64_le(offset)
+    scratch.payload.push_u32_le(data.len().to_u32())
+    scratch.payload.push_u32_le(0)
+    scratch.payload.push_bytes(data)
+    assert scratch.payload.len() == need
+    let error = NotifyCode.STORE.bits.to_i32()
+    assert error.to_u32() == NotifyCode.STORE.bits
+    let unique = bfuser.values.RequestId { value: 0 }
+    let frame = finish_payload_frame(mut scratch, unique, error, need)?
+    assert frame.unique.value == 0
+    frame
+}
+
+priv fn encode_prune_notification_scratch(
+    mut scratch: EncodeScratch,
+    inos: [bfuser.values.INodeNo],
+) -> EncodedFrame from { scratch } fails { EncodeError } {
+    if inos.len() > std.u32.MAX.to_u64() { fail EncodeError.TooManyEntries }
+    assert inos.len() <= std.u32.MAX.to_u64()
+    let need = 16 + inos.len() * 8
+    assert need > 16
+    prepare_payload_variable(mut scratch, need)?
+    scratch.payload.push_u32_le(inos.len().to_u32())
+    scratch.payload.push_u32_le(0)
+    scratch.payload.push_u64_le(0)
+    let index: u64 = 0
+    while index < inos.len() {
+        assert index < inos.len()
+        scratch.payload.push_u64_le(inos[index].value)
+        index += 1
+    }
+    assert scratch.payload.len() == need
+    let error = NotifyCode.PRUNE.bits.to_i32()
+    assert error.to_u32() == NotifyCode.PRUNE.bits
+    let unique = bfuser.values.RequestId { value: 0 }
+    let frame = finish_payload_frame(mut scratch, unique, error, need)?
+    assert frame.unique.value == 0
+    frame
+}
+
+pub fn encode_notification_scratch(
+    mut scratch: EncodeScratch,
+    notification: bfuser.session.Notification,
+) -> EncodedFrame from { scratch } fails { EncodeError } {
+    assert REPLY_HEADER_SIZE == 16
+    assert ENCODE_FIXED_PAYLOAD_BYTES_MIN >= INIT_OUT_SIZE
+    let frame = match notification {
+        .Poll(handle) => {
+            clear_payload_fixed(mut scratch, 8)
+            scratch.payload.push_u64_le(handle.value)
+            assert scratch.payload.len() == 8
+            let error = NotifyCode.POLL.bits.to_i32()
+            assert error.to_u32() == NotifyCode.POLL.bits
+            finish_fixed_payload_frame(mut scratch, bfuser.values.RequestId { value: 0 }, error, 8)
+        },
+        .InvalidateInode { ino, offset, length } => {
+            clear_payload_fixed(mut scratch, 24)
+            scratch.payload.push_u64_le(ino.value)
+            scratch.payload.push_u64_le(offset.to_u64())
+            scratch.payload.push_u64_le(length.to_u64())
+            assert scratch.payload.len() == 24
+            let error = NotifyCode.INVAL_INODE.bits.to_i32()
+            assert error.to_u32() == NotifyCode.INVAL_INODE.bits
+            finish_fixed_payload_frame(mut scratch, bfuser.values.RequestId { value: 0 }, error, 24)
+        },
+        .InvalidateEntry { parent, name } => encode_entry_notification_scratch(
+            mut scratch,
+            NotifyCode.INVAL_ENTRY,
+            parent,
+            name.view_of(),
+            0,
+        )?,
+        .Store { ino, offset, data } => encode_store_notification_scratch(
+            mut scratch,
+            ino,
+            offset,
+            data.view_of(),
+        )?,
+        .Delete { parent, child, name } => encode_delete_notification_scratch(
+            mut scratch,
+            parent,
+            child,
+            name.view_of(),
+        )?,
+        .ExpireEntry { parent, name } => encode_entry_notification_scratch(
+            mut scratch,
+            NotifyCode.INVAL_ENTRY,
+            parent,
+            name.view_of(),
+            FUSE_EXPIRE_ONLY,
+        )?,
+        .IncEpoch => {
+            let error = NotifyCode.INC_EPOCH.bits.to_i32()
+            assert error.to_u32() == NotifyCode.INC_EPOCH.bits
+            finish_header_only_frame(mut scratch, bfuser.values.RequestId { value: 0 }, error)
+        },
+        .Prune(inos) => encode_prune_notification_scratch(mut scratch, inos.view_of())?,
+        .Resend => {
+            let error = NotifyCode.RESEND.bits.to_i32()
+            assert error.to_u32() == NotifyCode.RESEND.bits
+            finish_header_only_frame(mut scratch, bfuser.values.RequestId { value: 0 }, error)
+        },
+    }
+    assert frame.unique.value == 0
+    assert frame.total_len >= REPLY_HEADER_SIZE.to_u32()
+    frame
 }
 
 pub fn init_out_size(peer_minor: u32, our_minor: u32) -> u32 {
     let minor = if peer_minor < our_minor { peer_minor } else { our_minor }
-    if minor < 5 {
+    assert minor <= our_minor
+    let size = if minor < 5 {
         INIT_OUT_COMPAT_SIZE.to_u32()
     } else if minor < 23 {
         INIT_OUT_COMPAT_22_SIZE.to_u32()
     } else {
         INIT_OUT_SIZE.to_u32()
     }
+    assert size == 8 || size == 24 || size == 64
+    assert size.to_u64() <= INIT_OUT_SIZE
+    size
 }
 
 @derive(Copy)
@@ -1584,6 +3286,8 @@ pub struct InitOptions {
 }
 
 pub fn start_init(request: InitRequest, options: InitOptions) -> InitStart {
+    assert ABI_VERSION.major == 7
+    assert MINIMUM_ABI_VERSION < ABI_VERSION
     if request.version.major > ABI_VERSION.major {
         return .RetryNewerMajor
     }
@@ -1600,45 +3304,275 @@ pub fn start_init(request: InitRequest, options: InitOptions) -> InitStart {
     ))
 }
 
+pub fn encode_init_unsupported_scratch(
+    mut scratch: EncodeScratch,
+    unique: bfuser.values.RequestId,
+) -> EncodedFrame from { scratch } {
+    let frame = encode_error_scratch(mut scratch, unique, bfuser.errno.Errno.EPROTO)
+    assert frame.error == 0 - bfuser.errno.Errno.EPROTO.code()
+    assert frame.total_len == REPLY_HEADER_SIZE.to_u32()
+    frame
+}
+
+pub fn encode_init_version_only_scratch(
+    mut scratch: EncodeScratch,
+    unique: bfuser.values.RequestId,
+) -> EncodedFrame from { scratch } {
+    clear_payload_fixed(mut scratch, INIT_OUT_SIZE)
+    scratch.payload.push_u32_le(ABI_VERSION.major)
+    scratch.payload.push_u32_le(ABI_VERSION.minor)
+    push_zero_bytes(mut scratch.payload, INIT_OUT_SIZE - 8)
+    assert scratch.payload.len() == INIT_OUT_SIZE
+    let frame = finish_fixed_payload_frame(mut scratch, unique, 0, INIT_OUT_SIZE)
+    assert frame.total_len == REPLY_HEADER_SIZE.to_u32() + INIT_OUT_SIZE.to_u32()
+    frame
+}
+
+pub fn encode_init_reply_scratch(
+    mut scratch: EncodeScratch,
+    unique: bfuser.values.RequestId,
+    config: bfuser.filesystem.KernelConfig,
+) -> EncodedFrame from { scratch } {
+    clear_payload_fixed(mut scratch, INIT_OUT_SIZE)
+    write_init_out_payload(mut scratch.payload, config)
+    assert scratch.payload.len() == INIT_OUT_SIZE
+    let size = init_out_size(config.version.minor, ABI_VERSION.minor).to_u64()
+    assert size <= INIT_OUT_SIZE
+    scratch.payload.truncate(size)
+    assert scratch.payload.len() == size
+    let frame = finish_fixed_payload_frame(mut scratch, unique, 0, size)
+    assert frame.total_len.to_u64() == REPLY_HEADER_SIZE + size
+    frame
+}
+
+priv fn own_encoded_frame(frame: EncodedFrame) -> ReplyFrame {
+    let unique = frame.unique
+    let error = frame.error
+    let total_len = frame.total_len
+    let count = frame.part_count
+    assert count >= 1
+    assert count <= MAX_IOVECS
+    let parts: Vec<Vec<u8>> = Vec.with_capacity(count)
+    let views = frame.parts()
+    let index: u64 = 0
+    while index < count {
+        assert index < count
+        parts.push(views[index].to_vec())
+        index += 1
+    }
+    assert parts.len() == count
+    let result = ReplyFrame { unique, error, total_len, parts }
+    assert result.parts.len() == count
+    assert result.unique == unique
+    result
+}
+
+priv fn legacy_header_frame(
+    unique: bfuser.values.RequestId,
+    error: i32,
+) -> ReplyFrame {
+    let total = REPLY_HEADER_SIZE.to_u32()
+    assert total == 16
+    let header = std.bytes.Bytes.with_capacity(REPLY_HEADER_SIZE)
+    header.push_u32_le(total)
+    header.push_u32_le(error.to_u32())
+    header.push_u64_le(unique.value)
+    assert header.len() == REPLY_HEADER_SIZE
+    let parts: Vec<Vec<u8>> = Vec.with_capacity(1)
+    parts.push(header.into_vec())
+    assert parts.len() == 1
+    ReplyFrame { unique, error, total_len: total, parts }
+}
+
+pub fn encode_error(unique: bfuser.values.RequestId, error: bfuser.errno.Errno) -> ReplyFrame {
+    let code = 0 - error.code()
+    assert code < 0
+    let frame = legacy_header_frame(unique, code)
+    assert frame.error == code
+    assert frame.total_len == REPLY_HEADER_SIZE.to_u32()
+    frame
+}
+
+pub fn encode_empty(unique: bfuser.values.RequestId) -> ReplyFrame {
+    let frame = legacy_header_frame(unique, 0)
+    assert frame.error == 0
+    assert frame.total_len == REPLY_HEADER_SIZE.to_u32()
+    frame
+}
+
+priv fn directory_plain_capacity(
+    reply: bfuser.filesystem.DirectoryReply,
+    size: u32,
+) -> u64 {
+    let limit = size.to_u64()
+    assert limit <= std.u32.MAX.to_u64()
+    let total: u64 = 0
+    for entry in reply.entries {
+        assert total <= limit
+        let name_len = entry.name.len()
+        if name_len > std.u32.MAX.to_u64() { return 1 }
+        let entry_len = entry.serialized_len()
+        if entry_len > limit - total { break }
+        total += entry_len
+        assert total <= limit
+    }
+    if total == 0 { 1 } else { total }
+}
+
+priv fn directory_plus_capacity(
+    reply: bfuser.filesystem.DirectoryPlusReply,
+    size: u32,
+) -> u64 {
+    let limit = size.to_u64()
+    assert limit <= std.u32.MAX.to_u64()
+    let total: u64 = 0
+    for item in reply.entries {
+        assert total <= limit
+        let name_len = match item {
+            .WithoutAttr(entry) => entry.name.len(),
+            .WithAttr { name, .. } => name.len(),
+        }
+        if name_len > std.u32.MAX.to_u64() { return 1 }
+        let entry_len = item.serialized_len()
+        if entry_len > limit - total { break }
+        total += entry_len
+        assert total <= limit
+    }
+    if total == 0 { 1 } else { total }
+}
+
+priv fn response_payload_capacity(response: Response) -> u64 {
+    assert ENCODE_FIXED_PAYLOAD_BYTES_MIN > 0
+    match response {
+        .Data(.Vectored(segments)) => {
+            if segments.len() < MAX_IOVECS { return ENCODE_FIXED_PAYLOAD_BYTES_MIN }
+            let limit = std.u32.MAX.to_u64() - REPLY_HEADER_SIZE
+            let total: u64 = 0
+            let index: u64 = 0
+            while index < segments.len() {
+                assert index < segments.len()
+                assert total <= limit
+                let segment_len = segments[index].len()
+                if segment_len > limit - total { return ENCODE_FIXED_PAYLOAD_BYTES_MIN }
+                total += segment_len
+                index += 1
+            }
+            if total < ENCODE_FIXED_PAYLOAD_BYTES_MIN {
+                ENCODE_FIXED_PAYLOAD_BYTES_MIN
+            } else {
+                total
+            }
+        },
+        _ => ENCODE_FIXED_PAYLOAD_BYTES_MIN,
+    }
+}
+
+priv fn response_directory_capacity(response: Response) -> u64 {
+    let capacity = match response {
+        .Directory { reply, size } => directory_plain_capacity(reply, size),
+        .DirectoryPlus { reply, size } => directory_plus_capacity(reply, size),
+        _ => 1,
+    }
+    assert capacity > 0
+    assert capacity <= std.u32.MAX.to_u64()
+    capacity
+}
+
+pub fn encode_response(
+    unique: bfuser.values.RequestId,
+    move response: Response,
+) -> ReplyFrame fails { EncodeError } {
+    let payload_capacity = response_payload_capacity(response)
+    let directory_capacity = response_directory_capacity(response)
+    assert payload_capacity >= ENCODE_FIXED_PAYLOAD_BYTES_MIN
+    assert directory_capacity > 0
+    let scratch = EncodeScratch.with_capacities(payload_capacity, directory_capacity)
+    let frame = encode_response_scratch(mut scratch, unique, response)?
+    let owned = own_encoded_frame(frame)
+    assert owned.unique == unique
+    assert owned.total_len >= REPLY_HEADER_SIZE.to_u32()
+    owned
+}
+
+priv fn notification_payload_capacity(notification: bfuser.session.Notification) -> u64 {
+    let base = ENCODE_FIXED_PAYLOAD_BYTES_MIN
+    assert base >= INIT_OUT_SIZE
+    let need = match notification {
+        .Poll(_) => 8,
+        .InvalidateInode { .. } => 24,
+        .InvalidateEntry { name, .. } => {
+            if name.len() > std.u32.MAX.to_u64() { return base }
+            16 + name.len() + 1
+        },
+        .Store { data, .. } => {
+            if data.len() > std.u32.MAX.to_u64() { return base }
+            24 + data.len()
+        },
+        .Delete { name, .. } => {
+            if name.len() > std.u32.MAX.to_u64() { return base }
+            24 + name.len() + 1
+        },
+        .ExpireEntry { name, .. } => {
+            if name.len() > std.u32.MAX.to_u64() { return base }
+            16 + name.len() + 1
+        },
+        .IncEpoch => 0,
+        .Prune(inos) => {
+            if inos.len() > std.u32.MAX.to_u64() { return base }
+            16 + inos.len() * 8
+        },
+        .Resend => 0,
+    }
+    let bounded = if need < base {
+        base
+    } else if need > std.u32.MAX.to_u64() {
+        std.u32.MAX.to_u64()
+    } else {
+        need
+    }
+    assert bounded >= base
+    assert bounded <= std.u32.MAX.to_u64()
+    bounded
+}
+
+pub fn encode_notification(
+    notification: bfuser.session.Notification,
+) -> ReplyFrame fails { EncodeError } {
+    let payload_capacity = notification_payload_capacity(notification)
+    assert payload_capacity >= ENCODE_FIXED_PAYLOAD_BYTES_MIN
+    let scratch = EncodeScratch.with_capacities(payload_capacity, 1)
+    let frame = encode_notification_scratch(mut scratch, notification)?
+    let owned = own_encoded_frame(frame)
+    assert owned.unique.value == 0
+    assert owned.total_len >= REPLY_HEADER_SIZE.to_u32()
+    owned
+}
+
 pub fn encode_init_unsupported(unique: bfuser.values.RequestId) -> ReplyFrame {
-    encode_error(unique, bfuser.errno.Errno.EPROTO)
+    let frame = encode_error(unique, bfuser.errno.Errno.EPROTO)
+    assert frame.unique == unique
+    assert frame.error == 0 - bfuser.errno.Errno.EPROTO.code()
+    frame
 }
 
 pub fn encode_init_version_only(unique: bfuser.values.RequestId) -> ReplyFrame {
-    let out = std.bytes.Bytes.with_capacity(INIT_OUT_SIZE)
-    out.push_u32_le(ABI_VERSION.major)
-    out.push_u32_le(ABI_VERSION.minor)
-    push_zero_bytes(mut out, INIT_OUT_SIZE - 8)
-    let payloads: Vec<Vec<u8>> = []
-    payloads.push(out.into_vec())
-    small_frame(unique, 0, move payloads)
+    let scratch = EncodeScratch.with_capacities(ENCODE_FIXED_PAYLOAD_BYTES_MIN, 1)
+    let frame = encode_init_version_only_scratch(mut scratch, unique)
+    let owned = own_encoded_frame(frame)
+    assert owned.unique == unique
+    assert owned.total_len == REPLY_HEADER_SIZE.to_u32() + INIT_OUT_SIZE.to_u32()
+    owned
 }
 
-pub fn encode_init_reply(unique: bfuser.values.RequestId, config: bfuser.filesystem.KernelConfig) -> ReplyFrame {
-    let flags = config.reply_flags()
-    let low = (flags.bits & 0xffff_ffff).to_u32()
-    let high = (flags.bits >> 32).to_u32()
-    let full = std.bytes.Bytes.with_capacity(INIT_OUT_SIZE)
-    full.push_u32_le(ABI_VERSION.major)
-    full.push_u32_le(ABI_VERSION.minor)
-    full.push_u32_le(config.max_readahead)
-    full.push_u32_le(low)
-    full.push_u16_le(config.max_background)
-    full.push_u16_le(config.effective_congestion_threshold())
-    full.push_u32_le(config.max_write)
-    full.push_u32_le(config.time_granularity_ns)
-    full.push_u16_le(config.max_pages())
-    full.push_u16_le(0)
-    full.push_u32_le(high)
-    let stack_depth = if flags.contains(bfuser.flags.InitFlags.FUSE_PASSTHROUGH) { config.max_stack_depth } else { 0 }
-    let timeout = if flags.contains(bfuser.flags.InitFlags.FUSE_REQUEST_TIMEOUT) { config.request_timeout_seconds } else { 0 }
-    full.push_u32_le(stack_depth)
-    full.push_u16_le(timeout)
-    push_zero_bytes(mut full, 11 * 2)
-    let bytes = full.into_vec()
-    let size = init_out_size(config.version.minor, ABI_VERSION.minor).to_u64()
-    let payload = bytes[0..size].to_vec()
-    let payloads: Vec<Vec<u8>> = []
-    payloads.push(payload)
-    small_frame(unique, 0, move payloads)
+pub fn encode_init_reply(
+    unique: bfuser.values.RequestId,
+    config: bfuser.filesystem.KernelConfig,
+) -> ReplyFrame {
+    let scratch = EncodeScratch.with_capacities(ENCODE_FIXED_PAYLOAD_BYTES_MIN, 1)
+    let frame = encode_init_reply_scratch(mut scratch, unique, config)
+    let owned = own_encoded_frame(frame)
+    let size = init_out_size(config.version.minor, ABI_VERSION.minor)
+    assert owned.unique == unique
+    assert owned.total_len == REPLY_HEADER_SIZE.to_u32() + size
+    owned
 }
