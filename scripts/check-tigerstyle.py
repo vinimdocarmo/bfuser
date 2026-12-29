@@ -438,14 +438,87 @@ def is_constant_true(tokens: Sequence[Token]) -> bool:
     return False
 
 
+def increment_counters(tokens: Sequence[Token]) -> List[str]:
+    """Return identifiers that the loop body increments or decrements."""
+    counters: List[str] = []
+    for index, token in enumerate(tokens):
+        previous = tokens[index - 1] if index > 0 else None
+        following = tokens[index + 1] if index + 1 < len(tokens) else None
+        if token.text in ("+=", "-="):
+            if previous is not None and previous.kind == "ident":
+                counters.append(previous.text)
+            continue
+        if token.text in ("++", "--"):
+            if previous is not None and previous.kind == "ident":
+                counters.append(previous.text)
+            elif following is not None and following.kind == "ident":
+                counters.append(following.text)
+    return counters
+
+
+def guard_condition_tokens(tokens: Sequence[Token], index: int) -> Sequence[Token]:
+    """Collect the condition expression following an assert or if token."""
+    line = tokens[index].line
+    condition: List[Token] = []
+    for cursor in range(index + 1, len(tokens)):
+        token = tokens[cursor]
+        if token.line != line:
+            break
+        if token.text in ("{", ";", "}", "break"):
+            break
+        condition.append(token)
+    return condition
+
+
+def bounded_counter_conditions(tokens: Sequence[Token]) -> List[Sequence[Token]]:
+    """Collect assert conditions and if conditions whose branch breaks."""
+    conditions: List[Sequence[Token]] = []
+    for index, token in enumerate(tokens):
+        if token.kind != "ident":
+            continue
+        if token.text == "assert":
+            conditions.append(guard_condition_tokens(tokens, index))
+        elif token.text == "if":
+            condition = guard_condition_tokens(tokens, index)
+            if not condition:
+                continue
+            has_break = False
+            depth = 0
+            for cursor in range(index + 1, len(tokens)):
+                text = tokens[cursor].text
+                if text == "{":
+                    depth += 1
+                    continue
+                if text == "}":
+                    if depth == 0:
+                        break
+                    depth -= 1
+                    if depth == 0:
+                        break
+                    continue
+                if depth > 0 and text == "break":
+                    has_break = True
+                    break
+                if depth == 0 and text == ";":
+                    break
+            if has_break:
+                conditions.append(condition)
+    return conditions
+
+
 def has_loop_bound_evidence(tokens: Sequence[Token]) -> bool:
-    has_increment = any(token.text in ("+=", "-=", "++", "--") for token in tokens)
-    if not has_increment:
+    """Require an incremented counter used in an assert or if/break bound."""
+    counters = increment_counters(tokens)
+    if not counters:
         return False
-    has_comparison = any(token.text in ("<", "<=", ">", ">=") for token in tokens)
-    if not has_comparison:
-        return False
-    return any(token.text in ("assert", "break") for token in tokens)
+    for condition in bounded_counter_conditions(tokens):
+        has_comparison = any(token.text in ("<", "<=", ">", ">=") for token in condition)
+        if not has_comparison:
+            continue
+        for token in condition:
+            if token.kind == "ident" and token.text in counters:
+                return True
+    return False
 
 
 def extract_first_param(tokens: Sequence[Token]) -> Optional[str]:
@@ -509,7 +582,7 @@ def parse_blood_functions(path: str, tokens: Sequence[Token], violations: List[V
         while cursor < len(tokens):
             text = tokens[cursor].text
             if (
-                text in ("needs", "fails", "requires", "ensures", "where")
+                text in ("needs", "fails", "requires", "ensures", "where", "from")
                 and cursor + 1 < len(tokens)
                 and tokens[cursor + 1].text == "{"
             ):
@@ -1000,6 +1073,23 @@ static size_t count_parts(const void *parts, size_t count) {
         "    let count: u64 = 0\n"
         "    loop {\n"
         "        count += 1\n"
+        "    }\n"
+        "    count\n"
+        "}\n",
+        "loop-bound",
+    )
+    expect_violation(
+        "bare loop with unrelated bound",
+        "bare_loop_unrelated.blood",
+        "fn spin(limit: u64) -> u64 {\n"
+        "    let count: u64 = 0\n"
+        "    let other: u64 = 0\n"
+        "    loop {\n"
+        "        count += 1\n"
+        "        assert other <= limit\n"
+        "        if other < limit {\n"
+        "            break\n"
+        "        }\n"
         "    }\n"
         "    count\n"
         "}\n",

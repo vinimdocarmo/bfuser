@@ -9,49 +9,61 @@ The target is GNU/Linux on x86-64 and arm64. The API can be compiled and tested 
 | Module | Responsibility |
 | --- | --- |
 | `bfuser.filesystem` | Filesystem service, request context, typed results, reply payloads, and `KernelConfig` negotiation defaults, capabilities, and limits. |
-| `bfuser.protocol` | Pure Linux FUSE ABI 7.47 codec: request framing and records, reply frames, notification records, and INIT handshake steps. |
-| `bfuser.notifier` | Linux notification capability and ABI gates, `ENOENT` policy, `PollNotifier`, and callback plus session `Connection` delivery over `protocol.encode_notification`. |
+| `bfuser.protocol` | Pure Linux FUSE ABI 7.47 codec: request framing and records, reply frames, one borrowed flat notification wire path, and INIT handshake steps. |
+| `bfuser.notifier` | Linux notification capability and ABI gates, `ENOENT` policy, `PollNotifier`, and callback plus session `Connection` delivery over the single flat protocol notification encoder. |
 | `bfuser.values`, `bfuser.flags`, `bfuser.errno` | IDs, inode metadata, native serialization, flag domains, and positive Linux error codes. |
 | `bfuser.session` | Notification inputs. [#4][session] adds dispatch, mount-independent connection handling, reply lifetimes, interrupts, and teardown. |
 | `bfuser.linux` | Linux mount configuration, `LinuxConnection`, `LinuxTransport` and `Connection.Linux`, mount ownership, direct-to-helper fallback, backing registration, the effective-UID process identity, and the synchronous mount/serve entrypoint. `mount` returns `Mounted { connection, owner }`. |
 | `bfuser.mount_helper` | Narrow native handoff boundary: Unix socket pair, child-only `_FUSE_COMMFD` inheritance, `SCM_RIGHTS` descriptor receipt, captured helper output, wait, and reap. FUSE framing and filesystem logic stay in Blood. |
 
-The protocol layer has no OS or session dependencies. `parse_request` turns complete request
-bytes and the negotiated `InitFlags` into an owned `Request` and `Operation`, with
-`RequestError.errno()` mapping decoding outcomes. `encode_response` consumes the typed reply
-payloads and returns a `ReplyFrame` whose first part is the output header and whose remaining
-parts are payload slices for `writev`; `encode_error`, `encode_empty`, and
-`encode_notification` cover the remaining output records. `start_init` classifies an INIT
-request into a newer-major retry, an unsupported-version rejection (`EPROTO`), or a
-`KernelConfig`; `encode_init_reply`, `encode_init_version_only`, and `encode_init_unsupported`
-produce the handshake replies. Directory encoding bounds payload bytes by the request limit,
-including entry headers and 8-byte alignment. Sizing constants such as `READ_BUFFER_SIZE`,
-`MAX_WRITE_SIZE`, and `MAX_IOVECS` live in `bfuser.protocol`.
+The protocol layer has no OS, notifier, or session dependencies. `parse_request_view` decodes
+a complete frame into borrowed `OperationView` slices using a pre-allocated `DecodeScratch`;
+`parse_request` remains the legacy owned wrapper. `RequestError.errno()` maps decoding
+outcomes. `encode_response_scratch` writes into pre-allocated `EncodeScratch` and returns a
+borrowed `EncodedFrame` whose parts feed `Connection.send_encoded`; `encode_response` is the
+owned wrapper. Notifications use one flat wire path: `NotificationView` with
+`encode_notification_view_flat`, and `notification_frame_from_flat` wraps its header and
+payload slices as an `EncodedFrame` for borrowed sends; `encode_notification` is the legacy
+owned wrapper over that same path. `start_init` classifies an INIT request into a
+newer-major retry, an unsupported-version rejection (`EPROTO`), or a `KernelConfig`;
+`encode_init_reply`, `encode_init_version_only`, and `encode_init_unsupported` produce the
+handshake replies. Directory encoding bounds payload bytes by the request limit, including
+entry headers and 8-byte alignment. Sizing constants such as `READ_BUFFER_SIZE`,
+`MAX_WRITE_SIZE`, and `MAX_IOVECS` live in `bfuser.protocol`. `DirectoryBuilder` and
+`DirectoryPlusBuilder` are public author helpers for byte-bounded directory replies.
 
 `InitOptions` carries the session's ACL, default-permissions choice, and page size for
-`max_pages`; the session or Linux adapter must supply the real page size. Request decoding
+`max_pages`; the session or Linux adapter must supply the real page size.
+`SessionLimits.validate` rejects out-of-range request, in-flight, deferred, interrupt,
+worker, directory-scratch, and notification bounds; `Session.new_with_limits` and
+`Session.new_with_owner_limits` return typed `SessionLimitsError` values instead of
+asserting. `Session` receives frames into its pre-allocated request buffer, dispatches
+borrowed operations through a pre-allocated `DecodeScratch`, and flush-encodes replies into
+its fixed `EncodeScratch`; Linux transport connections reuse the same zero-allocation path. Request decoding
 preserves the setxattr extension flags and non-wide `copy_file_range` length so dispatch can
 apply the upstream `ENOTSUP` and 32-bit-count policies.
 
-`bfuser.notifier` owns notification gating and delivery. `Notifier` retains the kernel's
-offered capabilities and offered ABI through `Notifier.new`, `Notifier.from_config`,
-`Notifier.from_negotiated`, or `Notifier.from_session` and is cloneable. `from_session`
-returns `None` while the session is handshaking; both it and `from_negotiated` use
-`Negotiated.kernel_capabilities` and the kernel-offered `Negotiated.version`, not the
-`negotiated` requested intersection. Every operation uses one shared gating and encoding
-path over `bfuser.protocol.encode_notification`. The connection-bound methods
-(`inval_entry_connection`, `inval_inode_connection`, `store_connection`, `delete_connection`,
-`expire_entry_connection`, `inc_epoch_connection`, `prune_connection`, `resend_connection`,
-and `poll_connection`, plus `PollNotifier.notify_connection`) send the complete `ReplyFrame`
-through `bfuser.session.Connection.send` without flattening its parts and preserve native
-errno values in `NotifierError.Connection`. Invoke them inside the `provide` block that
+`bfuser.notifier` owns notification gating and delivery. `Notifier` is a small `Copy`
+metadata handle that retains the kernel's offered capabilities and offered ABI through
+`Notifier.new`, `Notifier.from_config`, `Notifier.from_negotiated`, or
+`Notifier.from_session`. `from_session` returns `None` while the session is handshaking;
+both it and `from_negotiated` use `Negotiated.kernel_capabilities` and the kernel-offered
+`Negotiated.version`, not the `negotiated` requested intersection. Every operation gates
+once and encodes through the single borrowed flat protocol notification path. The
+connection-bound methods (`inval_entry_connection`, `inval_inode_connection`,
+`store_connection`, `delete_connection`, `expire_entry_connection`, `inc_epoch_connection`,
+`prune_connection`, `resend_connection`, and `poll_connection`, plus
+`PollNotifier.notify_connection`) encode into a stack buffer, send borrowed header/payload
+parts through `bfuser.session.Connection.send_encoded`, allocate no heap memory on the hot
+path, and preserve native errno values in `NotifierError.Connection`; inode range arguments
+use `InodeInvalidateRange { offset, length }`. Invoke them inside the `provide` block that
 supplies the owning session's `Connection`, such as the block serving `Session.run` or around
 `Connection.Linux(transport.state())`; the notifier holds no connection or mount state and
 does not create a rival connection. The callback methods (`inval_entry`, `inval_inode`,
 `store`, `delete`, `expire_entry`, `inc_epoch`, `prune`, `resend`, `poll`, and
-`PollNotifier.notify`) remain the flattened byte seam for tests and examples, with callback
-I/O failures in `NotifierError.Transport`. `PollNotifier` pairs a `PollHandle` with a
-notifier clone, exposes `handle()`, and consumes itself on `notify` or `notify_connection`.
+`PollNotifier.notify`) are the flattened byte seam for tests and examples, with callback I/O
+failures in `NotifierError.Transport`. `PollNotifier` pairs a `PollHandle` with a notifier
+value, exposes `handle()`, and consumes itself on `notify` or `notify_connection`.
 `Unsupported` maps to `ENOTSUP`, `Encode` preserves record limit failures, and `.errno()`
 keeps native connection errno values. Invalidation-style records (`inval_entry`, `inval_inode`,
 `store`, `delete`, and `expire_entry`) ignore kernel `ENOENT` for an already absent cache
@@ -113,10 +125,14 @@ open/create handlers through `RequestContext` remains pending; the live author l
 its own channel share instead.
 
 `bfuser.linux.LinuxTransport` wraps one owned `LinuxConnection` for the session's
-shareable `Connection` seam as `Connection.Linux`. `receive` maps `ReadEvent` directly to
-`Incoming` (`Request`, `EndOfStream`, `Disconnected`) and propagates fatal read errno values
-unchanged. `send` hands the complete vectored `ReplyFrame` to `LinuxConnection.write_frame`
-so payload parts are not flattened, maps write errno values unchanged, and reports a short
+shareable `Connection` seam as `Connection.Linux`. `receive_into` frames directly into the
+session's pre-allocated request buffer through `LinuxConnection.read_request_into` (and
+`receive_timeout_into` through `read_request_timeout_into`) without per-request heap
+allocation; `receive` is the legacy owned `ReadEvent` mapping. `send` hands the complete
+vectored `ReplyFrame` to `LinuxConnection.write_frame`; `send_encoded` hands borrowed
+`EncodedFrame` parts to `LinuxConnection.write_encoded_frame`, which uses the connection's
+init-time pre-allocated `WritevScratch` via `Kernel.writev_with_scratch` instead of
+allocating descriptors per write. Both map write errno values unchanged and report a short
 write as `EIO`. The connection remains the descriptor owner: session end never closes it,
 `close` closes it once through `LinuxConnection.close`, and `take_connection` hands the
 same ownership back without closing. Read buffering and write serialization use separate

@@ -30,7 +30,7 @@ Preconditions:
   - Exit `0` with stdout `probe: result=supported`: proceed to smokes.
   - Exit `2` with `probe: result=unsupported` (with a `reason=...` suffix): record the passthrough paths `not-applicable` with the probe log; do not run or claim the smokes as passes.
   - Any other exit / `probe: result=error`: record `not-verified` and report the probe reason.
-  - Evidence lines inspected by the hosted lane are `init_offer`, `fuse_passthrough_offered`, `backing_open`, `backing_close`, and `result`.
+  - Evidence lines inspected by the hosted lane are `probe: fuse_passthrough_offered=`, `probe: backing_open=`, and `probe: result=` (the probe log also records `init_offer` and `backing_close` for diagnostics).
 - Non-root `--auto-unmount`/`--allow-root` helper mounts on host GNU/Linux need active `user_allow_other` in `/etc/fuse.conf`. Use a fresh scratch root and backing file; stop and report blocked when neither host GNU/Linux nor the Docker lane is available.
 
 - **Probe prerequisites.** Run the probe capture above. Exit `0`; output contains `probe: result=supported` (evidence includes the INIT offer/ABI and backing_open/close results).

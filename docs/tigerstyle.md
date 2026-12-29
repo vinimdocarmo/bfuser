@@ -407,8 +407,8 @@ event callback.
   scrollbar. Set an editor column ruler; to wrap a function signature, call, or data
   structure, add a trailing comma and let formatting do the rest. The number 100 is
   physical: just enough to fit two copies of the code side by side on a screen. The
-  mechanical checker enforces this across `.blood` and C targets, expanding tabs to four
-  columns.
+  mechanical checker enforces this across `.blood` and C targets using Python
+  `str.expandtabs(4)` (tab stops at four-column intervals, not four spaces per tab).
 - **Add braces to the `if` statement** unless it fits on a single line, for consistency and
   defense in depth against "goto fail;" bugs.
 
@@ -464,9 +464,9 @@ violations are found, and `2` for usage or I/O errors.
 | Checker rule | TigerStyle source | Mechanical behavior |
 | --- | --- | --- |
 | `function-length` | Safety: hard limit of 70 lines per function | Blood spans `fn` through closing `}`; C spans the declaration line through closing `}`; both inclusive. |
-| `line-length` | Style By The Numbers: at most 100 columns | Checks all lines in `.blood` and C targets, with tabs expanded to four columns. |
+| `line-length` | Style By The Numbers: at most 100 columns | Checks all lines in `.blood` and C targets using Python `str.expandtabs(4)` (tab stops at four-column intervals). |
 | `recursion` | Safety: do not use recursion | Flags a direct call from a function to itself, including free calls, qualified `Type.method(...)` calls, receiver calls on a method's first parameter, and same-name C calls. |
-| `loop-bound` | Safety: put a limit on everything | `for` loops and non-constant `while` conditions pass. Bare `loop {` in Blood and `while true` in Blood, `while (1)`/`while (true)` in C, or `for (;;)` in C are flagged unless the body has both a counter increment (`+=`, `++`, `--`, `-=`) and a comparison guarded by `assert` or `break`. Blood `loop (index: ...)` headers are explicit counters and pass. |
+| `loop-bound` | Safety: put a limit on everything | `for` loops and non-constant `while` conditions pass. Bare `loop {` in Blood and `while true` in Blood, `while (1)`/`while (true)` in C, or `for (;;)` in C are flagged unless the body increments or decrements a counter (`+=`, `++`, `--`, `-=`) that also appears in a comparison guarded by `assert` or an `if` branch that executes `break`. Blood `loop (index: ...)` headers are explicit counters and pass. |
 | `block-comment` | Blood v0.0.26 syntax + comments are prose | Flags `/* */` in `.blood`; only `//` and `///` are valid Blood comments. C block comments remain valid C and are not flagged. |
 
 The checker is deliberately lightweight. Other TigerStyle rules—assertion density and
