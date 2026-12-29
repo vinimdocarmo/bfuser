@@ -1,19 +1,31 @@
 namespace bfuser.session
 
 /// Per-request cooperative interruption state shared by the session-thread adapter and
-/// author callbacks. A session worker task runs one handler at a time; each worker task's
-/// active request and current id are keyed by `std.tasks.job_id()` so concurrent session
-/// workers cannot overwrite each other's cancellation state. Cancellation only takes effect
-/// where the handler explicitly checks it or calls `interruptible`, and `cancel`/`cancel_all`
-/// reach every worker task's active entries.
+/// author callbacks. Each worker task's active requests live in fixed tables allocated at
+/// session initialization; cancellation only takes effect where the handler checks it or
+/// calls `interruptible`, and `cancel`/`cancel_all` reach every worker task.
 @derive(Copy)
 priv struct ActiveRequest {
+    occupied: bool,
     id: bfuser.values.RequestId,
     cancellable: bool,
     cancelled: bool = false,
 }
 
+priv fn active_request_empty() -> ActiveRequest {
+    let request = ActiveRequest {
+        occupied: false,
+        id: bfuser.values.RequestId { value: 0 },
+        cancellable: false,
+        cancelled: false,
+    }
+    assert !request.occupied
+    assert !request.cancelled
+    request
+}
+
 priv struct WorkerInterruptState {
+    occupied: bool,
     worker: u64,
     active: Vec<ActiveRequest>,
     current: Option<bfuser.values.RequestId>,
@@ -21,13 +33,79 @@ priv struct WorkerInterruptState {
 
 pub struct SessionThreadState {
     priv workers: Vec<WorkerInterruptState>,
+    priv worker_count_max: u64,
+    priv in_flight_requests_max: u64,
+}
+
+priv fn worker_state_empty(in_flight_requests_max: u64) -> WorkerInterruptState {
+    assert in_flight_requests_max > 0u64
+    let active = Vec.filled(in_flight_requests_max, active_request_empty())
+    assert active.len() == in_flight_requests_max
+    let worker = WorkerInterruptState {
+        occupied: false,
+        worker: 0u64,
+        active,
+        current: .None,
+    }
+    assert !worker.occupied
+    assert worker.current is .None
+    assert worker.active.len() == in_flight_requests_max
+    worker
+}
+
+/// Construct a fixed worker interrupt table with explicit init-time capacities.
+pub fn SessionInterrupt.new_state_with_capacities(
+    worker_count_max: u64,
+    in_flight_requests_max: u64,
+) -> std.sync.Shared<std.sync.Mutex<SessionThreadState>> {
+    assert worker_count_max > 0u64
+    assert in_flight_requests_max > 0u64
+    let workers = Vec.with_capacity(worker_count_max)
+    let index = 0u64
+    while index < worker_count_max {
+        assert index < worker_count_max
+        workers.push(worker_state_empty(in_flight_requests_max))
+        index += 1u64
+    }
+    assert workers.len() == worker_count_max
+    assert workers.cap() >= worker_count_max
+    let state = SessionThreadState {
+        workers,
+        worker_count_max,
+        in_flight_requests_max,
+    }
+    assert state.workers.len() == worker_count_max
+    assert state.in_flight_requests_max == in_flight_requests_max
+    let shared = std.sync.Shared.new_mutex(state)
+    assert std.sync.Shared.strong_count(shared) == 1
+    shared
+}
+
+pub fn SessionInterrupt.new_state_with_limits(
+    limits: bfuser.filesystem.SessionLimits,
+) -> std.sync.Shared<std.sync.Mutex<SessionThreadState>> {
+    let workers = limits.worker_count_max
+    let in_flight = limits.in_flight_requests_max
+    assert workers > 0u64
+    assert in_flight > 0u64
+    let state = SessionInterrupt.new_state_with_capacities(workers, in_flight)
+    assert std.sync.Shared.strong_count(state) >= 1
+    state
 }
 
 pub fn SessionInterrupt.new_state() -> std.sync.Shared<std.sync.Mutex<SessionThreadState>> {
-    std.sync.Shared.new_mutex(SessionThreadState { workers: [] })
+    let limits = bfuser.filesystem.SessionLimits.default()
+    assert limits.worker_count_max > 0u64
+    assert limits.in_flight_requests_max > 0u64
+    let state = SessionInterrupt.new_state_with_limits(limits)
+    assert std.sync.Shared.strong_count(state) >= 1
+    state
 }
 
-pub fn SessionInterrupt.release_state(move state: std.sync.Shared<std.sync.Mutex<SessionThreadState>>) {
+pub fn SessionInterrupt.release_state(
+    move state: std.sync.Shared<std.sync.Mutex<SessionThreadState>>,
+) {
+    assert std.sync.Shared.strong_count(state) >= 1
     std.sync.Shared.release_mutex(move state)
 }
 
@@ -53,154 +131,304 @@ pub service SessionInterrupt {
     fn check() -> () fails { bfuser.errno.Errno };
 }
 
-priv fn find_worker(workers: Vec<WorkerInterruptState>, worker: u64) -> Option<u64> {
-    for i in 0..workers.len() {
-        if workers[i].worker == worker {
-            return .Some(i)
+priv fn find_worker_index(
+    state: view SessionThreadState,
+    worker: u64,
+) -> Option<u64> {
+    assert state.workers.len() == state.worker_count_max
+    assert state.workers.len() <= std.u64.MAX
+    let index = 0u64
+    while index < state.workers.len() {
+        assert index < state.workers.len()
+        let slot = state.workers[index]
+        if slot.occupied {
+            if slot.worker == worker {
+                assert index < state.worker_count_max
+                assert state.workers[index].occupied
+                return .Some(index)
+            }
         }
+        index += 1u64
+    }
+    assert state.workers.len() == state.worker_count_max
+    .None
+}
+
+priv fn allocate_worker_index(
+    mut state: SessionThreadState,
+    worker: u64,
+) -> Option<u64> {
+    assert state.workers.len() == state.worker_count_max
+    let index = 0u64
+    while index < state.workers.len() {
+        assert index < state.workers.len()
+        if !state.workers[index].occupied {
+            assert state.workers[index].active.len() == state.in_flight_requests_max
+            state.workers[index].occupied = true
+            state.workers[index].worker = worker
+            state.workers[index].current = .None
+            assert state.workers[index].occupied
+            assert state.workers[index].worker == worker
+            return .Some(index)
+        }
+        index += 1u64
+    }
+    assert state.workers.len() == state.worker_count_max
+    .None
+}
+
+priv fn find_active_index(
+    active: Vec<ActiveRequest>,
+    id: bfuser.values.RequestId,
+) -> Option<u64> {
+    let index = 0u64
+    while index < active.len() {
+        assert index < active.len()
+        let slot = active[index]
+        if slot.occupied {
+            if slot.id == id {
+                assert index < active.len()
+                assert active[index].occupied
+                return .Some(index)
+            }
+        }
+        index += 1u64
     }
     .None
 }
 
-priv fn worker_is_cancelled(s: WorkerInterruptState) -> bool {
-    let current = match s.current {
-        .Some(current) => current,
-        .None => return false,
-    }
-    for i in 0..s.active.len() {
-        if s.active[i].id == current {
-            return s.active[i].cancelled
+priv fn find_free_active_index(active: Vec<ActiveRequest>) -> Option<u64> {
+    let index = 0u64
+    while index < active.len() {
+        assert index < active.len()
+        if !active[index].occupied {
+            assert index < active.len()
+            assert !active[index].occupied
+            return .Some(index)
         }
+        index += 1u64
+    }
+    .None
+}
+
+priv fn worker_has_active(worker: view WorkerInterruptState) -> bool {
+    let index = 0u64
+    while index < worker.active.len() {
+        assert index < worker.active.len()
+        if worker.active[index].occupied {
+            assert worker.active[index].occupied
+            return true
+        }
+        index += 1u64
     }
     false
 }
 
-pub layer SessionInterrupt.Live(move state: std.sync.Shared<std.sync.Mutex<SessionThreadState>>): SessionInterrupt {
+priv fn session_register_request(
+    mut state: SessionThreadState,
+    worker: u64,
+    id: bfuser.values.RequestId,
+    cancellable: bool,
+) -> bool {
+    let found = find_worker_index(state, worker)
+    let index = match found {
+        .Some(index) => index,
+        .None => {
+            let allocated = allocate_worker_index(mut state, worker)
+            let .Some(index) = allocated else {
+                assert allocated is .None
+                return false
+            }
+            index
+        },
+    }
+    assert index < state.workers.len()
+    assert state.workers[index].occupied
+    let active_slot = find_free_active_index(state.workers[index].active)
+    let .Some(slot) = active_slot else {
+        assert active_slot is .None
+        return false
+    }
+    assert slot < state.workers[index].active.len()
+    state.workers[index].active[slot] = ActiveRequest {
+        occupied: true,
+        id,
+        cancellable,
+        cancelled: false,
+    }
+    state.workers[index].current = .Some(id)
+    assert state.workers[index].active[slot].occupied
+    assert state.workers[index].active[slot].id == id
+    assert state.workers[index].current == .Some(id)
+    true
+}
+
+priv fn session_unregister_request(
+    mut state: SessionThreadState,
+    worker: u64,
+    id: bfuser.values.RequestId,
+) {
+    let found = find_worker_index(state, worker)
+    let .Some(index) = found else {
+        assert found is .None
+        return
+    }
+    assert index < state.workers.len()
+    assert state.workers[index].occupied
+    let active_slot = find_active_index(state.workers[index].active, id)
+    if active_slot is .Some(slot) {
+        assert slot < state.workers[index].active.len()
+        state.workers[index].active[slot] = active_request_empty()
+        assert !state.workers[index].active[slot].occupied
+    } else {
+        assert active_slot is .None
+    }
+    if state.workers[index].current is .Some(current) {
+        if current == id {
+            state.workers[index].current = .None
+            assert state.workers[index].current is .None
+        }
+    }
+    if !worker_has_active(state.workers[index]) {
+        state.workers[index].occupied = false
+        state.workers[index].current = .None
+        state.workers[index].worker = 0u64
+        assert !state.workers[index].occupied
+    }
+}
+
+priv fn worker_slot_is_cancelled(worker: view WorkerInterruptState) -> bool {
+    let current = match worker.current {
+        .Some(current) => current,
+        .None => return false,
+    }
+    let found = find_active_index(worker.active, current)
+    let .Some(index) = found else {
+        assert found is .None
+        return false
+    }
+    assert index < worker.active.len()
+    assert worker.active[index].occupied
+    assert worker.active[index].id == current
+    worker.active[index].cancelled
+}
+
+pub layer SessionInterrupt.Live(
+    move state: std.sync.Shared<std.sync.Mutex<SessionThreadState>>,
+): SessionInterrupt {
     fn begin(id: bfuser.values.RequestId) -> () {
         let worker = std.tasks.job_id()
-        std.sync.Shared.with_mutex(state, { mut s =>
-            match find_worker(s.workers, worker) {
-                .Some(index) => {
-                    s.workers[index].active.push(ActiveRequest { id, cancellable: true })
-                    s.workers[index].current = .Some(id)
-                },
-                .None => {
-                    let active: Vec<ActiveRequest> = [ActiveRequest { id, cancellable: true }]
-                    s.workers.push(WorkerInterruptState {
-                        worker,
-                        active,
-                        current: .Some(id),
-                    })
-                },
-            }
+        let registered = std.sync.Shared.with_mutex(state, { mut s =>
+            session_register_request(mut s, worker, id, true)
         })
+        assert registered
     }
 
     fn begin_uninterruptible(id: bfuser.values.RequestId) -> () {
         let worker = std.tasks.job_id()
-        std.sync.Shared.with_mutex(state, { mut s =>
-            match find_worker(s.workers, worker) {
-                .Some(index) => {
-                    s.workers[index].active.push(ActiveRequest { id, cancellable: false })
-                    s.workers[index].current = .Some(id)
-                },
-                .None => {
-                    let active: Vec<ActiveRequest> = [ActiveRequest { id, cancellable: false }]
-                    s.workers.push(WorkerInterruptState {
-                        worker,
-                        active,
-                        current: .Some(id),
-                    })
-                },
-            }
+        let registered = std.sync.Shared.with_mutex(state, { mut s =>
+            session_register_request(mut s, worker, id, false)
         })
+        assert registered
     }
 
     fn finish(id: bfuser.values.RequestId) -> () {
         let worker = std.tasks.job_id()
         std.sync.Shared.with_mutex(state, { mut s =>
-            let index = match find_worker(s.workers, worker) {
-                .Some(index) => index,
-                .None => return,
-            }
-            for i in 0..s.workers[index].active.len() {
-                if s.workers[index].active[i].id == id {
-                    let removed = s.workers[index].active.remove(i) ?? ActiveRequest { id, cancellable: false }
-                    let _ = removed
-                    break
-                }
-            }
-            if s.workers[index].current is .Some(current) && current == id {
-                s.workers[index].current = .None
-            }
-            if s.workers[index].active.len() == 0 {
-                let removed = s.workers.remove(index) ?? WorkerInterruptState {
-                    worker: 0,
-                    active: [],
-                    current: .None,
-                }
-                let _ = removed
-            }
+            session_unregister_request(mut s, worker, id)
         })
     }
 
     fn cancel(id: bfuser.values.RequestId) -> bool {
-        std.sync.Shared.with_mutex(state, { mut s =>
-            let found = false
-            for w in 0..s.workers.len() {
-                for i in 0..s.workers[w].active.len() {
-                    if s.workers[w].active[i].id == id {
-                        found = true
-                        if s.workers[w].active[i].cancellable {
-                            s.workers[w].active[i].cancelled = true
+        let found = std.sync.Shared.with_mutex(state, { mut s =>
+            assert s.workers.len() == s.worker_count_max
+            let matched = false
+            let w = 0u64
+            while w < s.workers.len() {
+                assert w < s.workers.len()
+                if s.workers[w].occupied {
+                    let i = 0u64
+                    while i < s.workers[w].active.len() {
+                        assert i < s.workers[w].active.len()
+                        let slot = s.workers[w].active[i]
+                        if slot.occupied {
+                            if slot.id == id {
+                                matched = true
+                                if slot.cancellable {
+                                    s.workers[w].active[i].cancelled = true
+                                    assert s.workers[w].active[i].cancelled
+                                }
+                            }
                         }
+                        i += 1u64
                     }
                 }
+                w += 1u64
             }
-            found
+            matched
         })
+        found
     }
 
     fn cancel_all() -> () {
         std.sync.Shared.with_mutex(state, { mut s =>
-            for w in 0..s.workers.len() {
-                for i in 0..s.workers[w].active.len() {
-                    if s.workers[w].active[i].cancellable {
-                        s.workers[w].active[i].cancelled = true
+            assert s.workers.len() == s.worker_count_max
+            let w = 0u64
+            while w < s.workers.len() {
+                assert w < s.workers.len()
+                if s.workers[w].occupied {
+                    let i = 0u64
+                    while i < s.workers[w].active.len() {
+                        assert i < s.workers[w].active.len()
+                        if s.workers[w].active[i].occupied {
+                            if s.workers[w].active[i].cancellable {
+                                s.workers[w].active[i].cancelled = true
+                                assert s.workers[w].active[i].cancelled
+                            }
+                        }
+                        i += 1u64
                     }
                 }
+                w += 1u64
             }
         })
     }
 
     fn is_cancelled() -> bool {
         let worker = std.tasks.job_id()
-        std.sync.Shared.with_mutex(state, { s =>
-            match find_worker(s.workers, worker) {
-                .Some(index) => worker_is_cancelled(s.workers[index]),
+        let cancelled = std.sync.Shared.with_mutex(state, { s =>
+            let found = find_worker_index(s, worker)
+            match found {
+                .Some(index) => worker_slot_is_cancelled(s.workers[index]),
                 .None => false,
             }
         })
+        cancelled
     }
 
     fn check() -> () fails { bfuser.errno.Errno } {
         let worker = std.tasks.job_id()
         let cancelled = std.sync.Shared.with_mutex(state, { s =>
-            match find_worker(s.workers, worker) {
-                .Some(index) => worker_is_cancelled(s.workers[index]),
+            let found = find_worker_index(s, worker)
+            match found {
+                .Some(index) => worker_slot_is_cancelled(s.workers[index]),
                 .None => false,
             }
         })
         if cancelled {
+            assert cancelled
             fail bfuser.errno.Errno.EINTR
         }
+        assert !cancelled
     }
 }
 
 /// Run `work` only outside cancellation, checking again after it returns. An author that
 /// needs cleanup after cancellation catches `EINTR`, cleans up, and still returns a final
 /// typed result or errno; the adapter never drops the handler or answers on its behalf.
-pub fn interruptible<T>(work: () -> T) -> T needs { SessionInterrupt } fails { bfuser.errno.Errno } {
+pub fn interruptible<T>(
+    work: () -> T,
+) -> T needs { SessionInterrupt } fails { bfuser.errno.Errno } {
     SessionInterrupt.check()?
     let value = work()
     SessionInterrupt.check()?
@@ -211,375 +439,898 @@ pub fn interruptible<T>(work: () -> T) -> T needs { SessionInterrupt } fails { b
 /// Dispatch policy (INIT, xattr/ioctl rejection, copy clamping, directory bounds) stays in
 /// the session dispatch seam; this layer only runs typed-return callbacks on the session
 /// thread, supplies cooperative cancellation, and never calls `Filesystem.interrupt`.
-pub layer SyncFilesystem.SessionThread: SyncFilesystem needs { bfuser.filesystem.Filesystem, SessionInterrupt } {
-    fn init(req: bfuser.filesystem.RequestContext, mut config: bfuser.filesystem.KernelConfig) -> () fails { bfuser.filesystem.InitError } { bfuser.filesystem.Filesystem.init(req, mut config)? }
+pub layer SyncFilesystem.SessionThread: SyncFilesystem needs {
+    bfuser.filesystem.Filesystem,
+    SessionInterrupt,
+} {
+    fn init(
+        req: bfuser.filesystem.RequestContext,
+        mut config: bfuser.filesystem.KernelConfig,
+    ) -> () fails { bfuser.filesystem.InitError } {
+        bfuser.filesystem.Filesystem.init(req, mut config)?
+    }
     fn destroy() -> () { SessionInterrupt.cancel_all(); bfuser.filesystem.Filesystem.destroy() }
-    fn interrupt(req: bfuser.filesystem.RequestContext, target: bfuser.values.RequestId) -> () fails { bfuser.errno.Errno } {
+    fn interrupt(
+        req: bfuser.filesystem.RequestContext,
+        target: bfuser.values.RequestId,
+    ) -> () fails { bfuser.errno.Errno } {
         let _ = req
         if !SessionInterrupt.cancel(target) { fail bfuser.errno.Errno.EAGAIN }
         ()
     }
-    fn forget(req: bfuser.filesystem.RequestContext, node: bfuser.filesystem.Forget) -> () { bfuser.filesystem.Filesystem.forget(req, node) }
-    fn batch_forget(req: bfuser.filesystem.RequestContext, nodes: [bfuser.filesystem.Forget]) -> () { bfuser.filesystem.Filesystem.batch_forget(req, nodes) }
-    fn lookup(req: bfuser.filesystem.RequestContext, parent: bfuser.values.INodeNo, name: [u8], move reply: Reply<bfuser.filesystem.EntryReply>) -> () {
+    fn forget(
+        req: bfuser.filesystem.RequestContext,
+        node: bfuser.filesystem.Forget,
+    ) -> () { bfuser.filesystem.Filesystem.forget(req, node) }
+    fn batch_forget(
+        req: bfuser.filesystem.RequestContext,
+        nodes: [bfuser.filesystem.Forget],
+    ) -> () { bfuser.filesystem.Filesystem.batch_forget(req, nodes) }
+    fn lookup(
+        req: bfuser.filesystem.RequestContext,
+        parent: bfuser.values.INodeNo,
+        name: [u8],
+        move reply: Reply<bfuser.filesystem.EntryReply>,
+    ) -> () {
         SessionInterrupt.begin(req.id)
-        let result: Result<bfuser.filesystem.EntryReply, bfuser.errno.Errno> = try bfuser.filesystem.Filesystem.lookup(req, parent, name)
+        let result: Result<bfuser.filesystem.EntryReply, bfuser.errno.Errno> =
+            try bfuser.filesystem.Filesystem.lookup(
+                req,
+                parent,
+                name,
+            )
         SessionInterrupt.finish(req.id)
         match move result {
             .Ok(completed) => { let _ = reply.complete(completed) },
             .Err(error) => { let _ = reply.error(error) },
         }
     }
-    fn getattr(req: bfuser.filesystem.RequestContext, ino: bfuser.values.INodeNo, handle: Option<bfuser.values.FileHandle>, move reply: Reply<bfuser.filesystem.AttrReply>) -> () {
+    fn getattr(
+        req: bfuser.filesystem.RequestContext,
+        ino: bfuser.values.INodeNo,
+        handle: Option<bfuser.values.FileHandle>,
+        move reply: Reply<bfuser.filesystem.AttrReply>,
+    ) -> () {
         SessionInterrupt.begin(req.id)
-        let result: Result<bfuser.filesystem.AttrReply, bfuser.errno.Errno> = try bfuser.filesystem.Filesystem.getattr(req, ino, handle)
+        let result: Result<bfuser.filesystem.AttrReply, bfuser.errno.Errno> =
+            try bfuser.filesystem.Filesystem.getattr(
+                req,
+                ino,
+                handle,
+            )
         SessionInterrupt.finish(req.id)
         match move result {
             .Ok(completed) => { let _ = reply.complete(completed) },
             .Err(error) => { let _ = reply.error(error) },
         }
     }
-    fn statx(req: bfuser.filesystem.RequestContext, ino: bfuser.values.INodeNo, handle: Option<bfuser.values.FileHandle>, mask: bfuser.flags.StatxMask, move reply: Reply<bfuser.filesystem.StatxReply>) -> () {
+    fn statx(
+        req: bfuser.filesystem.RequestContext,
+        ino: bfuser.values.INodeNo,
+        handle: Option<bfuser.values.FileHandle>,
+        mask: bfuser.flags.StatxMask,
+        move reply: Reply<bfuser.filesystem.StatxReply>,
+    ) -> () {
         SessionInterrupt.begin(req.id)
-        let result: Result<bfuser.filesystem.StatxReply, bfuser.errno.Errno> = try bfuser.filesystem.Filesystem.statx(req, ino, handle, mask)
+        let result: Result<bfuser.filesystem.StatxReply, bfuser.errno.Errno> =
+            try bfuser.filesystem.Filesystem.statx(
+                req,
+                ino,
+                handle,
+                mask,
+            )
         SessionInterrupt.finish(req.id)
         match move result {
             .Ok(completed) => { let _ = reply.complete(completed) },
             .Err(error) => { let _ = reply.error(error) },
         }
     }
-    fn setattr(req: bfuser.filesystem.RequestContext, ino: bfuser.values.INodeNo, handle: Option<bfuser.values.FileHandle>, changes: bfuser.values.SetAttr, kill_suid_gid: bool, move reply: Reply<bfuser.filesystem.AttrReply>) -> () {
+    fn setattr(
+        req: bfuser.filesystem.RequestContext,
+        ino: bfuser.values.INodeNo,
+        handle: Option<bfuser.values.FileHandle>,
+        changes: bfuser.values.SetAttr,
+        kill_suid_gid: bool,
+        move reply: Reply<bfuser.filesystem.AttrReply>,
+    ) -> () {
         SessionInterrupt.begin(req.id)
-        let result: Result<bfuser.filesystem.AttrReply, bfuser.errno.Errno> = try bfuser.filesystem.Filesystem.setattr(req, ino, handle, changes, kill_suid_gid)
+        let result: Result<bfuser.filesystem.AttrReply, bfuser.errno.Errno> =
+            try bfuser.filesystem.Filesystem.setattr(
+                req,
+                ino,
+                handle,
+                changes,
+                kill_suid_gid,
+            )
         SessionInterrupt.finish(req.id)
         match move result {
             .Ok(completed) => { let _ = reply.complete(completed) },
             .Err(error) => { let _ = reply.error(error) },
         }
     }
-    fn readlink(req: bfuser.filesystem.RequestContext, ino: bfuser.values.INodeNo, move reply: Reply<bfuser.filesystem.DataReply>) -> () {
+    fn readlink(
+        req: bfuser.filesystem.RequestContext,
+        ino: bfuser.values.INodeNo,
+        move reply: Reply<bfuser.filesystem.DataReply>,
+    ) -> () {
         SessionInterrupt.begin(req.id)
-        let result: Result<bfuser.filesystem.DataReply, bfuser.errno.Errno> = try bfuser.filesystem.Filesystem.readlink(req, ino)
+        let result: Result<bfuser.filesystem.DataReply, bfuser.errno.Errno> =
+            try bfuser.filesystem.Filesystem.readlink(
+                req,
+                ino,
+            )
         SessionInterrupt.finish(req.id)
         match move result {
             .Ok(completed) => { let _ = reply.complete(completed) },
             .Err(error) => { let _ = reply.error(error) },
         }
     }
-    fn mknod(req: bfuser.filesystem.RequestContext, creation: bfuser.filesystem.Creation, name: [u8], kind: bfuser.values.FileType, rdev: u32, move reply: Reply<bfuser.filesystem.EntryReply>) -> () {
+    fn mknod(
+        req: bfuser.filesystem.RequestContext,
+        creation: bfuser.filesystem.Creation,
+        name: [u8],
+        kind: bfuser.values.FileType,
+        rdev: u32,
+        move reply: Reply<bfuser.filesystem.EntryReply>,
+    ) -> () {
         SessionInterrupt.begin(req.id)
-        let result: Result<bfuser.filesystem.EntryReply, bfuser.errno.Errno> = try bfuser.filesystem.Filesystem.mknod(req, creation, name, kind, rdev)
+        let result: Result<bfuser.filesystem.EntryReply, bfuser.errno.Errno> =
+            try bfuser.filesystem.Filesystem.mknod(
+                req,
+                creation,
+                name,
+                kind,
+                rdev,
+            )
         SessionInterrupt.finish(req.id)
         match move result {
             .Ok(completed) => { let _ = reply.complete(completed) },
             .Err(error) => { let _ = reply.error(error) },
         }
     }
-    fn mkdir(req: bfuser.filesystem.RequestContext, creation: bfuser.filesystem.Creation, name: [u8], move reply: Reply<bfuser.filesystem.EntryReply>) -> () {
+    fn mkdir(
+        req: bfuser.filesystem.RequestContext,
+        creation: bfuser.filesystem.Creation,
+        name: [u8],
+        move reply: Reply<bfuser.filesystem.EntryReply>,
+    ) -> () {
         SessionInterrupt.begin(req.id)
-        let result: Result<bfuser.filesystem.EntryReply, bfuser.errno.Errno> = try bfuser.filesystem.Filesystem.mkdir(req, creation, name)
+        let result: Result<bfuser.filesystem.EntryReply, bfuser.errno.Errno> =
+            try bfuser.filesystem.Filesystem.mkdir(
+                req,
+                creation,
+                name,
+            )
         SessionInterrupt.finish(req.id)
         match move result {
             .Ok(completed) => { let _ = reply.complete(completed) },
             .Err(error) => { let _ = reply.error(error) },
         }
     }
-    fn unlink(req: bfuser.filesystem.RequestContext, parent: bfuser.values.INodeNo, name: [u8], move reply: Reply<()>) -> () {
+    fn unlink(
+        req: bfuser.filesystem.RequestContext,
+        parent: bfuser.values.INodeNo,
+        name: [u8],
+        move reply: Reply<()>,
+    ) -> () {
         SessionInterrupt.begin(req.id)
-        let result: Result<(), bfuser.errno.Errno> = try bfuser.filesystem.Filesystem.unlink(req, parent, name)
+        let result: Result<(), bfuser.errno.Errno> =
+            try bfuser.filesystem.Filesystem.unlink(
+                req,
+                parent,
+                name,
+            )
         SessionInterrupt.finish(req.id)
         match move result {
             .Ok(completed) => { let _ = reply.complete(completed) },
             .Err(error) => { let _ = reply.error(error) },
         }
     }
-    fn rmdir(req: bfuser.filesystem.RequestContext, parent: bfuser.values.INodeNo, name: [u8], move reply: Reply<()>) -> () {
+    fn rmdir(
+        req: bfuser.filesystem.RequestContext,
+        parent: bfuser.values.INodeNo,
+        name: [u8],
+        move reply: Reply<()>,
+    ) -> () {
         SessionInterrupt.begin(req.id)
-        let result: Result<(), bfuser.errno.Errno> = try bfuser.filesystem.Filesystem.rmdir(req, parent, name)
+        let result: Result<(), bfuser.errno.Errno> =
+            try bfuser.filesystem.Filesystem.rmdir(
+                req,
+                parent,
+                name,
+            )
         SessionInterrupt.finish(req.id)
         match move result {
             .Ok(completed) => { let _ = reply.complete(completed) },
             .Err(error) => { let _ = reply.error(error) },
         }
     }
-    fn symlink(req: bfuser.filesystem.RequestContext, parent: bfuser.values.INodeNo, name: [u8], target: [u8], owner: bfuser.values.Owner, security_contexts: [bfuser.filesystem.SecurityContext], move reply: Reply<bfuser.filesystem.EntryReply>) -> () {
+    fn symlink(
+        req: bfuser.filesystem.RequestContext,
+        parent: bfuser.values.INodeNo,
+        name: [u8],
+        target: [u8],
+        owner: bfuser.values.Owner,
+        security_contexts: [bfuser.filesystem.SecurityContext],
+        move reply: Reply<bfuser.filesystem.EntryReply>,
+    ) -> () {
         SessionInterrupt.begin(req.id)
-        let result: Result<bfuser.filesystem.EntryReply, bfuser.errno.Errno> = try bfuser.filesystem.Filesystem.symlink(req, parent, name, target, owner, security_contexts)
+        let result: Result<bfuser.filesystem.EntryReply, bfuser.errno.Errno> =
+            try bfuser.filesystem.Filesystem.symlink(
+                req,
+                parent,
+                name,
+                target,
+                owner,
+                security_contexts,
+            )
         SessionInterrupt.finish(req.id)
         match move result {
             .Ok(completed) => { let _ = reply.complete(completed) },
             .Err(error) => { let _ = reply.error(error) },
         }
     }
-    fn rename(req: bfuser.filesystem.RequestContext, parent: bfuser.values.INodeNo, name: [u8], new_parent: bfuser.values.INodeNo, new_name: [u8], flags: bfuser.flags.RenameFlags, owner: Option<bfuser.values.Owner>, move reply: Reply<()>) -> () {
+    fn rename(
+        req: bfuser.filesystem.RequestContext,
+        parent: bfuser.values.INodeNo,
+        name: [u8],
+        new_parent: bfuser.values.INodeNo,
+        new_name: [u8],
+        flags: bfuser.flags.RenameFlags,
+        owner: Option<bfuser.values.Owner>,
+        move reply: Reply<()>,
+    ) -> () {
         SessionInterrupt.begin(req.id)
-        let result: Result<(), bfuser.errno.Errno> = try bfuser.filesystem.Filesystem.rename(req, parent, name, new_parent, new_name, flags, owner)
+        let result: Result<(), bfuser.errno.Errno> =
+            try bfuser.filesystem.Filesystem.rename(
+                req,
+                parent,
+                name,
+                new_parent,
+                new_name,
+                flags,
+                owner,
+            )
         SessionInterrupt.finish(req.id)
         match move result {
             .Ok(completed) => { let _ = reply.complete(completed) },
             .Err(error) => { let _ = reply.error(error) },
         }
     }
-    fn link(req: bfuser.filesystem.RequestContext, ino: bfuser.values.INodeNo, new_parent: bfuser.values.INodeNo, new_name: [u8], move reply: Reply<bfuser.filesystem.EntryReply>) -> () {
+    fn link(
+        req: bfuser.filesystem.RequestContext,
+        ino: bfuser.values.INodeNo,
+        new_parent: bfuser.values.INodeNo,
+        new_name: [u8],
+        move reply: Reply<bfuser.filesystem.EntryReply>,
+    ) -> () {
         SessionInterrupt.begin(req.id)
-        let result: Result<bfuser.filesystem.EntryReply, bfuser.errno.Errno> = try bfuser.filesystem.Filesystem.link(req, ino, new_parent, new_name)
+        let result: Result<bfuser.filesystem.EntryReply, bfuser.errno.Errno> =
+            try bfuser.filesystem.Filesystem.link(
+                req,
+                ino,
+                new_parent,
+                new_name,
+            )
         SessionInterrupt.finish(req.id)
         match move result {
             .Ok(completed) => { let _ = reply.complete(completed) },
             .Err(error) => { let _ = reply.error(error) },
         }
     }
-    fn create(req: bfuser.filesystem.RequestContext, creation: bfuser.filesystem.Creation, name: [u8], flags: bfuser.flags.OpenFlags, kill_suid_gid: bool, move reply: Reply<bfuser.filesystem.CreateReply>) -> () {
+    fn create(
+        req: bfuser.filesystem.RequestContext,
+        creation: bfuser.filesystem.Creation,
+        name: [u8],
+        flags: bfuser.flags.OpenFlags,
+        kill_suid_gid: bool,
+        move reply: Reply<bfuser.filesystem.CreateReply>,
+    ) -> () {
         SessionInterrupt.begin(req.id)
-        let result: Result<bfuser.filesystem.CreateReply, bfuser.errno.Errno> = try bfuser.filesystem.Filesystem.create(req, creation, name, flags, kill_suid_gid)
+        let result: Result<bfuser.filesystem.CreateReply, bfuser.errno.Errno> =
+            try bfuser.filesystem.Filesystem.create(
+                req,
+                creation,
+                name,
+                flags,
+                kill_suid_gid,
+            )
         SessionInterrupt.finish(req.id)
         match move result {
             .Ok(completed) => { let _ = reply.complete(completed) },
             .Err(error) => { let _ = reply.error(error) },
         }
     }
-    fn tmpfile(req: bfuser.filesystem.RequestContext, creation: bfuser.filesystem.Creation, flags: bfuser.flags.OpenFlags, kill_suid_gid: bool, move reply: Reply<bfuser.filesystem.CreateReply>) -> () {
+    fn tmpfile(
+        req: bfuser.filesystem.RequestContext,
+        creation: bfuser.filesystem.Creation,
+        flags: bfuser.flags.OpenFlags,
+        kill_suid_gid: bool,
+        move reply: Reply<bfuser.filesystem.CreateReply>,
+    ) -> () {
         SessionInterrupt.begin(req.id)
-        let result: Result<bfuser.filesystem.CreateReply, bfuser.errno.Errno> = try bfuser.filesystem.Filesystem.tmpfile(req, creation, flags, kill_suid_gid)
+        let result: Result<bfuser.filesystem.CreateReply, bfuser.errno.Errno> =
+            try bfuser.filesystem.Filesystem.tmpfile(
+                req,
+                creation,
+                flags,
+                kill_suid_gid,
+            )
         SessionInterrupt.finish(req.id)
         match move result {
             .Ok(completed) => { let _ = reply.complete(completed) },
             .Err(error) => { let _ = reply.error(error) },
         }
     }
-    fn open(req: bfuser.filesystem.RequestContext, ino: bfuser.values.INodeNo, flags: bfuser.flags.OpenFlags, kill_suid_gid: bool, move reply: Reply<bfuser.filesystem.OpenReply>) -> () {
+    fn open(
+        req: bfuser.filesystem.RequestContext,
+        ino: bfuser.values.INodeNo,
+        flags: bfuser.flags.OpenFlags,
+        kill_suid_gid: bool,
+        move reply: Reply<bfuser.filesystem.OpenReply>,
+    ) -> () {
         SessionInterrupt.begin(req.id)
-        let result: Result<bfuser.filesystem.OpenReply, bfuser.errno.Errno> = try bfuser.filesystem.Filesystem.open(req, ino, flags, kill_suid_gid)
+        let result: Result<bfuser.filesystem.OpenReply, bfuser.errno.Errno> =
+            try bfuser.filesystem.Filesystem.open(
+                req,
+                ino,
+                flags,
+                kill_suid_gid,
+            )
         SessionInterrupt.finish(req.id)
         match move result {
             .Ok(completed) => { let _ = reply.complete(completed) },
             .Err(error) => { let _ = reply.error(error) },
         }
     }
-    fn read(req: bfuser.filesystem.RequestContext, file: bfuser.filesystem.FilePosition, size: u32, flags: bfuser.flags.OpenFlags, lock_owner: Option<bfuser.values.LockOwner>, move reply: Reply<bfuser.filesystem.DataReply>) -> () {
+    fn read(
+        req: bfuser.filesystem.RequestContext,
+        file: bfuser.filesystem.FilePosition,
+        size: u32,
+        flags: bfuser.flags.OpenFlags,
+        lock_owner: Option<bfuser.values.LockOwner>,
+        move reply: Reply<bfuser.filesystem.DataReply>,
+    ) -> () {
         SessionInterrupt.begin(req.id)
-        let result: Result<bfuser.filesystem.DataReply, bfuser.errno.Errno> = try bfuser.filesystem.Filesystem.read(req, file, size, flags, lock_owner)
+        let result: Result<bfuser.filesystem.DataReply, bfuser.errno.Errno> =
+            try bfuser.filesystem.Filesystem.read(
+                req,
+                file,
+                size,
+                flags,
+                lock_owner,
+            )
         SessionInterrupt.finish(req.id)
         match move result {
             .Ok(completed) => { let _ = reply.complete(completed) },
             .Err(error) => { let _ = reply.error(error) },
         }
     }
-    fn write(req: bfuser.filesystem.RequestContext, file: bfuser.filesystem.FilePosition, data: [u8], write_flags: bfuser.flags.WriteFlags, flags: bfuser.flags.OpenFlags, lock_owner: Option<bfuser.values.LockOwner>, move reply: Reply<bfuser.filesystem.WriteReply>) -> () {
+    fn write(
+        req: bfuser.filesystem.RequestContext,
+        file: bfuser.filesystem.FilePosition,
+        data: [u8],
+        write_flags: bfuser.flags.WriteFlags,
+        flags: bfuser.flags.OpenFlags,
+        lock_owner: Option<bfuser.values.LockOwner>,
+        move reply: Reply<bfuser.filesystem.WriteReply>,
+    ) -> () {
         SessionInterrupt.begin(req.id)
-        let result: Result<bfuser.filesystem.WriteReply, bfuser.errno.Errno> = try bfuser.filesystem.Filesystem.write(req, file, data, write_flags, flags, lock_owner)
+        let result: Result<bfuser.filesystem.WriteReply, bfuser.errno.Errno> =
+            try bfuser.filesystem.Filesystem.write(
+                req,
+                file,
+                data,
+                write_flags,
+                flags,
+                lock_owner,
+            )
         SessionInterrupt.finish(req.id)
         match move result {
             .Ok(completed) => { let _ = reply.complete(completed) },
             .Err(error) => { let _ = reply.error(error) },
         }
     }
-    fn flush(req: bfuser.filesystem.RequestContext, ino: bfuser.values.INodeNo, handle: bfuser.values.FileHandle, lock_owner: bfuser.values.LockOwner, move reply: Reply<()>) -> () {
+    fn flush(
+        req: bfuser.filesystem.RequestContext,
+        ino: bfuser.values.INodeNo,
+        handle: bfuser.values.FileHandle,
+        lock_owner: bfuser.values.LockOwner,
+        move reply: Reply<()>,
+    ) -> () {
         SessionInterrupt.begin_uninterruptible(req.id)
-        let result: Result<(), bfuser.errno.Errno> = try bfuser.filesystem.Filesystem.flush(req, ino, handle, lock_owner)
+        let result: Result<(), bfuser.errno.Errno> =
+            try bfuser.filesystem.Filesystem.flush(
+                req,
+                ino,
+                handle,
+                lock_owner,
+            )
         SessionInterrupt.finish(req.id)
         match move result {
             .Ok(completed) => { let _ = reply.complete(completed) },
             .Err(error) => { let _ = reply.error(error) },
         }
     }
-    fn release(req: bfuser.filesystem.RequestContext, ino: bfuser.values.INodeNo, handle: bfuser.values.FileHandle, flags: bfuser.flags.OpenFlags, lock_owner: Option<bfuser.values.LockOwner>, flush: bool, move reply: Reply<()>) -> () {
-        let result: Result<(), bfuser.errno.Errno> = try bfuser.filesystem.Filesystem.release(req, ino, handle, flags, lock_owner, flush)
+    fn release(
+        req: bfuser.filesystem.RequestContext,
+        ino: bfuser.values.INodeNo,
+        handle: bfuser.values.FileHandle,
+        flags: bfuser.flags.OpenFlags,
+        lock_owner: Option<bfuser.values.LockOwner>,
+        flush: bool,
+        move reply: Reply<()>,
+    ) -> () {
+        let result: Result<(), bfuser.errno.Errno> =
+            try bfuser.filesystem.Filesystem.release(
+                req,
+                ino,
+                handle,
+                flags,
+                lock_owner,
+                flush,
+            )
         match move result {
             .Ok(completed) => { let _ = reply.complete(completed) },
             .Err(error) => { let _ = reply.error(error) },
         }
     }
-    fn fsync(req: bfuser.filesystem.RequestContext, ino: bfuser.values.INodeNo, handle: bfuser.values.FileHandle, datasync: bool, move reply: Reply<()>) -> () {
+    fn fsync(
+        req: bfuser.filesystem.RequestContext,
+        ino: bfuser.values.INodeNo,
+        handle: bfuser.values.FileHandle,
+        datasync: bool,
+        move reply: Reply<()>,
+    ) -> () {
         SessionInterrupt.begin(req.id)
-        let result: Result<(), bfuser.errno.Errno> = try bfuser.filesystem.Filesystem.fsync(req, ino, handle, datasync)
+        let result: Result<(), bfuser.errno.Errno> =
+            try bfuser.filesystem.Filesystem.fsync(
+                req,
+                ino,
+                handle,
+                datasync,
+            )
         SessionInterrupt.finish(req.id)
         match move result {
             .Ok(completed) => { let _ = reply.complete(completed) },
             .Err(error) => { let _ = reply.error(error) },
         }
     }
-    fn opendir(req: bfuser.filesystem.RequestContext, ino: bfuser.values.INodeNo, flags: bfuser.flags.OpenFlags, move reply: Reply<bfuser.filesystem.OpenReply>) -> () {
+    fn opendir(
+        req: bfuser.filesystem.RequestContext,
+        ino: bfuser.values.INodeNo,
+        flags: bfuser.flags.OpenFlags,
+        move reply: Reply<bfuser.filesystem.OpenReply>,
+    ) -> () {
         SessionInterrupt.begin(req.id)
-        let result: Result<bfuser.filesystem.OpenReply, bfuser.errno.Errno> = try bfuser.filesystem.Filesystem.opendir(req, ino, flags)
+        let result: Result<bfuser.filesystem.OpenReply, bfuser.errno.Errno> =
+            try bfuser.filesystem.Filesystem.opendir(
+                req,
+                ino,
+                flags,
+            )
         SessionInterrupt.finish(req.id)
         match move result {
             .Ok(completed) => { let _ = reply.complete(completed) },
             .Err(error) => { let _ = reply.error(error) },
         }
     }
-    fn readdir(req: bfuser.filesystem.RequestContext, dir: bfuser.filesystem.DirectoryPosition, size: u32, move reply: Reply<bfuser.filesystem.DirectoryReply>) -> () {
+    fn readdir(
+        req: bfuser.filesystem.RequestContext,
+        dir: bfuser.filesystem.DirectoryPosition,
+        size: u32,
+        move reply: Reply<bfuser.filesystem.DirectoryReply>,
+    ) -> () {
         SessionInterrupt.begin(req.id)
-        let result: Result<bfuser.filesystem.DirectoryReply, bfuser.errno.Errno> = try bfuser.filesystem.Filesystem.readdir(req, dir, size)
+        let result: Result<bfuser.filesystem.DirectoryReply, bfuser.errno.Errno> =
+            try bfuser.filesystem.Filesystem.readdir(
+                req,
+                dir,
+                size,
+            )
         SessionInterrupt.finish(req.id)
         match move result {
             .Ok(completed) => { let _ = reply.complete(completed) },
             .Err(error) => { let _ = reply.error(error) },
         }
     }
-    fn readdirplus(req: bfuser.filesystem.RequestContext, dir: bfuser.filesystem.DirectoryPosition, size: u32, move reply: Reply<bfuser.filesystem.DirectoryPlusReply>) -> () {
+    fn readdirplus(
+        req: bfuser.filesystem.RequestContext,
+        dir: bfuser.filesystem.DirectoryPosition,
+        size: u32,
+        move reply: Reply<bfuser.filesystem.DirectoryPlusReply>,
+    ) -> () {
         SessionInterrupt.begin(req.id)
-        let result: Result<bfuser.filesystem.DirectoryPlusReply, bfuser.errno.Errno> = try bfuser.filesystem.Filesystem.readdirplus(req, dir, size)
+        let result: Result<bfuser.filesystem.DirectoryPlusReply, bfuser.errno.Errno> =
+            try bfuser.filesystem.Filesystem.readdirplus(
+                req,
+                dir,
+                size,
+            )
         SessionInterrupt.finish(req.id)
         match move result {
             .Ok(completed) => { let _ = reply.complete(completed) },
             .Err(error) => { let _ = reply.error(error) },
         }
     }
-    fn releasedir(req: bfuser.filesystem.RequestContext, ino: bfuser.values.INodeNo, handle: bfuser.values.FileHandle, flags: bfuser.flags.OpenFlags, move reply: Reply<()>) -> () {
-        let result: Result<(), bfuser.errno.Errno> = try bfuser.filesystem.Filesystem.releasedir(req, ino, handle, flags)
+    fn releasedir(
+        req: bfuser.filesystem.RequestContext,
+        ino: bfuser.values.INodeNo,
+        handle: bfuser.values.FileHandle,
+        flags: bfuser.flags.OpenFlags,
+        move reply: Reply<()>,
+    ) -> () {
+        let result: Result<(), bfuser.errno.Errno> =
+            try bfuser.filesystem.Filesystem.releasedir(
+                req,
+                ino,
+                handle,
+                flags,
+            )
         match move result {
             .Ok(completed) => { let _ = reply.complete(completed) },
             .Err(error) => { let _ = reply.error(error) },
         }
     }
-    fn fsyncdir(req: bfuser.filesystem.RequestContext, ino: bfuser.values.INodeNo, handle: bfuser.values.FileHandle, datasync: bool, move reply: Reply<()>) -> () {
+    fn fsyncdir(
+        req: bfuser.filesystem.RequestContext,
+        ino: bfuser.values.INodeNo,
+        handle: bfuser.values.FileHandle,
+        datasync: bool,
+        move reply: Reply<()>,
+    ) -> () {
         SessionInterrupt.begin(req.id)
-        let result: Result<(), bfuser.errno.Errno> = try bfuser.filesystem.Filesystem.fsyncdir(req, ino, handle, datasync)
+        let result: Result<(), bfuser.errno.Errno> =
+            try bfuser.filesystem.Filesystem.fsyncdir(
+                req,
+                ino,
+                handle,
+                datasync,
+            )
         SessionInterrupt.finish(req.id)
         match move result {
             .Ok(completed) => { let _ = reply.complete(completed) },
             .Err(error) => { let _ = reply.error(error) },
         }
     }
-    fn statfs(req: bfuser.filesystem.RequestContext, ino: bfuser.values.INodeNo, move reply: Reply<bfuser.filesystem.StatfsReply>) -> () {
+    fn statfs(
+        req: bfuser.filesystem.RequestContext,
+        ino: bfuser.values.INodeNo,
+        move reply: Reply<bfuser.filesystem.StatfsReply>,
+    ) -> () {
         SessionInterrupt.begin(req.id)
-        let result: Result<bfuser.filesystem.StatfsReply, bfuser.errno.Errno> = try bfuser.filesystem.Filesystem.statfs(req, ino)
+        let result: Result<bfuser.filesystem.StatfsReply, bfuser.errno.Errno> =
+            try bfuser.filesystem.Filesystem.statfs(
+                req,
+                ino,
+            )
         SessionInterrupt.finish(req.id)
         match move result {
             .Ok(completed) => { let _ = reply.complete(completed) },
             .Err(error) => { let _ = reply.error(error) },
         }
     }
-    fn access(req: bfuser.filesystem.RequestContext, ino: bfuser.values.INodeNo, mask: bfuser.flags.AccessFlags, move reply: Reply<()>) -> () {
+    fn access(
+        req: bfuser.filesystem.RequestContext,
+        ino: bfuser.values.INodeNo,
+        mask: bfuser.flags.AccessFlags,
+        move reply: Reply<()>,
+    ) -> () {
         SessionInterrupt.begin(req.id)
-        let result: Result<(), bfuser.errno.Errno> = try bfuser.filesystem.Filesystem.access(req, ino, mask)
+        let result: Result<(), bfuser.errno.Errno> =
+            try bfuser.filesystem.Filesystem.access(
+                req,
+                ino,
+                mask,
+            )
         SessionInterrupt.finish(req.id)
         match move result {
             .Ok(completed) => { let _ = reply.complete(completed) },
             .Err(error) => { let _ = reply.error(error) },
         }
     }
-    fn setxattr(req: bfuser.filesystem.RequestContext, ino: bfuser.values.INodeNo, name: [u8], value: [u8], flags: bfuser.flags.XattrFlags, kill_sgid: bool, move reply: Reply<()>) -> () {
+    fn setxattr(
+        req: bfuser.filesystem.RequestContext,
+        ino: bfuser.values.INodeNo,
+        name: [u8],
+        value: [u8],
+        flags: bfuser.flags.XattrFlags,
+        kill_sgid: bool,
+        move reply: Reply<()>,
+    ) -> () {
         SessionInterrupt.begin(req.id)
-        let result: Result<(), bfuser.errno.Errno> = try bfuser.filesystem.Filesystem.setxattr(req, ino, name, value, flags, kill_sgid)
+        let result: Result<(), bfuser.errno.Errno> =
+            try bfuser.filesystem.Filesystem.setxattr(
+                req,
+                ino,
+                name,
+                value,
+                flags,
+                kill_sgid,
+            )
         SessionInterrupt.finish(req.id)
         match move result {
             .Ok(completed) => { let _ = reply.complete(completed) },
             .Err(error) => { let _ = reply.error(error) },
         }
     }
-    fn getxattr(req: bfuser.filesystem.RequestContext, ino: bfuser.values.INodeNo, name: [u8], size: u32, move reply: Reply<bfuser.filesystem.XattrReply>) -> () {
+    fn getxattr(
+        req: bfuser.filesystem.RequestContext,
+        ino: bfuser.values.INodeNo,
+        name: [u8],
+        size: u32,
+        move reply: Reply<bfuser.filesystem.XattrReply>,
+    ) -> () {
         SessionInterrupt.begin(req.id)
-        let result: Result<bfuser.filesystem.XattrReply, bfuser.errno.Errno> = try bfuser.filesystem.Filesystem.getxattr(req, ino, name, size)
+        let result: Result<bfuser.filesystem.XattrReply, bfuser.errno.Errno> =
+            try bfuser.filesystem.Filesystem.getxattr(
+                req,
+                ino,
+                name,
+                size,
+            )
         SessionInterrupt.finish(req.id)
         match move result {
             .Ok(completed) => { let _ = reply.complete(completed) },
             .Err(error) => { let _ = reply.error(error) },
         }
     }
-    fn listxattr(req: bfuser.filesystem.RequestContext, ino: bfuser.values.INodeNo, size: u32, move reply: Reply<bfuser.filesystem.XattrReply>) -> () {
+    fn listxattr(
+        req: bfuser.filesystem.RequestContext,
+        ino: bfuser.values.INodeNo,
+        size: u32,
+        move reply: Reply<bfuser.filesystem.XattrReply>,
+    ) -> () {
         SessionInterrupt.begin(req.id)
-        let result: Result<bfuser.filesystem.XattrReply, bfuser.errno.Errno> = try bfuser.filesystem.Filesystem.listxattr(req, ino, size)
+        let result: Result<bfuser.filesystem.XattrReply, bfuser.errno.Errno> =
+            try bfuser.filesystem.Filesystem.listxattr(
+                req,
+                ino,
+                size,
+            )
         SessionInterrupt.finish(req.id)
         match move result {
             .Ok(completed) => { let _ = reply.complete(completed) },
             .Err(error) => { let _ = reply.error(error) },
         }
     }
-    fn removexattr(req: bfuser.filesystem.RequestContext, ino: bfuser.values.INodeNo, name: [u8], move reply: Reply<()>) -> () {
+    fn removexattr(
+        req: bfuser.filesystem.RequestContext,
+        ino: bfuser.values.INodeNo,
+        name: [u8],
+        move reply: Reply<()>,
+    ) -> () {
         SessionInterrupt.begin(req.id)
-        let result: Result<(), bfuser.errno.Errno> = try bfuser.filesystem.Filesystem.removexattr(req, ino, name)
+        let result: Result<(), bfuser.errno.Errno> =
+            try bfuser.filesystem.Filesystem.removexattr(
+                req,
+                ino,
+                name,
+            )
         SessionInterrupt.finish(req.id)
         match move result {
             .Ok(completed) => { let _ = reply.complete(completed) },
             .Err(error) => { let _ = reply.error(error) },
         }
     }
-    fn getlk(req: bfuser.filesystem.RequestContext, ino: bfuser.values.INodeNo, handle: bfuser.values.FileHandle, owner: bfuser.values.LockOwner, range: bfuser.filesystem.LockRange, lock_type: bfuser.flags.LockType, move reply: Reply<bfuser.filesystem.LockReply>) -> () {
+    fn getlk(
+        req: bfuser.filesystem.RequestContext,
+        ino: bfuser.values.INodeNo,
+        handle: bfuser.values.FileHandle,
+        owner: bfuser.values.LockOwner,
+        range: bfuser.filesystem.LockRange,
+        lock_type: bfuser.flags.LockType,
+        move reply: Reply<bfuser.filesystem.LockReply>,
+    ) -> () {
         SessionInterrupt.begin(req.id)
-        let result: Result<bfuser.filesystem.LockReply, bfuser.errno.Errno> = try bfuser.filesystem.Filesystem.getlk(req, ino, handle, owner, range, lock_type)
+        let result: Result<bfuser.filesystem.LockReply, bfuser.errno.Errno> =
+            try bfuser.filesystem.Filesystem.getlk(
+                req,
+                ino,
+                handle,
+                owner,
+                range,
+                lock_type,
+            )
         SessionInterrupt.finish(req.id)
         match move result {
             .Ok(completed) => { let _ = reply.complete(completed) },
             .Err(error) => { let _ = reply.error(error) },
         }
     }
-    fn setlk(req: bfuser.filesystem.RequestContext, ino: bfuser.values.INodeNo, handle: bfuser.values.FileHandle, lock: bfuser.filesystem.SetLock, move reply: Reply<()>) -> () {
+    fn setlk(
+        req: bfuser.filesystem.RequestContext,
+        ino: bfuser.values.INodeNo,
+        handle: bfuser.values.FileHandle,
+        lock: bfuser.filesystem.SetLock,
+        move reply: Reply<()>,
+    ) -> () {
         SessionInterrupt.begin(req.id)
-        let result: Result<(), bfuser.errno.Errno> = try bfuser.filesystem.Filesystem.setlk(req, ino, handle, lock)
+        let result: Result<(), bfuser.errno.Errno> =
+            try bfuser.filesystem.Filesystem.setlk(
+                req,
+                ino,
+                handle,
+                lock,
+            )
         SessionInterrupt.finish(req.id)
         match move result {
             .Ok(completed) => { let _ = reply.complete(completed) },
             .Err(error) => { let _ = reply.error(error) },
         }
     }
-    fn flock(req: bfuser.filesystem.RequestContext, ino: bfuser.values.INodeNo, handle: bfuser.values.FileHandle, owner: bfuser.values.LockOwner, lock_type: bfuser.flags.LockType, pid: u32, wait: bool, move reply: Reply<()>) -> () {
+    fn flock(
+        req: bfuser.filesystem.RequestContext,
+        ino: bfuser.values.INodeNo,
+        handle: bfuser.values.FileHandle,
+        owner: bfuser.values.LockOwner,
+        lock_type: bfuser.flags.LockType,
+        pid: u32,
+        wait: bool,
+        move reply: Reply<()>,
+    ) -> () {
         SessionInterrupt.begin(req.id)
-        let result: Result<(), bfuser.errno.Errno> = try bfuser.filesystem.Filesystem.flock(req, ino, handle, owner, lock_type, pid, wait)
+        let result: Result<(), bfuser.errno.Errno> =
+            try bfuser.filesystem.Filesystem.flock(
+                req,
+                ino,
+                handle,
+                owner,
+                lock_type,
+                pid,
+                wait,
+            )
         SessionInterrupt.finish(req.id)
         match move result {
             .Ok(completed) => { let _ = reply.complete(completed) },
             .Err(error) => { let _ = reply.error(error) },
         }
     }
-    fn bmap(req: bfuser.filesystem.RequestContext, ino: bfuser.values.INodeNo, block_size: u32, index: u64, move reply: Reply<bfuser.filesystem.BlockReply>) -> () {
+    fn bmap(
+        req: bfuser.filesystem.RequestContext,
+        ino: bfuser.values.INodeNo,
+        block_size: u32,
+        index: u64,
+        move reply: Reply<bfuser.filesystem.BlockReply>,
+    ) -> () {
         SessionInterrupt.begin(req.id)
-        let result: Result<bfuser.filesystem.BlockReply, bfuser.errno.Errno> = try bfuser.filesystem.Filesystem.bmap(req, ino, block_size, index)
+        let result: Result<bfuser.filesystem.BlockReply, bfuser.errno.Errno> =
+            try bfuser.filesystem.Filesystem.bmap(
+                req,
+                ino,
+                block_size,
+                index,
+            )
         SessionInterrupt.finish(req.id)
         match move result {
             .Ok(completed) => { let _ = reply.complete(completed) },
             .Err(error) => { let _ = reply.error(error) },
         }
     }
-    fn ioctl(req: bfuser.filesystem.RequestContext, ino: bfuser.values.INodeNo, handle: bfuser.values.FileHandle, flags: bfuser.flags.IoctlFlags, cmd: u32, input: [u8], out_size: u32, move reply: Reply<bfuser.filesystem.IoctlReply>) -> () {
+    fn ioctl(
+        req: bfuser.filesystem.RequestContext,
+        ino: bfuser.values.INodeNo,
+        handle: bfuser.values.FileHandle,
+        flags: bfuser.flags.IoctlFlags,
+        cmd: u32,
+        input: [u8],
+        out_size: u32,
+        move reply: Reply<bfuser.filesystem.IoctlReply>,
+    ) -> () {
         SessionInterrupt.begin(req.id)
-        let result: Result<bfuser.filesystem.IoctlReply, bfuser.errno.Errno> = try bfuser.filesystem.Filesystem.ioctl(req, ino, handle, flags, cmd, input, out_size)
+        let result: Result<bfuser.filesystem.IoctlReply, bfuser.errno.Errno> =
+            try bfuser.filesystem.Filesystem.ioctl(
+                req,
+                ino,
+                handle,
+                flags,
+                cmd,
+                input,
+                out_size,
+            )
         SessionInterrupt.finish(req.id)
         match move result {
             .Ok(completed) => { let _ = reply.complete(completed) },
             .Err(error) => { let _ = reply.error(error) },
         }
     }
-    fn poll(req: bfuser.filesystem.RequestContext, ino: bfuser.values.INodeNo, handle: bfuser.values.FileHandle, events: bfuser.flags.PollEvents, wake_handle: Option<bfuser.filesystem.PollHandle>, move reply: Reply<bfuser.flags.PollEvents>) -> () {
+    fn poll(
+        req: bfuser.filesystem.RequestContext,
+        ino: bfuser.values.INodeNo,
+        handle: bfuser.values.FileHandle,
+        events: bfuser.flags.PollEvents,
+        wake_handle: Option<bfuser.filesystem.PollHandle>,
+        move reply: Reply<bfuser.flags.PollEvents>,
+    ) -> () {
         SessionInterrupt.begin(req.id)
-        let result: Result<bfuser.flags.PollEvents, bfuser.errno.Errno> = try bfuser.filesystem.Filesystem.poll(req, ino, handle, events, wake_handle)
+        let result: Result<bfuser.flags.PollEvents, bfuser.errno.Errno> =
+            try bfuser.filesystem.Filesystem.poll(
+                req,
+                ino,
+                handle,
+                events,
+                wake_handle,
+            )
         SessionInterrupt.finish(req.id)
         match move result {
             .Ok(completed) => { let _ = reply.complete(completed) },
             .Err(error) => { let _ = reply.error(error) },
         }
     }
-    fn fallocate(req: bfuser.filesystem.RequestContext, file: bfuser.filesystem.FilePosition, length: u64, mode: bfuser.flags.FallocateFlags, move reply: Reply<()>) -> () {
+    fn fallocate(
+        req: bfuser.filesystem.RequestContext,
+        file: bfuser.filesystem.FilePosition,
+        length: u64,
+        mode: bfuser.flags.FallocateFlags,
+        move reply: Reply<()>,
+    ) -> () {
         SessionInterrupt.begin(req.id)
-        let result: Result<(), bfuser.errno.Errno> = try bfuser.filesystem.Filesystem.fallocate(req, file, length, mode)
+        let result: Result<(), bfuser.errno.Errno> =
+            try bfuser.filesystem.Filesystem.fallocate(
+                req,
+                file,
+                length,
+                mode,
+            )
         SessionInterrupt.finish(req.id)
         match move result {
             .Ok(completed) => { let _ = reply.complete(completed) },
             .Err(error) => { let _ = reply.error(error) },
         }
     }
-    fn lseek(req: bfuser.filesystem.RequestContext, file: bfuser.filesystem.FilePosition, whence: bfuser.flags.Whence, move reply: Reply<bfuser.filesystem.SeekReply>) -> () {
+    fn lseek(
+        req: bfuser.filesystem.RequestContext,
+        file: bfuser.filesystem.FilePosition,
+        whence: bfuser.flags.Whence,
+        move reply: Reply<bfuser.filesystem.SeekReply>,
+    ) -> () {
         SessionInterrupt.begin(req.id)
-        let result: Result<bfuser.filesystem.SeekReply, bfuser.errno.Errno> = try bfuser.filesystem.Filesystem.lseek(req, file, whence)
+        let result: Result<bfuser.filesystem.SeekReply, bfuser.errno.Errno> =
+            try bfuser.filesystem.Filesystem.lseek(
+                req,
+                file,
+                whence,
+            )
         SessionInterrupt.finish(req.id)
         match move result {
             .Ok(completed) => { let _ = reply.complete(completed) },
             .Err(error) => { let _ = reply.error(error) },
         }
     }
-    fn copy_file_range(req: bfuser.filesystem.RequestContext, source: bfuser.filesystem.FilePosition, destination: bfuser.filesystem.FilePosition, length: u64, flags: bfuser.flags.CopyFileRangeFlags, move reply: Reply<bfuser.filesystem.CopyReply>) -> () {
+    fn copy_file_range(
+        req: bfuser.filesystem.RequestContext,
+        source: bfuser.filesystem.FilePosition,
+        destination: bfuser.filesystem.FilePosition,
+        length: u64,
+        flags: bfuser.flags.CopyFileRangeFlags,
+        move reply: Reply<bfuser.filesystem.CopyReply>,
+    ) -> () {
         SessionInterrupt.begin(req.id)
-        let result: Result<bfuser.filesystem.CopyReply, bfuser.errno.Errno> = try bfuser.filesystem.Filesystem.copy_file_range(req, source, destination, length, flags)
+        let result: Result<bfuser.filesystem.CopyReply, bfuser.errno.Errno> =
+            try bfuser.filesystem.Filesystem.copy_file_range(
+                req,
+                source,
+                destination,
+                length,
+                flags,
+            )
         SessionInterrupt.finish(req.id)
         match move result {
             .Ok(completed) => { let _ = reply.complete(completed) },
             .Err(error) => { let _ = reply.error(error) },
         }
     }
-    fn syncfs(req: bfuser.filesystem.RequestContext, ino: bfuser.values.INodeNo, move reply: Reply<()>) -> () {
+    fn syncfs(
+        req: bfuser.filesystem.RequestContext,
+        ino: bfuser.values.INodeNo,
+        move reply: Reply<()>,
+    ) -> () {
         SessionInterrupt.begin(req.id)
-        let result: Result<(), bfuser.errno.Errno> = try bfuser.filesystem.Filesystem.syncfs(req, ino)
+        let result: Result<(), bfuser.errno.Errno> =
+            try bfuser.filesystem.Filesystem.syncfs(
+                req,
+                ino,
+            )
         SessionInterrupt.finish(req.id)
         match move result {
             .Ok(completed) => { let _ = reply.complete(completed) },
