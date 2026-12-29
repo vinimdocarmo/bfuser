@@ -487,6 +487,15 @@ test "nonblocking helper drain and invalid async reap have safe boundaries" {
     }
 }
 
+test "wait status decoding reports exit, signal, and unknown states" {
+    let exited = wait_status_exit_code(7 << 8)
+    assert exited == 7
+    let signaled = wait_status_exit_code(std.os.SIGTERM)
+    assert signaled == 128 + std.os.SIGTERM
+    let stopped = wait_status_exit_code(0x7f)
+    assert stopped == 129
+}
+
 test "detached reap returns while the child runs and eventually collects it" {
     provide { Native, RightsSender, std.sys.SystemFs, std.sys.SystemEnv, std.mem.Arena } {
         let dir = std.r#test.TempDir.with_prefix("bfuser-mount-helper")?

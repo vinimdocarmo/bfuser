@@ -9,7 +9,12 @@ pub struct SocketPair {
 }
 
 pub shareable extern service Native {
-    fn socketpair(domain: i32, kind: i32, protocol: i32, mut pair: SocketPair) -> i32 fails { std.os.Errno } = "socketpair";
+    fn socketpair(
+        domain: i32,
+        kind: i32,
+        protocol: i32,
+        mut pair: SocketPair,
+    ) -> i32 fails { std.os.Errno } = "socketpair";
     fn recvmsg(sock: i32, message: u64, flags: i32) -> i64 fails { std.os.Errno } = "recvmsg";
     fn pipe(mut pair: PipePair) -> i32 fails { std.os.Errno } = "pipe";
     fn pipe2(mut pair: PipePair, flags: i32) -> i32 fails { std.os.Errno } = "pipe2";
@@ -32,12 +37,26 @@ pub shareable extern service Native {
     fn copy_from(destination: u64, @ptr source: [u8], size: u64) -> u64 = "memcpy";
     @c_symbol("environ") fn environ_slot() -> std.ffi.Ptr<u64>;
     fn strncmp(left: u64, right: std.ffi.CStr, size: u64) -> i32 = "strncmp";
-    fn pthread_create(@ptr mut thread: [u64], attr: u64, entry: std.ffi.CFn<fn(u64) -> u64>, arg: u64) -> i32 = "pthread_create";
+    fn pthread_create(
+        @ptr mut thread: [u64],
+        attr: u64,
+        entry: std.ffi.CFn<fn(u64) -> u64>,
+        arg: u64,
+    ) -> i32 = "pthread_create";
     fn pthread_detach(thread: u64) -> i32 = "pthread_detach";
-    @c_symbol("bfuser_mount_helper_reap_entry") fn reap_entry() -> std.ffi.CFn<fn(u64) -> u64>;
-    fn waitpid(pid: i32, mut status: std.sys.SpawnStatus, options: i32) -> i32 fails { std.os.Errno } = "waitpid";
+    @c_symbol("bfuser_mount_helper_reap_entry")
+    fn reap_entry() -> std.ffi.CFn<fn(u64) -> u64>;
+    fn waitpid(
+        pid: i32,
+        mut status: std.sys.SpawnStatus,
+        options: i32,
+    ) -> i32 fails { std.os.Errno } = "waitpid";
     fn fcntl(fd: i32, command: i32, ...argument: i32) -> i32 fails { std.os.Errno } = "fcntl";
-    fn poll(mut fds: std.os.PollBatch, count: std.ffi.CNfds, timeout_ms: i32) -> i32 fails { std.os.Errno } = "poll";
+    fn poll(
+        mut fds: std.os.PollBatch,
+        count: std.ffi.CNfds,
+        timeout_ms: i32,
+    ) -> i32 fails { std.os.Errno } = "poll";
     fn read(fd: i32, mut buf: [u8]) -> i64 fails { std.os.Errno } = "read";
     fn close(fd: i32) -> i32 fails { std.os.Errno } = "close";
 }
@@ -77,13 +96,6 @@ pub struct HelperOutput {
     pub stderr_truncated: bool,
 }
 
-priv const CAPTURE_LIMIT: u64 = 65536
-
-priv struct PipeCapture {
-    priv bytes: Vec<u8>,
-    priv truncated: bool,
-}
-
 /// The descriptor received from a mount helper together with its exit status.
 @derive(Copy, Eq, Show)
 pub struct Handoff {
@@ -99,19 +111,98 @@ pub struct PendingHelper {
     pub helper_pid: i32,
 }
 
+priv const CAPTURE_BYTES_MAX: u64 = 65536
+priv const PIPE_READ_BYTES_MAX: u64 = 4096
+priv const DRAIN_READ_CALLS_MAX: u64 = 64
+priv const POLL_ATTEMPTS_MAX: u64 = 64
+priv const RECVMSG_ATTEMPTS_MAX: u64 = 64
+priv const WAITPID_ATTEMPTS_MAX: u64 = 64
+priv const CAPTURE_POLL_ATTEMPTS_MAX: u64 = 1000000
+priv const CAPTURE_POLL_FDS_MAX: u64 = 2
+priv const POLL_TIMEOUT_MS: i32 = 10
+priv const ENVIRONMENT_ENTRIES_MAX: u64 = 4096
+priv const COMMFD_PREFIX_BYTES: u64 = 13
+priv const ARGUMENT_POINTERS_MAX: u64 = 6
+priv const ARGUMENT_POINTER_BYTES_MAX: u64 = ARGUMENT_POINTERS_MAX * 8
+priv const FILE_ACTIONS_BYTES: u64 = 96
+priv const RECEIVE_BLOCK_BYTES_MAX: u64 = 4608
+priv const RECEIVE_IOV_OFFSET: u64 = 64
+priv const RECEIVE_CONTROL_OFFSET: u64 = 80
+priv const RECEIVE_DATA_OFFSET: u64 = 4400
+priv const SOCKET_CONTROL_BYTES_LINUX: u64 = 256
+priv const SOCKET_CONTROL_BYTES_DARWIN: u64 = 4096
+priv const RIGHTS_CONTROL_BYTES_MAX: u64 = 4096
+priv const RIGHTS_DESCRIPTORS_MAX: u64 = 1024
+priv const CONTROL_HEADERS_MAX: u64 = 512
+priv const BAD_MESSAGE_LINUX: i32 = 74
+priv const BAD_MESSAGE_DARWIN: i32 = 94
+priv const ARGUMENT_LIST_TOO_LONG_ERROR: i32 = 7
+priv const F_GETFD_COMMAND: i32 = 1
+priv const F_DUPFD_CLOEXEC_LINUX: i32 = 1030
+priv const F_DUPFD_CLOEXEC_DARWIN: i32 = 67
+priv const MSG_CMSG_CLOEXEC_LINUX: i32 = 0x40000000
+priv const MSG_CTRUNC_LINUX: u32 = 8
+priv const MSG_CTRUNC_DARWIN: u32 = 0x20
+priv const SOCKET_LEVEL_LINUX: u32 = 1
+priv const SOCKET_LEVEL_DARWIN: u32 = 0xffff
+priv const SCM_RIGHTS_TYPE: u32 = 1
+priv const EXIT_STATUS_UNKNOWN: i32 = 129
+
+priv struct PipeCapture {
+    priv bytes: Vec<u8>,
+    priv truncated: bool,
+}
+
+@derive(Copy)
+priv struct SpawnEnvironment {
+    priv envp: u64,
+    priv comm: u64,
+}
+
+@derive(Copy)
+priv struct RightsScan {
+    priv first_fd: i32,
+    priv descriptor_count: u64,
+    priv error_code: i32,
+}
+
 /// Creates a close-on-exec socket pair for one mount-helper handoff.
 pub fn create_socket_pair() -> SocketPair needs { Native } fails { std.os.Errno } {
-    let pair: SocketPair = SocketPair { child: -1, receive: -1 };
-    let _ = Native.socketpair(std.os.AF_UNIX, std.os.SOCK_STREAM | std.os.SOCK_CLOEXEC, 0, mut pair)?
+    let pair: SocketPair = SocketPair { child: -1, receive: -1 }
+    let created = Native.socketpair(
+        std.os.AF_UNIX,
+        std.os.SOCK_STREAM | std.os.SOCK_CLOEXEC,
+        0,
+        mut pair,
+    )?
+    assert created == 0
+    assert pair.child >= 0
+    assert pair.receive >= 0
+    assert pair.child != pair.receive
     if std.os.SOCK_CLOEXEC == 0 {
         errdefer {
             close_fd(pair.child)
             close_fd(pair.receive)
         }
-        let _ = Native.fcntl(pair.child, std.os.F_SETFD, std.os.FD_CLOEXEC)?
-        let _ = Native.fcntl(pair.receive, std.os.F_SETFD, std.os.FD_CLOEXEC)?
+        let _ = set_cloexec_fd(pair.child)?
+        let _ = set_cloexec_fd(pair.receive)?
     }
     pair
+}
+
+priv fn set_cloexec_fd(fd: i32) -> bool needs { Native } fails { std.os.Errno } {
+    assert fd >= 0
+    let flags = Native.fcntl(fd, F_GETFD_COMMAND, 0)?
+    if flags < 0 {
+        fail std.os.Errno { code: std.os.EBADF }
+    }
+    assert flags >= 0
+    let updated = Native.fcntl(fd, std.os.F_SETFD, flags | std.os.FD_CLOEXEC)?
+    if updated != 0 {
+        fail std.os.Errno { code: std.os.EIO }
+    }
+    assert updated == 0
+    true
 }
 
 /// Starts `helper` with `child_sock` inherited only by the child and `_FUSE_COMMFD`
@@ -122,7 +213,11 @@ pub fn spawn_helper(
     mountpoint: std.ffi.CStr,
     child_sock: i32,
 ) -> i32 needs { Native } fails { std.os.Errno } {
-    spawn_common(helper, options, mountpoint, child_sock, false)?.pid
+    let spawned = spawn_common(helper, options, mountpoint, child_sock, false)?
+    assert spawned.pid > 0
+    assert spawned.stdout_fd == -1
+    assert spawned.stderr_fd == -1
+    spawned.pid
 }
 
 /// Receives the helper's descriptor through SCM_RIGHTS. The result is close-on-exec.
@@ -130,161 +225,587 @@ pub fn receive_fuse_fd(sock: i32) -> i32 needs { Native } fails { std.os.Errno }
     if sock < 0 {
         fail std.os.Errno { code: std.os.EBADF }
     }
-    // msghdr, iovec and control bytes share one aligned allocation. Darwin has
-    // 32-bit msg_iovlen/msg_controllen; Linux has 64-bit fields at those offsets.
-    let control_capacity: u64 = if std.os.linux() { 256 } else { 4096 }
-    let block = Native.malloc(4608)
+    assert sock >= 0
+    let linux = std.os.linux()
+    let control_capacity: u64 = if linux {
+        SOCKET_CONTROL_BYTES_LINUX
+    } else {
+        SOCKET_CONTROL_BYTES_DARWIN
+    }
+    assert control_capacity >= 4
+    assert control_capacity <= RIGHTS_CONTROL_BYTES_MAX
+    let block = Native.malloc(RECEIVE_BLOCK_BYTES_MAX)
     if block == 0 {
         fail std.os.Errno { code: std.os.ENOMEM }
     }
     defer Native.free(block)
-    let _ = Native.memset(block, 0, 4608)
-    let control = block + 80
-    put_u64(block + 64, block + 4400)
-    put_u64(block + 72, 1)
-    put_u64(block + 16, block + 64)
-    put_u32(block + 24, 1)
-    put_u64(block + 32, control)
-    if std.os.linux() {
-        put_u64(block + 40, control_capacity)
-    } else {
-        put_u32(block + 40, control_capacity.to_u32())
-    }
-    let flags: i32 = if std.os.linux() { 0x40000000 } else { 0 }
-    let received: i64 = loop {
-        let n = try { Native.recvmsg(sock, block, flags)? } catch {
-            e => {
-                if e.code == std.os.EINTR {
-                    continue
-                }
-                fail e
-            },
-        }
-        break n
-    }
+    let control = block + RECEIVE_CONTROL_OFFSET
+    assert control + control_capacity <= block + RECEIVE_BLOCK_BYTES_MAX
+    prepare_receive_block(block, control, control_capacity, linux)
+    let flags: i32 = if linux { MSG_CMSG_CLOEXEC_LINUX } else { 0 }
+    let received = recvmsg_retry(sock, block, flags)?
     if received == 0 {
         fail std.os.Errno { code: std.os.ECONNRESET }
     }
-    let length: u64 = if std.os.linux() { get_u64(block + 40) } else { get_u32(block + 40).to_u64() }
-    let message_flags = if std.os.linux() { get_u32(block + 48) } else { get_u32(block + 44) }
+    assert received > 0
+    let length: u64 = if linux {
+        get_u64(block + 40)
+    } else {
+        get_u32(block + 40).to_u64()
+    }
+    let message_flags = if linux {
+        get_u32(block + 48)
+    } else {
+        get_u32(block + 44)
+    }
     let bytes = std.Vec.zeroed_u8(control_capacity)
     let _ = Native.copy(mut bytes.view_of_mut(), control, control_capacity)
-    parse_rights(bytes.view_of(), std.num.min(length, control_capacity), message_flags)?
+    let bounded_length = std.num.min(length, control_capacity)
+    let fuse_fd = parse_rights(bytes.view_of(), bounded_length, message_flags)?
+    assert fuse_fd >= 0
+    fuse_fd
+}
+
+priv fn prepare_receive_block(
+    block: u64,
+    control: u64,
+    control_capacity: u64,
+    linux: bool,
+) -> () needs { Native } {
+    assert block != 0
+    assert control > block
+    assert control_capacity <= RIGHTS_CONTROL_BYTES_MAX
+    let _ = Native.memset(block, 0, RECEIVE_BLOCK_BYTES_MAX)
+    put_u64(block + RECEIVE_IOV_OFFSET, block + RECEIVE_DATA_OFFSET)
+    put_u64(block + RECEIVE_IOV_OFFSET + 8, 1)
+    put_u64(block + 16, block + RECEIVE_IOV_OFFSET)
+    put_u32(block + 24, 1)
+    put_u64(block + 32, control)
+    if linux {
+        put_u64(block + 40, control_capacity)
+    } else {
+        assert control_capacity <= std.u32.MAX.to_u64()
+        put_u32(block + 40, control_capacity.to_u32())
+    }
+    assert RECEIVE_DATA_OFFSET + 1 <= RECEIVE_BLOCK_BYTES_MAX
+    assert RECEIVE_CONTROL_OFFSET + control_capacity <= RECEIVE_DATA_OFFSET
+}
+
+priv fn recvmsg_retry(
+    sock: i32,
+    message: u64,
+    flags: i32,
+) -> i64 needs { Native } fails { std.os.Errno } {
+    assert sock >= 0
+    assert message != 0
+    for _ in 0..RECVMSG_ATTEMPTS_MAX {
+        let outcome: Result<i64, std.os.Errno> = try {
+            Native.recvmsg(sock, message, flags)?
+        };
+        match outcome {
+            .Ok(received) => {
+                assert received >= 0
+                return received
+            },
+            .Err(error) => {
+                if error.code != std.os.EINTR {
+                    fail error
+                }
+            },
+        }
+    }
+    fail std.os.Errno { code: std.os.EINTR }
 }
 
 priv fn put_u32(address: u64, value: u32) needs { Native } {
+    assert address != 0
     let bytes = std.bytes.Bytes.with_capacity(4)
     bytes.push_u32_le(value)
+    assert bytes.len() == 4
     let _ = Native.copy_from(address, bytes.view_of(), 4)
 }
 
 priv fn put_u64(address: u64, value: u64) needs { Native } {
+    assert address != 0
     let bytes = std.bytes.Bytes.with_capacity(8)
     bytes.push_u64_le(value)
+    assert bytes.len() == 8
     let _ = Native.copy_from(address, bytes.view_of(), 8)
 }
 
 priv fn get_u32(address: u64) -> u32 needs { Native } {
+    assert address != 0
     let bytes = std.Vec.zeroed_u8(4)
     let _ = Native.copy(mut bytes.view_of_mut(), address, 4)
+    assert bytes.len() == 4
     std.bytes.load_u32_le(bytes.view_of(), 0)
 }
 
 priv fn get_u64(address: u64) -> u64 needs { Native } {
+    assert address != 0
     let bytes = std.Vec.zeroed_u8(8)
     let _ = Native.copy(mut bytes.view_of_mut(), address, 8)
+    assert bytes.len() == 8
     std.bytes.load_u64_le(bytes.view_of(), 0)
 }
 
 priv fn bad_message() -> i32 {
-    if std.os.linux() { 74 } else { 94 }
+    let code = if std.os.linux() {
+        BAD_MESSAGE_LINUX
+    } else {
+        BAD_MESSAGE_DARWIN
+    }
+    assert code > 0
+    code
 }
 
 /// Parse every delivered header before reporting an error, so no kernel-created
 /// descriptor in a malformed or truncated message escapes cleanup.
-priv fn parse_rights(control: [u8], length: u64, flags: u32) -> i32 needs { Native } fails { std.os.Errno } {
+priv fn parse_rights(
+    control: [u8],
+    length: u64,
+    flags: u32,
+) -> i32 needs { Native } fails { std.os.Errno } {
+    assert control.len() <= RIGHTS_CONTROL_BYTES_MAX
+    if length > control.len() {
+        fail std.os.Errno { code: bad_message() }
+    }
+    assert length <= control.len()
+    let fd = parse_rights_headers(control, length, flags)?
+    assert fd >= 0
+    fd
+}
+
+priv fn parse_rights_headers(
+    control: [u8],
+    length: u64,
+    flags: u32,
+) -> i32 needs { Native } fails { std.os.Errno } {
+    assert control.len() <= RIGHTS_CONTROL_BYTES_MAX
+    assert length <= control.len()
     let linux = std.os.linux()
     let header_size: u64 = if linux { 16 } else { 12 }
     let alignment: u64 = if linux { 8 } else { 4 }
-    let level: i32 = if linux { 1 } else { 0xffff }
-    let truncated: u32 = if linux { 8 } else { 0x20 }
-    let first: i32 = -1
-    let count: u64 = 0
-    let error: i32 = 0
+    let socket_level: u32 = if linux {
+        SOCKET_LEVEL_LINUX
+    } else {
+        SOCKET_LEVEL_DARWIN
+    }
+    let truncated_flag: u32 = if linux {
+        MSG_CTRUNC_LINUX
+    } else {
+        MSG_CTRUNC_DARWIN
+    }
+    let scan = RightsScan { first_fd: -1, descriptor_count: 0, error_code: 0 }
     let offset: u64 = 0
-    while offset + header_size <= length {
-        let size: u64 = if linux {
-            std.bytes.load_u64_le(control, offset)
-        } else {
-            std.bytes.load_u32_le(control, offset).to_u64()
-        }
-        if size < header_size {
-            error = bad_message()
+    for _ in 0..CONTROL_HEADERS_MAX {
+        if offset > length {
             break
         }
-        if size > length - offset {
-            error = bad_message()
+        let remaining = length - offset
+        if remaining < header_size {
+            break
         }
-        let kind_offset = if linux { offset + 8 } else { offset + 4 }
-        if std.bytes.load_u32_le(control, kind_offset).to_i32() == level
-            && std.bytes.load_u32_le(control, kind_offset + 4) == 1 {
-            let payload = std.num.min(size, length - offset) - header_size
-            if payload < 4 || payload % 4 != 0 {
-                error = bad_message()
+        assert offset < control.len()
+        assert remaining >= header_size
+        let next_offset = scan_control_header(
+            control,
+            offset,
+            remaining,
+            header_size,
+            alignment,
+            socket_level,
+            mut scan,
+        )
+        if next_offset == 0 {
+            break
+        }
+        offset = next_offset
+        assert offset <= RIGHTS_CONTROL_BYTES_MAX + 8
+    }
+    assert scan.descriptor_count <= RIGHTS_DESCRIPTORS_MAX
+    finish_rights_scan(mut scan, flags, truncated_flag, linux)?
+}
+
+priv fn scan_control_header(
+    control: [u8],
+    offset: u64,
+    remaining: u64,
+    header_size: u64,
+    alignment: u64,
+    socket_level: u32,
+    mut scan: RightsScan,
+) -> u64 needs { Native } {
+    assert offset < control.len()
+    assert remaining >= header_size
+    assert header_size >= 12
+    let linux = std.os.linux()
+    let raw_size = if linux {
+        std.bytes.load_u64_le(control, offset)
+    } else {
+        std.bytes.load_u32_le(control, offset).to_u64()
+    }
+    if raw_size < header_size {
+        scan.error_code = bad_message()
+        return 0
+    }
+    let header_available = std.num.min(raw_size, remaining)
+    assert header_available >= header_size
+    let kind_offset = if linux { offset + 8 } else { offset + 4 }
+    assert kind_offset + 8 <= offset + header_available
+    let kind = std.bytes.load_u32_le(control, kind_offset)
+    let kind_type = std.bytes.load_u32_le(control, kind_offset + 4)
+    if kind == socket_level {
+        if kind_type == SCM_RIGHTS_TYPE {
+            let payload_bytes = header_available - header_size
+            let payload_offset = offset + header_size
+            let payload = parse_rights_payload(control, payload_offset, payload_bytes)
+            if payload.error_code != 0 {
+                scan.error_code = payload.error_code
             }
-            for i in 0..payload / 4 {
-                let fd = std.bytes.load_u32_le(control, offset + header_size + i * 4).to_i32()
-                if fd < 0 {
-                    error = bad_message()
-                } else if first < 0 {
-                    first = fd
+            if payload.first_fd >= 0 {
+                if scan.first_fd < 0 {
+                    scan.first_fd = payload.first_fd
                 } else {
-                    close_fd(fd)
-                }
-                if fd >= 0 {
-                    count += 1
+                    close_fd(payload.first_fd)
                 }
             }
+            scan.descriptor_count += payload.descriptor_count
+            assert scan.descriptor_count <= RIGHTS_DESCRIPTORS_MAX
         }
-        offset += ((size + alignment - 1) / alignment) * alignment
     }
-    if (flags & truncated) != 0 {
-        error = std.os.EMSGSIZE
-    } else if count != 1 && error == 0 {
-        error = bad_message()
+    if raw_size > remaining {
+        scan.error_code = bad_message()
+        return offset + remaining + 1
     }
-    if error != 0 {
-        if first >= 0 {
-            close_fd(first)
+    let step = align_control_size(raw_size, alignment)
+    assert step >= header_size
+    let next_offset = offset + step
+    assert next_offset > offset
+    next_offset
+}
+
+priv fn parse_rights_payload(
+    control: [u8],
+    payload_offset: u64,
+    payload_bytes: u64,
+) -> RightsScan needs { Native } {
+    assert control.len() <= RIGHTS_CONTROL_BYTES_MAX
+    assert payload_offset <= control.len()
+    assert payload_bytes <= control.len() - payload_offset
+    let scan = RightsScan { first_fd: -1, descriptor_count: 0, error_code: 0 }
+    if payload_bytes < 4 {
+        scan.error_code = bad_message()
+    }
+    if payload_bytes % 4 != 0 {
+        scan.error_code = bad_message()
+    }
+    let descriptor_total = payload_bytes / 4
+    if descriptor_total > RIGHTS_DESCRIPTORS_MAX {
+        scan.error_code = bad_message()
+    }
+    assert descriptor_total <= RIGHTS_CONTROL_BYTES_MAX / 4
+    let bounded_total = std.num.min(descriptor_total, RIGHTS_DESCRIPTORS_MAX)
+    for index in 0..RIGHTS_DESCRIPTORS_MAX {
+        if index >= bounded_total {
+            break
         }
-        fail std.os.Errno { code: error }
+        let at = payload_offset + index * 4
+        assert at + 4 <= control.len()
+        let raw_fd = std.bytes.load_u32_le(control, at)
+        if raw_fd.to_u64() > std.i32.MAX.to_u64() {
+            scan.error_code = bad_message()
+        } else {
+            let fd = raw_fd.to_i32()
+            assert fd >= 0
+            if scan.first_fd < 0 {
+                scan.first_fd = fd
+            } else {
+                close_fd(fd)
+            }
+            scan.descriptor_count += 1
+        }
     }
+    assert scan.descriptor_count <= descriptor_total
+    scan
+}
+
+priv fn align_control_size(size: u64, alignment: u64) -> u64 {
+    assert size >= 12
+    assert alignment >= 4
+    let mask = alignment - 1
+    let rounded = ((size + mask) / alignment) * alignment
+    assert rounded >= size
+    assert rounded <= RIGHTS_CONTROL_BYTES_MAX
+    rounded
+}
+
+priv fn finish_rights_scan(
+    mut scan: RightsScan,
+    flags: u32,
+    truncated_flag: u32,
+    linux: bool,
+) -> i32 needs { Native } fails { std.os.Errno } {
+    assert scan.first_fd >= -1
+    assert scan.descriptor_count <= RIGHTS_DESCRIPTORS_MAX
+    if (flags & truncated_flag) != 0 {
+        scan.error_code = std.os.EMSGSIZE
+    } else {
+        if scan.descriptor_count != 1 {
+            if scan.error_code == 0 {
+                scan.error_code = bad_message()
+            }
+        }
+    }
+    if scan.error_code != 0 {
+        if scan.first_fd >= 0 {
+            close_fd(scan.first_fd)
+        }
+        fail std.os.Errno { code: scan.error_code }
+    }
+    assert scan.first_fd >= 0
+    assert scan.descriptor_count == 1
     if !linux {
-        let set: Result<i32, std.os.Errno> = try {
-            Native.fcntl(first, std.os.F_SETFD, std.os.FD_CLOEXEC)?
-        }
-        if set is .Err(e) {
-            close_fd(first)
-            fail e
+        let outcome: Result<i32, std.os.Errno> = try {
+            Native.fcntl(scan.first_fd, std.os.F_SETFD, std.os.FD_CLOEXEC)?
+        };
+        match outcome {
+            .Ok(set) => {
+                if set != 0 {
+                    close_fd(scan.first_fd)
+                    fail std.os.Errno { code: std.os.EIO }
+                }
+                assert set == 0
+            },
+            .Err(error) => {
+                close_fd(scan.first_fd)
+                fail error
+            },
         }
     }
-    first
+    assert scan.first_fd >= 0
+    scan.first_fd
 }
 
 priv fn make_pipe() -> PipePair needs { Native } fails { std.os.Errno } {
     let pair = PipePair { read: -1, write: -1 }
     if std.os.linux() {
-        let _ = Native.pipe2(mut pair, std.os.O_CLOEXEC)?
+        let created = Native.pipe2(mut pair, std.os.O_CLOEXEC)?
+        assert created == 0
     } else {
-        let _ = Native.pipe(mut pair)?
+        let created = Native.pipe(mut pair)?
+        assert created == 0
+        assert pair.read >= 0
+        assert pair.write >= 0
         errdefer {
             close_fd(pair.read)
             close_fd(pair.write)
         }
-        let _ = Native.fcntl(pair.read, std.os.F_SETFD, std.os.FD_CLOEXEC)?
-        let _ = Native.fcntl(pair.write, std.os.F_SETFD, std.os.FD_CLOEXEC)?
+        let _ = set_cloexec_fd(pair.read)?
+        let _ = set_cloexec_fd(pair.write)?
     }
+    assert pair.read >= 0
+    assert pair.write >= 0
+    assert pair.read != pair.write
     pair
+}
+
+priv fn validate_spawn_inputs(
+    helper: std.ffi.CStr,
+    mountpoint: std.ffi.CStr,
+    child_sock: i32,
+) -> () fails { std.os.Errno } {
+    if helper.len() == 0 {
+        fail std.os.Errno { code: std.os.EINVAL }
+    }
+    if mountpoint.len() == 0 {
+        fail std.os.Errno { code: std.os.EINVAL }
+    }
+    if child_sock < 0 {
+        fail std.os.Errno { code: std.os.EINVAL }
+    }
+    assert helper.len() > 0
+    assert mountpoint.len() > 0
+    assert child_sock >= 0
+}
+
+priv fn duplicate_inherit_fd(fd: i32) -> i32 needs { Native } fails { std.os.Errno } {
+    assert fd >= 0
+    let command: i32 = if std.os.linux() {
+        F_DUPFD_CLOEXEC_LINUX
+    } else {
+        F_DUPFD_CLOEXEC_DARWIN
+    }
+    assert command > 0
+    let inherit = Native.fcntl(fd, command, 3)?
+    if inherit < 0 {
+        fail std.os.Errno { code: std.os.EBADF }
+    }
+    assert inherit >= 0
+    assert inherit != fd
+    inherit
+}
+
+priv fn add_spawn_actions(
+    actions: u64,
+    child_sock: i32,
+    inherit: i32,
+    stdout_write: i32,
+    stderr_write: i32,
+    captured: bool,
+) -> () needs { Native } fails { std.os.Errno } {
+    assert actions != 0
+    assert child_sock >= 0
+    assert inherit >= 0
+    let action = Native.actions_dup(actions, child_sock, inherit)
+    if action != 0 {
+        fail std.os.Errno { code: action }
+    }
+    if captured {
+        let destinations: [i32; 2] = [1, 2]
+        let sources: [i32; 2] = [stdout_write, stderr_write]
+        assert sources[0] >= 0
+        assert sources[1] >= 0
+        for index in 0..2 {
+            let source_fd = sources[index]
+            let destination_fd = destinations[index]
+            let rc = Native.actions_dup(actions, source_fd, destination_fd)
+            if rc != 0 {
+                fail std.os.Errno { code: rc }
+            }
+            if source_fd != destination_fd {
+                let close_rc = Native.actions_close(actions, source_fd)
+                if close_rc != 0 {
+                    fail std.os.Errno { code: close_rc }
+                }
+            }
+        }
+    }
+    assert action == 0
+}
+
+priv fn environment_entry_count(
+    env_base: u64,
+) -> u64 needs { Native } fails { std.os.Errno } {
+    if env_base == 0 {
+        return 0
+    }
+    let count: u64 = 0
+    for index in 0..ENVIRONMENT_ENTRIES_MAX {
+        assert index < ENVIRONMENT_ENTRIES_MAX
+        let address = get_u64(env_base + index * 8)
+        if address == 0 {
+            assert count <= index
+            return count
+        }
+        if Native.strncmp(address, c"_FUSE_COMMFD=", COMMFD_PREFIX_BYTES) != 0 {
+            count += 1
+        }
+    }
+    fail std.os.Errno { code: ARGUMENT_LIST_TOO_LONG_ERROR }
+}
+
+priv fn copy_environment_entries(
+    envp: u64,
+    env_base: u64,
+    entry_count: u64,
+) -> u64 needs { Native } fails { std.os.Errno } {
+    assert envp != 0
+    assert entry_count <= ENVIRONMENT_ENTRIES_MAX
+    let out_index: u64 = 0
+    let terminated = for index in 0..ENVIRONMENT_ENTRIES_MAX {
+        if env_base == 0 {
+            break true
+        }
+        let address = get_u64(env_base + index * 8)
+        if address == 0 {
+            break true
+        }
+        let filtered = Native.strncmp(
+            address,
+            c"_FUSE_COMMFD=",
+            COMMFD_PREFIX_BYTES,
+        )
+        if filtered != 0 {
+            if out_index >= entry_count {
+                fail std.os.Errno { code: ARGUMENT_LIST_TOO_LONG_ERROR }
+            }
+            put_u64(envp + out_index * 8, address)
+            out_index += 1
+        }
+        assert out_index <= entry_count
+    } else {
+        false
+    };
+    if !terminated {
+        fail std.os.Errno { code: ARGUMENT_LIST_TOO_LONG_ERROR }
+    }
+    assert out_index <= entry_count
+    out_index
+}
+
+priv fn build_environment(
+    env_base: u64,
+    inherit_fd: i32,
+) -> SpawnEnvironment needs { Native } fails { std.os.Errno } {
+    assert inherit_fd >= 0
+    let entry_count = environment_entry_count(env_base)?
+    assert entry_count <= ENVIRONMENT_ENTRIES_MAX
+    let pointer_count = entry_count + 2
+    assert pointer_count <= ENVIRONMENT_ENTRIES_MAX + 2
+    let envp = Native.malloc(pointer_count * 8)
+    if envp == 0 {
+        fail std.os.Errno { code: std.os.ENOMEM }
+    }
+    errdefer Native.free(envp)
+    let comm_text = std.bytes.of_str("_FUSE_COMMFD=$inherit_fd")
+    assert comm_text.len() > COMMFD_PREFIX_BYTES
+    let comm = Native.malloc(comm_text.len() + 1)
+    if comm == 0 {
+        fail std.os.Errno { code: std.os.ENOMEM }
+    }
+    errdefer Native.free(comm)
+    let _ = Native.memset(comm, 0, comm_text.len() + 1)
+    let _ = Native.copy_from(comm, comm_text.view_of(), comm_text.len())
+    let copied = copy_environment_entries(envp, env_base, entry_count)?
+    assert copied <= entry_count
+    put_u64(envp + copied * 8, comm)
+    put_u64(envp + (copied + 1) * 8, 0)
+    let environment = SpawnEnvironment { envp, comm }
+    assert environment.envp != 0
+    assert environment.comm != 0
+    environment
+}
+
+priv fn build_arguments(
+    helper: std.ffi.CStr,
+    options: std.ffi.CStr,
+    mountpoint: std.ffi.CStr,
+) -> u64 needs { Native } fails { std.os.Errno } {
+    assert helper.len() > 0
+    assert mountpoint.len() > 0
+    let argv = Native.malloc(ARGUMENT_POINTER_BYTES_MAX)
+    if argv == 0 {
+        fail std.os.Errno { code: std.os.ENOMEM }
+    }
+    let argc: u64 = 0
+    put_u64(argv, helper.as_ptr())
+    argc = 1
+    if options.len() != 0 {
+        put_u64(argv + argc * 8, c"-o".as_ptr())
+        argc += 1
+        put_u64(argv + argc * 8, options.as_ptr())
+        argc += 1
+    }
+    put_u64(argv + argc * 8, c"--".as_ptr())
+    argc += 1
+    put_u64(argv + argc * 8, mountpoint.as_ptr())
+    argc += 1
+    assert argc + 1 <= ARGUMENT_POINTERS_MAX
+    put_u64(argv + argc * 8, 0)
+    argc += 1
+    assert argc <= ARGUMENT_POINTERS_MAX
+    argv
 }
 
 priv fn spawn_common(
@@ -294,9 +815,7 @@ priv fn spawn_common(
     child_sock: i32,
     captured: bool,
 ) -> SpawnedHelper needs { Native } fails { std.os.Errno } {
-    if helper.len() == 0 || mountpoint.len() == 0 || child_sock < 0 {
-        fail std.os.Errno { code: std.os.EINVAL }
-    }
+    validate_spawn_inputs(helper, mountpoint, child_sock)?
     let stdout = PipePair { read: -1, write: -1 }
     let stderr = PipePair { read: -1, write: -1 }
     errdefer {
@@ -313,68 +832,17 @@ priv fn spawn_common(
         stdout = make_pipe()?
         stderr = make_pipe()?
     }
-    let inherit = Native.fcntl(child_sock, if std.os.linux() { 1030 } else { 67 }, 3)?
+    let inherit = duplicate_inherit_fd(child_sock)?
     defer close_fd(inherit)
     let env_base = get_u64(Native.environ_slot().raw())
-    let env_count: u64 = 0
-    loop (index: u64 = 0) {
-        if env_base == 0 { break }
-        let address = get_u64(env_base + index * 8)
-        if address == 0 { break }
-        if Native.strncmp(address, c"_FUSE_COMMFD=", 13) != 0 {
-            env_count += 1
-        }
-        continue(index + 1)
-    }
-    if env_count > (std.u64.MAX / 8) - 2 {
-        fail std.os.Errno { code: if std.os.linux() { 75 } else { 84 } }
-    }
-    let envp = Native.malloc((env_count + 2) * 8)
-    if envp == 0 {
-        fail std.os.Errno { code: std.os.ENOMEM }
-    }
-    defer Native.free(envp)
-    let comm = std.bytes.of_str("_FUSE_COMMFD=$inherit")
-    let commp = Native.malloc(comm.len() + 1)
-    if commp == 0 {
-        fail std.os.Errno { code: std.os.ENOMEM }
-    }
-    defer Native.free(commp)
-    let _ = Native.memset(commp, 0, comm.len() + 1)
-    let _ = Native.copy_from(commp, comm.view_of(), comm.len())
-    let out: u64 = 0
-    loop (index: u64 = 0) {
-        if env_base == 0 { break }
-        let address = get_u64(env_base + index * 8)
-        if address == 0 { break }
-        if Native.strncmp(address, c"_FUSE_COMMFD=", 13) != 0 {
-            put_u64(envp + out * 8, address)
-            out += 1
-        }
-        continue(index + 1)
-    }
-    put_u64(envp + out * 8, commp)
-    put_u64(envp + (out + 1) * 8, 0)
-    let argv = Native.malloc(6 * 8)
-    if argv == 0 {
-        fail std.os.Errno { code: std.os.ENOMEM }
-    }
+    let environment = build_environment(env_base, inherit)?
+    defer Native.free(environment.envp)
+    defer Native.free(environment.comm)
+    assert environment.envp != 0
+    assert environment.comm != 0
+    let argv = build_arguments(helper, options, mountpoint)?
     defer Native.free(argv)
-    let argc: u64 = 0
-    put_u64(argv, helper.as_ptr())
-    argc += 1
-    if options.len() != 0 {
-        put_u64(argv + argc * 8, c"-o".as_ptr())
-        argc += 1
-        put_u64(argv + argc * 8, options.as_ptr())
-        argc += 1
-    }
-    put_u64(argv + argc * 8, c"--".as_ptr())
-    argc += 1
-    put_u64(argv + argc * 8, mountpoint.as_ptr())
-    argc += 1
-    put_u64(argv + argc * 8, 0)
-    let actions = Native.malloc(96)
+    let actions = Native.malloc(FILE_ACTIONS_BYTES)
     if actions == 0 {
         fail std.os.Errno { code: std.os.ENOMEM }
     }
@@ -383,37 +851,52 @@ priv fn spawn_common(
     if init != 0 {
         fail std.os.Errno { code: init }
     }
-    defer { let _ = Native.actions_destroy(actions) }
-    let action: i32 = Native.actions_dup(actions, child_sock, inherit)
-    if action != 0 {
-        fail std.os.Errno { code: action }
+    defer {
+        let _ = Native.actions_destroy(actions)
     }
-    if captured {
-        let destinations: [i32; 2] = [1, 2]
-        for i in 0..2 {
-            let from = if i == 0 { stdout.write } else { stderr.write }
-            let to = destinations[i]
-            let rc = Native.actions_dup(actions, from, to)
-            if rc != 0 {
-                fail std.os.Errno { code: rc }
-            }
-            if from != to {
-                let close_rc = Native.actions_close(actions, from)
-                if close_rc != 0 {
-                    fail std.os.Errno { code: close_rc }
-                }
-            }
-        }
-    }
+    add_spawn_actions(actions, child_sock, inherit, stdout.write, stderr.write, captured)?
     let pid = std.sys.SpawnPid { value: 0 }
-    let spawned = Native.spawn_attrs(mut pid, helper, actions, 0, argv, envp)
+    let spawned = Native.spawn_attrs(mut pid, helper, actions, 0, argv, environment.envp)
     if spawned != 0 {
         fail std.os.Errno { code: spawned }
     }
     if pid.value <= 0 {
         fail std.os.Errno { code: std.os.EAGAIN }
     }
-    SpawnedHelper { pid: pid.value, stdout_fd: stdout.read, stderr_fd: stderr.read }
+    assert pid.value > 0
+    assert stdout.read >= -1
+    assert stderr.read >= -1
+    let result = SpawnedHelper { pid: pid.value, stdout_fd: stdout.read, stderr_fd: stderr.read }
+    assert result.pid > 0
+    result
+}
+
+priv fn wait_status_exit_code(wait_status_bits: i32) -> i32 {
+    assert wait_status_bits >= 0
+    let status = std.sys.wait_exit(wait_status_bits)
+    let exit_status: i32 = match status {
+        .Code { code } => {
+            let value = code.to_i32()
+            assert value >= 0
+            assert value <= 255
+            value
+        },
+        .Signal { number } => {
+            let signal = number.to_i32()
+            assert signal >= 0
+            assert signal <= 127
+            let value = 128 + signal
+            assert value <= 255
+            value
+        },
+        .Unknown => {
+            assert EXIT_STATUS_UNKNOWN > 128
+            EXIT_STATUS_UNKNOWN
+        },
+    }
+    assert exit_status >= 0
+    assert exit_status <= 255
+    exit_status
 }
 
 /// Waits for a helper and returns its exit status, or 128 + signal when signaled.
@@ -421,34 +904,65 @@ pub fn wait_helper(pid: i32) -> i32 needs { Native } fails { std.os.Errno } {
     if pid <= 0 {
         fail std.os.Errno { code: std.os.EINVAL }
     }
+    assert pid > 0
     let status = std.sys.SpawnStatus { value: 0 }
-    let waited = waitpid_retry_eintr(pid, mut status, 0)?
+    let waited = waitpid_retry(pid, mut status, 0)?
     if waited != pid {
         fail std.os.Errno { code: std.os.ECHILD }
     }
-    bfuser.linux.exit_status(std.sys.wait_exit(status.value))
+    assert waited == pid
+    assert status.value >= 0
+    let exit_status = wait_status_exit_code(status.value)
+    assert exit_status >= 0
+    exit_status
 }
 
-priv fn waitpid_retry_eintr(
+priv fn waitpid_retry(
     pid: i32,
     mut status: std.sys.SpawnStatus,
     options: i32,
 ) -> i32 needs { Native } fails { std.os.Errno } {
-    loop {
-        let waited = try { Native.waitpid(pid, mut status, options)? } catch {
-            e => {
-                if e.code == std.os.EINTR {
-                    continue
+    assert pid > 0
+    assert options >= 0
+    if options != 0 {
+        assert options == std.sys.WNOHANG
+    }
+    for _ in 0..WAITPID_ATTEMPTS_MAX {
+        let outcome: Result<i32, std.os.Errno> = try {
+            Native.waitpid(pid, mut status, options)?
+        };
+        match outcome {
+            .Ok(waited) => {
+                if waited < 0 {
+                    fail std.os.Errno { code: std.os.EIO }
                 }
-                fail e
+                if waited != 0 {
+                    if waited != pid {
+                        fail std.os.Errno { code: std.os.ECHILD }
+                    }
+                }
+                assert waited >= 0
+                if waited != 0 {
+                    assert waited == pid
+                }
+                return waited
+            },
+            .Err(error) => {
+                if error.code != std.os.EINTR {
+                    fail error
+                }
             },
         }
-        return waited
     }
+    fail std.os.Errno { code: std.os.EINTR }
 }
 
 /// Closes a raw descriptor without surfacing close errors during cleanup.
 pub fn close_fd(fd: i32) needs { Native } {
+    if fd < 0 {
+        return
+    }
+    assert fd >= 0
     let _ = Native.close(fd) catch { std.os.Errno { .. } => -1 };
 }
 
@@ -459,21 +973,18 @@ pub fn start_helper(
     options: std.ffi.CStr,
     mountpoint: std.ffi.CStr,
 ) -> PendingHelper needs { Native } fails { std.os.Errno } {
-    let pair: SocketPair = create_socket_pair()?;
-    let pid: i32 = 0;
-    let spawn_err: Option<std.os.Errno> = try {
-        pid = spawn_helper(helper, options, mountpoint, pair.child)?;
-        .None
-    } catch {
-        e => .Some(move e),
-    };
-    if spawn_err is .Some(e) {
-        close_fd(pair.child);
-        close_fd(pair.receive);
-        fail e;
-    };
-    close_fd(pair.child);
-    PendingHelper { receive_sock: pair.receive, helper_pid: pid }
+    let pair = create_socket_pair()?
+    errdefer {
+        close_fd(pair.child)
+        close_fd(pair.receive)
+    }
+    let pid = spawn_helper(helper, options, mountpoint, pair.child)?
+    assert pid > 0
+    close_fd(pair.child)
+    let pending = PendingHelper { receive_sock: pair.receive, helper_pid: pid }
+    assert pending.receive_sock >= 0
+    assert pending.helper_pid > 0
+    pending
 }
 
 /// Completes a one-shot helper handoff. The receive socket is closed, the helper is
@@ -484,32 +995,37 @@ pub fn handshake(
     options: std.ffi.CStr,
     mountpoint: std.ffi.CStr,
 ) -> Handoff needs { Native } fails { std.os.Errno } {
-    let pending: PendingHelper = start_helper(helper, options, mountpoint)?;
-    let fuse_fd: i32 = 0;
-    let receive_err: Option<std.os.Errno> = try {
-        fuse_fd = receive_fuse_fd(pending.receive_sock)?;
+    let pending = start_helper(helper, options, mountpoint)?
+    let fuse_fd: i32 = 0
+    let receive_error: Option<std.os.Errno> = try {
+        fuse_fd = receive_fuse_fd(pending.receive_sock)?
         .None
     } catch {
-        e => .Some(move e),
-    };
-    close_fd(pending.receive_sock);
-    let helper_status: i32 = 0;
-    let wait_err: Option<std.os.Errno> = try {
-        helper_status = wait_helper(pending.helper_pid)?;
+        error => .Some(move error),
+    }
+    close_fd(pending.receive_sock)
+    let helper_status: i32 = 0
+    let wait_error: Option<std.os.Errno> = try {
+        helper_status = wait_helper(pending.helper_pid)?
         .None
     } catch {
-        e => .Some(move e),
-    };
-    if wait_err is .Some(e) {
-        if receive_err is .None {
-            close_fd(fuse_fd);
-        };
-        fail e;
-    };
-    if receive_err is .Some(e) {
-        fail e;
-    };
-    Handoff { fuse_fd, helper_status }
+        error => .Some(move error),
+    }
+    if wait_error is .Some(error) {
+        if receive_error is .None {
+            close_fd(fuse_fd)
+        }
+        fail error
+    }
+    if receive_error is .Some(error) {
+        fail error
+    }
+    assert fuse_fd >= 0
+    assert helper_status >= 0
+    let handoff = Handoff { fuse_fd, helper_status }
+    assert handoff.fuse_fd >= 0
+    assert handoff.helper_status >= 0
+    handoff
 }
 
 /// Creates the socket pair, spawns the helper with stdout and stderr pipes, and
@@ -520,26 +1036,73 @@ pub fn start_captured_helper(
     options: std.ffi.CStr,
     mountpoint: std.ffi.CStr,
 ) -> CapturedHelper needs { Native } fails { std.os.Errno } {
-    let pair: SocketPair = create_socket_pair()?;
-    let spawned: SpawnedHelper = SpawnedHelper { pid: -1, stdout_fd: -1, stderr_fd: -1 };
-    let spawn_err: Option<std.os.Errno> = try {
-        spawned = spawn_common(helper, options, mountpoint, pair.child, true)?;
-        .None
-    } catch {
-        e => .Some(move e),
-    };
-    if spawn_err is .Some(e) {
-        close_fd(pair.child);
-        close_fd(pair.receive);
-        fail e;
-    };
-    close_fd(pair.child);
-    CapturedHelper {
+    let pair = create_socket_pair()?
+    errdefer {
+        close_fd(pair.child)
+        close_fd(pair.receive)
+    }
+    let spawned = spawn_common(helper, options, mountpoint, pair.child, true)?
+    assert spawned.pid > 0
+    assert spawned.stdout_fd >= 0
+    assert spawned.stderr_fd >= 0
+    close_fd(pair.child)
+    let captured = CapturedHelper {
         receive_sock: pair.receive,
         helper_pid: spawned.pid,
         stdout_fd: spawned.stdout_fd,
         stderr_fd: spawned.stderr_fd,
     }
+    assert captured.receive_sock >= 0
+    assert captured.helper_pid > 0
+    captured
+}
+
+priv fn capture_pipes_closed(fds: std.os.PollBatch) -> bool {
+    if fds.items[0].fd >= 0 {
+        return false
+    }
+    if fds.items[1].fd >= 0 {
+        return false
+    }
+    assert fds.items[0].fd < 0
+    assert fds.items[1].fd < 0
+    true
+}
+
+priv fn finish_capture_loop(
+    pid: i32,
+    mut status: std.sys.SpawnStatus,
+    mut fds: std.os.PollBatch,
+    mut stdout: PipeCapture,
+    mut stderr: PipeCapture,
+) -> bool needs { Native } fails { std.os.Errno } {
+    assert pid > 0
+    assert fds.items[0].fd >= 0
+    let scratch: [u8; 4096] = [0; 4096]
+    let reaped = false
+    let completed = for _ in 0..CAPTURE_POLL_ATTEMPTS_MAX {
+        if capture_pipes_closed(fds) {
+            break true
+        }
+        if !reaped {
+            let waited = waitpid_retry(pid, mut status, std.sys.WNOHANG)?
+            reaped = waited == pid
+        }
+        let _ = poll_fds_retry(mut fds, CAPTURE_POLL_FDS_MAX, POLL_TIMEOUT_MS)?
+        drain_ready(mut fds.items[0], mut scratch, mut stdout)
+        drain_ready(mut fds.items[1], mut scratch, mut stderr)
+        if capture_pipes_closed(fds) {
+            break true
+        }
+    } else {
+        false
+    };
+    if !completed {
+        fail std.os.Errno { code: std.os.ETIMEDOUT }
+    }
+    assert completed
+    assert status.value >= 0
+    reaped
 }
 
 /// Waits for the helper while draining both output pipes, then closes the read
@@ -551,56 +1114,108 @@ pub fn finish_captured(
 ) -> HelperOutput needs { Native } fails { std.os.Errno } {
     defer close_fd(stderr_fd)
     defer close_fd(stdout_fd)
-    if pid <= 0 || stdout_fd < 0 || stderr_fd < 0 {
+    if pid <= 0 {
         fail std.os.Errno { code: std.os.EINVAL }
     }
-
-    let _ = set_nonblocking(stdout_fd)
-    let _ = set_nonblocking(stderr_fd)
+    if stdout_fd < 0 {
+        fail std.os.Errno { code: std.os.EINVAL }
+    }
+    if stderr_fd < 0 {
+        fail std.os.Errno { code: std.os.EINVAL }
+    }
+    assert pid > 0
+    assert stdout_fd >= 0
+    assert stderr_fd >= 0
+    assert stdout_fd != stderr_fd
+    if !set_nonblocking(stdout_fd) {
+        fail std.os.Errno { code: std.os.EIO }
+    }
+    if !set_nonblocking(stderr_fd) {
+        fail std.os.Errno { code: std.os.EIO }
+    }
     let fds = std.os.poll_batch(stdout_fd, std.os.POLLIN)
-    fds.items[1] = std.os.PollFd { fd: stderr_fd, events: std.os.POLLIN, revents: 0 }
-
+    fds.items[1] = std.os.PollFd {
+        fd: stderr_fd,
+        events: std.os.POLLIN,
+        revents: 0,
+    }
+    assert fds.items[0].fd == stdout_fd
     let stdout = PipeCapture { bytes: [], truncated: false }
     let stderr = PipeCapture { bytes: [], truncated: false }
-    let scratch: [u8; 4096] = [0; 4096]
     let status = std.sys.SpawnStatus { value: 0 }
-    let reaped = false
-    while fds.items[0].fd >= 0 || fds.items[1].fd >= 0 {
-        if !reaped {
-            reaped = waitpid_retry_eintr(pid, mut status, std.sys.WNOHANG)? == pid
-        }
-        let timeout_ms: i32 = if reaped { -1 } else { 10 }
-        let _ = try { Native.poll(mut fds, std.ffi.CNfds.from_u64(2), timeout_ms)? } catch {
-            e => {
-                if e.code == std.os.EINTR {
-                    continue
-                }
-                fail e
-            },
-        }
-        drain_ready(mut fds.items[0], mut scratch, mut stdout)
-        drain_ready(mut fds.items[1], mut scratch, mut stderr)
-    }
+    let reaped = finish_capture_loop(
+        pid,
+        mut status,
+        mut fds,
+        mut stdout,
+        mut stderr,
+    )?
     let status_code = if reaped {
-        bfuser.linux.exit_status(std.sys.wait_exit(status.value))
+        wait_status_exit_code(status.value)
     } else {
         wait_helper(pid)?
     }
-    HelperOutput {
+    assert status_code >= 0
+    assert status_code <= 255
+    let stdout_truncated = stdout.truncated
+    let stderr_truncated = stderr.truncated
+    let output = HelperOutput {
         status: status_code,
         stdout: move stdout.bytes,
         stderr: move stderr.bytes,
-        stdout_truncated: stdout.truncated,
-        stderr_truncated: stderr.truncated,
+        stdout_truncated: stdout_truncated,
+        stderr_truncated: stderr_truncated,
     }
+    assert output.stdout.len() <= CAPTURE_BYTES_MAX
+    assert output.stderr.len() <= CAPTURE_BYTES_MAX
+    output
 }
 
-priv fn drain_ready(mut pipe: std.os.PollFd, mut scratch: [u8], mut capture: PipeCapture) needs { Native } {
+priv fn poll_fds_retry(
+    mut fds: std.os.PollBatch,
+    count: u64,
+    timeout_ms: i32,
+) -> i32 needs { Native } fails { std.os.Errno } {
+    assert count > 0
+    assert count <= 16
+    assert timeout_ms >= 0
+    for _ in 0..POLL_ATTEMPTS_MAX {
+        let outcome: Result<i32, std.os.Errno> = try {
+            Native.poll(
+                mut fds,
+                std.ffi.CNfds.from_u64(count),
+                timeout_ms,
+            )?
+        };
+        match outcome {
+            .Ok(ready) => {
+                assert ready >= 0
+                assert ready.to_u64() <= count
+                return ready
+            },
+            .Err(error) => {
+                if error.code != std.os.EINTR {
+                    fail error
+                }
+            },
+        }
+    }
+    fail std.os.Errno { code: std.os.EINTR }
+}
+
+priv fn drain_ready(
+    mut pipe: std.os.PollFd,
+    mut scratch: [u8],
+    mut capture: PipeCapture,
+) -> () needs { Native } {
     if pipe.revents == 0 {
         return
     }
-    loop {
-        let count = try { Native.read(pipe.fd, mut scratch)? } catch {
+    assert pipe.fd >= 0
+    assert scratch.len() == PIPE_READ_BYTES_MAX
+    assert capture.bytes.len() <= CAPTURE_BYTES_MAX
+    for _ in 0..DRAIN_READ_CALLS_MAX {
+        let count: i64 = try { Native.read(pipe.fd, mut scratch)? } catch {
             std.os.Errno { code } => {
                 if code == std.os.EINTR {
                     continue
@@ -610,14 +1225,24 @@ priv fn drain_ready(mut pipe: std.os.PollFd, mut scratch: [u8], mut capture: Pip
                 }
                 return
             },
-        }
+        };
+        assert count >= 0
         if count == 0 {
             pipe.fd = -1
             return
         }
-        let stored = std.num.min(count.to_u64(), CAPTURE_LIMIT - capture.bytes.len())
-        capture.bytes.push_bytes(scratch[0..stored])
-        capture.truncated = capture.truncated || stored < count.to_u64()
+        assert count > 0
+        let read_count = count.to_u64()
+        assert read_count <= scratch.len()
+        let remaining = CAPTURE_BYTES_MAX - capture.bytes.len()
+        let stored = std.num.min(read_count, remaining)
+        if stored > 0 {
+            capture.bytes.push_bytes(scratch[0..stored])
+        }
+        assert capture.bytes.len() <= CAPTURE_BYTES_MAX
+        if stored < read_count {
+            capture.truncated = true
+        }
     }
 }
 
@@ -626,20 +1251,45 @@ pub fn drain_nonblocking(fd: i32) -> Vec<u8> needs { Native } {
     if !set_nonblocking(fd) {
         return []
     }
-    let buf = std.Vec.zeroed_u8(CAPTURE_LIMIT)
-    let count = Native.read(fd, mut buf.view_of_mut()) ?? 0
-    buf.truncate(count.to_u64())
+    assert fd >= 0
+    let buf = std.Vec.zeroed_u8(CAPTURE_BYTES_MAX)
+    assert buf.len() == CAPTURE_BYTES_MAX
+    let count = Native.read(fd, mut buf.view_of_mut()) catch {
+        std.os.Errno { .. } => -1,
+    }
+    if count <= 0 {
+        buf.truncate(0)
+        return buf
+    }
+    let read_count = count.to_u64()
+    assert read_count <= CAPTURE_BYTES_MAX
+    buf.truncate(read_count)
+    assert buf.len() == read_count
     buf
 }
 
 priv fn set_nonblocking(fd: i32) -> bool needs { Native } {
-    try {
+    if fd < 0 {
+        return false
+    }
+    assert fd >= 0
+    assert std.os.O_NONBLOCK > 0
+    let result: bool = try {
         let flags = Native.fcntl(fd, std.os.F_GETFL, 0)?
-        let _ = Native.fcntl(fd, std.os.F_SETFL, flags | std.os.O_NONBLOCK)?
+        if flags < 0 {
+            fail std.os.Errno { code: std.os.EBADF }
+        }
+        assert flags >= 0
+        let updated = Native.fcntl(fd, std.os.F_SETFL, flags | std.os.O_NONBLOCK)?
+        if updated != 0 {
+            fail std.os.Errno { code: std.os.EIO }
+        }
+        assert updated == 0
         true
     } catch {
         std.os.Errno { .. } => false,
-    }
+    };
+    result
 }
 
 /// Reaps an already-requested helper on a detached thread.
@@ -647,29 +1297,42 @@ pub fn reap_async(pid: i32) -> () needs { Native } fails { std.os.Errno } {
     if pid <= 0 {
         fail std.os.Errno { code: std.os.EINVAL }
     }
+    assert pid > 0
     let thread: [u64; 1] = [0]
-    let rc = Native.pthread_create(mut thread, 0, Native.reap_entry(), pid.to_u64())
+    let entry = Native.reap_entry()
+    if std.ffi.CFn.is_null(entry) {
+        fail std.os.Errno { code: std.os.EIO }
+    }
+    assert !std.ffi.CFn.is_null(entry)
+    let rc = Native.pthread_create(mut thread, 0, entry, pid.to_u64())
     if rc != 0 {
         fail std.os.Errno { code: rc }
     }
-    let _ = Native.pthread_detach(thread[0])
+    assert thread[0] != 0
+    let detached = Native.pthread_detach(thread[0])
+    if detached != 0 {
+        fail std.os.Errno { code: detached }
+    }
+    assert thread[0] != 0
     ()
 }
 
 @c_fn("bfuser_mount_helper_reap_entry")
 fn reap_entry(pid: u64) -> u64 {
     provide { Native } {
-        let status = std.sys.SpawnStatus { value: 0 }
-        loop {
-            let _ = try { Native.waitpid(pid.to_i32(), mut status, 0)? } catch {
-                e => {
-                    if e.code == std.os.EINTR {
-                        continue
-                    }
-                    return 0
-                },
-            }
+        if pid == 0 {
             return 0
         }
+        if pid > std.i32.MAX.to_u64() {
+            return 0
+        }
+        let child_pid = pid.to_i32()
+        assert child_pid > 0
+        let status = std.sys.SpawnStatus { value: 0 }
+        let _ = waitpid_retry(child_pid, mut status, 0) catch {
+            std.os.Errno { .. } => return 0,
+        };
+        assert status.value >= 0
+        0
     }
 }
