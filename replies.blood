@@ -49,22 +49,41 @@ pub const OpenReply.STATELESS: OpenReply = OpenReply {
     mode: .Ordinary(bfuser.flags.FopenFlags { bits: 0 }),
 }
 
-pub fn OpenReply.ordinary(handle: bfuser.values.FileHandle, flags: bfuser.flags.FopenFlags) -> OpenReply fails { bfuser.errno.Errno } {
+/// Build an ordinary open reply. Passthrough requires a registered backing ID.
+pub fn OpenReply.ordinary(
+    handle: bfuser.values.FileHandle,
+    flags: bfuser.flags.FopenFlags,
+) -> OpenReply fails { bfuser.errno.Errno } {
     if flags.contains(bfuser.flags.FopenFlags.FOPEN_PASSTHROUGH) {
         fail bfuser.errno.Errno.EINVAL
     }
-    OpenReply { handle, mode: .Ordinary(flags) }
+    assert !flags.contains(bfuser.flags.FopenFlags.FOPEN_PASSTHROUGH)
+    let reply = OpenReply { handle, mode: .Ordinary(flags) }
+    assert reply.mode is .Ordinary(_)
+    assert reply.handle == handle
+    reply
 }
 
-pub fn OpenReply.passthrough(handle: bfuser.values.FileHandle, flags: bfuser.flags.FopenFlags, backing_id: BackingId) -> OpenReply {
-    OpenReply {
-        handle,
-        mode: .Passthrough(flags.union(bfuser.flags.FopenFlags.FOPEN_PASSTHROUGH), backing_id),
-    }
+/// Build a passthrough open reply, adding `FOPEN_PASSTHROUGH` to the reply flags.
+pub fn OpenReply.passthrough(
+    handle: bfuser.values.FileHandle,
+    flags: bfuser.flags.FopenFlags,
+    backing_id: BackingId,
+) -> OpenReply {
+    let mode = OpenMode.Passthrough(
+        flags.union(bfuser.flags.FopenFlags.FOPEN_PASSTHROUGH),
+        backing_id,
+    )
+    let reply = OpenReply { handle, mode }
+    assert reply.mode is .Passthrough(_, _)
+    assert reply.handle == handle
+    reply
 }
 
 pub fn OpenReply.mode(reply: OpenReply) -> OpenMode {
-    reply.mode
+    let mode = reply.mode
+    assert mode is .Ordinary(_) || mode is .Passthrough(_, _)
+    mode
 }
 
 pub struct CreateReply {
@@ -81,7 +100,10 @@ pub fn CreateReply.ordinary(
     flags: bfuser.flags.FopenFlags,
 ) -> CreateReply fails { bfuser.errno.Errno } {
     let opened = OpenReply.ordinary(handle, flags)?
-    CreateReply { entry, opened }
+    assert opened.mode() is .Ordinary(_)
+    let reply = CreateReply { entry, opened }
+    assert reply.opened.handle == handle
+    reply
 }
 
 /// Build a create reply whose open half carries a backing registration. The
@@ -92,10 +114,11 @@ pub fn CreateReply.passthrough(
     flags: bfuser.flags.FopenFlags,
     backing_id: BackingId,
 ) -> CreateReply {
-    CreateReply {
-        entry,
-        opened: OpenReply.passthrough(handle, flags, backing_id),
-    }
+    let opened = OpenReply.passthrough(handle, flags, backing_id)
+    assert opened.mode() is .Passthrough(_, _)
+    let reply = CreateReply { entry, opened }
+    assert reply.opened.handle == handle
+    reply
 }
 
 /// The protocol can send segments without concatenating them.
@@ -155,22 +178,48 @@ pub enum XattrReply {
 }
 
 /// Apply the get/list size contract to an owned attribute value or list of names.
-pub fn XattrReply.from_bytes(move data: Vec<u8>, size: u32) -> XattrReply fails { bfuser.errno.Errno } {
+pub fn XattrReply.from_bytes(
+    move data: Vec<u8>,
+    size: u32,
+) -> XattrReply fails { bfuser.errno.Errno } {
     let len = data.len()
-    if len > std.u32.MAX.to_u64() || (size != 0 && len > size.to_u64()) {
+    assert len <= std.u64.MAX
+    if len > std.u32.MAX.to_u64() {
         fail bfuser.errno.Errno.ERANGE
     }
-    if size == 0 { .Size(len.to_u32()) } else { .Data(move data) }
+    if size != 0 {
+        if len > size.to_u64() {
+            fail bfuser.errno.Errno.ERANGE
+        }
+    }
+    assert len <= std.u32.MAX.to_u64()
+    if size == 0 {
+        let count = len.to_u32()
+        assert count.to_u64() == len
+        assert count <= std.u32.MAX
+        return .Size(count)
+    }
+    assert size != 0
+    assert len <= size.to_u64()
+    .Data(move data)
 }
 
 /// Join attribute names as Linux `listxattr` expects and apply the size contract.
-pub fn XattrReply.from_names(move names: Vec<Vec<u8>>, size: u32) -> XattrReply fails { bfuser.errno.Errno } {
+pub fn XattrReply.from_names(
+    move names: Vec<Vec<u8>>,
+    size: u32,
+) -> XattrReply fails { bfuser.errno.Errno } {
     let data = std.bytes.Bytes.new()
     for name in move names {
+        let before = data.len()
         data.push_bytes(name)
         data.push_byte(0)
+        assert data.len() == before + name.len() + 1
     }
-    XattrReply.from_bytes(data.into_vec(), size)?
+    assert data.len() <= std.u64.MAX
+    let reply = XattrReply.from_bytes(data.into_vec(), size)?
+    assert reply is .Size(_) || reply is .Data(_)
+    reply
 }
 
 pub struct DirectoryEntry {
@@ -192,4 +241,780 @@ pub struct DirectoryReply {
 
 pub struct DirectoryPlusReply {
     pub entries: Vec<DirectoryPlusEntry>,
+}
+
+/// An entry did not fit in a bounded directory reply. The entry was not added.
+@derive(Copy, Eq)
+pub struct ListFull {}
+
+/// Owned bytes of a write request for deferred or session-thread work. The kernel's
+/// request buffer can be reused once the synchronous callback returns.
+pub struct WriteData {
+    priv bytes: Vec<u8>,
+}
+
+pub fn WriteData.new(move bytes: Vec<u8>) -> WriteData {
+    let expected = bytes.len()
+    let data = WriteData { bytes }
+    assert data.bytes.len() == expected
+    assert data.len() == expected
+    data
+}
+
+pub fn WriteData.copy_of(data: [u8]) -> WriteData {
+    let expected = data.len()
+    let copied = data.to_vec()
+    assert copied.len() == expected
+    let owned = WriteData { bytes: copied }
+    assert owned.len() == expected
+    owned
+}
+
+pub fn WriteData.len(data: WriteData) -> u64 {
+    let len = data.bytes.len()
+    assert len <= std.u64.MAX
+    assert len == data.bytes.len()
+    len
+}
+
+pub fn WriteData.is_empty(data: WriteData) -> bool {
+    let len = data.len()
+    let empty = data.bytes.is_empty()
+    assert empty == (len == 0)
+    assert data.bytes.len() == len
+    empty
+}
+
+pub fn WriteData.to_vec(data: WriteData) -> Vec<u8> {
+    let expected = data.bytes.len()
+    let copied = data.bytes.clone()
+    assert copied.len() == expected
+    assert copied.len() == data.bytes.len()
+    copied
+}
+
+pub fn WriteData.into_bytes(move data: WriteData) -> Vec<u8> {
+    let expected = data.len()
+    let WriteData { bytes } = move data
+    assert bytes.len() == expected
+    assert bytes.len() <= std.u64.MAX
+    bytes
+}
+
+/// Owned bytes answered by a read callback. A response may hold more than the kernel asked
+/// for; only the requested prefix belongs in the reply.
+pub struct ReadResponse {
+    priv bytes: Vec<u8>,
+}
+
+pub fn ReadResponse.new(move bytes: Vec<u8>) -> ReadResponse {
+    let expected = bytes.len()
+    let response = ReadResponse { bytes }
+    assert response.bytes.len() == expected
+    assert response.len() == expected
+    response
+}
+
+pub fn ReadResponse.copy_of(data: [u8]) -> ReadResponse {
+    let expected = data.len()
+    let copied = data.to_vec()
+    assert copied.len() == expected
+    let response = ReadResponse { bytes: copied }
+    assert response.len() == expected
+    response
+}
+
+pub fn ReadResponse.from_write(move data: WriteData) -> ReadResponse {
+    let expected = data.len()
+    let bytes = data.into_bytes()
+    assert bytes.len() == expected
+    let response = ReadResponse { bytes }
+    assert response.len() == expected
+    response
+}
+
+pub fn ReadResponse.len(response: ReadResponse) -> u64 {
+    let len = response.bytes.len()
+    assert len <= std.u64.MAX
+    assert len == response.bytes.len()
+    len
+}
+
+pub fn ReadResponse.to_vec(response: ReadResponse) -> Vec<u8> {
+    let expected = response.bytes.len()
+    let copied = response.bytes.clone()
+    assert copied.len() == expected
+    assert copied.len() == response.bytes.len()
+    copied
+}
+
+pub fn ReadResponse.into_bytes(move response: ReadResponse) -> Vec<u8> {
+    let expected = response.len()
+    let ReadResponse { bytes } = move response
+    assert bytes.len() == expected
+    assert bytes.len() <= std.u64.MAX
+    bytes
+}
+
+/// The bytes an async adapter would send for a read of `size`, clamping an over-long
+/// response as upstream async does. Synchronous `DataReply` is sent as provided, so use
+/// `into_data_reply` when an author wants the same clamp in the reply shape.
+pub fn ReadResponse.data_for(response: ReadResponse, size: u32) -> Vec<u8> {
+    let requested = size.to_u64()
+    let length = response.bytes.len()
+    let limit = std.num.min(length, requested)
+    assert limit <= length
+    assert limit <= requested
+    let bytes = response.bytes[0..limit].to_vec()
+    assert bytes.len() == limit
+    bytes
+}
+
+/// Turn a read response into the shared `DataReply` payload bounded to the request size.
+pub fn ReadResponse.into_data_reply(move response: ReadResponse, size: u32) -> DataReply {
+    let ReadResponse { bytes } = move response
+    let requested = size.to_u64()
+    let length = bytes.len()
+    let limit = std.num.min(length, requested)
+    assert limit <= length
+    assert limit <= requested
+    let bounded = if limit == length { bytes } else { bytes.slice(0, limit) }
+    assert bounded.len() == limit
+    assert bounded.len() <= requested
+    DataReply.Bytes(move bounded)
+}
+
+/// Serialized bytes before a plain directory entry's name, and alignment unit.
+pub const DIRECTORY_ENTRY_HEADER_SIZE: u64 = 24
+/// Serialized bytes before a directory-plus entry's name: fuse_entry_out + fuse_dirent.
+pub const DIRECTORY_PLUS_ENTRY_HEADER_SIZE: u64 = 152
+/// Smallest plain entry: a one-byte name plus padding after the dirent header.
+pub const DIRECTORY_ENTRY_MIN_BYTES: u64 = 32
+/// Smallest plus entry: a one-byte name plus padding after entry_out and dirent.
+pub const DIRECTORY_PLUS_ENTRY_MIN_BYTES: u64 = 160
+
+/// Round a byte count up to the next 8-byte boundary without wrapping.
+priv fn align8(value: u64) -> u64 {
+    assert value <= std.u64.MAX - 7
+    let padded = value + 7
+    assert padded >= value
+    let rounded = (padded / 8) * 8
+    assert rounded >= value
+    assert rounded % 8 == 0
+    rounded
+}
+
+/// Compute a plain entry length or reject names the wire format cannot carry.
+priv fn directory_entry_bytes(name_len: u64) -> Result<u64, ListFull> {
+    if name_len > std.u32.MAX.to_u64() {
+        assert name_len > std.u32.MAX.to_u64()
+        return .Err(ListFull {})
+    }
+    let limit = std.u64.MAX - DIRECTORY_ENTRY_HEADER_SIZE - 7
+    if name_len > limit {
+        assert name_len > limit
+        return .Err(ListFull {})
+    }
+    let total = DIRECTORY_ENTRY_HEADER_SIZE + name_len
+    assert total <= std.u64.MAX - 7
+    let aligned = align8(total)
+    assert aligned >= DIRECTORY_ENTRY_MIN_BYTES
+    .Ok(aligned)
+}
+
+/// Compute a directory-plus entry length or reject names the wire format cannot carry.
+priv fn directory_plus_entry_bytes(name_len: u64) -> Result<u64, ListFull> {
+    if name_len > std.u32.MAX.to_u64() {
+        assert name_len > std.u32.MAX.to_u64()
+        return .Err(ListFull {})
+    }
+    let limit = std.u64.MAX - DIRECTORY_PLUS_ENTRY_HEADER_SIZE - 7
+    if name_len > limit {
+        assert name_len > limit
+        return .Err(ListFull {})
+    }
+    let total = DIRECTORY_PLUS_ENTRY_HEADER_SIZE + name_len
+    assert total <= std.u64.MAX - 7
+    let aligned = align8(total)
+    assert aligned >= DIRECTORY_PLUS_ENTRY_MIN_BYTES
+    .Ok(aligned)
+}
+
+pub fn DirectoryEntry.serialized_len(entry: DirectoryEntry) -> u64 {
+    let name_len = entry.name.len()
+    let limit = std.u64.MAX - DIRECTORY_ENTRY_HEADER_SIZE - 7
+    assert name_len <= limit
+    let total = DIRECTORY_ENTRY_HEADER_SIZE + name_len
+    let aligned = align8(total)
+    assert aligned >= total
+    assert aligned >= DIRECTORY_ENTRY_MIN_BYTES
+    aligned
+}
+
+pub fn DirectoryPlusEntry.serialized_len(entry: DirectoryPlusEntry) -> u64 {
+    let name_len = match entry {
+        .WithoutAttr(item) => item.name.len(),
+        .WithAttr { name, .. } => name.len(),
+    }
+    let limit = std.u64.MAX - DIRECTORY_PLUS_ENTRY_HEADER_SIZE - 7
+    assert name_len <= limit
+    let total = DIRECTORY_PLUS_ENTRY_HEADER_SIZE + name_len
+    let aligned = align8(total)
+    assert aligned >= total
+    assert aligned >= DIRECTORY_PLUS_ENTRY_MIN_BYTES
+    aligned
+}
+
+/// Builds a byte-bounded plain directory reply. An entry that would exceed the requested
+/// reply size is rejected with `ListFull` and leaves the capacity unchanged.
+pub struct DirectoryBuilder {
+    priv capacity: u64,
+    priv used: u64,
+    priv entries: Vec<DirectoryEntry>,
+    priv entries_max: u64,
+}
+
+/// Construct a plain builder with its byte bound derived from the request size.
+pub fn DirectoryBuilder.new(size: u32) -> DirectoryBuilder {
+    let capacity = size.to_u64()
+    let entries_max = capacity / DIRECTORY_ENTRY_MIN_BYTES
+    let builder = DirectoryBuilder {
+        capacity,
+        used: 0,
+        entries: [],
+        entries_max,
+    }
+    assert builder.capacity == capacity
+    assert builder.used <= builder.capacity
+    assert builder.entries_max == entries_max
+    builder
+}
+
+/// Construct a plain builder with preallocated entry slots bounded by the reply size.
+pub fn DirectoryBuilder.with_capacity(size: u32, entries_max: u64) -> DirectoryBuilder {
+    let capacity = size.to_u64()
+    let allowed = capacity / DIRECTORY_ENTRY_MIN_BYTES
+    assert entries_max <= allowed
+    let entries = Vec.with_capacity(entries_max)
+    let builder = DirectoryBuilder {
+        capacity,
+        used: 0,
+        entries,
+        entries_max,
+    }
+    assert builder.entries.len() == 0
+    assert builder.entries_max == entries_max
+    assert builder.capacity == capacity
+    builder
+}
+
+/// Clear entries and byte accounting while retaining preallocated capacity.
+pub fn DirectoryBuilder.reset(mut builder: DirectoryBuilder) -> () {
+    assert builder.used <= builder.capacity
+    builder.used = 0
+    builder.entries.clear()
+    assert builder.used == 0
+    assert builder.entries.is_empty()
+    assert builder.entries_max <= builder.capacity / DIRECTORY_ENTRY_MIN_BYTES
+}
+
+pub fn DirectoryBuilder.remaining_capacity(builder: DirectoryBuilder) -> u64 {
+    assert builder.used <= builder.capacity
+    let remaining = builder.capacity - builder.used
+    assert remaining <= builder.capacity
+    remaining
+}
+
+pub fn DirectoryBuilder.add(
+    mut builder: DirectoryBuilder,
+    ino: bfuser.values.INodeNo,
+    kind: bfuser.values.FileType,
+    name: [u8],
+    next_cookie: DirectoryCookie,
+) -> Result<(), ListFull> {
+    let entry_len = directory_entry_bytes(name.len())?
+    assert builder.used <= builder.capacity
+    let remaining = builder.capacity - builder.used
+    if entry_len > remaining {
+        assert entry_len > remaining
+        return .Err(ListFull {})
+    }
+    let entry_count = builder.entries.len()
+    if entry_count >= builder.entries_max {
+        assert entry_count >= builder.entries_max
+        return .Err(ListFull {})
+    }
+    let entry = DirectoryEntry {
+        ino,
+        kind,
+        name: name.to_vec(),
+        next_cookie,
+    }
+    assert entry.serialized_len() == entry_len
+    builder.used += entry_len
+    builder.entries.push(move entry)
+    assert builder.used <= builder.capacity
+    assert builder.entries.len() <= builder.entries_max
+    .Ok(())
+}
+
+pub fn DirectoryBuilder.build(move builder: DirectoryBuilder) -> DirectoryReply {
+    let DirectoryBuilder { capacity, used, entries, entries_max } = move builder
+    assert used <= capacity
+    assert entries.len() <= entries_max
+    let _ = (capacity, used, entries_max)
+    DirectoryReply { entries }
+}
+
+/// Builds a byte-bounded directory-plus reply. Attributed entries other than `.` and `..`
+/// count as lookups once accepted; unattributed entries never do.
+pub struct DirectoryPlusBuilder {
+    priv capacity: u64,
+    priv used: u64,
+    priv entries: Vec<DirectoryPlusEntry>,
+    priv entries_max: u64,
+    priv lookups: u64,
+}
+
+pub fn DirectoryPlusBuilder.new(size: u32) -> DirectoryPlusBuilder {
+    let capacity = size.to_u64()
+    let entries_max = capacity / DIRECTORY_PLUS_ENTRY_MIN_BYTES
+    let builder = DirectoryPlusBuilder {
+        capacity,
+        used: 0,
+        entries: [],
+        entries_max,
+        lookups: 0,
+    }
+    assert builder.capacity == capacity
+    assert builder.used <= builder.capacity
+    assert builder.lookups == 0
+    builder
+}
+
+pub fn DirectoryPlusBuilder.with_capacity(
+    size: u32,
+    entries_max: u64,
+) -> DirectoryPlusBuilder {
+    let capacity = size.to_u64()
+    let allowed = capacity / DIRECTORY_PLUS_ENTRY_MIN_BYTES
+    assert entries_max <= allowed
+    let entries = Vec.with_capacity(entries_max)
+    let builder = DirectoryPlusBuilder {
+        capacity,
+        used: 0,
+        entries,
+        entries_max,
+        lookups: 0,
+    }
+    assert builder.entries.len() == 0
+    assert builder.entries_max == entries_max
+    assert builder.lookups == 0
+    builder
+}
+
+pub fn DirectoryPlusBuilder.reset(mut builder: DirectoryPlusBuilder) -> () {
+    assert builder.used <= builder.capacity
+    builder.used = 0
+    builder.entries.clear()
+    builder.lookups = 0
+    assert builder.used == 0
+    assert builder.entries.is_empty()
+    assert builder.lookups == 0
+}
+
+pub fn DirectoryPlusBuilder.remaining_capacity(builder: DirectoryPlusBuilder) -> u64 {
+    assert builder.used <= builder.capacity
+    let remaining = builder.capacity - builder.used
+    assert remaining <= builder.capacity
+    remaining
+}
+
+/// Accept one attributed entry; `.` and `..` do not count as lookups.
+pub fn DirectoryPlusBuilder.add(
+    mut builder: DirectoryPlusBuilder,
+    name: [u8],
+    next_cookie: DirectoryCookie,
+    move entry: EntryReply,
+) -> Result<(), ListFull> {
+    let entry_len = directory_plus_entry_bytes(name.len())?
+    assert builder.used <= builder.capacity
+    let remaining = builder.capacity - builder.used
+    if entry_len > remaining {
+        assert entry_len > remaining
+        return .Err(ListFull {})
+    }
+    let entry_count = builder.entries.len()
+    if entry_count >= builder.entries_max {
+        assert entry_count >= builder.entries_max
+        return .Err(ListFull {})
+    }
+    let counts_lookup = directory_name_counts_lookup(name)
+    builder.used += entry_len
+    if counts_lookup {
+        builder.lookups += 1
+    }
+    builder.entries.push(.WithAttr {
+        name: name.to_vec(),
+        next_cookie,
+        entry: move entry,
+    })
+    assert builder.used <= builder.capacity
+    assert builder.lookups <= builder.entries.len()
+    .Ok(())
+}
+
+pub fn DirectoryPlusBuilder.add_without_attr(
+    mut builder: DirectoryPlusBuilder,
+    ino: bfuser.values.INodeNo,
+    kind: bfuser.values.FileType,
+    name: [u8],
+    next_cookie: DirectoryCookie,
+) -> Result<(), ListFull> {
+    let entry_len = directory_plus_entry_bytes(name.len())?
+    assert builder.used <= builder.capacity
+    let remaining = builder.capacity - builder.used
+    if entry_len > remaining {
+        assert entry_len > remaining
+        return .Err(ListFull {})
+    }
+    let entry_count = builder.entries.len()
+    if entry_count >= builder.entries_max {
+        assert entry_count >= builder.entries_max
+        return .Err(ListFull {})
+    }
+    builder.used += entry_len
+    builder.entries.push(.WithoutAttr(DirectoryEntry {
+        ino,
+        kind,
+        name: name.to_vec(),
+        next_cookie,
+    }))
+    assert builder.used <= builder.capacity
+    assert builder.lookups <= builder.entries.len()
+    .Ok(())
+}
+
+/// Lookups accepted by this builder. Apply them only after the callback can no longer
+/// fail, because a failed callback sends no entries and therefore counts none.
+pub fn DirectoryPlusBuilder.lookup_count(builder: DirectoryPlusBuilder) -> u64 {
+    assert builder.lookups <= builder.entries.len()
+    builder.lookups
+}
+
+pub fn DirectoryPlusBuilder.build(move builder: DirectoryPlusBuilder) -> DirectoryPlusReply {
+    let DirectoryPlusBuilder { capacity, used, entries, entries_max, lookups } = move builder
+    assert used <= capacity
+    assert entries.len() <= entries_max
+    assert lookups <= entries.len()
+    let _ = (capacity, used, entries_max, lookups)
+    DirectoryPlusReply { entries }
+}
+
+priv fn directory_name_counts_lookup(name: [u8]) -> bool {
+    if name.len() == 1 {
+        if name[0] == 46 {
+            return false
+        }
+        return true
+    }
+    if name.len() == 2 {
+        if name[0] != 46 {
+            return true
+        }
+        if name[1] != 46 {
+            return true
+        }
+        return false
+    }
+    true
+}
+
+/// Reusable preallocated byte scratch for bounded `readdir` and `readdirplus` encoding.
+/// Plain and plus entries share one buffer but may not be mixed until `reset`.
+pub struct DirectoryScratch {
+    priv bytes: std.bytes.Bytes,
+    priv capacity: u64,
+    priv used: u64,
+    priv lookups: u64,
+    priv mode: DirectoryScratchMode,
+}
+
+@derive(Copy, Eq)
+priv enum DirectoryScratchMode {
+    Empty,
+    Plain,
+    Plus,
+}
+
+/// Allocate reusable directory scratch bounded by an explicit byte capacity.
+pub fn DirectoryScratch.with_capacity(capacity_bytes: u64) -> DirectoryScratch
+    requires capacity_bytes > 0
+    requires capacity_bytes <= std.u64.MAX
+{
+    assert capacity_bytes > 0
+    let bytes = std.bytes.Bytes.with_capacity(capacity_bytes)
+    let scratch = DirectoryScratch {
+        bytes,
+        capacity: capacity_bytes,
+        used: 0,
+        lookups: 0,
+        mode: .Empty,
+    }
+    assert scratch.capacity == capacity_bytes
+    assert scratch.used == 0
+    assert scratch.bytes.len() == 0
+    assert scratch.lookups == 0
+    scratch
+}
+
+/// Allocate directory scratch from the session's init-time byte bound.
+pub fn DirectoryScratch.from_limits(limits: SessionLimits) -> DirectoryScratch
+    requires limits.directory_scratch_bytes_max > 0
+{
+    let capacity = limits.directory_scratch_bytes_max
+    assert capacity == limits.directory_scratch_bytes_max
+    let scratch = DirectoryScratch.with_capacity(capacity)
+    assert scratch.capacity == limits.directory_scratch_bytes_max
+    assert scratch.mode is .Empty
+    scratch
+}
+
+/// Clear the scratch while retaining its preallocated allocation.
+pub fn DirectoryScratch.reset(mut scratch: DirectoryScratch) -> () {
+    assert scratch.used <= scratch.capacity
+    scratch.bytes.clear()
+    scratch.used = 0
+    scratch.lookups = 0
+    scratch.mode = .Empty
+    assert scratch.bytes.len() == 0
+    assert scratch.used == 0
+    assert scratch.lookups == 0
+    assert scratch.mode is .Empty
+}
+
+pub fn DirectoryScratch.len(scratch: DirectoryScratch) -> u64 {
+    assert scratch.used <= scratch.capacity
+    assert scratch.bytes.len() == scratch.used
+    scratch.used
+}
+
+pub fn DirectoryScratch.remaining_capacity(scratch: DirectoryScratch) -> u64 {
+    assert scratch.used <= scratch.capacity
+    assert scratch.bytes.len() == scratch.used
+    let remaining = scratch.capacity - scratch.used
+    assert remaining <= scratch.capacity
+    remaining
+}
+
+/// Borrow the encoded wire bytes accumulated in the scratch.
+pub fn DirectoryScratch.view(scratch: DirectoryScratch) -> [u8] {
+    assert scratch.bytes.len() == scratch.used
+    assert scratch.used <= scratch.capacity
+    let bytes = scratch.bytes.view_of()
+    assert bytes.len() == scratch.used
+    bytes
+}
+
+/// Lookups accepted by plus entries; plain entries never report lookups.
+pub fn DirectoryScratch.lookup_count(scratch: DirectoryScratch) -> u64 {
+    assert scratch.used <= scratch.capacity
+    assert scratch.lookups <= scratch.used / DIRECTORY_PLUS_ENTRY_MIN_BYTES
+    scratch.lookups
+}
+
+/// Validate that a plain entry fits without mutating the scratch on rejection.
+priv fn DirectoryScratch.plain_entry_bytes(
+    scratch: DirectoryScratch,
+    name_len: u64,
+) -> Result<u64, ListFull> {
+    if scratch.mode is .Plus {
+        return .Err(ListFull {})
+    }
+    let entry_len = directory_entry_bytes(name_len)?
+    assert scratch.used <= scratch.capacity
+    if entry_len > scratch.capacity - scratch.used {
+        return .Err(ListFull {})
+    }
+    assert scratch.mode is .Empty || scratch.mode is .Plain
+    .Ok(entry_len)
+}
+
+/// Validate that a plus entry fits without mutating the scratch on rejection.
+priv fn DirectoryScratch.plus_entry_bytes(
+    scratch: DirectoryScratch,
+    name_len: u64,
+) -> Result<u64, ListFull> {
+    if scratch.mode is .Plain {
+        return .Err(ListFull {})
+    }
+    let entry_len = directory_plus_entry_bytes(name_len)?
+    assert scratch.used <= scratch.capacity
+    if entry_len > scratch.capacity - scratch.used {
+        return .Err(ListFull {})
+    }
+    assert scratch.mode is .Empty || scratch.mode is .Plus
+    .Ok(entry_len)
+}
+
+/// Append one plain serialized directory entry into preallocated scratch.
+pub fn DirectoryScratch.add(
+    mut scratch: DirectoryScratch,
+    ino: bfuser.values.INodeNo,
+    kind: bfuser.values.FileType,
+    name: [u8],
+    next_cookie: DirectoryCookie,
+) -> Result<(), ListFull> {
+    let name_len = name.len()
+    let entry_len = scratch.plain_entry_bytes(name_len)?
+    let before = scratch.used
+    scratch.mode = .Plain
+    push_dirent(mut scratch.bytes, ino, next_cookie, kind, name)
+    scratch.bytes.push_bytes(name)
+    let padding = entry_len - DIRECTORY_ENTRY_HEADER_SIZE - name_len
+    push_zero_bytes(mut scratch.bytes, padding)
+    scratch.used = before + entry_len
+    assert scratch.used <= scratch.capacity
+    assert scratch.bytes.len() == scratch.used
+    assert scratch.bytes.len() - before == entry_len
+    assert scratch.lookups == 0
+    .Ok(())
+}
+
+/// Append one attributed directory-plus entry into preallocated scratch.
+pub fn DirectoryScratch.add_plus(
+    mut scratch: DirectoryScratch,
+    name: [u8],
+    next_cookie: DirectoryCookie,
+    move entry: EntryReply,
+) -> Result<(), ListFull> {
+    let name_len = name.len()
+    let entry_len = scratch.plus_entry_bytes(name_len)?
+    let counts_lookup = directory_name_counts_lookup(name)
+    let before = scratch.used
+    let ino = entry.attr.ino
+    let kind = entry.attr.kind
+    scratch.mode = .Plus
+    push_entry_out(mut scratch.bytes, entry)
+    push_dirent(mut scratch.bytes, ino, next_cookie, kind, name)
+    scratch.bytes.push_bytes(name)
+    let padding = entry_len - DIRECTORY_PLUS_ENTRY_HEADER_SIZE - name_len
+    push_zero_bytes(mut scratch.bytes, padding)
+    scratch.used = before + entry_len
+    if counts_lookup {
+        scratch.lookups += 1
+    }
+    assert scratch.used <= scratch.capacity
+    assert scratch.bytes.len() == scratch.used
+    assert scratch.bytes.len() - before == entry_len
+    assert scratch.lookups <= scratch.used / DIRECTORY_PLUS_ENTRY_MIN_BYTES
+    .Ok(())
+}
+
+/// Append one unattributed directory-plus entry into preallocated scratch.
+pub fn DirectoryScratch.add_plus_without_attr(
+    mut scratch: DirectoryScratch,
+    ino: bfuser.values.INodeNo,
+    kind: bfuser.values.FileType,
+    name: [u8],
+    next_cookie: DirectoryCookie,
+) -> Result<(), ListFull> {
+    let name_len = name.len()
+    let entry_len = scratch.plus_entry_bytes(name_len)?
+    let before = scratch.used
+    scratch.mode = .Plus
+    push_zero_bytes(mut scratch.bytes, 128)
+    push_dirent(mut scratch.bytes, ino, next_cookie, kind, name)
+    scratch.bytes.push_bytes(name)
+    let padding = entry_len - DIRECTORY_PLUS_ENTRY_HEADER_SIZE - name_len
+    push_zero_bytes(mut scratch.bytes, padding)
+    scratch.used = before + entry_len
+    assert scratch.used <= scratch.capacity
+    assert scratch.bytes.len() == scratch.used
+    assert scratch.bytes.len() - before == entry_len
+    assert scratch.lookups <= scratch.used / DIRECTORY_PLUS_ENTRY_MIN_BYTES
+    .Ok(())
+}
+
+priv fn push_zero_bytes(mut out: std.bytes.Bytes, count: u64) {
+    let index: u64 = 0
+    while index < count {
+        assert index < count
+        out.push_byte(0)
+        index += 1
+    }
+    assert index == count
+}
+
+priv fn push_dirent(
+    mut out: std.bytes.Bytes,
+    ino: bfuser.values.INodeNo,
+    next_cookie: DirectoryCookie,
+    kind: bfuser.values.FileType,
+    name: [u8],
+) {
+    let name_len = name.len()
+    assert name_len <= std.u32.MAX.to_u64()
+    let name_len_u32 = name_len.to_u32()
+    assert name_len_u32.to_u64() == name_len
+    out.push_u64_le(ino.value)
+    out.push_u64_le(next_cookie.value)
+    out.push_u32_le(name_len_u32)
+    out.push_u32_le(kind.to_linux_mode() >> 12)
+}
+
+priv fn push_attr(mut out: std.bytes.Bytes, attr: bfuser.values.FileAttr) {
+    out.push_u64_le(attr.ino.value)
+    out.push_u64_le(attr.size)
+    out.push_u64_le(attr.blocks)
+    out.push_u64_le(attr.atime.seconds.to_u64())
+    out.push_u64_le(attr.mtime.seconds.to_u64())
+    out.push_u64_le(attr.ctime.seconds.to_u64())
+    out.push_u32_le(attr.atime.nanoseconds)
+    out.push_u32_le(attr.mtime.nanoseconds)
+    out.push_u32_le(attr.ctime.nanoseconds)
+    out.push_u32_le(attr.kind.to_linux_mode() | attr.perm.bits.to_u32())
+    out.push_u32_le(attr.nlink)
+    out.push_u32_le(attr.uid)
+    out.push_u32_le(attr.gid)
+    out.push_u32_le(attr.rdev)
+    out.push_u32_le(attr.blksize)
+    out.push_u32_le(0)
+}
+
+priv fn push_entry_out(mut out: std.bytes.Bytes, entry: EntryReply) {
+    out.push_u64_le(entry.attr.ino.value)
+    out.push_u64_le(entry.generation.value)
+    out.push_u64_le(entry.entry_ttl.seconds)
+    out.push_u64_le(entry.attr_ttl.seconds)
+    out.push_u32_le(entry.entry_ttl.nanoseconds)
+    out.push_u32_le(entry.attr_ttl.nanoseconds)
+    assert out.len() <= std.u64.MAX
+    push_attr(mut out, entry.attr)
+}
+
+/// The largest copy a non-wide FUSE_COPY_FILE_RANGE reply can report, in whole pages.
+pub fn max_32_bit_copy_len(page_size: u32) -> u64 {
+    let page = if page_size == 0 { 4096u32 } else { page_size }
+    assert page > 0
+    let page_u64 = page.to_u64()
+    assert page_u64 <= std.u32.MAX.to_u64()
+    let power_mask = page_u64 - 1
+    assert (page_u64 & power_mask) == 0
+    let limit = std.u32.MAX.to_u64() & ~power_mask
+    assert limit <= std.u32.MAX.to_u64()
+    assert limit % page_u64 == 0
+    limit
+}
+
+/// Apply the pinned request-length policy: old copy replies are 32-bit, new ones 64-bit.
+pub fn effective_copy_len(length: u64, wide: bool, page_size: u32) -> u64 {
+    if wide {
+        return length
+    }
+    let limit = max_32_bit_copy_len(page_size)
+    let effective = std.num.min(length, limit)
+    assert effective <= length
+    assert effective <= limit
+    effective
 }
