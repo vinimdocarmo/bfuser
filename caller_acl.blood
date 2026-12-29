@@ -2,15 +2,20 @@ namespace bfuser.session
 
 /// Operations the session always lets through regardless of the caller ACL. These are the
 /// kernel maintenance operations and requests on handles that were already checked at open.
-pub fn operation_exempt_from_caller_acl(operation: bfuser.protocol.Operation) -> bool {
-    match operation {
-        .Init(_) | .Destroy | .Interrupt { .. } | .Forget { .. } | .BatchForget { .. } => true,
-        .SyncFs | .Read { .. } | .ReadDir { .. } | .ReadDirPlus { .. } | .Write { .. } => true,
-        .Flush { .. } | .FSync { .. } | .FSyncDir { .. } | .Release { .. } | .ReleaseDir { .. } => true,
+pub fn operation_exempt_from_caller_acl(
+    operation: bfuser.protocol.Operation,
+) -> bool {
+    let exempt = match operation {
+        .Init(_) | .Destroy | .Interrupt { .. } | .Forget { .. } => true,
+        .BatchForget { .. } | .SyncFs => true,
+        .Read { .. } | .ReadDir { .. } | .ReadDirPlus { .. } | .Write { .. } => true,
+        .Flush { .. } | .FSync { .. } | .FSyncDir { .. } => true,
+        .Release { .. } | .ReleaseDir { .. } => true,
         .Lseek { .. } | .GetLk { .. } | .SetLk { .. } | .FAllocate { .. } => true,
         .CopyFileRange { .. } | .IoCtl { .. } | .Poll { .. } => true,
         _ => false,
     }
+    exempt
 }
 
 /// Apply the pinned fuser session ACL identity rule. `Owner` admits only the session owner
@@ -21,10 +26,14 @@ pub fn caller_identity_allowed(
     owner_uid: Option<u32>,
     caller_uid: Option<u32>,
 ) -> bool {
-    match acl {
+    let allowed = match acl {
         .All => true,
         .Owner => match (owner_uid, caller_uid) {
-            (.Some(owner), .Some(caller)) => owner == caller,
+            (.Some(owner), .Some(caller)) => {
+                assert owner <= std.u32.MAX
+                assert caller <= std.u32.MAX
+                owner == caller
+            },
             _ => false,
         },
         .RootAndOwner => match caller_uid {
@@ -36,6 +45,15 @@ pub fn caller_identity_allowed(
             .None => false,
         },
     }
+    if acl is .All {
+        assert allowed
+    }
+    if acl is .Owner || acl is .RootAndOwner {
+        if allowed {
+            assert caller_uid is .Some(_)
+        }
+    }
+    allowed
 }
 
 /// Whether `operation` from `caller_uid` reaches the filesystem under `acl` and
@@ -48,7 +66,53 @@ pub fn caller_allowed(
     caller_uid: Option<u32>,
 ) -> bool {
     if operation_exempt_from_caller_acl(operation) {
+        assert operation_exempt_from_caller_acl(operation)
         return true
     }
-    caller_identity_allowed(acl, owner_uid, caller_uid)
+    assert !operation_exempt_from_caller_acl(operation)
+    let allowed = caller_identity_allowed(acl, owner_uid, caller_uid)
+    if allowed {
+        if acl is .Owner {
+            assert owner_uid == caller_uid
+        }
+    }
+    allowed
+}
+
+/// Borrowed-operation form of the caller ACL exemption table.
+pub fn operation_exempt_from_caller_acl_view(
+    operation: bfuser.protocol.OperationView,
+) -> bool {
+    let exempt = match operation {
+        .Init(_) | .Destroy | .Interrupt { .. } | .Forget { .. } => true,
+        .BatchForget { .. } | .SyncFs => true,
+        .Read { .. } | .ReadDir { .. } | .ReadDirPlus { .. } | .Write { .. } => true,
+        .Flush { .. } | .FSync { .. } | .FSyncDir { .. } => true,
+        .Release { .. } | .ReleaseDir { .. } => true,
+        .Lseek { .. } | .GetLk { .. } | .SetLk { .. } | .FAllocate { .. } => true,
+        .CopyFileRange { .. } | .IoCtl { .. } | .Poll { .. } => true,
+        _ => false,
+    }
+    exempt
+}
+
+/// Borrowed-operation form of the session caller ACL admission policy.
+pub fn caller_allowed_view(
+    operation: bfuser.protocol.OperationView,
+    acl: bfuser.linux.SessionAcl,
+    owner_uid: Option<u32>,
+    caller_uid: Option<u32>,
+) -> bool {
+    if operation_exempt_from_caller_acl_view(operation) {
+        assert operation_exempt_from_caller_acl_view(operation)
+        return true
+    }
+    assert !operation_exempt_from_caller_acl_view(operation)
+    let allowed = caller_identity_allowed(acl, owner_uid, caller_uid)
+    if allowed {
+        if acl is .Owner {
+            assert owner_uid == caller_uid
+        }
+    }
+    allowed
 }

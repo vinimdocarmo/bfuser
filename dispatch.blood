@@ -1,7 +1,1324 @@
 namespace bfuser.session
 
-/// Map one decoded `bfuser.protocol.Operation` record to the synchronous reply-taking
-/// filesystem callbacks. Session policy that must run before the callback lives here.
+/// Outcome of mapping one decoded operation to filesystem callbacks. `Backpressure` means
+/// the fixed reply pool had no free slot, so no callback ran and the caller may retry later.
+@derive(Copy, Eq, Show)
+pub enum DispatchStatus {
+    Dispatched,
+    Backpressure,
+}
+
+@derive(Copy, Eq)
+priv enum DispatchFamily {
+    Metadata,
+    Namespace,
+    Io,
+    Extended,
+}
+
+priv fn dispatch_reply<T>(
+    outbox: ReplyOutbox,
+    id: bfuser.values.RequestId,
+    meta: ReplyMeta,
+) -> Result<Reply<T>, DispatchStatus> {
+    let attempt = outbox.try_reply_with_meta<T>(id, meta)
+    match attempt {
+        .Ok(reply) => {
+            assert reply.id() == id
+            .Ok(reply)
+        },
+        .Err(_) => .Err(DispatchStatus.Backpressure),
+    }
+}
+
+priv fn dispatch_error_reply(
+    outbox: ReplyOutbox,
+    id: bfuser.values.RequestId,
+    error: bfuser.errno.Errno,
+    meta: ReplyMeta,
+) -> DispatchStatus {
+    let attempt = dispatch_reply<()>(outbox, id, meta)
+    match attempt {
+        .Ok(reply) => {
+            let _ = reply.error(error)
+            DispatchStatus.Dispatched
+        },
+        .Err(status) => status,
+    }
+}
+
+priv fn dispatch_init(
+    outbox: ReplyOutbox,
+    id: bfuser.values.RequestId,
+) -> DispatchStatus {
+    dispatch_error_reply(outbox, id, bfuser.errno.Errno.EIO, ReplyMeta {})
+}
+
+priv fn dispatch_interrupt(
+    target: bfuser.values.RequestId,
+) -> DispatchStatus {
+    assert target.value <= std.u64.MAX
+    DispatchStatus.Dispatched
+}
+
+priv fn dispatch_forget(
+    context: bfuser.filesystem.RequestContext,
+    ino: bfuser.values.INodeNo,
+    lookups: u64,
+) -> DispatchStatus needs { SyncFilesystem } {
+    SyncFilesystem.forget(context, bfuser.filesystem.Forget { ino, lookups })
+    DispatchStatus.Dispatched
+}
+
+priv fn dispatch_batch_forget(
+    context: bfuser.filesystem.RequestContext,
+    nodes: [bfuser.filesystem.Forget],
+) -> DispatchStatus needs { SyncFilesystem } {
+    assert nodes.len() <= std.u64.MAX
+    SyncFilesystem.batch_forget(context, nodes)
+    DispatchStatus.Dispatched
+}
+
+priv fn dispatch_lookup(
+    context: bfuser.filesystem.RequestContext,
+    ino: bfuser.values.INodeNo,
+    name: [u8],
+    outbox: ReplyOutbox,
+) -> DispatchStatus needs { SyncFilesystem } {
+    let attempt = dispatch_reply<bfuser.filesystem.EntryReply>(
+        outbox,
+        context.id,
+        ReplyMeta {},
+    )
+    match attempt {
+        .Ok(reply) => {
+            SyncFilesystem.lookup(context, ino, name, move reply)
+            DispatchStatus.Dispatched
+        },
+        .Err(status) => status,
+    }
+}
+
+priv fn dispatch_getattr(
+    context: bfuser.filesystem.RequestContext,
+    ino: bfuser.values.INodeNo,
+    handle: Option<bfuser.values.FileHandle>,
+    outbox: ReplyOutbox,
+) -> DispatchStatus needs { SyncFilesystem } {
+    let attempt = dispatch_reply<bfuser.filesystem.AttrReply>(
+        outbox,
+        context.id,
+        ReplyMeta {},
+    )
+    match attempt {
+        .Ok(reply) => {
+            SyncFilesystem.getattr(context, ino, handle, move reply)
+            DispatchStatus.Dispatched
+        },
+        .Err(status) => status,
+    }
+}
+
+priv fn dispatch_setattr(
+    context: bfuser.filesystem.RequestContext,
+    ino: bfuser.values.INodeNo,
+    handle: Option<bfuser.values.FileHandle>,
+    changes: bfuser.values.SetAttr,
+    kill_suid_gid: bool,
+    outbox: ReplyOutbox,
+) -> DispatchStatus needs { SyncFilesystem } {
+    let attempt = dispatch_reply<bfuser.filesystem.AttrReply>(
+        outbox,
+        context.id,
+        ReplyMeta {},
+    )
+    match attempt {
+        .Ok(reply) => {
+            SyncFilesystem.setattr(
+                context,
+                ino,
+                handle,
+                changes,
+                kill_suid_gid,
+                move reply,
+            )
+            DispatchStatus.Dispatched
+        },
+        .Err(status) => status,
+    }
+}
+
+priv fn dispatch_statx(
+    context: bfuser.filesystem.RequestContext,
+    ino: bfuser.values.INodeNo,
+    handle: Option<bfuser.values.FileHandle>,
+    mask: bfuser.flags.StatxMask,
+    outbox: ReplyOutbox,
+) -> DispatchStatus needs { SyncFilesystem } {
+    let attempt = dispatch_reply<bfuser.filesystem.StatxReply>(
+        outbox,
+        context.id,
+        ReplyMeta {},
+    )
+    match attempt {
+        .Ok(reply) => {
+            SyncFilesystem.statx(context, ino, handle, mask, move reply)
+            DispatchStatus.Dispatched
+        },
+        .Err(status) => status,
+    }
+}
+
+priv fn dispatch_readlink(
+    context: bfuser.filesystem.RequestContext,
+    ino: bfuser.values.INodeNo,
+    outbox: ReplyOutbox,
+) -> DispatchStatus needs { SyncFilesystem } {
+    let attempt = dispatch_reply<bfuser.filesystem.DataReply>(
+        outbox,
+        context.id,
+        ReplyMeta {},
+    )
+    match attempt {
+        .Ok(reply) => {
+            SyncFilesystem.readlink(context, ino, move reply)
+            DispatchStatus.Dispatched
+        },
+        .Err(status) => status,
+    }
+}
+
+priv fn dispatch_symlink(
+    context: bfuser.filesystem.RequestContext,
+    ino: bfuser.values.INodeNo,
+    name: [u8],
+    target: [u8],
+    owner: bfuser.values.Owner,
+    security_contexts: [bfuser.filesystem.SecurityContext],
+    outbox: ReplyOutbox,
+) -> DispatchStatus needs { SyncFilesystem } {
+    let attempt = dispatch_reply<bfuser.filesystem.EntryReply>(
+        outbox,
+        context.id,
+        ReplyMeta {},
+    )
+    match attempt {
+        .Ok(reply) => {
+            SyncFilesystem.symlink(
+                context,
+                ino,
+                name,
+                target,
+                owner,
+                security_contexts,
+                move reply,
+            )
+            DispatchStatus.Dispatched
+        },
+        .Err(status) => status,
+    }
+}
+
+priv fn dispatch_mknod(
+    context: bfuser.filesystem.RequestContext,
+    creation: bfuser.filesystem.Creation,
+    name: [u8],
+    kind: bfuser.values.FileType,
+    rdev: u32,
+    outbox: ReplyOutbox,
+) -> DispatchStatus needs { SyncFilesystem } {
+    let attempt = dispatch_reply<bfuser.filesystem.EntryReply>(
+        outbox,
+        context.id,
+        ReplyMeta {},
+    )
+    match attempt {
+        .Ok(reply) => {
+            SyncFilesystem.mknod(context, creation, name, kind, rdev, move reply)
+            DispatchStatus.Dispatched
+        },
+        .Err(status) => status,
+    }
+}
+
+priv fn dispatch_mkdir(
+    context: bfuser.filesystem.RequestContext,
+    creation: bfuser.filesystem.Creation,
+    name: [u8],
+    outbox: ReplyOutbox,
+) -> DispatchStatus needs { SyncFilesystem } {
+    let attempt = dispatch_reply<bfuser.filesystem.EntryReply>(
+        outbox,
+        context.id,
+        ReplyMeta {},
+    )
+    match attempt {
+        .Ok(reply) => {
+            SyncFilesystem.mkdir(context, creation, name, move reply)
+            DispatchStatus.Dispatched
+        },
+        .Err(status) => status,
+    }
+}
+
+priv fn dispatch_unlink(
+    context: bfuser.filesystem.RequestContext,
+    ino: bfuser.values.INodeNo,
+    name: [u8],
+    outbox: ReplyOutbox,
+) -> DispatchStatus needs { SyncFilesystem } {
+    let attempt = dispatch_reply<()>(outbox, context.id, ReplyMeta {})
+    match attempt {
+        .Ok(reply) => {
+            SyncFilesystem.unlink(context, ino, name, move reply)
+            DispatchStatus.Dispatched
+        },
+        .Err(status) => status,
+    }
+}
+
+priv fn dispatch_rmdir(
+    context: bfuser.filesystem.RequestContext,
+    ino: bfuser.values.INodeNo,
+    name: [u8],
+    outbox: ReplyOutbox,
+) -> DispatchStatus needs { SyncFilesystem } {
+    let attempt = dispatch_reply<()>(outbox, context.id, ReplyMeta {})
+    match attempt {
+        .Ok(reply) => {
+            SyncFilesystem.rmdir(context, ino, name, move reply)
+            DispatchStatus.Dispatched
+        },
+        .Err(status) => status,
+    }
+}
+
+priv fn dispatch_rename(
+    context: bfuser.filesystem.RequestContext,
+    ino: bfuser.values.INodeNo,
+    name: [u8],
+    new_parent: bfuser.values.INodeNo,
+    new_name: [u8],
+    flags: bfuser.flags.RenameFlags,
+    owner: Option<bfuser.values.Owner>,
+    outbox: ReplyOutbox,
+) -> DispatchStatus needs { SyncFilesystem } {
+    let attempt = dispatch_reply<()>(outbox, context.id, ReplyMeta {})
+    match attempt {
+        .Ok(reply) => {
+            SyncFilesystem.rename(
+                context,
+                ino,
+                name,
+                new_parent,
+                new_name,
+                flags,
+                owner,
+                move reply,
+            )
+            DispatchStatus.Dispatched
+        },
+        .Err(status) => status,
+    }
+}
+
+priv fn dispatch_link(
+    context: bfuser.filesystem.RequestContext,
+    ino: bfuser.values.INodeNo,
+    new_parent: bfuser.values.INodeNo,
+    new_name: [u8],
+    outbox: ReplyOutbox,
+) -> DispatchStatus needs { SyncFilesystem } {
+    let attempt = dispatch_reply<bfuser.filesystem.EntryReply>(
+        outbox,
+        context.id,
+        ReplyMeta {},
+    )
+    match attempt {
+        .Ok(reply) => {
+            SyncFilesystem.link(context, ino, new_parent, new_name, move reply)
+            DispatchStatus.Dispatched
+        },
+        .Err(status) => status,
+    }
+}
+
+priv fn dispatch_open(
+    context: bfuser.filesystem.RequestContext,
+    ino: bfuser.values.INodeNo,
+    flags: bfuser.flags.OpenFlags,
+    kill_suid_gid: bool,
+    outbox: ReplyOutbox,
+) -> DispatchStatus needs { SyncFilesystem } {
+    let attempt = dispatch_reply<bfuser.filesystem.OpenReply>(
+        outbox,
+        context.id,
+        ReplyMeta {},
+    )
+    match attempt {
+        .Ok(reply) => {
+            SyncFilesystem.open(context, ino, flags, kill_suid_gid, move reply)
+            DispatchStatus.Dispatched
+        },
+        .Err(status) => status,
+    }
+}
+
+priv fn dispatch_read(
+    context: bfuser.filesystem.RequestContext,
+    file: bfuser.filesystem.FilePosition,
+    size: u32,
+    flags: bfuser.flags.OpenFlags,
+    lock_owner: Option<bfuser.values.LockOwner>,
+    outbox: ReplyOutbox,
+) -> DispatchStatus needs { SyncFilesystem } {
+    let attempt = dispatch_reply<bfuser.filesystem.DataReply>(
+        outbox,
+        context.id,
+        ReplyMeta {},
+    )
+    match attempt {
+        .Ok(reply) => {
+            SyncFilesystem.read(context, file, size, flags, lock_owner, move reply)
+            DispatchStatus.Dispatched
+        },
+        .Err(status) => status,
+    }
+}
+
+priv fn dispatch_write(
+    context: bfuser.filesystem.RequestContext,
+    file: bfuser.filesystem.FilePosition,
+    data: [u8],
+    write_flags: bfuser.flags.WriteFlags,
+    flags: bfuser.flags.OpenFlags,
+    lock_owner: Option<bfuser.values.LockOwner>,
+    outbox: ReplyOutbox,
+) -> DispatchStatus needs { SyncFilesystem } {
+    let attempt = dispatch_reply<bfuser.filesystem.WriteReply>(
+        outbox,
+        context.id,
+        ReplyMeta {},
+    )
+    match attempt {
+        .Ok(reply) => {
+            SyncFilesystem.write(
+                context,
+                file,
+                data,
+                write_flags,
+                flags,
+                lock_owner,
+                move reply,
+            )
+            DispatchStatus.Dispatched
+        },
+        .Err(status) => status,
+    }
+}
+
+priv fn dispatch_flush(
+    context: bfuser.filesystem.RequestContext,
+    ino: bfuser.values.INodeNo,
+    handle: bfuser.values.FileHandle,
+    lock_owner: bfuser.values.LockOwner,
+    outbox: ReplyOutbox,
+) -> DispatchStatus needs { SyncFilesystem } {
+    let attempt = dispatch_reply<()>(outbox, context.id, ReplyMeta {})
+    match attempt {
+        .Ok(reply) => {
+            SyncFilesystem.flush(context, ino, handle, lock_owner, move reply)
+            DispatchStatus.Dispatched
+        },
+        .Err(status) => status,
+    }
+}
+
+priv fn dispatch_release(
+    context: bfuser.filesystem.RequestContext,
+    ino: bfuser.values.INodeNo,
+    handle: bfuser.values.FileHandle,
+    flags: bfuser.flags.OpenFlags,
+    lock_owner: Option<bfuser.values.LockOwner>,
+    flush: bool,
+    outbox: ReplyOutbox,
+) -> DispatchStatus needs { SyncFilesystem } {
+    let attempt = dispatch_reply<()>(outbox, context.id, ReplyMeta {})
+    match attempt {
+        .Ok(reply) => {
+            SyncFilesystem.release(
+                context,
+                ino,
+                handle,
+                flags,
+                lock_owner,
+                flush,
+                move reply,
+            )
+            DispatchStatus.Dispatched
+        },
+        .Err(status) => status,
+    }
+}
+
+priv fn dispatch_fsync(
+    context: bfuser.filesystem.RequestContext,
+    ino: bfuser.values.INodeNo,
+    handle: bfuser.values.FileHandle,
+    datasync: bool,
+    outbox: ReplyOutbox,
+) -> DispatchStatus needs { SyncFilesystem } {
+    let attempt = dispatch_reply<()>(outbox, context.id, ReplyMeta {})
+    match attempt {
+        .Ok(reply) => {
+            SyncFilesystem.fsync(context, ino, handle, datasync, move reply)
+            DispatchStatus.Dispatched
+        },
+        .Err(status) => status,
+    }
+}
+
+priv fn dispatch_statfs(
+    context: bfuser.filesystem.RequestContext,
+    ino: bfuser.values.INodeNo,
+    outbox: ReplyOutbox,
+) -> DispatchStatus needs { SyncFilesystem } {
+    let attempt = dispatch_reply<bfuser.filesystem.StatfsReply>(
+        outbox,
+        context.id,
+        ReplyMeta {},
+    )
+    match attempt {
+        .Ok(reply) => {
+            SyncFilesystem.statfs(context, ino, move reply)
+            DispatchStatus.Dispatched
+        },
+        .Err(status) => status,
+    }
+}
+
+priv fn dispatch_setxattr(
+    context: bfuser.filesystem.RequestContext,
+    ino: bfuser.values.INodeNo,
+    name: [u8],
+    value: [u8],
+    flags: bfuser.flags.XattrFlags,
+    ext_flags: bfuser.flags.SetXattrExtFlags,
+    kill_sgid: bool,
+    outbox: ReplyOutbox,
+) -> DispatchStatus needs { SyncFilesystem } {
+    let known = bfuser.flags.SetXattrExtFlags.FUSE_SETXATTR_ACL_KILL_SGID.bits
+    let unknown = ext_flags.bits & ~known
+    assert unknown <= std.u32.MAX
+    if unknown != 0u32 {
+        return dispatch_error_reply(
+            outbox,
+            context.id,
+            bfuser.errno.Errno.ENOTSUP,
+            ReplyMeta {},
+        )
+    }
+    let attempt = dispatch_reply<()>(outbox, context.id, ReplyMeta {})
+    match attempt {
+        .Ok(reply) => {
+            SyncFilesystem.setxattr(
+                context,
+                ino,
+                name,
+                value,
+                flags,
+                kill_sgid,
+                move reply,
+            )
+            DispatchStatus.Dispatched
+        },
+        .Err(status) => status,
+    }
+}
+
+priv fn dispatch_getxattr(
+    context: bfuser.filesystem.RequestContext,
+    ino: bfuser.values.INodeNo,
+    name: [u8],
+    size: u32,
+    outbox: ReplyOutbox,
+) -> DispatchStatus needs { SyncFilesystem } {
+    let attempt = dispatch_reply<bfuser.filesystem.XattrReply>(
+        outbox,
+        context.id,
+        ReplyMeta {},
+    )
+    match attempt {
+        .Ok(reply) => {
+            SyncFilesystem.getxattr(context, ino, name, size, move reply)
+            DispatchStatus.Dispatched
+        },
+        .Err(status) => status,
+    }
+}
+
+priv fn dispatch_listxattr(
+    context: bfuser.filesystem.RequestContext,
+    ino: bfuser.values.INodeNo,
+    size: u32,
+    outbox: ReplyOutbox,
+) -> DispatchStatus needs { SyncFilesystem } {
+    let attempt = dispatch_reply<bfuser.filesystem.XattrReply>(
+        outbox,
+        context.id,
+        ReplyMeta {},
+    )
+    match attempt {
+        .Ok(reply) => {
+            SyncFilesystem.listxattr(context, ino, size, move reply)
+            DispatchStatus.Dispatched
+        },
+        .Err(status) => status,
+    }
+}
+
+priv fn dispatch_removexattr(
+    context: bfuser.filesystem.RequestContext,
+    ino: bfuser.values.INodeNo,
+    name: [u8],
+    outbox: ReplyOutbox,
+) -> DispatchStatus needs { SyncFilesystem } {
+    let attempt = dispatch_reply<()>(outbox, context.id, ReplyMeta {})
+    match attempt {
+        .Ok(reply) => {
+            SyncFilesystem.removexattr(context, ino, name, move reply)
+            DispatchStatus.Dispatched
+        },
+        .Err(status) => status,
+    }
+}
+
+priv fn dispatch_opendir(
+    context: bfuser.filesystem.RequestContext,
+    ino: bfuser.values.INodeNo,
+    flags: bfuser.flags.OpenFlags,
+    outbox: ReplyOutbox,
+) -> DispatchStatus needs { SyncFilesystem } {
+    let attempt = dispatch_reply<bfuser.filesystem.OpenReply>(
+        outbox,
+        context.id,
+        ReplyMeta {},
+    )
+    match attempt {
+        .Ok(reply) => {
+            SyncFilesystem.opendir(context, ino, flags, move reply)
+            DispatchStatus.Dispatched
+        },
+        .Err(status) => status,
+    }
+}
+
+priv fn dispatch_readdir(
+    context: bfuser.filesystem.RequestContext,
+    dir: bfuser.filesystem.DirectoryPosition,
+    size: u32,
+    outbox: ReplyOutbox,
+) -> DispatchStatus needs { SyncFilesystem } {
+    let meta = ReplyMeta { directory_size: size }
+    let attempt = dispatch_reply<bfuser.filesystem.DirectoryReply>(
+        outbox,
+        context.id,
+        meta,
+    )
+    match attempt {
+        .Ok(reply) => {
+            SyncFilesystem.readdir(context, dir, size, move reply)
+            DispatchStatus.Dispatched
+        },
+        .Err(status) => status,
+    }
+}
+
+priv fn dispatch_readdirplus(
+    context: bfuser.filesystem.RequestContext,
+    dir: bfuser.filesystem.DirectoryPosition,
+    size: u32,
+    outbox: ReplyOutbox,
+) -> DispatchStatus needs { SyncFilesystem } {
+    let meta = ReplyMeta { directory_size: size }
+    let attempt = dispatch_reply<bfuser.filesystem.DirectoryPlusReply>(
+        outbox,
+        context.id,
+        meta,
+    )
+    match attempt {
+        .Ok(reply) => {
+            SyncFilesystem.readdirplus(context, dir, size, move reply)
+            DispatchStatus.Dispatched
+        },
+        .Err(status) => status,
+    }
+}
+
+priv fn dispatch_releasedir(
+    context: bfuser.filesystem.RequestContext,
+    ino: bfuser.values.INodeNo,
+    handle: bfuser.values.FileHandle,
+    flags: bfuser.flags.OpenFlags,
+    outbox: ReplyOutbox,
+) -> DispatchStatus needs { SyncFilesystem } {
+    let attempt = dispatch_reply<()>(outbox, context.id, ReplyMeta {})
+    match attempt {
+        .Ok(reply) => {
+            SyncFilesystem.releasedir(context, ino, handle, flags, move reply)
+            DispatchStatus.Dispatched
+        },
+        .Err(status) => status,
+    }
+}
+
+priv fn dispatch_fsyncdir(
+    context: bfuser.filesystem.RequestContext,
+    ino: bfuser.values.INodeNo,
+    handle: bfuser.values.FileHandle,
+    datasync: bool,
+    outbox: ReplyOutbox,
+) -> DispatchStatus needs { SyncFilesystem } {
+    let attempt = dispatch_reply<()>(outbox, context.id, ReplyMeta {})
+    match attempt {
+        .Ok(reply) => {
+            SyncFilesystem.fsyncdir(context, ino, handle, datasync, move reply)
+            DispatchStatus.Dispatched
+        },
+        .Err(status) => status,
+    }
+}
+
+priv fn dispatch_getlk(
+    context: bfuser.filesystem.RequestContext,
+    ino: bfuser.values.INodeNo,
+    handle: bfuser.values.FileHandle,
+    owner: bfuser.values.LockOwner,
+    range: bfuser.filesystem.LockRange,
+    lock_type: bfuser.flags.LockType,
+    outbox: ReplyOutbox,
+) -> DispatchStatus needs { SyncFilesystem } {
+    let attempt = dispatch_reply<bfuser.filesystem.LockReply>(
+        outbox,
+        context.id,
+        ReplyMeta {},
+    )
+    match attempt {
+        .Ok(reply) => {
+            SyncFilesystem.getlk(
+                context,
+                ino,
+                handle,
+                owner,
+                range,
+                lock_type,
+                move reply,
+            )
+            DispatchStatus.Dispatched
+        },
+        .Err(status) => status,
+    }
+}
+
+priv fn dispatch_setlk(
+    context: bfuser.filesystem.RequestContext,
+    ino: bfuser.values.INodeNo,
+    handle: bfuser.values.FileHandle,
+    lock: bfuser.filesystem.SetLock,
+    flock: bool,
+    outbox: ReplyOutbox,
+) -> DispatchStatus needs { SyncFilesystem } {
+    let attempt = dispatch_reply<()>(outbox, context.id, ReplyMeta {})
+    match attempt {
+        .Ok(reply) => {
+            if flock {
+                assert flock
+                SyncFilesystem.flock(
+                    context,
+                    ino,
+                    handle,
+                    lock.owner,
+                    lock.lock_type,
+                    lock.pid,
+                    lock.wait,
+                    move reply,
+                )
+            } else {
+                assert !flock
+                SyncFilesystem.setlk(context, ino, handle, lock, move reply)
+            }
+            DispatchStatus.Dispatched
+        },
+        .Err(status) => status,
+    }
+}
+
+priv fn dispatch_access(
+    context: bfuser.filesystem.RequestContext,
+    ino: bfuser.values.INodeNo,
+    mask: bfuser.flags.AccessFlags,
+    outbox: ReplyOutbox,
+) -> DispatchStatus needs { SyncFilesystem } {
+    let attempt = dispatch_reply<()>(outbox, context.id, ReplyMeta {})
+    match attempt {
+        .Ok(reply) => {
+            SyncFilesystem.access(context, ino, mask, move reply)
+            DispatchStatus.Dispatched
+        },
+        .Err(status) => status,
+    }
+}
+
+priv fn dispatch_create(
+    context: bfuser.filesystem.RequestContext,
+    creation: bfuser.filesystem.Creation,
+    name: [u8],
+    flags: bfuser.flags.OpenFlags,
+    kill_suid_gid: bool,
+    outbox: ReplyOutbox,
+) -> DispatchStatus needs { SyncFilesystem } {
+    let attempt = dispatch_reply<bfuser.filesystem.CreateReply>(
+        outbox,
+        context.id,
+        ReplyMeta {},
+    )
+    match attempt {
+        .Ok(reply) => {
+            SyncFilesystem.create(
+                context,
+                creation,
+                name,
+                flags,
+                kill_suid_gid,
+                move reply,
+            )
+            DispatchStatus.Dispatched
+        },
+        .Err(status) => status,
+    }
+}
+
+priv fn dispatch_bmap(
+    context: bfuser.filesystem.RequestContext,
+    ino: bfuser.values.INodeNo,
+    block_size: u32,
+    block: u64,
+    outbox: ReplyOutbox,
+) -> DispatchStatus needs { SyncFilesystem } {
+    let attempt = dispatch_reply<bfuser.filesystem.BlockReply>(
+        outbox,
+        context.id,
+        ReplyMeta {},
+    )
+    match attempt {
+        .Ok(reply) => {
+            SyncFilesystem.bmap(context, ino, block_size, block, move reply)
+            DispatchStatus.Dispatched
+        },
+        .Err(status) => status,
+    }
+}
+
+priv fn dispatch_ioctl(
+    context: bfuser.filesystem.RequestContext,
+    ino: bfuser.values.INodeNo,
+    handle: bfuser.values.FileHandle,
+    flags: bfuser.flags.IoctlFlags,
+    cmd: u32,
+    input: [u8],
+    out_size: u32,
+    outbox: ReplyOutbox,
+) -> DispatchStatus needs { SyncFilesystem } {
+    if flags.contains(bfuser.flags.IoctlFlags.FUSE_IOCTL_UNRESTRICTED) {
+        assert flags.contains(bfuser.flags.IoctlFlags.FUSE_IOCTL_UNRESTRICTED)
+        return dispatch_error_reply(
+            outbox,
+            context.id,
+            bfuser.errno.Errno.ENOSYS,
+            ReplyMeta {},
+        )
+    }
+    let attempt = dispatch_reply<bfuser.filesystem.IoctlReply>(
+        outbox,
+        context.id,
+        ReplyMeta {},
+    )
+    match attempt {
+        .Ok(reply) => {
+            SyncFilesystem.ioctl(
+                context,
+                ino,
+                handle,
+                flags,
+                cmd,
+                input,
+                out_size,
+                move reply,
+            )
+            DispatchStatus.Dispatched
+        },
+        .Err(status) => status,
+    }
+}
+
+priv fn dispatch_poll(
+    context: bfuser.filesystem.RequestContext,
+    ino: bfuser.values.INodeNo,
+    handle: bfuser.values.FileHandle,
+    events: bfuser.flags.PollEvents,
+    wake_handle: Option<bfuser.filesystem.PollHandle>,
+    outbox: ReplyOutbox,
+) -> DispatchStatus needs { SyncFilesystem } {
+    let attempt = dispatch_reply<bfuser.flags.PollEvents>(
+        outbox,
+        context.id,
+        ReplyMeta {},
+    )
+    match attempt {
+        .Ok(reply) => {
+            SyncFilesystem.poll(context, ino, handle, events, wake_handle, move reply)
+            DispatchStatus.Dispatched
+        },
+        .Err(status) => status,
+    }
+}
+
+priv fn dispatch_notify_reply(
+    outbox: ReplyOutbox,
+    id: bfuser.values.RequestId,
+) -> DispatchStatus {
+    dispatch_error_reply(outbox, id, bfuser.errno.Errno.ENOSYS, ReplyMeta {})
+}
+
+priv fn dispatch_fallocate(
+    context: bfuser.filesystem.RequestContext,
+    file: bfuser.filesystem.FilePosition,
+    length: u64,
+    mode: bfuser.flags.FallocateFlags,
+    outbox: ReplyOutbox,
+) -> DispatchStatus needs { SyncFilesystem } {
+    let attempt = dispatch_reply<()>(outbox, context.id, ReplyMeta {})
+    match attempt {
+        .Ok(reply) => {
+            SyncFilesystem.fallocate(context, file, length, mode, move reply)
+            DispatchStatus.Dispatched
+        },
+        .Err(status) => status,
+    }
+}
+
+priv fn dispatch_lseek(
+    context: bfuser.filesystem.RequestContext,
+    file: bfuser.filesystem.FilePosition,
+    whence: bfuser.flags.Whence,
+    outbox: ReplyOutbox,
+) -> DispatchStatus needs { SyncFilesystem } {
+    let attempt = dispatch_reply<bfuser.filesystem.SeekReply>(
+        outbox,
+        context.id,
+        ReplyMeta {},
+    )
+    match attempt {
+        .Ok(reply) => {
+            SyncFilesystem.lseek(context, file, whence, move reply)
+            DispatchStatus.Dispatched
+        },
+        .Err(status) => status,
+    }
+}
+
+priv fn dispatch_copy_file_range(
+    context: bfuser.filesystem.RequestContext,
+    source: bfuser.filesystem.FilePosition,
+    destination: bfuser.filesystem.FilePosition,
+    length: u64,
+    flags: bfuser.flags.CopyFileRangeFlags,
+    wide: bool,
+    page_size: u32,
+    outbox: ReplyOutbox,
+) -> DispatchStatus needs { SyncFilesystem } {
+    let effective_len = bfuser.filesystem.effective_copy_len(length, wide, page_size)
+    let meta = ReplyMeta { copy_wide: wide }
+    let attempt = dispatch_reply<bfuser.filesystem.CopyReply>(
+        outbox,
+        context.id,
+        meta,
+    )
+    match attempt {
+        .Ok(reply) => {
+            SyncFilesystem.copy_file_range(
+                context,
+                source,
+                destination,
+                effective_len,
+                flags,
+                move reply,
+            )
+            DispatchStatus.Dispatched
+        },
+        .Err(status) => status,
+    }
+}
+
+priv fn dispatch_syncfs(
+    context: bfuser.filesystem.RequestContext,
+    ino: bfuser.values.INodeNo,
+    outbox: ReplyOutbox,
+) -> DispatchStatus needs { SyncFilesystem } {
+    let attempt = dispatch_reply<()>(outbox, context.id, ReplyMeta {})
+    match attempt {
+        .Ok(reply) => {
+            SyncFilesystem.syncfs(context, ino, move reply)
+            DispatchStatus.Dispatched
+        },
+        .Err(status) => status,
+    }
+}
+
+priv fn dispatch_tmpfile(
+    context: bfuser.filesystem.RequestContext,
+    creation: bfuser.filesystem.Creation,
+    flags: bfuser.flags.OpenFlags,
+    kill_suid_gid: bool,
+    outbox: ReplyOutbox,
+) -> DispatchStatus needs { SyncFilesystem } {
+    let attempt = dispatch_reply<bfuser.filesystem.CreateReply>(
+        outbox,
+        context.id,
+        ReplyMeta {},
+    )
+    match attempt {
+        .Ok(reply) => {
+            SyncFilesystem.tmpfile(
+                context,
+                creation,
+                flags,
+                kill_suid_gid,
+                move reply,
+            )
+            DispatchStatus.Dispatched
+        },
+        .Err(status) => status,
+    }
+}
+
+priv fn dispatch_contexts_from_views(
+    views: [bfuser.protocol.SecurityContextView],
+) -> Vec<bfuser.filesystem.SecurityContext> {
+    let count = views.len()
+    assert count <= bfuser.protocol.DECODE_SECURITY_CONTEXTS_MAX
+    let contexts: Vec<bfuser.filesystem.SecurityContext> = Vec.with_capacity(count)
+    let index = 0u64
+    while index < count {
+        assert index < count
+        let view = views[index]
+        contexts.push(bfuser.filesystem.SecurityContext {
+            name: view.name.to_vec(),
+            value: view.value.to_vec(),
+        })
+        index += 1u64
+    }
+    assert contexts.len() == count
+    contexts
+}
+
+priv fn dispatch_creation_from_view(
+    view: bfuser.protocol.CreationView,
+) -> bfuser.filesystem.Creation {
+    assert view.security_contexts.len() <= bfuser.protocol.DECODE_SECURITY_CONTEXTS_MAX
+    let contexts = dispatch_contexts_from_views(view.security_contexts)
+    assert contexts.len() == view.security_contexts.len()
+    let creation = bfuser.filesystem.Creation {
+        parent: view.parent,
+        mode: view.mode,
+        umask: view.umask,
+        owner: view.owner,
+        security_contexts: contexts,
+    }
+    assert creation.parent == view.parent
+    assert creation.security_contexts.len() == view.security_contexts.len()
+    creation
+}
+
+priv fn owned_operation_family(operation: bfuser.protocol.Operation) -> DispatchFamily {
+    match operation {
+        .Init(_) | .Destroy | .Interrupt { .. } | .Forget { .. } => .Metadata,
+        .BatchForget { .. } | .Lookup { .. } | .GetAttr { .. } => .Metadata,
+        .SetAttr { .. } | .Statx { .. } | .ReadLink | .SymLink { .. } => .Metadata,
+        .MkNod { .. } | .MkDir { .. } | .Unlink { .. } | .RmDir { .. } => .Namespace,
+        .Rename { .. } | .Link { .. } | .Create { .. } | .TmpFile { .. } => .Namespace,
+        .Access { .. } => .Namespace,
+        .Open { .. } | .Read { .. } | .Write { .. } | .Flush { .. } => .Io,
+        .Release { .. } | .FSync { .. } | .StatFs | .OpenDir { .. } => .Io,
+        .ReadDir { .. } | .ReadDirPlus { .. } | .ReleaseDir { .. } => .Io,
+        .FSyncDir { .. } | .BMap { .. } | .FAllocate { .. } => .Io,
+        .Lseek { .. } | .CopyFileRange { .. } | .SyncFs => .Io,
+        .SetXAttr { .. } | .GetXAttr { .. } | .ListXAttr { .. } => .Extended,
+        .RemoveXAttr { .. } | .GetLk { .. } | .SetLk { .. } => .Extended,
+        .IoCtl { .. } | .Poll { .. } | .NotifyReply { .. } => .Extended,
+    }
+}
+
+priv fn view_operation_family(operation: bfuser.protocol.OperationView) -> DispatchFamily {
+    match operation {
+        .Init(_) | .Destroy | .Interrupt { .. } | .Forget { .. } => .Metadata,
+        .BatchForget { .. } | .Lookup { .. } | .GetAttr { .. } => .Metadata,
+        .SetAttr { .. } | .Statx { .. } | .ReadLink | .SymLink { .. } => .Metadata,
+        .MkNod { .. } | .MkDir { .. } | .Unlink { .. } | .RmDir { .. } => .Namespace,
+        .Rename { .. } | .Link { .. } | .Create { .. } | .TmpFile { .. } => .Namespace,
+        .Access { .. } => .Namespace,
+        .Open { .. } | .Read { .. } | .Write { .. } | .Flush { .. } => .Io,
+        .Release { .. } | .FSync { .. } | .StatFs | .OpenDir { .. } => .Io,
+        .ReadDir { .. } | .ReadDirPlus { .. } | .ReleaseDir { .. } => .Io,
+        .FSyncDir { .. } | .BMap { .. } | .FAllocate { .. } => .Io,
+        .Lseek { .. } | .CopyFileRange { .. } | .SyncFs => .Io,
+        .SetXAttr { .. } | .GetXAttr { .. } | .ListXAttr { .. } => .Extended,
+        .RemoveXAttr { .. } | .GetLk { .. } | .SetLk { .. } => .Extended,
+        .IoCtl { .. } | .Poll { .. } | .NotifyReply { .. } => .Extended,
+    }
+}
+
+priv fn dispatch_owned_metadata(
+    header: bfuser.protocol.RequestHeader,
+    context: bfuser.filesystem.RequestContext,
+    move operation: bfuser.protocol.Operation,
+    outbox: ReplyOutbox,
+) -> DispatchStatus needs { SyncFilesystem } {
+    let ino = header.nodeid
+    match move operation {
+        .Init(_) => dispatch_init(outbox, context.id),
+        .Destroy => dispatch_init(outbox, context.id),
+        .Interrupt { target } => dispatch_interrupt(target),
+        .Forget { lookups } => dispatch_forget(context, ino, lookups),
+        .BatchForget { nodes } => dispatch_batch_forget(context, nodes),
+        .Lookup { name } => dispatch_lookup(context, ino, name.view_of(), outbox),
+        .GetAttr { handle } => dispatch_getattr(context, ino, handle, outbox),
+        .SetAttr { handle, changes, kill_suid_gid } => {
+            dispatch_setattr(context, ino, handle, changes, kill_suid_gid, outbox)
+        },
+        .Statx { handle, mask } => dispatch_statx(context, ino, handle, mask, outbox),
+        .ReadLink => dispatch_readlink(context, ino, outbox),
+        .SymLink { name, target, owner, security_contexts } => {
+            dispatch_symlink(
+                context,
+                ino,
+                name.view_of(),
+                target.view_of(),
+                owner,
+                security_contexts,
+                outbox,
+            )
+        },
+        _ => {
+            assert false
+            DispatchStatus.Backpressure
+        },
+    }
+}
+
+priv fn dispatch_owned_namespace(
+    header: bfuser.protocol.RequestHeader,
+    context: bfuser.filesystem.RequestContext,
+    move operation: bfuser.protocol.Operation,
+    outbox: ReplyOutbox,
+) -> DispatchStatus needs { SyncFilesystem } {
+    let ino = header.nodeid
+    match move operation {
+        .MkNod { creation, name, kind, rdev } => {
+            dispatch_mknod(context, creation, name.view_of(), kind, rdev, outbox)
+        },
+        .MkDir { creation, name } => {
+            dispatch_mkdir(context, creation, name.view_of(), outbox)
+        },
+        .Unlink { name } => dispatch_unlink(context, ino, name.view_of(), outbox),
+        .RmDir { name } => dispatch_rmdir(context, ino, name.view_of(), outbox),
+        .Rename { new_parent, name, new_name, flags, owner } => {
+            dispatch_rename(
+                context,
+                ino,
+                name.view_of(),
+                new_parent,
+                new_name.view_of(),
+                flags,
+                owner,
+                outbox,
+            )
+        },
+        .Link { ino: target, new_name } => {
+            dispatch_link(context, target, ino, new_name.view_of(), outbox)
+        },
+        .Create { creation, name, flags, kill_suid_gid } => {
+            dispatch_create(
+                context,
+                creation,
+                name.view_of(),
+                flags,
+                kill_suid_gid,
+                outbox,
+            )
+        },
+        .TmpFile { creation, flags, kill_suid_gid } => {
+            dispatch_tmpfile(context, creation, flags, kill_suid_gid, outbox)
+        },
+        .Access { mask } => dispatch_access(context, ino, mask, outbox),
+        _ => {
+            assert false
+            DispatchStatus.Backpressure
+        },
+    }
+}
+
+priv fn dispatch_owned_io(
+    header: bfuser.protocol.RequestHeader,
+    context: bfuser.filesystem.RequestContext,
+    move operation: bfuser.protocol.Operation,
+    outbox: ReplyOutbox,
+    page_size: u32,
+) -> DispatchStatus needs { SyncFilesystem } {
+    let ino = header.nodeid
+    match move operation {
+        .Open { flags, kill_suid_gid } => {
+            dispatch_open(context, ino, flags, kill_suid_gid, outbox)
+        },
+        .Read { file, size, flags, lock_owner } => {
+            dispatch_read(context, file, size, flags, lock_owner, outbox)
+        },
+        .Write { file, data, write_flags, flags, lock_owner } => {
+            dispatch_write(
+                context,
+                file,
+                data.view_of(),
+                write_flags,
+                flags,
+                lock_owner,
+                outbox,
+            )
+        },
+        .Flush { handle, lock_owner } => {
+            dispatch_flush(context, ino, handle, lock_owner, outbox)
+        },
+        .Release { handle, flags, lock_owner, flush } => {
+            dispatch_release(context, ino, handle, flags, lock_owner, flush, outbox)
+        },
+        .FSync { handle, datasync } => {
+            dispatch_fsync(context, ino, handle, datasync, outbox)
+        },
+        .StatFs => dispatch_statfs(context, ino, outbox),
+        .OpenDir { flags } => dispatch_opendir(context, ino, flags, outbox),
+        .ReadDir { dir, size } => dispatch_readdir(context, dir, size, outbox),
+        .ReadDirPlus { dir, size } => dispatch_readdirplus(context, dir, size, outbox),
+        .ReleaseDir { handle, flags } => {
+            dispatch_releasedir(context, ino, handle, flags, outbox)
+        },
+        .FSyncDir { handle, datasync } => {
+            dispatch_fsyncdir(context, ino, handle, datasync, outbox)
+        },
+        .BMap { block_size, block } => dispatch_bmap(context, ino, block_size, block, outbox),
+        .FAllocate { file, length, mode } => {
+            dispatch_fallocate(context, file, length, mode, outbox)
+        },
+        .Lseek { file, whence } => dispatch_lseek(context, file, whence, outbox),
+        .CopyFileRange { source, destination, length, flags, wide } => {
+            dispatch_copy_file_range(
+                context,
+                source,
+                destination,
+                length,
+                flags,
+                wide,
+                page_size,
+                outbox,
+            )
+        },
+        .SyncFs => dispatch_syncfs(context, ino, outbox),
+        _ => {
+            assert false
+            DispatchStatus.Backpressure
+        },
+    }
+}
+
+priv fn dispatch_owned_extended(
+    header: bfuser.protocol.RequestHeader,
+    context: bfuser.filesystem.RequestContext,
+    move operation: bfuser.protocol.Operation,
+    outbox: ReplyOutbox,
+) -> DispatchStatus needs { SyncFilesystem } {
+    let ino = header.nodeid
+    match move operation {
+        .SetXAttr { name, value, flags, ext_flags, kill_sgid } => {
+            dispatch_setxattr(
+                context,
+                ino,
+                name.view_of(),
+                value.view_of(),
+                flags,
+                ext_flags,
+                kill_sgid,
+                outbox,
+            )
+        },
+        .GetXAttr { name, size } => {
+            dispatch_getxattr(context, ino, name.view_of(), size, outbox)
+        },
+        .ListXAttr { size } => dispatch_listxattr(context, ino, size, outbox),
+        .RemoveXAttr { name } => {
+            dispatch_removexattr(context, ino, name.view_of(), outbox)
+        },
+        .GetLk { handle, owner, range, lock_type } => {
+            dispatch_getlk(context, ino, handle, owner, range, lock_type, outbox)
+        },
+        .SetLk { handle, lock, flock } => {
+            dispatch_setlk(context, ino, handle, lock, flock, outbox)
+        },
+        .IoCtl { handle, flags, cmd, input, out_size } => {
+            dispatch_ioctl(
+                context,
+                ino,
+                handle,
+                flags,
+                cmd,
+                input.view_of(),
+                out_size,
+                outbox,
+            )
+        },
+        .Poll { handle, events, wake_handle } => {
+            dispatch_poll(context, ino, handle, events, wake_handle, outbox)
+        },
+        .NotifyReply { data } => {
+            let _ = data
+            dispatch_notify_reply(outbox, context.id)
+        },
+        _ => {
+            assert false
+            DispatchStatus.Backpressure
+        },
+    }
+}
+
+/// Map an owned decoded operation to synchronous reply-taking callbacks.
+pub fn dispatch_operation_checked(
+    header: bfuser.protocol.RequestHeader,
+    context: bfuser.filesystem.RequestContext,
+    move operation: bfuser.protocol.Operation,
+    outbox: ReplyOutbox,
+    page_size: u32,
+) -> DispatchStatus needs { SyncFilesystem } {
+    assert context.id == header.unique
+    let family = owned_operation_family(operation)
+    let status = match family {
+        .Metadata => dispatch_owned_metadata(header, context, move operation, outbox),
+        .Namespace => dispatch_owned_namespace(header, context, move operation, outbox),
+        .Io => dispatch_owned_io(header, context, move operation, outbox, page_size),
+        .Extended => dispatch_owned_extended(header, context, move operation, outbox),
+    }
+    assert status is .Dispatched || status is .Backpressure
+    status
+}
+
+/// Legacy infallible entry point for allocation-owned operation tests. Slot exhaustion is
+/// an assertion here; serving callers use `dispatch_operation_view` and honor backpressure.
 pub fn dispatch_operation(
     header: bfuser.protocol.RequestHeader,
     context: bfuser.filesystem.RequestContext,
@@ -9,208 +1326,243 @@ pub fn dispatch_operation(
     outbox: ReplyOutbox,
     page_size: u32,
 ) -> () needs { SyncFilesystem } {
+    let status = dispatch_operation_checked(header, context, move operation, outbox, page_size)
+    assert status == .Dispatched
+}
+
+priv fn dispatch_view_metadata(
+    header: bfuser.protocol.RequestHeader,
+    context: bfuser.filesystem.RequestContext,
+    move operation: bfuser.protocol.OperationView,
+    outbox: ReplyOutbox,
+) -> DispatchStatus needs { SyncFilesystem } {
     let ino = header.nodeid
     match move operation {
-        .Init(_) => {
-            let reply: Reply<()> = outbox.reply(context.id)
-            let _ = reply.error(bfuser.errno.Errno.EIO)
-        },
-        .Destroy => {
-            let reply: Reply<()> = outbox.reply(context.id)
-            let _ = reply.error(bfuser.errno.Errno.EIO)
-        },
-        .Interrupt { target } => {
-            let _ = target
-        },
-        .Forget { lookups } => {
-            SyncFilesystem.forget(context, bfuser.filesystem.Forget { ino, lookups })
-        },
-        .BatchForget { nodes } => {
-            SyncFilesystem.batch_forget(context, nodes)
-        },
-        .Lookup { name } => {
-            let reply: Reply<bfuser.filesystem.EntryReply> = outbox.reply(context.id)
-            SyncFilesystem.lookup(context, ino, name, move reply)
-        },
-        .GetAttr { handle } => {
-            let reply: Reply<bfuser.filesystem.AttrReply> = outbox.reply(context.id)
-            SyncFilesystem.getattr(context, ino, handle, move reply)
-        },
+        .Init(_) => dispatch_init(outbox, context.id),
+        .Destroy => dispatch_init(outbox, context.id),
+        .Interrupt { target } => dispatch_interrupt(target),
+        .Forget { lookups } => dispatch_forget(context, ino, lookups),
+        .BatchForget { nodes } => dispatch_batch_forget(context, nodes),
+        .Lookup { name } => dispatch_lookup(context, ino, name, outbox),
+        .GetAttr { handle } => dispatch_getattr(context, ino, handle, outbox),
         .SetAttr { handle, changes, kill_suid_gid } => {
-            let reply: Reply<bfuser.filesystem.AttrReply> = outbox.reply(context.id)
-            SyncFilesystem.setattr(context, ino, handle, changes, kill_suid_gid, move reply)
+            dispatch_setattr(context, ino, handle, changes, kill_suid_gid, outbox)
         },
-        .Statx { handle, mask } => {
-            let reply: Reply<bfuser.filesystem.StatxReply> = outbox.reply(context.id)
-            SyncFilesystem.statx(context, ino, handle, mask, move reply)
-        },
-        .ReadLink => {
-            let reply: Reply<bfuser.filesystem.DataReply> = outbox.reply(context.id)
-            SyncFilesystem.readlink(context, ino, move reply)
-        },
+        .Statx { handle, mask } => dispatch_statx(context, ino, handle, mask, outbox),
+        .ReadLink => dispatch_readlink(context, ino, outbox),
         .SymLink { name, target, owner, security_contexts } => {
-            let reply: Reply<bfuser.filesystem.EntryReply> = outbox.reply(context.id)
-            SyncFilesystem.symlink(context, ino, name, target, owner, security_contexts, move reply)
+            let contexts = dispatch_contexts_from_views(security_contexts)
+            dispatch_symlink(context, ino, name, target, owner, contexts, outbox)
         },
+        _ => {
+            assert false
+            DispatchStatus.Backpressure
+        },
+    }
+}
+
+priv fn dispatch_view_namespace(
+    header: bfuser.protocol.RequestHeader,
+    context: bfuser.filesystem.RequestContext,
+    move operation: bfuser.protocol.OperationView,
+    outbox: ReplyOutbox,
+) -> DispatchStatus needs { SyncFilesystem } {
+    let ino = header.nodeid
+    match move operation {
         .MkNod { creation, name, kind, rdev } => {
-            let reply: Reply<bfuser.filesystem.EntryReply> = outbox.reply(context.id)
-            SyncFilesystem.mknod(context, creation, name, kind, rdev, move reply)
+            let owned_creation = dispatch_creation_from_view(creation)
+            dispatch_mknod(context, owned_creation, name, kind, rdev, outbox)
         },
         .MkDir { creation, name } => {
-            let reply: Reply<bfuser.filesystem.EntryReply> = outbox.reply(context.id)
-            SyncFilesystem.mkdir(context, creation, name, move reply)
+            let owned_creation = dispatch_creation_from_view(creation)
+            dispatch_mkdir(context, owned_creation, name, outbox)
         },
-        .Unlink { name } => {
-            let reply: Reply<()> = outbox.reply(context.id)
-            SyncFilesystem.unlink(context, ino, name, move reply)
-        },
-        .RmDir { name } => {
-            let reply: Reply<()> = outbox.reply(context.id)
-            SyncFilesystem.rmdir(context, ino, name, move reply)
-        },
+        .Unlink { name } => dispatch_unlink(context, ino, name, outbox),
+        .RmDir { name } => dispatch_rmdir(context, ino, name, outbox),
         .Rename { new_parent, name, new_name, flags, owner } => {
-            let reply: Reply<()> = outbox.reply(context.id)
-            SyncFilesystem.rename(context, ino, name, new_parent, new_name, flags, owner, move reply)
+            dispatch_rename(
+                context,
+                ino,
+                name,
+                new_parent,
+                new_name,
+                flags,
+                owner,
+                outbox,
+            )
         },
         .Link { ino: target, new_name } => {
-            let reply: Reply<bfuser.filesystem.EntryReply> = outbox.reply(context.id)
-            SyncFilesystem.link(context, target, ino, new_name, move reply)
-        },
-        .Open { flags, kill_suid_gid } => {
-            let reply: Reply<bfuser.filesystem.OpenReply> = outbox.reply(context.id)
-            SyncFilesystem.open(context, ino, flags, kill_suid_gid, move reply)
-        },
-        .Read { file, size, flags, lock_owner } => {
-            let reply: Reply<bfuser.filesystem.DataReply> = outbox.reply(context.id)
-            SyncFilesystem.read(context, file, size, flags, lock_owner, move reply)
-        },
-        .Write { file, data, write_flags, flags, lock_owner } => {
-            let reply: Reply<bfuser.filesystem.WriteReply> = outbox.reply(context.id)
-            SyncFilesystem.write(context, file, data, write_flags, flags, lock_owner, move reply)
-        },
-        .Flush { handle, lock_owner } => {
-            let reply: Reply<()> = outbox.reply(context.id)
-            SyncFilesystem.flush(context, ino, handle, lock_owner, move reply)
-        },
-        .Release { handle, flags, lock_owner, flush } => {
-            let reply: Reply<()> = outbox.reply(context.id)
-            SyncFilesystem.release(context, ino, handle, flags, lock_owner, flush, move reply)
-        },
-        .FSync { handle, datasync } => {
-            let reply: Reply<()> = outbox.reply(context.id)
-            SyncFilesystem.fsync(context, ino, handle, datasync, move reply)
-        },
-        .StatFs => {
-            let reply: Reply<bfuser.filesystem.StatfsReply> = outbox.reply(context.id)
-            SyncFilesystem.statfs(context, ino, move reply)
-        },
-        .SetXAttr { name, value, flags, ext_flags, kill_sgid } => {
-            let unknown = ext_flags.bits & ~bfuser.flags.SetXattrExtFlags.FUSE_SETXATTR_ACL_KILL_SGID.bits
-            if unknown != 0u32 {
-                let reply: Reply<()> = outbox.reply(context.id)
-                let _ = reply.error(bfuser.errno.Errno.ENOTSUP)
-            } else {
-                let reply: Reply<()> = outbox.reply(context.id)
-                SyncFilesystem.setxattr(context, ino, name, value, flags, kill_sgid, move reply)
-            }
-        },
-        .GetXAttr { name, size } => {
-            let reply: Reply<bfuser.filesystem.XattrReply> = outbox.reply(context.id)
-            SyncFilesystem.getxattr(context, ino, name, size, move reply)
-        },
-        .ListXAttr { size } => {
-            let reply: Reply<bfuser.filesystem.XattrReply> = outbox.reply(context.id)
-            SyncFilesystem.listxattr(context, ino, size, move reply)
-        },
-        .RemoveXAttr { name } => {
-            let reply: Reply<()> = outbox.reply(context.id)
-            SyncFilesystem.removexattr(context, ino, name, move reply)
-        },
-        .OpenDir { flags } => {
-            let reply: Reply<bfuser.filesystem.OpenReply> = outbox.reply(context.id)
-            SyncFilesystem.opendir(context, ino, flags, move reply)
-        },
-        .ReadDir { dir, size } => {
-            let reply: Reply<bfuser.filesystem.DirectoryReply> =
-                outbox.reply_with_meta(context.id, ReplyMeta { directory_size: size })
-            SyncFilesystem.readdir(context, dir, size, move reply)
-        },
-        .ReadDirPlus { dir, size } => {
-            let reply: Reply<bfuser.filesystem.DirectoryPlusReply> =
-                outbox.reply_with_meta(context.id, ReplyMeta { directory_size: size })
-            SyncFilesystem.readdirplus(context, dir, size, move reply)
-        },
-        .ReleaseDir { handle, flags } => {
-            let reply: Reply<()> = outbox.reply(context.id)
-            SyncFilesystem.releasedir(context, ino, handle, flags, move reply)
-        },
-        .FSyncDir { handle, datasync } => {
-            let reply: Reply<()> = outbox.reply(context.id)
-            SyncFilesystem.fsyncdir(context, ino, handle, datasync, move reply)
-        },
-        .GetLk { handle, owner, range, lock_type } => {
-            let reply: Reply<bfuser.filesystem.LockReply> = outbox.reply(context.id)
-            SyncFilesystem.getlk(context, ino, handle, owner, range, lock_type, move reply)
-        },
-        .SetLk { handle, lock, flock } => {
-            let reply: Reply<()> = outbox.reply(context.id)
-            if flock {
-                SyncFilesystem.flock(context, ino, handle, lock.owner, lock.lock_type, lock.pid, lock.wait, move reply)
-            } else {
-                SyncFilesystem.setlk(context, ino, handle, lock, move reply)
-            }
-        },
-        .Access { mask } => {
-            let reply: Reply<()> = outbox.reply(context.id)
-            SyncFilesystem.access(context, ino, mask, move reply)
+            dispatch_link(context, target, ino, new_name, outbox)
         },
         .Create { creation, name, flags, kill_suid_gid } => {
-            let reply: Reply<bfuser.filesystem.CreateReply> = outbox.reply(context.id)
-            SyncFilesystem.create(context, creation, name, flags, kill_suid_gid, move reply)
+            let owned_creation = dispatch_creation_from_view(creation)
+            dispatch_create(
+                context,
+                owned_creation,
+                name,
+                flags,
+                kill_suid_gid,
+                outbox,
+            )
         },
-        .BMap { block_size, block } => {
-            let reply: Reply<bfuser.filesystem.BlockReply> = outbox.reply(context.id)
-            SyncFilesystem.bmap(context, ino, block_size, block, move reply)
+        .TmpFile { creation, flags, kill_suid_gid } => {
+            let owned_creation = dispatch_creation_from_view(creation)
+            dispatch_tmpfile(context, owned_creation, flags, kill_suid_gid, outbox)
+        },
+        .Access { mask } => dispatch_access(context, ino, mask, outbox),
+        _ => {
+            assert false
+            DispatchStatus.Backpressure
+        },
+    }
+}
+
+priv fn dispatch_view_io(
+    header: bfuser.protocol.RequestHeader,
+    context: bfuser.filesystem.RequestContext,
+    move operation: bfuser.protocol.OperationView,
+    outbox: ReplyOutbox,
+    page_size: u32,
+) -> DispatchStatus needs { SyncFilesystem } {
+    let ino = header.nodeid
+    match move operation {
+        .Open { flags, kill_suid_gid } => {
+            dispatch_open(context, ino, flags, kill_suid_gid, outbox)
+        },
+        .Read { file, size, flags, lock_owner } => {
+            dispatch_read(context, file, size, flags, lock_owner, outbox)
+        },
+        .Write { file, data, write_flags, flags, lock_owner } => {
+            dispatch_write(
+                context,
+                file,
+                data,
+                write_flags,
+                flags,
+                lock_owner,
+                outbox,
+            )
+        },
+        .Flush { handle, lock_owner } => {
+            dispatch_flush(context, ino, handle, lock_owner, outbox)
+        },
+        .Release { handle, flags, lock_owner, flush } => {
+            dispatch_release(context, ino, handle, flags, lock_owner, flush, outbox)
+        },
+        .FSync { handle, datasync } => {
+            dispatch_fsync(context, ino, handle, datasync, outbox)
+        },
+        .StatFs => dispatch_statfs(context, ino, outbox),
+        .OpenDir { flags } => dispatch_opendir(context, ino, flags, outbox),
+        .ReadDir { dir, size } => dispatch_readdir(context, dir, size, outbox),
+        .ReadDirPlus { dir, size } => dispatch_readdirplus(context, dir, size, outbox),
+        .ReleaseDir { handle, flags } => {
+            dispatch_releasedir(context, ino, handle, flags, outbox)
+        },
+        .FSyncDir { handle, datasync } => {
+            dispatch_fsyncdir(context, ino, handle, datasync, outbox)
+        },
+        .BMap { block_size, block } => dispatch_bmap(context, ino, block_size, block, outbox),
+        .FAllocate { file, length, mode } => {
+            dispatch_fallocate(context, file, length, mode, outbox)
+        },
+        .Lseek { file, whence } => dispatch_lseek(context, file, whence, outbox),
+        .CopyFileRange { source, destination, length, flags, wide } => {
+            dispatch_copy_file_range(
+                context,
+                source,
+                destination,
+                length,
+                flags,
+                wide,
+                page_size,
+                outbox,
+            )
+        },
+        .SyncFs => dispatch_syncfs(context, ino, outbox),
+        _ => {
+            assert false
+            DispatchStatus.Backpressure
+        },
+    }
+}
+
+priv fn dispatch_view_extended(
+    header: bfuser.protocol.RequestHeader,
+    context: bfuser.filesystem.RequestContext,
+    move operation: bfuser.protocol.OperationView,
+    outbox: ReplyOutbox,
+) -> DispatchStatus needs { SyncFilesystem } {
+    let ino = header.nodeid
+    match move operation {
+        .SetXAttr { name, value, flags, ext_flags, kill_sgid } => {
+            dispatch_setxattr(
+                context,
+                ino,
+                name,
+                value,
+                flags,
+                ext_flags,
+                kill_sgid,
+                outbox,
+            )
+        },
+        .GetXAttr { name, size } => {
+            dispatch_getxattr(context, ino, name, size, outbox)
+        },
+        .ListXAttr { size } => dispatch_listxattr(context, ino, size, outbox),
+        .RemoveXAttr { name } => {
+            dispatch_removexattr(context, ino, name, outbox)
+        },
+        .GetLk { handle, owner, range, lock_type } => {
+            dispatch_getlk(context, ino, handle, owner, range, lock_type, outbox)
+        },
+        .SetLk { handle, lock, flock } => {
+            dispatch_setlk(context, ino, handle, lock, flock, outbox)
         },
         .IoCtl { handle, flags, cmd, input, out_size } => {
-            if flags.contains(bfuser.flags.IoctlFlags.FUSE_IOCTL_UNRESTRICTED) {
-                let reply: Reply<()> = outbox.reply(context.id)
-                let _ = reply.error(bfuser.errno.Errno.ENOSYS)
-            } else {
-                let reply: Reply<bfuser.filesystem.IoctlReply> = outbox.reply(context.id)
-                SyncFilesystem.ioctl(context, ino, handle, flags, cmd, input, out_size, move reply)
-            }
+            dispatch_ioctl(
+                context,
+                ino,
+                handle,
+                flags,
+                cmd,
+                input,
+                out_size,
+                outbox,
+            )
         },
         .Poll { handle, events, wake_handle } => {
-            let reply: Reply<bfuser.flags.PollEvents> = outbox.reply(context.id)
-            SyncFilesystem.poll(context, ino, handle, events, wake_handle, move reply)
+            dispatch_poll(context, ino, handle, events, wake_handle, outbox)
         },
         .NotifyReply { data } => {
             let _ = data
-            let reply: Reply<()> = outbox.reply(context.id)
-            let _ = reply.error(bfuser.errno.Errno.ENOSYS)
+            dispatch_notify_reply(outbox, context.id)
         },
-        .FAllocate { file, length, mode } => {
-            let reply: Reply<()> = outbox.reply(context.id)
-            SyncFilesystem.fallocate(context, file, length, mode, move reply)
-        },
-        .Lseek { file, whence } => {
-            let reply: Reply<bfuser.filesystem.SeekReply> = outbox.reply(context.id)
-            SyncFilesystem.lseek(context, file, whence, move reply)
-        },
-        .CopyFileRange { source, destination, length, flags, wide } => {
-            let effective_len = bfuser.filesystem.effective_copy_len(length, wide, page_size)
-            let reply: Reply<bfuser.filesystem.CopyReply> =
-                outbox.reply_with_meta(context.id, ReplyMeta { copy_wide: wide })
-            SyncFilesystem.copy_file_range(context, source, destination, effective_len, flags, move reply)
-        },
-        .SyncFs => {
-            let reply: Reply<()> = outbox.reply(context.id)
-            SyncFilesystem.syncfs(context, ino, move reply)
-        },
-        .TmpFile { creation, flags, kill_suid_gid } => {
-            let reply: Reply<bfuser.filesystem.CreateReply> = outbox.reply(context.id)
-            SyncFilesystem.tmpfile(context, creation, flags, kill_suid_gid, move reply)
+        _ => {
+            assert false
+            DispatchStatus.Backpressure
         },
     }
+}
+
+/// Zero-allocation dispatch for borrowed decoded operations. Uses the fixed reply slot
+/// pool and surfaces slot exhaustion as `DispatchStatus.Backpressure`.
+pub fn dispatch_operation_view(
+    header: bfuser.protocol.RequestHeader,
+    context: bfuser.filesystem.RequestContext,
+    move operation: bfuser.protocol.OperationView,
+    outbox: ReplyOutbox,
+    page_size: u32,
+) -> DispatchStatus needs { SyncFilesystem } {
+    assert context.id == header.unique
+    let family = view_operation_family(operation)
+    let status = match family {
+        .Metadata => dispatch_view_metadata(header, context, move operation, outbox),
+        .Namespace => dispatch_view_namespace(header, context, move operation, outbox),
+        .Io => dispatch_view_io(header, context, move operation, outbox, page_size),
+        .Extended => dispatch_view_extended(header, context, move operation, outbox),
+    }
+    assert status is .Dispatched || status is .Backpressure
+    status
 }

@@ -1672,3 +1672,389 @@ test "multi-worker destroy waits for an active callback and runs once" {
     assert snapshot.lookup_finished
     assert snapshot.destroy_calls == 1
 }
+
+priv fn za_attr(ino_value: u64) -> bfuser.values.FileAttr {
+    bfuser.values.FileAttr {
+        ino: bfuser.values.INodeNo { value: ino_value },
+        size: 0,
+        blocks: 0,
+        atime: bfuser.values.Timestamp.EPOCH,
+        mtime: bfuser.values.Timestamp.EPOCH,
+        ctime: bfuser.values.Timestamp.EPOCH,
+        crtime: bfuser.values.Timestamp.EPOCH,
+        kind: .RegularFile,
+        perm: bfuser.flags.Mode.permissions_of(0o644),
+        nlink: 1,
+        uid: 1000,
+        gid: 1001,
+        rdev: 0,
+        blksize: 4096,
+        flags: 0,
+    }
+}
+
+priv fn za_entry(ino_value: u64) -> bfuser.filesystem.EntryReply {
+    bfuser.filesystem.EntryReply {
+        attr: za_attr(ino_value),
+        generation: bfuser.values.Generation { value: 1 },
+        entry_ttl: bfuser.filesystem.CacheTime { seconds: 1 },
+        attr_ttl: bfuser.filesystem.CacheTime { seconds: 1 },
+    }
+}
+
+priv layer ZeroAllocFs: SyncFilesystem {
+    fn init(
+        req: bfuser.filesystem.RequestContext,
+        mut config: bfuser.filesystem.KernelConfig,
+    ) -> () fails { bfuser.filesystem.InitError } {
+        let _ = (req, config)
+    }
+    fn destroy() -> () {}
+    fn forget(
+        req: bfuser.filesystem.RequestContext,
+        node: bfuser.filesystem.Forget,
+    ) -> () {
+        let _ = (req, node)
+    }
+    fn lookup(
+        req: bfuser.filesystem.RequestContext,
+        parent: bfuser.values.INodeNo,
+        name: [u8],
+        move reply: Reply<bfuser.filesystem.EntryReply>,
+    ) -> () {
+        let _ = (req, parent, name)
+        let _ = reply.complete(za_entry(2))
+    }
+}
+
+priv fn za_held_new() -> std.sync.Shared<std.sync.Mutex<Vec<Reply<bfuser.filesystem.EntryReply>>>> {
+    let items = Vec.with_capacity<Reply<bfuser.filesystem.EntryReply>>(1)
+    let held = std.sync.Shared.new_mutex(items)
+    assert std.sync.Shared.strong_count(held) == 1
+    held
+}
+
+priv fn za_held_release(move held: std.sync.Shared<std.sync.Mutex<Vec<Reply<bfuser.filesystem.EntryReply>>>>) {
+    std.sync.Shared.release_mutex_with(move held, |move items| {
+        items.drain_with(|move item| {
+            let _ = item.abandon()
+        })
+    })
+}
+
+priv layer ZeroAllocDeferFs(
+    held: std.sync.Shared<std.sync.Mutex<Vec<Reply<bfuser.filesystem.EntryReply>>>>,
+): SyncFilesystem {
+    fn init(
+        req: bfuser.filesystem.RequestContext,
+        mut config: bfuser.filesystem.KernelConfig,
+    ) -> () fails { bfuser.filesystem.InitError } {
+        let _ = (req, config)
+    }
+    fn destroy() -> () {}
+    fn lookup(
+        req: bfuser.filesystem.RequestContext,
+        parent: bfuser.values.INodeNo,
+        name: [u8],
+        move reply: Reply<bfuser.filesystem.EntryReply>,
+    ) -> () {
+        let _ = (req, parent, name)
+        std.sync.Shared.with_mutex(held, { mut items =>
+            items.push_linear(move reply)
+            assert items.len() == 1u64
+        })
+    }
+}
+
+@derive(Copy)
+priv struct ZaSinkState {
+    sent: u64 = 0,
+    last_id: u64 = 0,
+    last_error: i32 = 0,
+    last_total: u32 = 0,
+    last_parts: u64 = 0,
+}
+
+priv layer ZaConnection(
+    move state: std.sync.Shared<std.sync.Mutex<ZaSinkState>>,
+): Connection {
+    fn receive() -> Incoming fails { bfuser.errno.Errno } {
+        .EndOfStream
+    }
+    fn receive_timeout(timeout_ns: u64) -> ReceiveResult fails { bfuser.errno.Errno } {
+        let _ = timeout_ns
+        .Incoming(.EndOfStream)
+    }
+    fn send(move frame: bfuser.protocol.ReplyFrame) fails { bfuser.errno.Errno } {
+        let _ = frame
+        fail bfuser.errno.Errno.ENOSYS
+    }
+    fn send_encoded(
+        route: u64,
+        frame: bfuser.protocol.EncodedFrame,
+    ) fails { bfuser.errno.Errno } {
+        let _ = route
+        let unique = frame.unique.value
+        let error = frame.error
+        let total = frame.total_len
+        let count = frame.part_count()
+        let views = frame.parts()
+        assert count >= 1u64
+        assert views.len() == count
+        let header = views[0]
+        assert header.len() == 16u64
+        assert std.bytes.load_u32_le(header, 0) == total
+        let error_bits = error.to_u32()
+        assert std.bytes.load_u32_le(header, 4) == error_bits
+        assert std.bytes.load_u64_le(header, 8) == unique
+        std.sync.Shared.with_mutex(state, { mut sink =>
+            sink.sent += 1u64
+            sink.last_id = unique
+            sink.last_error = error
+            sink.last_total = total
+            sink.last_parts = count
+            assert sink.last_id == unique
+            assert sink.last_parts == count
+        })
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn za_sync_hot_path_no_alloc(
+    session: Session,
+    mut scratch: bfuser.protocol.DecodeScratch,
+    frame: [u8],
+    now_ns: u64,
+) -> bool needs {
+    SyncFilesystem,
+    Connection,
+    std.sys.Stdio,
+} fails { SessionFrameError } {
+    let dispatched = Session.dispatch_frame_zero_alloc(
+        session,
+        mut scratch,
+        frame,
+        now_ns,
+    )?
+    if dispatched != .Dispatched {
+        return false
+    }
+    let report = Session.flush_replies(session)
+    report.sent == 1u64
+}
+
+@budget(max_heap_allocs: 0)
+priv fn za_deferred_hot_path_no_alloc(
+    session: Session,
+    mut scratch: bfuser.protocol.DecodeScratch,
+    frame: [u8],
+    now_ns: u64,
+    held: std.sync.Shared<std.sync.Mutex<Vec<Reply<bfuser.filesystem.EntryReply>>>>,
+) -> bool needs {
+    SyncFilesystem,
+    Connection,
+    std.sys.Stdio,
+} fails { SessionFrameError } {
+    let dispatched = Session.dispatch_frame_zero_alloc(
+        session,
+        mut scratch,
+        frame,
+        now_ns,
+    )?
+    if dispatched != .Dispatched {
+        return false
+    }
+    let first_flush = Session.flush_replies(session)
+    if first_flush.sent != 0u64 {
+        return false
+    }
+    if first_flush.failed != 0u64 {
+        return false
+    }
+    let stored = std.sync.Shared.with_mutex(held, { mut items => items.try_pop() })
+    let reply = match stored {
+        .Some(reply) => reply,
+        .None => return false,
+    }
+    if !reply.complete(za_entry(3)) {
+        return false
+    }
+    let second_flush = Session.flush_replies(session)
+    second_flush.sent == 1u64
+}
+
+test "session serving hot path decode, dispatch, replies, and encoding allocate nothing" {
+    let sink_state = std.sync.Shared.new_mutex(ZaSinkState {})
+    defer std.sync.Shared.release_mutex(move sink_state)
+    let link = MemoryConnection.new()
+    defer link.release()
+    let session = Session.new_with_owner(101, 1000)
+    defer session.release()
+    let scratch = bfuser.protocol.DecodeScratch.new()
+    let init_bytes = init_frame(1100, 7, 47, offered_flags().bits)
+    let sync_bytes = lookup_frame(1101, 1, [97])
+    let deferred_bytes = lookup_frame(1102, 1, [98])
+    provide {
+        Connection.Memory(link.state()),
+        ZeroAllocFs,
+        std.sys.Stdio.Null,
+    } {
+        let step = Session.handshake_frame(session, init_bytes, options())?
+        assert step == .Ready
+        assert Session.flush_replies(session).sent == 1u64
+    }
+    scratch = bfuser.protocol.DecodeScratch.recycle_after_dispatch(move scratch)
+    provide {
+        ZeroAllocFs,
+        ZaConnection(sink_state.share()),
+        std.sys.Stdio.Null,
+    } {
+        assert za_sync_hot_path_no_alloc(
+            session,
+            mut scratch,
+            sync_bytes.view_of(),
+            0u64,
+        )?
+    }
+    scratch = bfuser.protocol.DecodeScratch.recycle_after_dispatch(move scratch)
+    let held = za_held_new()
+    defer za_held_release(move held)
+    provide {
+        ZeroAllocDeferFs(held),
+        ZaConnection(sink_state.share()),
+        std.sys.Stdio.Null,
+    } {
+        assert za_deferred_hot_path_no_alloc(
+            session,
+            mut scratch,
+            deferred_bytes.view_of(),
+            0u64,
+            held,
+        )?
+    }
+    scratch = bfuser.protocol.DecodeScratch.recycle_after_dispatch(move scratch)
+    let sent = std.sync.Shared.with_mutex(sink_state, { sink => sink.sent })
+    assert sent == 2u64
+}
+
+test "session returns backpressure when deferred reply slots are exhausted" {
+    let limits = bfuser.filesystem.SessionLimits {
+        deferred_replies_max: 1,
+        ..bfuser.filesystem.SessionLimits.default()
+    }
+    let link = MemoryConnection.new()
+    defer link.release()
+    let held = za_held_new()
+    defer za_held_release(move held)
+    let session = Session.new_with_owner_limits(120, 1000, limits)
+    defer session.release()
+    let scratch = bfuser.protocol.DecodeScratch.new()
+    let init_bytes = init_frame(1200, 7, 47, offered_flags().bits)
+    let first_bytes = lookup_frame(1201, 1, [97])
+    let second_bytes = lookup_frame(1202, 1, [98])
+    let retry_bytes = lookup_frame(1203, 1, [99])
+    provide {
+        Connection.Memory(link.state()),
+        ZeroAllocDeferFs(held),
+        std.sys.Stdio.Null,
+    } {
+        let step = Session.handshake_frame(session, init_bytes, options())?
+        assert step == .Ready
+        assert Session.flush_replies(session).sent == 1u64
+        let first = Session.dispatch_frame_zero_alloc(
+            session,
+            mut scratch,
+            first_bytes.view_of(),
+            0u64,
+        )?
+        assert first == .Dispatched
+        scratch = bfuser.protocol.DecodeScratch.recycle_after_dispatch(move scratch)
+        assert Session.flush_replies(session).sent == 0u64
+        let second = Session.dispatch_frame_zero_alloc(
+            session,
+            mut scratch,
+            second_bytes.view_of(),
+            0u64,
+        )?
+        assert second == .Backpressure
+        scratch = bfuser.protocol.DecodeScratch.recycle_after_dispatch(move scratch)
+        let deferred = take_held(held)
+        let .Some(reply) = deferred else {
+            assert false
+            return
+        }
+        assert reply.complete(za_entry(3))
+        assert Session.flush_replies(session).sent == 1u64
+        let retry = Session.dispatch_frame_zero_alloc(
+            session,
+            mut scratch,
+            retry_bytes.view_of(),
+            0u64,
+        )?
+        assert retry == .Dispatched
+        scratch = bfuser.protocol.DecodeScratch.recycle_after_dispatch(move scratch)
+        assert Session.flush_replies(session).sent == 0u64
+        let retried = take_held(held)
+        let .Some(retried_reply) = retried else {
+            assert false
+            return
+        }
+        assert retried_reply.complete(za_entry(4))
+        assert Session.flush_replies(session).sent == 1u64
+    }
+}
+
+@derive(Copy)
+priv struct LimitCaptureState {
+    max_background: u16 = 0,
+    congestion_threshold: u16 = 0,
+}
+
+priv layer LimitCaptureFs(
+    move captured: std.sync.Shared<std.sync.Mutex<LimitCaptureState>>,
+): SyncFilesystem {
+    fn init(
+        req: bfuser.filesystem.RequestContext,
+        mut config: bfuser.filesystem.KernelConfig,
+    ) -> () fails { bfuser.filesystem.InitError } {
+        let _ = req
+        let max_background = config.max_background
+        let threshold = config.effective_congestion_threshold()
+        std.sync.Shared.with_mutex(captured, { mut state =>
+            state.max_background = max_background
+            state.congestion_threshold = threshold
+            assert state.max_background == max_background
+        })
+    }
+}
+
+test "session limits tie INIT concurrency to in-flight capacity" {
+    let limits = bfuser.filesystem.SessionLimits {
+        in_flight_requests_max: 3,
+        ..bfuser.filesystem.SessionLimits.default()
+    }
+    let captured = std.sync.Shared.new_mutex(LimitCaptureState {})
+    defer std.sync.Shared.release_mutex(move captured)
+    let link = MemoryConnection.new()
+    defer link.release()
+    let session = Session.new_with_owner_limits(130, 1000, limits)
+    defer session.release()
+    assert Session.limits(session).in_flight_requests_max == 3u64
+    provide {
+        Connection.Memory(link.state()),
+        LimitCaptureFs(captured.share()),
+        std.sys.Stdio.Null,
+    } {
+        let step = Session.handshake_frame(
+            session,
+            init_frame(1300, 7, 47, offered_flags().bits),
+            options(),
+        )?
+        assert step == .Ready
+        assert Session.flush_replies(session).sent == 1u64
+    }
+    let snapshot = std.sync.Shared.with_mutex(captured, { state => state })
+    assert snapshot.max_background == 3u16
+    assert snapshot.congestion_threshold <= snapshot.max_background
+    assert snapshot.congestion_threshold >= 1u16
+}

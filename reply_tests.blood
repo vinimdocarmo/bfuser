@@ -72,3 +72,158 @@ test "reply errors preserve the requested errno" {
     }
     assert error == bfuser.errno.Errno.ENOENT
 }
+
+test "deferred reply slot pool returns backpressure and reuses drained slots" {
+    let limits = bfuser.filesystem.SessionLimits {
+        deferred_replies_max: 2,
+        ..bfuser.filesystem.SessionLimits.default()
+    }
+    let outbox = ReplyOutbox.new_with_limits(limits)
+    defer outbox.release()
+    let id1 = bfuser.values.RequestId { value: 21 }
+    let id2 = bfuser.values.RequestId { value: 22 }
+    let id3 = bfuser.values.RequestId { value: 23 }
+    let first = outbox.try_reply<bfuser.filesystem.WriteReply>(id1)
+    let first_reply = match first {
+        .Ok(reply) => reply,
+        .Err(_) => {
+            assert false
+            return
+        },
+    }
+    let second = outbox.try_reply<bfuser.filesystem.WriteReply>(id2)
+    let second_reply = match second {
+        .Ok(reply) => reply,
+        .Err(_) => {
+            let _ = first_reply.abandon()
+            assert false
+            return
+        },
+    }
+    assert outbox.pending_replies() == 2u64
+    assert outbox.pending_count() == 0u64
+    let third = outbox.try_reply<bfuser.filesystem.WriteReply>(id3)
+    match third {
+        .Ok(reply) => {
+            let _ = reply.abandon()
+            let _ = first_reply.abandon()
+            let _ = second_reply.abandon()
+            assert false
+        },
+        .Err(error) => assert error == ReplyOutboxFull {},
+    }
+    assert first_reply.complete(bfuser.filesystem.WriteReply { count: 5 })
+    assert outbox.pending_count() == 1u64
+    assert outbox.pending_replies() == 1u64
+    let still_full = outbox.try_reply<bfuser.filesystem.WriteReply>(id3)
+    match still_full {
+        .Ok(reply) => {
+            let _ = reply.abandon()
+            let _ = second_reply.abandon()
+            assert false
+        },
+        .Err(error) => assert error == ReplyOutboxFull {},
+    }
+    let next = outbox.take_next()
+    let first_message = match move next {
+        .Some(message) => message,
+        .None => {
+            let _ = second_reply.abandon()
+            assert false
+            return
+        },
+    }
+    assert first_message.id == id1
+    let reused = outbox.try_reply<bfuser.filesystem.WriteReply>(id3)
+    let third_reply = match reused {
+        .Ok(reply) => reply,
+        .Err(_) => {
+            let _ = second_reply.abandon()
+            assert false
+            return
+        },
+    }
+    assert third_reply.id() == id3
+    assert second_reply.error(bfuser.errno.Errno.ENOENT)
+    assert third_reply.complete(bfuser.filesystem.WriteReply { count: 9 })
+    let second_next = outbox.take_next()
+    let second_message = match move second_next {
+        .Some(message) => message,
+        .None => {
+            assert false
+            return
+        },
+    }
+    let third_next = outbox.take_next()
+    let third_message = match move third_next {
+        .Some(message) => message,
+        .None => {
+            assert false
+            return
+        },
+    }
+    assert second_message.id == id2
+    assert third_message.id == id3
+    let .Error(error) = second_message.outcome else {
+        assert false
+        return
+    }
+    assert error == bfuser.errno.Errno.ENOENT
+    let .Write(write) = third_message.outcome else {
+        assert false
+        return
+    }
+    assert write.count == 9u32
+    assert outbox.pending_count() == 0u64
+    assert outbox.pending_replies() == 0u64
+}
+
+@budget(max_heap_allocs: 0)
+priv fn reply_hot_path_no_alloc(reply_outbox: ReplyOutbox, base: u64) -> bool {
+    let iterations = 0u64
+    while iterations < 64u64 {
+        assert iterations < 64u64
+        let id = bfuser.values.RequestId { value: base + iterations }
+        let attempt = reply_outbox.try_reply<bfuser.filesystem.WriteReply>(id)
+        let reply = match attempt {
+            .Ok(reply) => reply,
+            .Err(_) => return false,
+        }
+        if reply.id() != id {
+            let _ = reply.abandon()
+            return false
+        }
+        if !reply.complete(bfuser.filesystem.WriteReply { count: 3 }) {
+            return false
+        }
+        if !reply_outbox.has_message(id) {
+            return false
+        }
+        if reply_outbox.pending_count() != 1u64 {
+            return false
+        }
+        let next = reply_outbox.take_next()
+        let message = match move next {
+            .Some(message) => message,
+            .None => return false,
+        }
+        let ok = match message.outcome {
+            .Write(write) => write.count == 3u32,
+            _ => false,
+        }
+        if !ok {
+            return false
+        }
+        if reply_outbox.pending_count() != 0u64 {
+            return false
+        }
+        iterations += 1u64
+    }
+    reply_outbox.pending_replies() == 0u64
+}
+
+test "deferred reply slot pool hot path allocates nothing" {
+    let outbox = ReplyOutbox.new()
+    defer outbox.release()
+    assert reply_hot_path_no_alloc(outbox, 1000)
+}

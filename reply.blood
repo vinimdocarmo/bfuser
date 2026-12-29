@@ -1,6 +1,6 @@
 namespace bfuser.session
 
-/// Semantic reply payloads. The protocol layer (#3) owns their wire encoding.
+/// Semantic reply payloads. The protocol layer owns their wire encoding.
 pub enum ReplyOutcome {
     Empty,
     Error(bfuser.errno.Errno),
@@ -42,10 +42,9 @@ pub struct ReplyMeta {
     pub route: u64 = 0,
 }
 
-@derive(Copy, Eq)
-priv struct ReplyState {
-    answered: bool,
-}
+/// Operational backpressure returned when every deferred-reply slot is occupied.
+@derive(Copy, Eq, Show)
+pub struct ReplyOutboxFull {}
 
 @derive(Copy)
 priv struct ReplyMarker<T> {
@@ -178,99 +177,373 @@ impl ReplyPayload for bfuser.values.Version {
     }
 }
 
-/// Shared completion queue for one session. Replies may be completed from any session
-/// worker; the session drains this queue and hands each message to the protocol encoder.
+/// One slot in the fixed deferred-reply table. A token owns an active slot; completion
+/// moves the message into the same slot so active and queued replies share one bound.
+priv struct ReplySlot {
+    occupied: bool,
+    done: bool,
+    generation: u64,
+    id: bfuser.values.RequestId,
+    meta: ReplyMeta,
+    message: Option<ReplyMessage>,
+}
+
+priv fn reply_slot_empty(generation: u64) -> ReplySlot {
+    assert generation > 0u64
+    let slot = ReplySlot {
+        occupied: false,
+        done: false,
+        generation,
+        id: bfuser.values.RequestId { value: 0 },
+        meta: ReplyMeta {},
+        message: .None,
+    }
+    assert !slot.occupied
+    assert !slot.done
+    assert slot.generation == generation
+    slot
+}
+
+priv struct ReplyPool {
+    slots: Vec<ReplySlot>,
+    order: Vec<u64>,
+    order_head: u64,
+    order_count: u64,
+    active_count: u64,
+    done_count: u64,
+    capacity: u64,
+}
+
+priv fn reply_pool_new(capacity: u64) -> ReplyPool {
+    assert capacity > 0u64
+    let slots = Vec.with_capacity(capacity)
+    let index = 0u64
+    while index < capacity {
+        assert index < capacity
+        slots.push(reply_slot_empty(1u64))
+        index += 1u64
+    }
+    assert slots.len() == capacity
+    assert slots.cap() >= capacity
+    let order = Vec.filled(capacity, 0u64)
+    assert order.len() == capacity
+    let pool = ReplyPool {
+        slots,
+        order,
+        order_head: 0u64,
+        order_count: 0u64,
+        active_count: 0u64,
+        done_count: 0u64,
+        capacity,
+    }
+    assert pool.slots.len() == pool.capacity
+    assert pool.order.len() == pool.capacity
+    assert pool.active_count == 0u64
+    assert pool.done_count == 0u64
+    pool
+}
+
+/// Shared fixed-capacity completion pool for one session. Tokens carry a slot index and
+/// generation; the pool owns every completion and completion order without per-token heap
+/// allocations.
 pub linear struct ReplyOutbox {
-    priv messages: std.sync.Shared<std.sync.Mutex<Vec<ReplyMessage>>>,
-    priv pending: std.sync.Shared<std.sync.Mutex<u64>>,
+    priv state: std.sync.Shared<std.sync.Mutex<ReplyPool>>,
+}
+
+pub fn ReplyOutbox.new_with_limits(limits: bfuser.filesystem.SessionLimits) -> ReplyOutbox {
+    let capacity = limits.deferred_replies_max
+    assert capacity > 0u64
+    let pool = reply_pool_new(capacity)
+    assert pool.capacity == capacity
+    let outbox = ReplyOutbox { state: std.sync.Shared.new_mutex(pool) }
+    assert std.sync.Shared.strong_count(outbox.state) == 1
+    outbox
 }
 
 pub fn ReplyOutbox.new() -> ReplyOutbox {
-    ReplyOutbox {
-        messages: std.sync.Shared.new_mutex(Vec.new<ReplyMessage>()),
-        pending: std.sync.Shared.new_mutex(0u64),
-    }
+    let limits = bfuser.filesystem.SessionLimits.default()
+    assert limits.deferred_replies_max > 0u64
+    let outbox = ReplyOutbox.new_with_limits(limits)
+    assert std.sync.Shared.strong_count(outbox.state) == 1
+    outbox
 }
 
-/// Additional outbox handle over the same completion queue for another session worker.
+/// Additional outbox handle over the same fixed completion pool.
 pub fn ReplyOutbox.share(outbox: ReplyOutbox) -> ReplyOutbox {
-    ReplyOutbox {
-        messages: outbox.messages.share(),
-        pending: outbox.pending.share(),
+    let state = outbox.state.share()
+    assert std.sync.Shared.strong_count(state) >= 2
+    ReplyOutbox { state }
+}
+
+pub fn ReplyOutbox.capacity(outbox: ReplyOutbox) -> u64 {
+    let capacity = std.sync.Shared.with_mutex(outbox.state, { pool =>
+        assert pool.capacity > 0u64
+        assert pool.slots.len() == pool.capacity
+        pool.capacity
+    })
+    assert capacity > 0u64
+    capacity
+}
+
+priv fn find_free_reply_slot(pool: view ReplyPool) -> Option<u64> {
+    assert pool.slots.len() == pool.capacity
+    assert pool.active_count + pool.done_count <= pool.capacity
+    let index = 0u64
+    while index < pool.capacity {
+        assert index < pool.capacity
+        if !pool.slots[index].occupied {
+            assert index < pool.slots.len()
+            assert !pool.slots[index].occupied
+            return .Some(index)
+        }
+        index += 1u64
+    }
+    assert pool.capacity <= pool.slots.len()
+    .None
+}
+
+priv fn reply_pool_acquire(
+    mut pool: ReplyPool,
+    id: bfuser.values.RequestId,
+    meta: ReplyMeta,
+) -> Option<(u64, u64)> {
+    assert pool.slots.len() == pool.capacity
+    let free = find_free_reply_slot(pool)
+    let .Some(index) = free else {
+        assert free is .None
+        assert pool.active_count + pool.done_count == pool.capacity
+        return .None
+    }
+    assert index < pool.capacity
+    assert !pool.slots[index].occupied
+    assert pool.slots[index].generation > 0u64
+    let generation = pool.slots[index].generation
+    pool.slots[index].occupied = true
+    pool.slots[index].done = false
+    pool.slots[index].id = id
+    pool.slots[index].meta = meta
+    pool.slots[index].message = .None
+    pool.active_count += 1u64
+    assert pool.active_count <= pool.capacity
+    assert pool.active_count + pool.done_count <= pool.capacity
+    assert pool.slots[index].occupied
+    assert !pool.slots[index].done
+    .Some((index, generation))
+}
+
+/// Bind a fresh reply token to a request, returning operational backpressure when the
+/// fixed deferred-reply pool is saturated.
+pub fn ReplyOutbox.try_reply_with_meta<T>(
+    outbox: ReplyOutbox,
+    id: bfuser.values.RequestId,
+    meta: ReplyMeta,
+) -> Result<Reply<T>, ReplyOutboxFull> {
+    let route = if meta.route == 0u64 { std.tasks.job_id() } else { meta.route }
+    let full_meta = ReplyMeta {
+        directory_size: meta.directory_size,
+        copy_wide: meta.copy_wide,
+        route,
+    }
+    assert full_meta.route == route
+    let acquired = std.sync.Shared.with_mutex(outbox.state, { mut pool =>
+        let attempt = reply_pool_acquire(mut pool, id, full_meta)
+        assert attempt is .Some(_) || attempt is .None
+        attempt
+    })
+    match acquired {
+        .Some(values) => {
+            let (slot, generation) = values
+            assert generation > 0u64
+            let reply: Reply<T> = Reply {
+                id,
+                slot,
+                generation,
+                state: outbox.state.share(),
+                meta: full_meta,
+                marker: ReplyMarker<T> { _unused: () },
+            }
+            assert reply.id == id
+            assert reply.generation == generation
+            .Ok(reply)
+        },
+        .None => {
+            assert acquired is .None
+            .Err(ReplyOutboxFull {})
+        },
     }
 }
 
-/// Bind a fresh reply token to a request. The token must be completed, failed, or
-/// abandoned exactly once; moving it to deferred work is safe.
+pub fn ReplyOutbox.try_reply<T>(
+    outbox: ReplyOutbox,
+    id: bfuser.values.RequestId,
+) -> Result<Reply<T>, ReplyOutboxFull> {
+    outbox.try_reply_with_meta<T>(id, ReplyMeta {})
+}
+
+/// Bind a fresh reply token, asserting that the configured pool has room. Callers that
+/// accept external saturation must use `try_reply_with_meta` and surface backpressure.
+pub fn ReplyOutbox.reply_with_meta<T>(
+    outbox: ReplyOutbox,
+    id: bfuser.values.RequestId,
+    meta: ReplyMeta,
+) -> Reply<T> {
+    let route = if meta.route == 0u64 { std.tasks.job_id() } else { meta.route }
+    let full_meta = ReplyMeta {
+        directory_size: meta.directory_size,
+        copy_wide: meta.copy_wide,
+        route,
+    }
+    assert full_meta.route == route
+    let acquired = std.sync.Shared.with_mutex(outbox.state, { mut pool =>
+        let attempt = reply_pool_acquire(mut pool, id, full_meta)
+        match attempt {
+            .Some(values) => values,
+            .None => {
+                assert false
+                (0u64, 0u64)
+            },
+        }
+    })
+    assert acquired.1 > 0u64
+    let reply: Reply<T> = Reply {
+        id,
+        slot: acquired.0,
+        generation: acquired.1,
+        state: outbox.state.share(),
+        meta: full_meta,
+        marker: ReplyMarker<T> { _unused: () },
+    }
+    assert reply.id == id
+    assert reply.generation == acquired.1
+    reply
+}
+
 pub fn ReplyOutbox.reply<T>(outbox: ReplyOutbox, id: bfuser.values.RequestId) -> Reply<T> {
     outbox.reply_with_meta<T>(id, ReplyMeta {})
 }
 
-pub fn ReplyOutbox.reply_with_meta<T>(outbox: ReplyOutbox, id: bfuser.values.RequestId, meta: ReplyMeta) -> Reply<T> {
-    std.sync.Shared.with_mutex(outbox.pending, { mut count => count += 1 })
-    let route = if meta.route == 0u64 { std.tasks.job_id() } else { meta.route }
-    Reply<T> {
-        id,
-        state: std.sync.Shared.new_mutex(ReplyState { answered: false }),
-        messages: outbox.messages.share(),
-        pending: outbox.pending.share(),
-        meta: ReplyMeta {
-            directory_size: meta.directory_size,
-            copy_wide: meta.copy_wide,
-            route,
-        },
-        marker: ReplyMarker<T> { _unused: () },
-    }
+/// Remove one completed message in completion order and free its slot for reuse.
+pub fn ReplyOutbox.take_next(outbox: ReplyOutbox) -> Option<ReplyMessage> {
+    let taken = std.sync.Shared.with_mutex(outbox.state, { mut pool =>
+        if pool.order_count == 0u64 {
+            assert pool.order_count == 0u64
+            assert pool.done_count == 0u64
+            return Option<ReplyMessage>.None
+        }
+        assert pool.order_count > 0u64
+        assert pool.done_count == pool.order_count
+        let position = pool.order_head
+        assert position < pool.order.len()
+        let slot_index = pool.order[position]
+        assert slot_index < pool.capacity
+        assert pool.slots[slot_index].occupied
+        assert pool.slots[slot_index].done
+        assert pool.slots[slot_index].message is .Some(_)
+        pool.order_head = (pool.order_head + 1u64) % pool.capacity
+        pool.order_count -= 1u64
+        let message = std.mem.take(mut pool.slots[slot_index].message)
+        assert pool.slots[slot_index].message is .None
+        let generation = pool.slots[slot_index].generation
+        assert generation > 0u64
+        assert generation < std.u64.MAX
+        pool.slots[slot_index].occupied = false
+        pool.slots[slot_index].done = false
+        pool.slots[slot_index].id = bfuser.values.RequestId { value: 0 }
+        pool.slots[slot_index].meta = ReplyMeta {}
+        pool.slots[slot_index].generation = generation + 1u64
+        pool.done_count -= 1u64
+        assert pool.active_count + pool.done_count < pool.capacity
+        assert pool.order_count == pool.done_count
+        message
+    })
+    assert taken is .Some(_) || taken is .None
+    taken
 }
 
 /// Remove all completed messages in completion order.
 pub fn ReplyOutbox.take(outbox: ReplyOutbox) -> Vec<ReplyMessage> {
-    std.sync.Shared.with_mutex(outbox.messages, { mut queue =>
-        std.mem.take(mut queue)
-    })
+    let capacity = outbox.capacity()
+    assert capacity > 0u64
+    let messages = Vec.with_capacity(capacity)
+    while messages.len() < capacity {
+        assert messages.len() < capacity
+        let next = outbox.take_next()
+        match move next {
+            .Some(message) => messages.push(move message),
+            .None => break,
+        }
+    }
+    assert messages.len() <= capacity
+    messages
 }
 
 pub fn ReplyOutbox.pending_count(outbox: ReplyOutbox) -> u64 {
-    std.sync.Shared.with_mutex(outbox.messages, { queue => queue.len() })
+    let count = std.sync.Shared.with_mutex(outbox.state, { pool =>
+        assert pool.done_count == pool.order_count
+        assert pool.done_count <= pool.capacity
+        pool.done_count
+    })
+    assert count <= outbox.capacity()
+    count
 }
 
 /// Number of reply tokens created but not yet completed or abandoned.
 pub fn ReplyOutbox.pending_replies(outbox: ReplyOutbox) -> u64 {
-    std.sync.Shared.with_mutex(outbox.pending, { count => count })
+    let count = std.sync.Shared.with_mutex(outbox.state, { pool =>
+        assert pool.active_count <= pool.capacity
+        assert pool.active_count + pool.done_count <= pool.capacity
+        pool.active_count
+    })
+    assert count <= outbox.capacity()
+    count
 }
 
-/// Whether a completed message for `id` is waiting to be flushed. A reply-taking handler
-/// that did not complete inline leaves no message here, so the session can pass on a held
-/// interrupt after the handler returns.
-pub fn ReplyOutbox.has_message(outbox: ReplyOutbox, id: bfuser.values.RequestId) -> bool {
-    std.sync.Shared.with_mutex(outbox.messages, { queue =>
-        for message in queue {
-            if message.id == id {
-                return true
+/// Whether a completed message for `id` is waiting to be flushed.
+pub fn ReplyOutbox.has_message(
+    outbox: ReplyOutbox,
+    id: bfuser.values.RequestId,
+) -> bool {
+    let found = std.sync.Shared.with_mutex(outbox.state, { pool =>
+        assert pool.slots.len() == pool.capacity
+        let index = 0u64
+        while index < pool.capacity {
+            assert index < pool.capacity
+            let slot = pool.slots[index]
+            if slot.occupied {
+                if slot.done {
+                    if slot.id == id {
+                        assert index < pool.slots.len()
+                        return true
+                    }
+                }
             }
+            index += 1u64
         }
         false
     })
+    found
 }
 
 pub fn ReplyOutbox.release(move outbox: ReplyOutbox) {
-    let ReplyOutbox { messages, pending } = move outbox
-    std.sync.Shared.release_mutex(move messages)
-    std.sync.Shared.release_mutex(move pending)
+    let ReplyOutbox { state } = move outbox
+    assert std.sync.Shared.strong_count(state) >= 1
+    std.sync.Shared.release_mutex(move state)
 }
 
-/// A typed, request-bound reply token. Completion is once-only even if a wrapper tries
-/// twice; abandoning an unanswered token sends `EIO`.
+/// A typed, request-bound reply token. It owns a slot index and generation; completion is
+/// checked by assertion and frees the slot only when the session drains the message.
 pub linear struct Reply<T> {
     priv id: bfuser.values.RequestId,
-    priv state: std.sync.Shared<std.sync.Mutex<ReplyState>>,
-    priv messages: std.sync.Shared<std.sync.Mutex<Vec<ReplyMessage>>>,
-    priv pending: std.sync.Shared<std.sync.Mutex<u64>>,
+    priv slot: u64,
+    priv generation: u64,
+    priv state: std.sync.Shared<std.sync.Mutex<ReplyPool>>,
     priv meta: ReplyMeta,
     priv marker: ReplyMarker<T>,
 }
 
 pub fn Reply.id<T>(reply: Reply<T>) -> bfuser.values.RequestId {
+    assert reply.id == reply.id
+    assert reply.generation > 0u64
     reply.id
 }
 
@@ -282,7 +555,7 @@ pub fn Reply.error<T>(move reply: Reply<T>, error: bfuser.errno.Errno) -> bool {
     reply.finish(ReplyOutcome.Error(error))
 }
 
-/// Drop an unanswered reply. An already answered token is left untouched.
+/// Drop an unanswered reply. An already answered token is rejected by assertion.
 pub fn Reply.abandon<T>(move reply: Reply<T>) -> bool {
     reply.finish(ReplyOutcome.Error(bfuser.errno.Errno.EIO))
 }
@@ -292,33 +565,40 @@ pub fn Reply.complete_outcome<T>(move reply: Reply<T>, move outcome: ReplyOutcom
 }
 
 priv fn Reply.finish<T>(move reply: Reply<T>, move outcome: ReplyOutcome) -> bool {
-    let Reply { id, state, messages, pending, meta, marker } = move reply
+    let Reply { id, slot, generation, state, meta, marker } = move reply
     let ReplyMarker { _unused } = marker
     let _ = _unused
-    let first = std.sync.Shared.with_mutex(state, { mut current =>
-        if current.answered {
-            false
-        } else {
-            current.answered = true
-            true
-        }
-    })
-    if first {
-        std.sync.Shared.with_mutex(messages, { mut queue =>
-            queue.push(ReplyMessage {
-                id,
-                outcome: move outcome,
-                directory_size: meta.directory_size,
-                copy_wide: meta.copy_wide,
-                route: meta.route,
-            })
-        })
+    assert generation > 0u64
+    let message = ReplyMessage {
+        id,
+        outcome: move outcome,
+        directory_size: meta.directory_size,
+        copy_wide: meta.copy_wide,
+        route: meta.route,
     }
-    std.sync.Shared.with_mutex(pending, { mut count =>
-        if count > 0u64 { count -= 1u64 }
+    let completed = std.sync.Shared.with_mutex(state, { mut pool =>
+        assert slot < pool.capacity
+        assert slot < pool.slots.len()
+        assert pool.slots[slot].occupied
+        assert !pool.slots[slot].done
+        assert pool.slots[slot].generation == generation
+        assert pool.slots[slot].id == id
+        assert pool.slots[slot].message is .None
+        pool.slots[slot].done = true
+        pool.slots[slot].message = .Some(move message)
+        pool.active_count -= 1u64
+        pool.done_count += 1u64
+        assert pool.order_count < pool.capacity
+        let position = (pool.order_head + pool.order_count) % pool.capacity
+        assert position < pool.order.len()
+        pool.order[position] = slot
+        pool.order_count += 1u64
+        assert pool.order_count == pool.done_count
+        assert pool.active_count + pool.done_count <= pool.capacity
+        assert pool.slots[slot].message is .Some(_)
+        true
     })
+    assert completed
     std.sync.Shared.release_mutex(move state)
-    std.sync.Shared.release_mutex(move messages)
-    std.sync.Shared.release_mutex(move pending)
-    first
+    completed
 }

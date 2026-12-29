@@ -914,3 +914,51 @@ test "multi-worker async session-thread adapter isolates cancellation per worker
     assert snapshot.lookup_successes == 1
     assert snapshot.destroy_calls == 1
 }
+
+@budget(max_heap_allocs: 0)
+priv fn async_interrupt_hot_path_no_alloc(base: u64) -> bool needs { SessionInterrupt } {
+    let first = as_id(base)
+    SessionInterrupt.begin(first)
+    if SessionInterrupt.is_cancelled() {
+        SessionInterrupt.finish(first)
+        return false
+    }
+    if !SessionInterrupt.cancel(first) {
+        SessionInterrupt.finish(first)
+        return false
+    }
+    if !SessionInterrupt.is_cancelled() {
+        SessionInterrupt.finish(first)
+        return false
+    }
+    SessionInterrupt.finish(first)
+    if SessionInterrupt.is_cancelled() {
+        return false
+    }
+    let second = as_id(base + 1u64)
+    SessionInterrupt.begin_uninterruptible(second)
+    if !SessionInterrupt.cancel(second) {
+        SessionInterrupt.finish(second)
+        return false
+    }
+    if SessionInterrupt.is_cancelled() {
+        SessionInterrupt.finish(second)
+        return false
+    }
+    SessionInterrupt.finish(second)
+    true
+}
+
+test "fixed worker interrupt tables handle hot-path tracking without heap allocation" {
+    let limits = bfuser.filesystem.SessionLimits {
+        worker_count_max: 2,
+        in_flight_requests_max: 2,
+        ..bfuser.filesystem.SessionLimits.default()
+    }
+    let control = SessionInterrupt.new_state_with_limits(limits)
+    defer SessionInterrupt.release_state(move control)
+    provide { SessionInterrupt.Live(control.share()) } {
+        assert async_interrupt_hot_path_no_alloc(9000)
+        assert SessionInterrupt.is_cancelled() == false
+    }
+}
