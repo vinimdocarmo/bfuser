@@ -1,10 +1,16 @@
 /// Linux FUSE notification operations, capability/version gates, and transport seam.
 /// A notifier holds the kernel's INIT offer and offered ABI only. Each operation gates
-/// and encodes once with `bfuser.protocol.encode_notification`, then sends the complete
-/// `ReplyFrame` through the session's `Connection` service or a callback supplied by a
-/// test or example. Connection and mount ownership stay with the session and Linux
-/// adapter instead of being duplicated here.
+/// and encodes once, borrowing caller slices on the callback path and using an explicit
+/// bounded scratch on the `Connection` path. Connection and mount ownership stay with
+/// the session and Linux adapter instead of being duplicated here.
 namespace bfuser.notifier
+
+/// Maximum notification payload bytes encoded for one notification.
+pub const NOTIFICATION_PAYLOAD_BYTES_MAX: u64 = bfuser.protocol.ENCODE_PAYLOAD_BYTES_MAX
+
+/// Maximum flattened notification frame bytes: payload plus the 16-byte FUSE header.
+pub const NOTIFICATION_FRAME_BYTES_MAX: u64 =
+    NOTIFICATION_PAYLOAD_BYTES_MAX + bfuser.protocol.REPLY_HEADER_SIZE
 
 /// Failure from one notifier operation.
 @derive(Eq)
@@ -23,20 +29,22 @@ pub enum NotifierError {
 /// encoding overflow maps to `EIO`, callback I/O errors keep their kind or code, and
 /// `Connection` failures keep their native Linux errno.
 pub fn NotifierError.errno(error: NotifierError) -> bfuser.errno.Errno {
-    match error {
+    let result = match error {
         .Unsupported => bfuser.errno.Errno.ENOTSUP,
         .Encode(_) => bfuser.errno.Errno.EIO,
         .Transport(io_error) => bfuser.errno.Errno.from_io_error(io_error),
         .Connection(native_errno) => native_errno,
     }
+    assert result.code() > 0
+    assert result.code() <= std.i32.MAX
+    result
 }
 
-/// Retainable notifier state for one connection's INIT offer and offered ABI.
-/// Clone it to keep another handle with the same gates. Kept affine to mirror
-/// upstream's cloneable but non-`Copy` handle. The notifier owns no connection or
-/// mount state; invoke connection-bound methods from the session that owns the
+/// Retainable copyable notifier state for one connection's INIT offer and offered ABI.
+/// Clone it to keep another handle with the same gates. The notifier owns no connection
+/// or mount state; invoke connection-bound methods from the session that owns the
 /// connection those handles and inode numbers belong to.
-@derive(Eq)
+@derive(Copy, Eq)
 pub struct Notifier {
     priv kernel_capabilities: bfuser.flags.InitFlags,
     /// The ABI the kernel offered during INIT, or `None` before INIT has run.
@@ -49,16 +57,22 @@ pub fn Notifier.new(
     kernel_capabilities: bfuser.flags.InitFlags,
     kernel_abi: Option<bfuser.values.Version>,
 ) -> Notifier {
-    Notifier { kernel_capabilities, kernel_abi }
+    let result = Notifier { kernel_capabilities, kernel_abi }
+    assert result.kernel_capabilities == kernel_capabilities
+    assert result.kernel_abi == kernel_abi
+    result
 }
 
 /// Build from negotiated INIT settings. Gates still use the config's offered
 /// capabilities and offered kernel ABI, even if a capability was not requested.
 pub fn Notifier.from_config(config: bfuser.filesystem.KernelConfig) -> Notifier {
-    Notifier {
+    let result = Notifier {
         kernel_capabilities: config.capabilities(),
         kernel_abi: .Some(config.kernel_abi()),
     }
+    assert result.kernel_capabilities == config.capabilities()
+    assert result.kernel_abi == .Some(config.kernel_abi())
+    result
 }
 
 /// Build from a negotiated session view. `negotiated.kernel_capabilities` is the
@@ -66,10 +80,13 @@ pub fn Notifier.from_config(config: bfuser.filesystem.KernelConfig) -> Notifier 
 /// `negotiated.version` is the kernel-offered ABI, matching `Notifier.from_config`.
 /// Do not use the requested intersection for capability gates.
 pub fn Notifier.from_negotiated(negotiated: bfuser.session.Negotiated) -> Notifier {
-    Notifier {
+    let result = Notifier {
         kernel_capabilities: negotiated.kernel_capabilities,
         kernel_abi: .Some(negotiated.version),
     }
+    assert result.kernel_capabilities == negotiated.kernel_capabilities
+    assert result.kernel_abi == .Some(negotiated.version)
+    result
 }
 
 /// Build from a session once INIT has completed. Returns `None` while the session is
@@ -78,15 +95,29 @@ pub fn Notifier.from_negotiated(negotiated: bfuser.session.Negotiated) -> Notifi
 /// need the `Connection` provided in the owning session's context.
 pub fn Notifier.from_session(session: bfuser.session.Session) -> Option<Notifier> {
     match bfuser.session.Session.negotiated(session) {
-        .Some(negotiated) => .Some(Notifier.from_negotiated(negotiated)),
-        .None => .None,
+        .Some(negotiated) => {
+            let notifier = Notifier.from_negotiated(negotiated)
+            assert notifier.kernel_abi == .Some(negotiated.version)
+            assert notifier.kernel_capabilities == negotiated.kernel_capabilities
+            .Some(notifier)
+        },
+        .None => {
+            assert bfuser.session.Session.negotiated(session) is .None
+            .None
+        },
     }
 }
 
 priv fn negotiated_abi(notifier: Notifier) -> Option<bfuser.values.Version> {
+    assert bfuser.protocol.ABI_VERSION.major == 7
     match notifier.kernel_abi {
-        .None => .None,
+        .None => {
+            assert notifier.kernel_abi is .None
+            .None
+        },
         .Some(kernel) => {
+            assert kernel.major <= std.u32.MAX
+            assert kernel.minor <= std.u32.MAX
             let major = if kernel.major < bfuser.protocol.ABI_VERSION.major {
                 kernel.major
             } else {
@@ -97,8 +128,13 @@ priv fn negotiated_abi(notifier: Notifier) -> Option<bfuser.values.Version> {
             } else {
                 bfuser.protocol.ABI_VERSION.minor
             }
-            .Some(bfuser.values.Version { major, minor })
-        }
+            assert major <= kernel.major
+            assert minor <= kernel.minor
+            let result = bfuser.values.Version { major, minor }
+            assert result.major <= bfuser.protocol.ABI_VERSION.major
+            assert result.minor <= bfuser.protocol.ABI_VERSION.minor
+            .Some(result)
+        },
     }
 }
 
@@ -106,12 +142,16 @@ priv fn require_abi(
     notifier: Notifier,
     minimum: bfuser.values.Version,
 ) -> () fails { NotifierError } {
+    assert minimum.major > 0
+    assert minimum.major <= bfuser.protocol.ABI_VERSION.major
     match negotiated_abi(notifier) {
         .Some(version) => {
             if version < minimum {
+                assert minimum > version
                 fail NotifierError.Unsupported
             }
-        }
+            assert version >= minimum
+        },
         .None => fail NotifierError.Unsupported,
     }
 }
@@ -120,13 +160,21 @@ priv fn require_capability(
     notifier: Notifier,
     capability: bfuser.flags.InitFlags,
 ) -> () fails { NotifierError } {
+    assert capability.bits != 0
     if !notifier.kernel_capabilities.contains(capability) {
+        assert !notifier.kernel_capabilities.contains(capability)
         fail NotifierError.Unsupported
     }
+    assert notifier.kernel_capabilities.contains(capability)
+    assert (notifier.kernel_capabilities.bits & capability.bits) == capability.bits
 }
 
 priv fn is_enoent(error: std.sys.IoError) -> bool {
-    bfuser.errno.Errno.from_io_error(error) == bfuser.errno.Errno.ENOENT
+    let mapped = bfuser.errno.Errno.from_io_error(error)
+    assert mapped.code() > 0
+    let result = mapped == bfuser.errno.Errno.ENOENT
+    assert result == (mapped.code() == bfuser.errno.Errno.ENOENT.code())
+    result
 }
 
 /// Whether a transport failure for an already-absent cache entry is ignored.
@@ -137,75 +185,496 @@ priv enum EnoentPolicy {
 }
 
 priv fn ignore_enoent(policy: EnoentPolicy, absent: bool) -> bool {
-    policy is .Ignore && absent
-}
-
-/// One gated, encoded notification frame plus the error policy for the record kind.
-priv struct Prepared {
-    frame: bfuser.protocol.ReplyFrame,
-    enoent: EnoentPolicy,
-}
-
-priv fn resolve(
-    move encoded: Result<bfuser.protocol.ReplyFrame, bfuser.protocol.EncodeError>,
-    enoent: EnoentPolicy,
-) -> Prepared fails { NotifierError } {
-    match move encoded {
-        .Ok(frame) => Prepared { frame, enoent },
-        .Err(error) => fail NotifierError.Encode(error),
+    let result = match policy {
+        .Ignore => absent,
+        .Preserve => false,
     }
+    assert result || policy is .Preserve || !absent
+    assert !result || policy is .Ignore
+    result
 }
 
-/// Single gating and encoding path shared by callback and `Connection` delivery.
+/// Borrowed notification record used by the zero-allocation encoding paths.
+@derive(Copy)
+priv enum NotificationView {
+    Poll(bfuser.filesystem.PollHandle),
+    InvalidateEntry { parent: bfuser.values.INodeNo, name: [u8] },
+    InvalidateInode {
+        ino: bfuser.values.INodeNo,
+        offset: i64,
+        length: i64,
+    },
+    Store {
+        ino: bfuser.values.INodeNo,
+        offset: u64,
+        data: [u8],
+    },
+    Delete {
+        parent: bfuser.values.INodeNo,
+        child: bfuser.values.INodeNo,
+        name: [u8],
+    },
+    ExpireEntry { parent: bfuser.values.INodeNo, name: [u8] },
+    IncEpoch,
+    Prune([bfuser.values.INodeNo]),
+    Resend,
+}
+
+priv fn map_encode_error(
+    error: bfuser.protocol.EncodeError,
+) -> NotifierError {
+    let result = NotifierError.Encode(error)
+    assert result is .Encode(_)
+    assert result.errno() == bfuser.errno.Errno.EIO
+    result
+}
+
+priv fn notification_policy(view: NotificationView) -> EnoentPolicy {
+    let policy = match view {
+        .InvalidateEntry { .. } => EnoentPolicy.Ignore,
+        .InvalidateInode { .. } => EnoentPolicy.Ignore,
+        .Store { .. } => EnoentPolicy.Ignore,
+        .Delete { .. } => EnoentPolicy.Ignore,
+        .ExpireEntry { .. } => EnoentPolicy.Ignore,
+        .Poll(_) => EnoentPolicy.Preserve,
+        .IncEpoch => EnoentPolicy.Preserve,
+        .Prune(_) => EnoentPolicy.Preserve,
+        .Resend => EnoentPolicy.Preserve,
+    }
+    assert policy is .Ignore || policy is .Preserve
+    assert view is .Poll(_) || view is .InvalidateEntry { .. } ||
+        view is .InvalidateInode { .. } || view is .Store { .. } ||
+        view is .Delete { .. } || view is .ExpireEntry { .. } ||
+        view is .IncEpoch || view is .Prune(_) || view is .Resend
+    policy
+}
+
+/// Single gating path shared by callback and `Connection` delivery.
 /// Capability and ABI gates run before encoding, so a refused call sends nothing.
-priv fn prepare(
+priv fn gate_notification(
     notifier: Notifier,
-    move notification: bfuser.session.Notification,
-    enoent: EnoentPolicy,
-) -> Prepared fails { NotifierError } {
-    match notification {
-        .ExpireEntry { .. } => require_capability(notifier, bfuser.flags.InitFlags.FUSE_HAS_EXPIRE_ONLY)?,
-        .IncEpoch => require_abi(notifier, bfuser.protocol.FUSE_NOTIFY_INC_EPOCH_VERSION)?,
-        .Prune(_) => require_abi(notifier, bfuser.protocol.FUSE_NOTIFY_PRUNE_VERSION)?,
-        .Resend => require_capability(notifier, bfuser.flags.InitFlags.FUSE_HAS_RESEND)?,
-        _ => (),
+    view: NotificationView,
+) -> () fails { NotifierError } {
+    assert NOTIFICATION_PAYLOAD_BYTES_MAX == bfuser.protocol.ENCODE_PAYLOAD_BYTES_MAX
+    assert NOTIFICATION_FRAME_BYTES_MAX ==
+        NOTIFICATION_PAYLOAD_BYTES_MAX + bfuser.protocol.REPLY_HEADER_SIZE
+    match view {
+        .ExpireEntry { .. } => require_capability(
+            notifier,
+            bfuser.flags.InitFlags.FUSE_HAS_EXPIRE_ONLY,
+        )?,
+        .IncEpoch => require_abi(
+            notifier,
+            bfuser.protocol.FUSE_NOTIFY_INC_EPOCH_VERSION,
+        )?,
+        .Prune(_) => require_abi(
+            notifier,
+            bfuser.protocol.FUSE_NOTIFY_PRUNE_VERSION,
+        )?,
+        .Resend => require_capability(
+            notifier,
+            bfuser.flags.InitFlags.FUSE_HAS_RESEND,
+        )?,
+        .Poll(_) => (),
+        .InvalidateEntry { .. } => (),
+        .InvalidateInode { .. } => (),
+        .Store { .. } => (),
+        .Delete { .. } => (),
     }
-    resolve(try bfuser.protocol.encode_notification(notification), enoent)?
+    assert NOTIFICATION_PAYLOAD_BYTES_MAX <= std.u32.MAX.to_u64()
+    assert bfuser.protocol.REPLY_HEADER_SIZE == 16
 }
 
-/// Callback adapter: flatten the frame bytes and hand them to a test or example.
-priv fn deliver_callback(
-    move prepared: Prepared,
+priv fn copy_flat_bytes(mut out: [u8], at: u64, src: [u8]) {
+    assert at <= out.len()
+    assert src.len() <= out.len() - at
+    let index: u64 = 0
+    while index < src.len() {
+        assert index < src.len()
+        assert at + index < out.len()
+        out[at + index] = src[index]
+        index += 1
+    }
+    assert index == src.len()
+    assert at <= out.len()
+}
+
+priv fn write_flat_header(
+    mut out: [u8],
+    total_len: u64,
+    code: bfuser.protocol.NotifyCode,
+) {
+    assert out.len() >= bfuser.protocol.REPLY_HEADER_SIZE
+    assert total_len >= bfuser.protocol.REPLY_HEADER_SIZE
+    assert total_len <= out.len()
+    assert total_len <= std.u32.MAX.to_u64()
+    let error = code.bits.to_i32()
+    assert error >= 0
+    assert error.to_u32() == code.bits
+    std.bytes.store_u32_le_slice(mut out, 0, total_len.to_u32())
+    std.bytes.store_u32_le_slice(mut out, 4, code.bits)
+    std.bytes.store_u64_le_slice(mut out, 8, 0)
+    assert std.bytes.load_u32_le(out, 0) == total_len.to_u32()
+    assert std.bytes.load_u32_le(out, 4) == code.bits
+    assert std.bytes.load_u64_le(out, 8) == 0
+}
+
+priv fn encode_poll_flat(
+    mut out: [u8],
+    handle: bfuser.filesystem.PollHandle,
+) -> u64 {
+    assert out.len() >= 24
+    assert NOTIFICATION_FRAME_BYTES_MAX >= 24
+    std.bytes.store_u64_le_slice(mut out, 16, handle.value)
+    write_flat_header(mut out, 24, bfuser.protocol.NotifyCode.POLL)
+    assert std.bytes.load_u64_le(out, 16) == handle.value
+    assert std.bytes.load_u32_le(out, 0) == 24
+    24
+}
+
+priv fn encode_inval_inode_flat(
+    mut out: [u8],
+    ino: bfuser.values.INodeNo,
+    offset: i64,
+    length: i64,
+) -> u64 {
+    assert out.len() >= 40
+    assert NOTIFICATION_FRAME_BYTES_MAX >= 40
+    std.bytes.store_u64_le_slice(mut out, 16, ino.value)
+    std.bytes.store_u64_le_slice(mut out, 24, offset.to_u64())
+    std.bytes.store_u64_le_slice(mut out, 32, length.to_u64())
+    write_flat_header(mut out, 40, bfuser.protocol.NotifyCode.INVAL_INODE)
+    assert std.bytes.load_u64_le(out, 16) == ino.value
+    assert std.bytes.load_u32_le(out, 0) == 40
+    40
+}
+
+priv fn encode_entry_flat(
+    mut out: [u8],
+    code: bfuser.protocol.NotifyCode,
+    parent: bfuser.values.INodeNo,
+    name: [u8],
+    flags: u32,
+) -> u64 fails { bfuser.protocol.EncodeError } {
+    if name.len() > std.u32.MAX.to_u64() {
+        fail bfuser.protocol.EncodeError.NameTooLong
+    }
+    assert name.len() <= std.u32.MAX.to_u64()
+    let total = 16 + 16 + name.len() + 1
+    assert total >= 33
+    if total > out.len() {
+        fail bfuser.protocol.EncodeError.MessageTooLarge
+    }
+    assert total <= out.len()
+    assert total <= std.u32.MAX.to_u64()
+    std.bytes.store_u64_le_slice(mut out, 16, parent.value)
+    std.bytes.store_u32_le_slice(mut out, 24, name.len().to_u32())
+    std.bytes.store_u32_le_slice(mut out, 28, flags)
+    copy_flat_bytes(mut out, 32, name)
+    out[32 + name.len()] = 0
+    write_flat_header(mut out, total, code)
+    assert out[32 + name.len()] == 0
+    assert std.bytes.load_u64_le(out, 16) == parent.value
+    total
+}
+
+priv fn encode_delete_flat(
+    mut out: [u8],
+    parent: bfuser.values.INodeNo,
+    child: bfuser.values.INodeNo,
+    name: [u8],
+) -> u64 fails { bfuser.protocol.EncodeError } {
+    if name.len() > std.u32.MAX.to_u64() {
+        fail bfuser.protocol.EncodeError.NameTooLong
+    }
+    assert name.len() <= std.u32.MAX.to_u64()
+    let total = 16 + 24 + name.len() + 1
+    assert total >= 41
+    if total > out.len() {
+        fail bfuser.protocol.EncodeError.MessageTooLarge
+    }
+    assert total <= out.len()
+    std.bytes.store_u64_le_slice(mut out, 16, parent.value)
+    std.bytes.store_u64_le_slice(mut out, 24, child.value)
+    std.bytes.store_u32_le_slice(mut out, 32, name.len().to_u32())
+    std.bytes.store_u32_le_slice(mut out, 36, 0)
+    copy_flat_bytes(mut out, 40, name)
+    out[40 + name.len()] = 0
+    write_flat_header(mut out, total, bfuser.protocol.NotifyCode.DELETE)
+    assert out[40 + name.len()] == 0
+    assert std.bytes.load_u64_le(out, 24) == child.value
+    total
+}
+
+priv fn encode_store_flat(
+    mut out: [u8],
+    ino: bfuser.values.INodeNo,
+    offset: u64,
+    data: [u8],
+) -> u64 fails { bfuser.protocol.EncodeError } {
+    if data.len() > std.u32.MAX.to_u64() {
+        fail bfuser.protocol.EncodeError.MessageTooLarge
+    }
+    assert data.len() <= std.u32.MAX.to_u64()
+    let total = 16 + 24 + data.len()
+    assert total >= 40
+    if total > out.len() {
+        fail bfuser.protocol.EncodeError.MessageTooLarge
+    }
+    assert total <= out.len()
+    std.bytes.store_u64_le_slice(mut out, 16, ino.value)
+    std.bytes.store_u64_le_slice(mut out, 24, offset)
+    std.bytes.store_u32_le_slice(mut out, 32, data.len().to_u32())
+    std.bytes.store_u32_le_slice(mut out, 36, 0)
+    copy_flat_bytes(mut out, 40, data)
+    write_flat_header(mut out, total, bfuser.protocol.NotifyCode.STORE)
+    assert std.bytes.load_u64_le(out, 16) == ino.value
+    assert std.bytes.load_u32_le(out, 0) == total.to_u32()
+    total
+}
+
+priv fn encode_prune_flat(
+    mut out: [u8],
+    inos: [bfuser.values.INodeNo],
+) -> u64 fails { bfuser.protocol.EncodeError } {
+    if inos.len() > std.u32.MAX.to_u64() {
+        fail bfuser.protocol.EncodeError.TooManyEntries
+    }
+    assert inos.len() <= std.u32.MAX.to_u64()
+    let total = 16 + 16 + inos.len() * 8
+    assert total >= 32
+    if total > out.len() {
+        fail bfuser.protocol.EncodeError.MessageTooLarge
+    }
+    assert total <= out.len()
+    std.bytes.store_u32_le_slice(mut out, 16, inos.len().to_u32())
+    std.bytes.store_u32_le_slice(mut out, 20, 0)
+    std.bytes.store_u64_le_slice(mut out, 24, 0)
+    let index: u64 = 0
+    while index < inos.len() {
+        assert index < inos.len()
+        std.bytes.store_u64_le_slice(mut out, 32 + index * 8, inos[index].value)
+        index += 1
+    }
+    write_flat_header(mut out, total, bfuser.protocol.NotifyCode.PRUNE)
+    assert index == inos.len()
+    assert std.bytes.load_u32_le(out, 16) == inos.len().to_u32()
+    total
+}
+
+priv fn encode_view_flat(
+    view: NotificationView,
+    mut out: [u8],
+) -> u64 fails { bfuser.protocol.EncodeError } {
+    assert out.len() >= bfuser.protocol.REPLY_HEADER_SIZE
+    assert out.len() <= NOTIFICATION_FRAME_BYTES_MAX
+    match view {
+        .Poll(handle) => encode_poll_flat(mut out, handle),
+        .InvalidateEntry { parent, name } => encode_entry_flat(
+            mut out,
+            bfuser.protocol.NotifyCode.INVAL_ENTRY,
+            parent,
+            name,
+            0,
+        )?,
+        .InvalidateInode { ino, offset, length } => {
+            encode_inval_inode_flat(mut out, ino, offset, length)
+        },
+        .Store { ino, offset, data } => {
+            encode_store_flat(mut out, ino, offset, data)?
+        },
+        .Delete { parent, child, name } => {
+            encode_delete_flat(mut out, parent, child, name)?
+        },
+        .ExpireEntry { parent, name } => encode_entry_flat(
+            mut out,
+            bfuser.protocol.NotifyCode.INVAL_ENTRY,
+            parent,
+            name,
+            bfuser.protocol.FUSE_EXPIRE_ONLY,
+        )?,
+        .IncEpoch => {
+            write_flat_header(mut out, 16, bfuser.protocol.NotifyCode.INC_EPOCH)
+            16
+        },
+        .Prune(inos) => encode_prune_flat(mut out, inos)?,
+        .Resend => {
+            write_flat_header(mut out, 16, bfuser.protocol.NotifyCode.RESEND)
+            16
+        },
+    }
+}
+
+priv fn deliver_flat_callback(
+    notifier: Notifier,
+    view: NotificationView,
     send: [u8] -> Result<(), std.sys.IoError>,
 ) -> () fails { NotifierError } {
-    let Prepared { frame, enoent } = move prepared
-    let bytes = frame.to_bytes()
-    match send(bytes) {
+    assert NOTIFICATION_FRAME_BYTES_MAX >= bfuser.protocol.REPLY_HEADER_SIZE
+    gate_notification(notifier, view)?
+    let out: [u8; 65_552] = [0; 65_552]
+    assert out.len() == NOTIFICATION_FRAME_BYTES_MAX
+    let encoded = try encode_view_flat(view, mut out)
+    let total = match encoded {
+        .Ok(total) => total,
+        .Err(error) => fail map_encode_error(error),
+    }
+    assert total >= bfuser.protocol.REPLY_HEADER_SIZE
+    assert total <= NOTIFICATION_FRAME_BYTES_MAX
+    let policy = notification_policy(view)
+    let sent = send(out[0..total])
+    match sent {
         .Ok(()) => (),
         .Err(error) => {
-            if ignore_enoent(enoent, is_enoent(error)) {
+            if ignore_enoent(policy, is_enoent(error)) {
                 return ()
             }
             fail NotifierError.Transport(error)
-        }
+        },
     }
+    assert total <= out.len()
 }
 
-/// Connection adapter: send the complete `ReplyFrame` through the session seam,
-/// preserving native errno values and frame parts without flattening.
-priv fn deliver_connection(
-    move prepared: Prepared,
+priv fn notification_payload_need(view: NotificationView) -> u64 {
+    let base = bfuser.protocol.ENCODE_FIXED_PAYLOAD_BYTES_MIN
+    assert base >= bfuser.protocol.INIT_OUT_SIZE
+    let result = match view {
+        .Poll(_) => 8,
+        .InvalidateInode { .. } => 24,
+        .InvalidateEntry { name, .. } => {
+            if name.len() > std.u32.MAX.to_u64() {
+                base
+            } else {
+                let need = 16 + name.len() + 1
+                assert need >= 17
+                need
+            }
+        },
+        .Store { data, .. } => {
+            if data.len() > std.u32.MAX.to_u64() {
+                base
+            } else {
+                let need = 24 + data.len()
+                assert need >= 24
+                need
+            }
+        },
+        .Delete { name, .. } => {
+            if name.len() > std.u32.MAX.to_u64() {
+                base
+            } else {
+                let need = 24 + name.len() + 1
+                assert need >= 25
+                need
+            }
+        },
+        .ExpireEntry { name, .. } => {
+            if name.len() > std.u32.MAX.to_u64() {
+                base
+            } else {
+                let need = 16 + name.len() + 1
+                assert need >= 17
+                need
+            }
+        },
+        .IncEpoch => 0,
+        .Prune(inos) => {
+            if inos.len() > std.u32.MAX.to_u64() {
+                base
+            } else {
+                let need = 16 + inos.len() * 8
+                assert need >= 16
+                need
+            }
+        },
+        .Resend => 0,
+    }
+    assert result <= std.u64.MAX - base
+    result
+}
+
+priv fn scratch_for_notification(
+    view: NotificationView,
+) -> bfuser.protocol.EncodeScratch {
+    let base = bfuser.protocol.ENCODE_FIXED_PAYLOAD_BYTES_MIN
+    let need = notification_payload_need(view)
+    assert NOTIFICATION_PAYLOAD_BYTES_MAX >= base
+    assert NOTIFICATION_PAYLOAD_BYTES_MAX <= std.u32.MAX.to_u64()
+    let bounded = if need < base {
+        base
+    } else if need > NOTIFICATION_PAYLOAD_BYTES_MAX {
+        NOTIFICATION_PAYLOAD_BYTES_MAX
+    } else {
+        need
+    }
+    assert bounded >= base
+    assert bounded <= NOTIFICATION_PAYLOAD_BYTES_MAX
+    let scratch = bfuser.protocol.EncodeScratch.with_capacities(bounded, 1)
+    assert scratch.payload_capacity == bounded
+    assert scratch.payload.len() == 0
+    scratch
+}
+
+priv fn deliver_scratch_callback(
+    notifier: Notifier,
+    mut scratch: bfuser.protocol.EncodeScratch,
+    view: NotificationView,
+    send: [u8] -> Result<(), std.sys.IoError>,
+) -> () fails { NotifierError } {
+    assert NOTIFICATION_FRAME_BYTES_MAX >= bfuser.protocol.REPLY_HEADER_SIZE
+    gate_notification(notifier, view)?
+    let out: [u8; 65_552] = [0; 65_552]
+    assert out.len() == NOTIFICATION_FRAME_BYTES_MAX
+    let encoded = try bfuser.protocol.encode_notification_view_flat(
+        mut scratch,
+        mut out,
+        view,
+    )
+    let total = match encoded {
+        .Ok(total) => total,
+        .Err(error) => fail map_encode_error(error),
+    }
+    assert total >= bfuser.protocol.REPLY_HEADER_SIZE
+    assert total <= NOTIFICATION_FRAME_BYTES_MAX
+    let policy = notification_policy(view)
+    let sent = send(out[0..total])
+    match sent {
+        .Ok(()) => (),
+        .Err(error) => {
+            if ignore_enoent(policy, is_enoent(error)) {
+                return ()
+            }
+            fail NotifierError.Transport(error)
+        },
+    }
+    assert total <= out.len()
+}
+
+priv fn deliver_gated_scratch_connection(
+    mut scratch: bfuser.protocol.EncodeScratch,
+    view: NotificationView,
 ) -> () needs { bfuser.session.Connection } fails { NotifierError } {
-    let Prepared { frame, enoent } = move prepared
-    let result: Result<(), bfuser.errno.Errno> = try bfuser.session.Connection.send(move frame)
+    let encoded = try bfuser.protocol.encode_notification_view_owned(
+        mut scratch,
+        view,
+    )
+    let owned = match encoded {
+        .Ok(frame) => frame,
+        .Err(error) => fail map_encode_error(error),
+    }
+    assert owned.unique.value == 0
+    assert owned.total_len >= bfuser.protocol.REPLY_HEADER_SIZE.to_u32()
+    let result: Result<(), bfuser.errno.Errno> =
+        try bfuser.session.Connection.send(move owned)
+    let policy = notification_policy(view)
     match result {
         .Ok(()) => (),
         .Err(error) => {
-            if ignore_enoent(enoent, error == bfuser.errno.Errno.ENOENT) {
+            if ignore_enoent(policy, error == bfuser.errno.Errno.ENOENT) {
                 return ()
             }
             fail NotifierError.Connection(error)
-        }
+        },
     }
 }
 
@@ -217,8 +686,8 @@ pub fn Notifier.poll(
     handle: bfuser.filesystem.PollHandle,
     send: [u8] -> Result<(), std.sys.IoError>,
 ) -> () fails { NotifierError } {
-    let prepared = prepare(notifier, .Poll(handle), .Preserve)?
-    deliver_callback(move prepared, send)?
+    let view = NotificationView.Poll(handle)
+    deliver_flat_callback(notifier, view, send)?
 }
 
 /// Wake a kernel poll handle through the session `Connection` without flattening the
@@ -227,8 +696,10 @@ pub fn Notifier.poll_connection(
     notifier: Notifier,
     handle: bfuser.filesystem.PollHandle,
 ) -> () needs { bfuser.session.Connection } fails { NotifierError } {
-    let prepared = prepare(notifier, .Poll(handle), .Preserve)?
-    deliver_connection(move prepared)?
+    let view = NotificationView.Poll(handle)
+    gate_notification(notifier, view)?
+    let scratch = scratch_for_notification(view)
+    deliver_gated_scratch_connection(mut scratch, view)?
 }
 
 /// Invalidate a named directory entry. Kernel `ENOENT` for an already absent cache
@@ -239,12 +710,8 @@ pub fn Notifier.inval_entry(
     name: [u8],
     send: [u8] -> Result<(), std.sys.IoError>,
 ) -> () fails { NotifierError } {
-    let prepared = prepare(
-        notifier,
-        .InvalidateEntry { parent, name: name.to_vec() },
-        .Ignore,
-    )?
-    deliver_callback(move prepared, send)?
+    let view = NotificationView.InvalidateEntry { parent, name }
+    deliver_flat_callback(notifier, view, send)?
 }
 
 /// Invalidate a named directory entry through the session `Connection`. Native
@@ -255,12 +722,10 @@ pub fn Notifier.inval_entry_connection(
     parent: bfuser.values.INodeNo,
     name: [u8],
 ) -> () needs { bfuser.session.Connection } fails { NotifierError } {
-    let prepared = prepare(
-        notifier,
-        .InvalidateEntry { parent, name: name.to_vec() },
-        .Ignore,
-    )?
-    deliver_connection(move prepared)?
+    let view = NotificationView.InvalidateEntry { parent, name }
+    gate_notification(notifier, view)?
+    let scratch = scratch_for_notification(view)
+    deliver_gated_scratch_connection(mut scratch, view)?
 }
 
 /// Invalidate cached inode attributes or a data range. Kernel `ENOENT` for an absent
@@ -272,12 +737,8 @@ pub fn Notifier.inval_inode(
     length: i64,
     send: [u8] -> Result<(), std.sys.IoError>,
 ) -> () fails { NotifierError } {
-    let prepared = prepare(
-        notifier,
-        .InvalidateInode { ino, offset, length },
-        .Ignore,
-    )?
-    deliver_callback(move prepared, send)?
+    let view = NotificationView.InvalidateInode { ino, offset, length }
+    deliver_flat_callback(notifier, view, send)?
 }
 
 /// Invalidate cached inode attributes or a data range through the session
@@ -288,12 +749,10 @@ pub fn Notifier.inval_inode_connection(
     offset: i64,
     length: i64,
 ) -> () needs { bfuser.session.Connection } fails { NotifierError } {
-    let prepared = prepare(
-        notifier,
-        .InvalidateInode { ino, offset, length },
-        .Ignore,
-    )?
-    deliver_connection(move prepared)?
+    let view = NotificationView.InvalidateInode { ino, offset, length }
+    gate_notification(notifier, view)?
+    let scratch = scratch_for_notification(view)
+    deliver_gated_scratch_connection(mut scratch, view)?
 }
 
 /// Update the kernel's cached copy of an inode's data at `offset`. Upstream treats an
@@ -305,12 +764,8 @@ pub fn Notifier.store(
     data: [u8],
     send: [u8] -> Result<(), std.sys.IoError>,
 ) -> () fails { NotifierError } {
-    let prepared = prepare(
-        notifier,
-        .Store { ino, offset, data: data.to_vec() },
-        .Ignore,
-    )?
-    deliver_callback(move prepared, send)?
+    let view = NotificationView.Store { ino, offset, data }
+    deliver_flat_callback(notifier, view, send)?
 }
 
 /// Update the kernel's cached inode data through the session `Connection`. Native
@@ -321,12 +776,10 @@ pub fn Notifier.store_connection(
     offset: u64,
     data: [u8],
 ) -> () needs { bfuser.session.Connection } fails { NotifierError } {
-    let prepared = prepare(
-        notifier,
-        .Store { ino, offset, data: data.to_vec() },
-        .Ignore,
-    )?
-    deliver_connection(move prepared)?
+    let view = NotificationView.Store { ino, offset, data }
+    gate_notification(notifier, view)?
+    let scratch = scratch_for_notification(view)
+    deliver_gated_scratch_connection(mut scratch, view)?
 }
 
 /// Invalidate a name and inform deletion watchers. Kernel `ENOENT` for an absent
@@ -338,12 +791,8 @@ pub fn Notifier.delete(
     name: [u8],
     send: [u8] -> Result<(), std.sys.IoError>,
 ) -> () fails { NotifierError } {
-    let prepared = prepare(
-        notifier,
-        .Delete { parent, child, name: name.to_vec() },
-        .Ignore,
-    )?
-    deliver_callback(move prepared, send)?
+    let view = NotificationView.Delete { parent, child, name }
+    deliver_flat_callback(notifier, view, send)?
 }
 
 /// Invalidate a name and inform deletion watchers through the session `Connection`.
@@ -354,12 +803,10 @@ pub fn Notifier.delete_connection(
     child: bfuser.values.INodeNo,
     name: [u8],
 ) -> () needs { bfuser.session.Connection } fails { NotifierError } {
-    let prepared = prepare(
-        notifier,
-        .Delete { parent, child, name: name.to_vec() },
-        .Ignore,
-    )?
-    deliver_connection(move prepared)?
+    let view = NotificationView.Delete { parent, child, name }
+    gate_notification(notifier, view)?
+    let scratch = scratch_for_notification(view)
+    deliver_gated_scratch_connection(mut scratch, view)?
 }
 
 /// Expire a named entry instead of detaching it. Requires the kernel's
@@ -370,12 +817,8 @@ pub fn Notifier.expire_entry(
     name: [u8],
     send: [u8] -> Result<(), std.sys.IoError>,
 ) -> () fails { NotifierError } {
-    let prepared = prepare(
-        notifier,
-        .ExpireEntry { parent, name: name.to_vec() },
-        .Ignore,
-    )?
-    deliver_callback(move prepared, send)?
+    let view = NotificationView.ExpireEntry { parent, name }
+    deliver_flat_callback(notifier, view, send)?
 }
 
 /// Expire a named entry through the session `Connection`. Requires the kernel's
@@ -385,12 +828,10 @@ pub fn Notifier.expire_entry_connection(
     parent: bfuser.values.INodeNo,
     name: [u8],
 ) -> () needs { bfuser.session.Connection } fails { NotifierError } {
-    let prepared = prepare(
-        notifier,
-        .ExpireEntry { parent, name: name.to_vec() },
-        .Ignore,
-    )?
-    deliver_connection(move prepared)?
+    let view = NotificationView.ExpireEntry { parent, name }
+    gate_notification(notifier, view)?
+    let scratch = scratch_for_notification(view)
+    deliver_gated_scratch_connection(mut scratch, view)?
 }
 
 /// Lazily refresh every cached entry by incrementing the connection epoch. Requires an
@@ -399,8 +840,7 @@ pub fn Notifier.inc_epoch(
     notifier: Notifier,
     send: [u8] -> Result<(), std.sys.IoError>,
 ) -> () fails { NotifierError } {
-    let prepared = prepare(notifier, .IncEpoch, .Preserve)?
-    deliver_callback(move prepared, send)?
+    deliver_flat_callback(notifier, .IncEpoch, send)?
 }
 
 /// Increment the connection epoch through the session `Connection`. Requires an ABI
@@ -408,8 +848,9 @@ pub fn Notifier.inc_epoch(
 pub fn Notifier.inc_epoch_connection(
     notifier: Notifier,
 ) -> () needs { bfuser.session.Connection } fails { NotifierError } {
-    let prepared = prepare(notifier, .IncEpoch, .Preserve)?
-    deliver_connection(move prepared)?
+    gate_notification(notifier, .IncEpoch)?
+    let scratch = scratch_for_notification(.IncEpoch)
+    deliver_gated_scratch_connection(mut scratch, .IncEpoch)?
 }
 
 /// Ask the kernel to evict or forget the given unused inodes. Requires an ABI of at
@@ -419,8 +860,7 @@ pub fn Notifier.prune(
     inos: [bfuser.values.INodeNo],
     send: [u8] -> Result<(), std.sys.IoError>,
 ) -> () fails { NotifierError } {
-    let prepared = prepare(notifier, .Prune(inos.to_vec()), .Preserve)?
-    deliver_callback(move prepared, send)?
+    deliver_flat_callback(notifier, .Prune(inos), send)?
 }
 
 /// Ask the kernel to evict or forget unused inodes through the session `Connection`.
@@ -430,8 +870,10 @@ pub fn Notifier.prune_connection(
     notifier: Notifier,
     inos: [bfuser.values.INodeNo],
 ) -> () needs { bfuser.session.Connection } fails { NotifierError } {
-    let prepared = prepare(notifier, .Prune(inos.to_vec()), .Preserve)?
-    deliver_connection(move prepared)?
+    let view = NotificationView.Prune(inos)
+    gate_notification(notifier, view)?
+    let scratch = scratch_for_notification(view)
+    deliver_gated_scratch_connection(mut scratch, view)?
 }
 
 /// Ask the kernel to send every unanswered request again. Requires the kernel's
@@ -443,8 +885,7 @@ pub fn Notifier.resend(
     notifier: Notifier,
     send: [u8] -> Result<(), std.sys.IoError>,
 ) -> () fails { NotifierError } {
-    let prepared = prepare(notifier, .Resend, .Preserve)?
-    deliver_callback(move prepared, send)?
+    deliver_flat_callback(notifier, .Resend, send)?
 }
 
 /// Ask the kernel to resend unanswered requests through the session `Connection`.
@@ -454,30 +895,37 @@ pub fn Notifier.resend(
 pub fn Notifier.resend_connection(
     notifier: Notifier,
 ) -> () needs { bfuser.session.Connection } fails { NotifierError } {
-    let prepared = prepare(notifier, .Resend, .Preserve)?
-    deliver_connection(move prepared)?
+    gate_notification(notifier, .Resend)?
+    let scratch = scratch_for_notification(.Resend)
+    deliver_gated_scratch_connection(mut scratch, .Resend)?
 }
 
 /// A pending poll handle paired with notifier state for its connection, matching
-/// upstream `PollNotifier`. The instance can be cloned; `notify` consumes the instance
-/// it is called on.
-@derive(Eq)
+/// upstream `PollNotifier`. The instance can be copied or cloned; `notify` consumes
+/// the instance it is called on.
+@derive(Copy, Eq)
 pub struct PollNotifier {
     priv poll_handle: bfuser.filesystem.PollHandle,
     priv notifier: Notifier,
 }
 
-/// Pair a kernel poll handle with a clone of `notifier`'s gates.
+/// Pair a kernel poll handle with a copy of `notifier`'s gates.
 pub fn PollNotifier.new(
     handle: bfuser.filesystem.PollHandle,
     notifier: Notifier,
 ) -> PollNotifier {
-    PollNotifier { poll_handle: handle, notifier: notifier.clone() }
+    let result = PollNotifier { poll_handle: handle, notifier }
+    assert result.poll_handle == handle
+    assert result.notifier == notifier
+    result
 }
 
 /// The kernel poll handle associated with this notifier wrapper.
 pub fn PollNotifier.handle(poll_notifier: PollNotifier) -> bfuser.filesystem.PollHandle {
-    poll_notifier.poll_handle
+    let result = poll_notifier.poll_handle
+    assert result == poll_notifier.poll_handle
+    assert result.value == poll_notifier.poll_handle.value
+    result
 }
 
 /// Wake the associated poll handle, consuming this wrapper instance.
@@ -485,6 +933,7 @@ pub fn PollNotifier.notify(
     move poll_notifier: PollNotifier,
     send: [u8] -> Result<(), std.sys.IoError>,
 ) -> () fails { NotifierError } {
+    assert poll_notifier.poll_handle == PollNotifier.handle(poll_notifier)
     Notifier.poll(poll_notifier.notifier, poll_notifier.poll_handle, send)?
 }
 
@@ -493,5 +942,144 @@ pub fn PollNotifier.notify(
 pub fn PollNotifier.notify_connection(
     move poll_notifier: PollNotifier,
 ) -> () needs { bfuser.session.Connection } fails { NotifierError } {
+    assert poll_notifier.poll_handle == PollNotifier.handle(poll_notifier)
     Notifier.poll_connection(poll_notifier.notifier, poll_notifier.poll_handle)?
+}
+
+namespace bfuser.protocol
+
+priv fn encode_notification_view_owned(
+    mut scratch: EncodeScratch,
+    view: bfuser.notifier.NotificationView,
+) -> ReplyFrame fails { EncodeError } {
+    assert ENCODE_PAYLOAD_BYTES_MAX == bfuser.notifier.NOTIFICATION_PAYLOAD_BYTES_MAX
+    assert REPLY_HEADER_SIZE == 16
+    let frame = match view {
+        .Poll(handle) => encode_notification_scratch(mut scratch, .Poll(handle))?,
+        .InvalidateEntry { parent, name } => encode_entry_notification_scratch(
+            mut scratch,
+            NotifyCode.INVAL_ENTRY,
+            parent,
+            name,
+            0,
+        )?,
+        .InvalidateInode { ino, offset, length } => encode_notification_scratch(
+            mut scratch,
+            .InvalidateInode { ino, offset, length },
+        )?,
+        .Store { ino, offset, data } => encode_store_notification_scratch(
+            mut scratch,
+            ino,
+            offset,
+            data,
+        )?,
+        .Delete { parent, child, name } => encode_delete_notification_scratch(
+            mut scratch,
+            parent,
+            child,
+            name,
+        )?,
+        .ExpireEntry { parent, name } => encode_entry_notification_scratch(
+            mut scratch,
+            NotifyCode.INVAL_ENTRY,
+            parent,
+            name,
+            FUSE_EXPIRE_ONLY,
+        )?,
+        .IncEpoch => encode_notification_scratch(mut scratch, .IncEpoch)?,
+        .Prune(inos) => encode_prune_notification_scratch(mut scratch, inos)?,
+        .Resend => encode_notification_scratch(mut scratch, .Resend)?,
+    }
+    let owned = own_encoded_frame(frame)
+    assert owned.unique.value == 0
+    assert owned.total_len >= REPLY_HEADER_SIZE.to_u32()
+    assert owned.parts.len() >= 1
+    assert owned.parts.len() <= MAX_IOVECS
+    owned
+}
+
+priv fn copy_encoded_notification(
+    frame: EncodedFrame,
+    mut out: [u8],
+) -> u64 fails { EncodeError } {
+    let total_len = frame.total_len.to_u64()
+    assert total_len >= REPLY_HEADER_SIZE
+    assert frame.unique.value == 0
+    if total_len > out.len() {
+        fail EncodeError.MessageTooLarge
+    }
+    assert total_len <= out.len()
+    let count = frame.part_count()
+    assert count >= 1
+    assert count <= MAX_IOVECS
+    let parts = frame.parts()
+    let cursor: u64 = 0
+    let index: u64 = 0
+    while index < count {
+        assert index < count
+        assert cursor <= total_len
+        let part = parts[index]
+        assert part.len() <= total_len - cursor
+        let byte_index: u64 = 0
+        while byte_index < part.len() {
+            assert byte_index < part.len()
+            assert cursor + byte_index < out.len()
+            out[cursor + byte_index] = part[byte_index]
+            byte_index += 1
+        }
+        cursor += part.len()
+        index += 1
+    }
+    assert cursor == total_len
+    assert index == count
+    total_len
+}
+
+priv fn encode_notification_view_flat(
+    mut scratch: EncodeScratch,
+    mut out: [u8],
+    view: bfuser.notifier.NotificationView,
+) -> u64 fails { EncodeError } {
+    assert REPLY_HEADER_SIZE == 16
+    assert out.len() >= REPLY_HEADER_SIZE
+    let frame = match view {
+        .Poll(handle) => encode_notification_scratch(mut scratch, .Poll(handle))?,
+        .InvalidateEntry { parent, name } => encode_entry_notification_scratch(
+            mut scratch,
+            NotifyCode.INVAL_ENTRY,
+            parent,
+            name,
+            0,
+        )?,
+        .InvalidateInode { ino, offset, length } => encode_notification_scratch(
+            mut scratch,
+            .InvalidateInode { ino, offset, length },
+        )?,
+        .Store { ino, offset, data } => encode_store_notification_scratch(
+            mut scratch,
+            ino,
+            offset,
+            data,
+        )?,
+        .Delete { parent, child, name } => encode_delete_notification_scratch(
+            mut scratch,
+            parent,
+            child,
+            name,
+        )?,
+        .ExpireEntry { parent, name } => encode_entry_notification_scratch(
+            mut scratch,
+            NotifyCode.INVAL_ENTRY,
+            parent,
+            name,
+            FUSE_EXPIRE_ONLY,
+        )?,
+        .IncEpoch => encode_notification_scratch(mut scratch, .IncEpoch)?,
+        .Prune(inos) => encode_prune_notification_scratch(mut scratch, inos)?,
+        .Resend => encode_notification_scratch(mut scratch, .Resend)?,
+    }
+    let total = copy_encoded_notification(frame, mut out)?
+    assert total >= REPLY_HEADER_SIZE
+    assert total <= out.len()
+    total
 }
