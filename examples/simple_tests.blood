@@ -1273,7 +1273,7 @@ test "simple init negotiates killpriv, POSIX ACL, and idmap capabilities with mo
             let created = bfuser.filesystem.Filesystem.mknod(root_request(), creation(bfuser.values.INodeNo.ROOT, 0o4755, 0), std.bytes.of_str("demoted"), .RegularFile, 0)?
             assert created.attr.perm.bits == 0o0755
         }
-        let acl_state = Shared.new_mutex(SimpleState.configure_mount_features(SimpleState.new(), false, true))
+        let acl_state = Shared.new_mutex(SimpleState.configure_mount_features(SimpleState.new(), SimpleMountFeatures { idmapped: false, posix_acl: true }))
         defer Shared.release_mutex(move acl_state)
         provide { Filesystem.Simple(Shared.share(acl_state)) } {
             let offered = bfuser.filesystem.DEFAULT_INIT_FLAGS
@@ -1308,7 +1308,7 @@ test "simple init negotiates killpriv, POSIX ACL, and idmap capabilities with mo
                 .Err(error) => assert error.native_errno == .Some(bfuser.errno.Errno.EOPNOTSUPP),
             }
         }
-        let idmap_state = Shared.new_mutex(SimpleState.configure_mount_features(SimpleState.new(), true, false))
+        let idmap_state = Shared.new_mutex(SimpleState.configure_mount_features(SimpleState.new(), SimpleMountFeatures { idmapped: true, posix_acl: false }))
         defer Shared.release_mutex(move idmap_state)
         provide { Filesystem.Simple(Shared.share(idmap_state)) } {
             let offered = bfuser.filesystem.DEFAULT_INIT_FLAGS
@@ -1369,7 +1369,7 @@ test "simple init negotiates killpriv, POSIX ACL, and idmap capabilities with mo
 
 test "simple POSIX ACLs inherit from default ACLs, update mode bits, and follow chmod" {
     provide { std.sys.MemFs } {
-        let state = Shared.new_mutex(SimpleState.configure_mount_features(SimpleState.new(), false, true))
+        let state = Shared.new_mutex(SimpleState.configure_mount_features(SimpleState.new(), SimpleMountFeatures { idmapped: false, posix_acl: true }))
         defer Shared.release_mutex(move state)
         provide { Filesystem.Simple(Shared.share(state)) } {
             let req = root_request()

@@ -1568,7 +1568,7 @@ test "persistent simple layer reloads mknod, xattrs, ACLs, fallocate, copy_file_
             let loaded = bfuser.examples.simple.SimpleState.load_persistent("/ext-data", false)?
             let (initial, lock) = move loaded
             defer std.sys.Fs.Lock.release(move lock)
-            let initial = bfuser.examples.simple.SimpleState.configure_mount_features(initial, false, true)
+            let initial = bfuser.examples.simple.SimpleState.configure_mount_features(initial, bfuser.examples.simple.SimpleMountFeatures { idmapped: false, posix_acl: true })
             let state = Shared.new_mutex(initial)
             defer Shared.release_mutex(move state)
             provide { bfuser.examples.simple.Filesystem.PersistentSimple(Shared.share(state), "/ext-data") } {
@@ -1621,7 +1621,7 @@ test "persistent simple layer reloads mknod, xattrs, ACLs, fallocate, copy_file_
         let reopened = bfuser.examples.simple.SimpleState.load_persistent("/ext-data", false)?
         let (initial, lock) = move reopened
         defer std.sys.Fs.Lock.release(move lock)
-        let initial = bfuser.examples.simple.SimpleState.configure_mount_features(initial, false, true)
+        let initial = bfuser.examples.simple.SimpleState.configure_mount_features(initial, bfuser.examples.simple.SimpleMountFeatures { idmapped: false, posix_acl: true })
         let state = Shared.new_mutex(initial)
         defer Shared.release_mutex(move state)
         provide { bfuser.examples.simple.Filesystem.PersistentSimple(Shared.share(state), "/ext-data") } {
@@ -1719,7 +1719,7 @@ test "persistent simple layer replays extended log records after remount" {
             let loaded = bfuser.examples.simple.SimpleState.load_persistent("/ext-log", false)?
             let (initial, lock) = move loaded
             defer std.sys.Fs.Lock.release(move lock)
-            let initial = bfuser.examples.simple.SimpleState.configure_mount_features(initial, false, true)
+            let initial = bfuser.examples.simple.SimpleState.configure_mount_features(initial, bfuser.examples.simple.SimpleMountFeatures { idmapped: false, posix_acl: true })
             let state = Shared.new_mutex(initial)
             defer Shared.release_mutex(move state)
             provide { bfuser.examples.simple.Filesystem.PersistentSimple(Shared.share(state), "/ext-log") } {
@@ -1774,7 +1774,7 @@ test "persistent simple layer replays extended log records after remount" {
         let reopened = bfuser.examples.simple.SimpleState.load_persistent("/ext-log", false)?
         let (initial, lock) = move reopened
         defer std.sys.Fs.Lock.release(move lock)
-        let initial = bfuser.examples.simple.SimpleState.configure_mount_features(initial, false, true)
+        let initial = bfuser.examples.simple.SimpleState.configure_mount_features(initial, bfuser.examples.simple.SimpleMountFeatures { idmapped: false, posix_acl: true })
         let state = Shared.new_mutex(initial)
         defer Shared.release_mutex(move state)
         provide { bfuser.examples.simple.Filesystem.PersistentSimple(Shared.share(state), "/ext-log") } {

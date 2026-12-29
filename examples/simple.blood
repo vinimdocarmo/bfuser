@@ -248,10 +248,20 @@ pub struct SimpleState {
     priv content_dir: str = "",
 }
 
+/// Kernel-checked mount access features configured before serving.
+@derive(Copy, Eq)
+pub struct SimpleMountFeatures {
+    pub idmapped: bool,
+    pub posix_acl: bool,
+}
+
 /// Configure mount-time kernel-checked access features before serving.
-pub fn SimpleState.configure_mount_features(move state: SimpleState, idmapped: bool, posix_acl: bool) -> SimpleState {
-    state.idmapped = idmapped
-    state.posix_acl = posix_acl
+pub fn SimpleState.configure_mount_features(
+    move state: SimpleState,
+    features: SimpleMountFeatures,
+) -> SimpleState {
+    state.idmapped = features.idmapped
+    state.posix_acl = features.posix_acl
     state
 }
 
