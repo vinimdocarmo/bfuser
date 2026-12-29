@@ -75,3 +75,15 @@ test "Blood system I/O errors convert to Linux errno" {
     assert Errno.from_io_error(not_permitted).code() == 1
     assert Errno.from_io_error(raw).code() == 95
 }
+
+test "errno conversions keep codes positive at integer bounds" {
+    assert Errno.from_i32(1).code() > 0
+    assert Errno.from_i32(std.i32.MAX).code() == std.i32.MAX
+    let raw_max = Errno.from_io_parts(.Some(std.i32.MAX), .Other)
+    assert raw_max.code() == std.i32.MAX
+    assert Errno.from_io_parts(.Some(-7), .NotFound) == Errno.EIO
+    let zero = std.sys.IoError { kind: .Other { code: 0 }, path: "" }
+    assert Errno.from_io_error(zero) == Errno.EIO
+    let raw_negative = std.sys.IoError { kind: .Other { code: -3 }, path: "" }
+    assert Errno.from_io_error(raw_negative) == Errno.EIO
+}
