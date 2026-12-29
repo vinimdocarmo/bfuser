@@ -136,3 +136,36 @@ test "session ACLs map only non-owner modes to allow_other" {
     assert acl_mount_option(.All) == .Some("allow_other")
     assert acl_mount_option(.RootAndOwner) == .Some("allow_other")
 }
+
+test "validate_config rejects conflicts and invalid option values" {
+    let conflicting: Vec<MountOption> = []
+    conflicting.push(.Dev)
+    conflicting.push(.NoDev)
+    let conflict_result = try validate_config(config_with(conflicting))
+    assert conflict_result.err() == .Some(bfuser.errno.Errno.EINVAL)
+
+    let invalid: Vec<MountOption> = []
+    invalid.push(.Custom("bad,value"))
+    let value_result = try validate_config(config_with(invalid))
+    assert value_result.err() == .Some(bfuser.errno.Errno.EINVAL)
+
+    let clean: Vec<MountOption> = []
+    clean.push(.FsName("name"))
+    clean.push(.NoDev)
+    validate_config(config_with(clean))?
+    let defaults = Config.default()
+    validate_config(defaults)?
+    assert defaults.acl is .Owner
+    assert defaults.n_threads is .None
+    assert !defaults.clone_fd
+    assert defaults.mount_options.is_empty()
+}
+
+test "writev scratch starts empty and clears back to zero" {
+    let scratch = WritevScratch.new()
+    assert scratch.count() == 0
+    assert scratch.total_bytes() == 0
+    scratch.clear()
+    assert scratch.count() == 0
+    assert scratch.total_bytes() == 0
+}

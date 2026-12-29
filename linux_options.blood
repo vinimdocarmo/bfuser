@@ -23,6 +23,12 @@ pub const MS_NOATIME: u64 = 1024
 /// Linux `umount2(2)` lazy detach flag.
 pub const MNT_DETACH: i32 = 2
 
+priv const BYTE_NUL: u8 = 0
+priv const BYTE_COMMA: u8 = 44
+priv const BYTE_BACKSLASH: u8 = 92
+priv const KERNEL_FLAGS_MASK: u64 = MS_RDONLY | MS_NOSUID | MS_NODEV | MS_NOEXEC
+    | MS_SYNCHRONOUS | MS_DIRSYNC | MS_NOATIME
+
 /// The mount option that carries a session ACL. Linux understands only `allow_other`;
 /// `RootAndOwner` adds caller filtering above the kernel mount.
 pub fn acl_mount_option(acl: SessionAcl) -> Option<str> {
@@ -53,35 +59,60 @@ priv fn conflicts_with(option: MountOption) -> Option<MountOption> {
 
 /// Refuses contradictory paired mount flags before any syscall is made.
 pub fn check_option_conflicts(config: view Config) -> () fails { bfuser.errno.Errno } {
-    for option in config.mount_options {
-        let opposite = conflicts_with(option)
+    let options = config.mount_options.view_of()
+    let count = options.len()
+    assert count == config.mount_options.len()
+    for i in 0..count {
+        assert i < count
+        let opposite = conflicts_with(options[i])
         if opposite is .Some(other) {
-            for candidate in config.mount_options {
-                if candidate == other {
+            for j in 0..count {
+                assert j < count
+                if options[j] == other {
                     fail bfuser.errno.Errno.EINVAL
                 }
             }
         }
     }
+    assert count == config.mount_options.len()
     ()
 }
 
 priv fn has_byte(value: str, wanted: u8) -> bool {
-    for i in 0..value.len() {
+    let count = value.len()
+    assert count == value.len()
+    for i in 0..count {
+        assert i < count
         if value.byte(i) == wanted {
+            assert i < count
             return true
         }
     }
+    assert count == value.len()
     false
 }
 
-priv fn check_option_value(value: str, comma_and_backslash: bool) -> () fails { bfuser.errno.Errno } {
-    if has_byte(value, 0) {
+/// Check one named option value for NUL and, when required, list separators.
+priv fn check_option_value(
+    value: str,
+    comma_and_backslash: bool,
+) -> () fails { bfuser.errno.Errno } {
+    if has_byte(value, BYTE_NUL) {
         fail bfuser.errno.Errno.EINVAL
     }
-    if comma_and_backslash && (has_byte(value, ',') || has_byte(value, '\\')) {
+    assert !has_byte(value, BYTE_NUL)
+    if !comma_and_backslash {
+        assert !has_byte(value, BYTE_NUL)
+        return ()
+    }
+    if has_byte(value, BYTE_COMMA) {
         fail bfuser.errno.Errno.EINVAL
     }
+    if has_byte(value, BYTE_BACKSLASH) {
+        fail bfuser.errno.Errno.EINVAL
+    }
+    assert !has_byte(value, BYTE_COMMA)
+    assert !has_byte(value, BYTE_BACKSLASH)
     ()
 }
 
@@ -89,21 +120,30 @@ priv fn check_option_value(value: str, comma_and_backslash: bool) -> () fails { 
 /// verbatim and the helper path escapes it. Every other named value reaches a comma
 /// separated list without escaping, so NUL, comma, and backslash are refused.
 pub fn check_option_values(options: [MountOption]) -> () fails { bfuser.errno.Errno } {
-    for option in options {
-        match option {
+    let count = options.len()
+    assert count == options.len()
+    for i in 0..count {
+        assert i < count
+        match options[i] {
             .FsName(value) => check_option_value(value, false)?,
             .Subtype(value) => check_option_value(value, true)?,
             .Custom(value) => check_option_value(value, true)?,
             _ => {}
         }
     }
+    assert count == options.len()
     ()
 }
 
 /// Validate all mount options at the mount boundary.
 pub fn validate_config(config: view Config) -> () fails { bfuser.errno.Errno } {
+    let count = config.mount_options.len()
+    assert count == config.mount_options.len()
     check_option_conflicts(config)?
+    assert config.mount_options.len() == count
     check_option_values(config.mount_options)?
+    assert config.mount_options.len() == count
+    ()
 }
 
 /// Format an option for the verbatim kernel option list.
@@ -131,14 +171,27 @@ pub fn option_to_string(option: MountOption) -> str {
 }
 
 priv fn escape_option_value(value: str) -> str {
-    value.replace("\\", "\\\\").replace(",", "\\,")
+    let count = value.len()
+    assert count <= std.u64.MAX / 2u64
+    let escaped = value.replace("\\", "\\\\").replace(",", "\\,")
+    assert escaped.len() >= count
+    assert escaped.len() <= count * 2u64
+    escaped
+}
+
+priv fn escaped_fsname(name: str) -> str {
+    let escaped = escape_option_value(name)
+    assert escaped.len() >= name.len()
+    let out = "fsname=${escaped}"
+    assert out.len() > escaped.len()
+    out
 }
 
 /// Format an option for a `fusermount` helper, which decodes backslash escapes in
 /// `fsname` and `subtype`.
 pub fn option_to_escaped_string(option: MountOption) -> str {
     match option {
-        .FsName(name) => "fsname=${escape_option_value(name)}",
+        .FsName(name) => escaped_fsname(name),
         other => option_to_string(other),
     }
 }
@@ -156,7 +209,7 @@ pub fn option_group(option: MountOption) -> MountOptionGroup {
 /// Convert a kernel-flag option into its `mount(2)` bit. Options that clear a kernel
 /// default map to `0`; options outside the kernel-flag group fail with `EINVAL`.
 pub fn option_to_flag(option: MountOption) -> u64 fails { bfuser.errno.Errno } {
-    match option {
+    let flag = match option {
         .Dev => 0,
         .NoDev => MS_NODEV,
         .Suid => 0,
@@ -171,5 +224,8 @@ pub fn option_to_flag(option: MountOption) -> u64 fails { bfuser.errno.Errno } {
         .Sync => MS_SYNCHRONOUS,
         .DirSync => MS_DIRSYNC,
         _ => fail bfuser.errno.Errno.EINVAL,
-    }
+    };
+    assert flag <= MS_NOATIME
+    assert (flag & ~KERNEL_FLAGS_MASK) == 0
+    flag
 }
