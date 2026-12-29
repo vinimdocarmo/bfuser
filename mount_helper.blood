@@ -657,19 +657,17 @@ pub fn reap_async(pid: i32) -> () needs { Native } fails { std.os.Errno } {
 }
 
 @c_fn("bfuser_mount_helper_reap_entry")
-fn reap_entry(pid: u64) -> u64 {
-    provide { Native } {
-        let status = std.sys.SpawnStatus { value: 0 }
-        loop {
-            let _ = try { Native.waitpid(pid.to_i32(), mut status, 0)? } catch {
-                e => {
-                    if e.code == std.os.EINTR {
-                        continue
-                    }
-                    return 0
-                },
-            }
-            return 0
+fn reap_entry(pid: u64) -> u64 needs { Native } {
+    let status = std.sys.SpawnStatus { value: 0 }
+    loop {
+        let _ = try { Native.waitpid(pid.to_i32(), mut status, 0)? } catch {
+            e => {
+                if e.code == std.os.EINTR {
+                    continue
+                }
+                return 0
+            },
         }
+        return 0
     }
 }
