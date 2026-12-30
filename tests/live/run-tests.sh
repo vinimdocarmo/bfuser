@@ -315,6 +315,23 @@ case "${1:-}" in
 esac
 EOF
 
+cat > "$MOCKBIN/timeout" <<'EOF'
+#!/usr/bin/env bash
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --signal=*|--kill-after=*)
+            shift
+            ;;
+        *)
+            break
+            ;;
+    esac
+done
+[ $# -ge 1 ] || exit 125
+shift
+exec "$@"
+EOF
+
 cat > "$MOCKBIN/tee" <<'EOF'
 #!/usr/bin/env bash
 if [ "${MOCK_TEE_FAIL:-0}" = "1" ]; then
@@ -394,7 +411,7 @@ if [ "${MOCK_CHECK_PAUSE_TAG:-}" = "$tag" ]; then
     printf 'before-pause %s\n' "$tag"
     printf 'partial phase %s\n' "$tag" > "$results_base/generic/${tag}.partial"
     printf 'paused %s\n' "$tag" > "${MOCK_CHECK_READY_FILE:?}"
-    while :; do sleep 1; done
+    while :; do :; done
 fi
 case "$tag" in
     main) exit "${MOCK_CHECK_EXIT_MAIN:-0}" ;;
@@ -825,6 +842,7 @@ if ! wait_for_file "$signal_ready" "$signal_pid"; then
     cat "$TMP_ROOT/signal-main.out" >&2 || true
     fail "signal test mock phase never became ready"
 fi
+sleep 0.1
 kill -TERM "$signal_pid" 2>/dev/null || true
 kill -TERM "$signal_pid" 2>/dev/null || true
 set +u
@@ -1231,8 +1249,8 @@ assert_contains "$(cat "$ci_ok_logs/metadata.txt")" "fuse_helper_version=fusermo
 assert_contains "$(cat "$ci_ok_logs/metadata.txt")" "privilege=uid=0 euid=0 cap_eff=000001ffffffffff" "live CI privilege metadata"
 assert_contains "$(cat "$ci_ok_logs/metadata.txt")" "mount_permission=ok" "live CI mount probe metadata"
 assert_contains "$(cat "$ci_ok_logs/metadata.txt")" "fuse_filesystem=nodev fuse" "live CI FUSE filesystem metadata"
-assert_contains "$(cat "$ci_ok_logs/metadata.txt")" "posix_suites_status=pjdfstest-separate;fuse-xfstests-not-run" "live CI POSIX status separate"
-assert_contains "$(cat "$ci_ok_logs/metadata.txt")" "posix_suites_reason=pjdfstest bound in the separate pjdfstest CI step" "live CI POSIX reason current"
+assert_contains "$(cat "$ci_ok_logs/metadata.txt")" "posix_suites_status=pjdfstest-separate;fuse-xfstests-separate" "live CI POSIX status separate"
+assert_contains "$(cat "$ci_ok_logs/metadata.txt")" "posix_suites_reason=pjdfstest and fuse-xfstests are bound in separate required CI steps" "live CI POSIX reason current"
 assert_contains "$(cat "$ci_ok_logs/posix-suites.txt")" "suite=pjdfstest status=separate-pjdfstest-step" "live CI pjdfstest status separate"
 assert_contains "$(cat "$ci_ok_logs/metadata.txt")" "root_live_negotiated_output=bfuser-live-notifier entry-invalidation: negotiated=7.45" "live CI raw negotiated output metadata"
 assert_contains "$(cat "$ci_ok_logs/root-live-tests.log")" "negotiated=7.45" "live CI root log keeps live output"
@@ -1581,7 +1599,7 @@ assert_contains "$(cat "$ci_unpriv_ok_logs/unprivileged-metadata.txt")" "mount_m
 assert_contains "$(cat "$ci_unpriv_ok_logs/unprivileged-metadata.txt")" "test_selection_picked=1" "unprivileged selected count metadata"
 assert_contains "$(cat "$ci_unpriv_ok_logs/unprivileged-metadata.txt")" "test_selection_skipped=0" "unprivileged skipped count metadata"
 assert_contains "$(cat "$ci_unpriv_ok_logs/unprivileged-metadata.txt")" "test_selection_native=yes" "unprivileged native selection metadata"
-assert_contains "$(cat "$ci_unpriv_ok_logs/unprivileged-metadata.txt")" "posix_suites_status=pjdfstest-separate;fuse-xfstests-not-run" "unprivileged POSIX status separate"
+assert_contains "$(cat "$ci_unpriv_ok_logs/unprivileged-metadata.txt")" "posix_suites_status=pjdfstest-separate;fuse-xfstests-separate" "unprivileged POSIX status separate"
 assert_contains "$(cat "$ci_unpriv_ok_logs/unprivileged-results.tsv")" $'unprivileged-helper-tests\tblood test --no-color --format=tty --show-output --engine native --tag live-unprivileged\tpass\t0' "unprivileged result row"
 assert_contains "$(cat "$MOCK_BLOOD_LOG")" "test --no-color --format=tty --show-output --engine native --tag live-unprivileged" "unprivileged test command"
 assert_no_file "$ci_unpriv_ok_logs/metadata.txt"
@@ -1956,6 +1974,207 @@ assert_eq "$(awk -F '\t' 'NR > 1 && $3 == "fail" { n++ } END { print n + 0 }' "$
 assert_eq "$(wc -l < "$PJDFS_SIMPLE_LOG" | tr -d ' ')" "0" "pjdfstest build failure does not launch simple"
 ok "live pjdfstest runner reports simple build failure as fail"
 
+# --- live xfstests runner --------------------------------------------------
+
+LIVE_XFS_SUITE="$TMP_ROOT/live-suites/fuse-xfstests"
+mkdir -p "$LIVE_XFS_SUITE/.git" "$LIVE_XFS_SUITE/include" "$LIVE_XFS_SUITE/tests/generic"
+: > "$LIVE_XFS_SUITE/include/builddefs"
+: > "$LIVE_XFS_SUITE/tests/generic/group.list"
+cat > "$LIVE_XFS_SUITE/check" <<'EOF'
+#!/usr/bin/env bash
+set -u
+tag=main
+for arg in "$@"; do
+    [ "$arg" = "idmapped" ] && tag=idmapped
+    [ "$arg" = "acl" ] && tag=acl
+done
+results_base="${RESULT_BASE:-results}"
+mkdir -p "$results_base/generic"
+mode="${MOCK_XFS_MODE:-known-limitations}"
+case "$mode" in
+    all-pass)
+        printf 'Ran: generic/001 generic/002\n'
+        printf 'Passed all 2 tests\n'
+        printf 'ok\n' > "$results_base/generic/001.out"
+        exit 0
+        ;;
+    port-failure)
+        if [ "$tag" = "main" ]; then
+            printf 'Ran: generic/999\n'
+            printf 'Failures: generic/999\n'
+            printf 'Failed 1 of 1 tests\n'
+            printf 'unexpected fixture failure\n' > "$results_base/generic/999.full"
+            exit 1
+        fi
+        printf 'Ran: generic/001\n'
+        printf 'Passed all 1 tests\n'
+        exit 0
+        ;;
+    missing-summary)
+        printf 'check: failed before summary for %s\n' "$tag"
+        exit 1
+        ;;
+    *)
+        case "$tag" in
+            main)
+                printf 'Reflink not supported by test filesystem type: fuse.fuser\n' > "$results_base/generic/001.notrun"
+                printf 'require /tmp/fixture/scratchdev to be valid block disk\n' > "$results_base/generic/002.notrun"
+                printf 'Ran: generic/001 generic/002 generic/633\n'
+                printf 'Not run: generic/001 generic/002\n'
+                printf 'Failures: generic/633\n'
+                printf 'Failed 1 of 3 tests\n'
+                printf 'vfstest: fscaps - Invalid argument - failure: expected_dummy_vfs_caps_uid\n' > "$results_base/generic/633.full"
+                exit 1
+                ;;
+            idmapped)
+                printf 'overlayfs layer setup unavailable\n' > "$results_base/generic/699.notrun"
+                printf 'Ran: generic/656 generic/696 generic/697 generic/699\n'
+                printf 'Not run: generic/699\n'
+                printf 'Failures: generic/696 generic/697\n'
+                printf 'Failed 2 of 4 tests\n'
+                printf 'openat_tmpfile_supported - Value too large for defined data type - failure: create\n' > "$results_base/generic/696.full"
+                printf 'openat_tmpfile_supported - Value too large for defined data type - failure: create\n' > "$results_base/generic/697.full"
+                exit 1
+                ;;
+            acl)
+                printf 'ACLs not supported by this filesystem type: fuse.fuser\n' > "$results_base/generic/026.notrun"
+                printf 'Ran: generic/026 generic/697\n'
+                printf 'Not run: generic/026\n'
+                printf 'Passed all 2 tests\n'
+                exit 0
+                ;;
+        esac
+        ;;
+esac
+exit 1
+EOF
+chmod +x "$LIVE_XFS_SUITE/check"
+
+run_live_xfs() {
+    local log_dir=$1 suite_dir=$2 status_file=${3:-$CI_STATUS_OK}
+    env \
+        GITHUB_SHA=testsha \
+        EXPECTED_MACHINE="${CI_EXPECTED_MACHINE:-x86_64}" \
+        EXPECTED_TARGET="${CI_EXPECTED_TARGET:-linux-x64}" \
+        EXPECTED_BLOOD_VERSION=0.0.27 \
+        RUNNER_LABEL=ubuntu-24.04 \
+        RUNNER_NAME=test-runner \
+        RUNNER_OS=Linux \
+        RUNNER_ARCH=X64 \
+        RUNNER_ENVIRONMENT=github-hosted \
+        ImageOS=ubuntu24 \
+        ImageVersion=test \
+        MOCK_PJDFS_REV="$PJDFSTEST_REVISION" \
+        MOCK_XFS_REV="$XFSTESTS_REVISION" \
+        TMPDIR="$TMP_ROOT" \
+        BFUSER_LIVE_DEV_FUSE="${LIVE_XFS_DEV_FUSE:-/dev/null}" \
+        BFUSER_LIVE_PROC_STATUS="$status_file" \
+        BFUSER_LIVE_PROC_FILESYSTEMS="$CI_FILESYSTEMS" \
+        BFUSER_LIVE_UID_MAP="$CI_UID_MAP" \
+        BFUSER_LIVE_GID_MAP="$CI_GID_MAP" \
+        BFUSER_LIVE_FUSE_CONF="$CI_FUSE_CONF" \
+        BFUSER_LIVE_MOUNTINFO="${LIVE_XFS_MOUNTINFO:?}" \
+        BFUSER_LIVE_CODE_LOGS_DIR="${LIVE_XFS_LOGS_DIR:?}" \
+        FUSERMOUNT_PATH="${LIVE_XFS_HELPER_PATH:-$PJDFS_HELPER}" \
+        MOCK_CHECK_LOG="${LIVE_XFS_CHECK_LOG:-/dev/null}" \
+        MOCK_XFS_MODE="${MOCK_XFS_MODE:-known-limitations}" \
+        MOCK_BLOOD_BUILD_STUB="$PJDFS_SIMPLE_STUB" \
+        MOCK_BLOOD_BUILD_FAIL="${MOCK_BLOOD_BUILD_FAIL:-0}" \
+        MOCK_UID=0 \
+        bash "$LIVE_DIR/run-live-xfstests.sh" --log-dir "$log_dir" --suite-dir "$suite_dir"
+}
+
+LIVE_XFS_MOUNTINFO="$TMP_ROOT/live-xfs-mountinfo"
+LIVE_XFS_LOGS_DIR="$TMP_ROOT/live-xfs-code-logs"
+LIVE_XFS_CHECK_LOG="$TMP_ROOT/live-xfs-check.log"
+mkdir -p "$LIVE_XFS_LOGS_DIR"
+: > "$LIVE_XFS_MOUNTINFO"
+: > "$LIVE_XFS_CHECK_LOG"
+MOCK_XFS_MODE=known-limitations
+LIVE_XFS_DEV_FUSE=/dev/null
+LIVE_XFS_HELPER_PATH="$PJDFS_HELPER"
+MOCK_BLOOD_BUILD_FAIL=0
+
+xfs_known_logs="$TMP_ROOT/xfs-known-logs"
+set +u
+output=$(run_live_xfs "$xfs_known_logs" "$LIVE_XFS_SUITE" "$CI_STATUS_OK" 2>&1)
+status=$?
+set -u
+assert_eq "$status" "0" "live xfstests known-limitations runs exit 0"
+assert_contains "$(cat "$xfs_known_logs/xfstests-metadata.txt")" "outcome=known-limitations" "live xfstests known limitations outcome"
+assert_contains "$(cat "$xfs_known_logs/xfstests-metadata.txt")" "gate_outcome=pass" "live xfstests classification gate outcome"
+assert_contains "$(cat "$xfs_known_logs/xfstests-metadata.txt")" "mount_mode=fusermount3" "live xfstests mount mode metadata"
+assert_contains "$(cat "$xfs_known_logs/xfstests-metadata.txt")" "xfstests_suite_revision=$XFSTESTS_REVISION" "live xfstests suite revision metadata"
+assert_contains "$(cat "$xfs_known_logs/xfstests-metadata.txt")" "fuse_xfstests_sync_main_outcome=environment-limited" "live xfstests sync main outcome metadata"
+assert_contains "$(cat "$xfs_known_logs/xfstests-metadata.txt")" "fuse_xfstests_sync_idmapped_outcome=upstream-unsupported" "live xfstests sync idmapped outcome metadata"
+assert_contains "$(cat "$xfs_known_logs/xfstests-metadata.txt")" "fuse_xfstests_sync_acl_outcome=pass" "live xfstests sync acl outcome metadata"
+assert_contains "$(cat "$xfs_known_logs/xfstests-results.tsv")" $'fuse-xfstests-sync-main\t./check phase main (variant sync)\tenvironment-limited\t1\tran=3 passed=0 not_run=2 failures=1' "live xfstests sync main row"
+assert_contains "$(cat "$xfs_known_logs/xfstests-results.tsv")" $'fuse-xfstests-sync-main-generic/633\tupstream xfstests case generic/633\tenvironment-limited' "live xfstests env-limited case row"
+assert_contains "$(cat "$xfs_known_logs/xfstests-results.tsv")" $'fuse-xfstests-sync-idmapped-generic/696\tupstream xfstests case generic/696\tupstream-unsupported' "live xfstests upstream case row"
+assert_contains "$(cat "$xfs_known_logs/xfstests-results.tsv")" $'fuse-xfstests-async-session-thread-acl\t./check phase acl (variant async-session-thread)\tpass\t0' "live xfstests async acl row"
+assert_contains "$(cat "$xfs_known_logs/xfstests-results.tsv")" $'fuse-xfstests-sync-main-exclusions\t./check -E' "live xfstests exclusions row"
+assert_contains "$(cat "$xfs_known_logs/xfstests-not-run.tsv")" $'sync\tmain\tgeneric/001\tupstream-unsupported\tReflink not supported' "live xfstests not-run reason row"
+assert_contains "$(cat "$xfs_known_logs/xfstests-not-run.tsv")" $'sync\tmain\tgeneric/002\texpected-difference\trequire /tmp/fixture/scratchdev to be valid block disk' "live xfstests expected-difference not-run row"
+assert_contains "$(cat "$xfs_known_logs/xfstests-not-run.tsv")" $'sync\tidmapped\tgeneric/699\tunavailable\toverlayfs layer setup unavailable' "live xfstests unavailable not-run row"
+assert_file "$xfs_known_logs/results-sync/xfstests.log"
+assert_file "$xfs_known_logs/results-sync/results-main/generic/001.notrun"
+assert_file "$xfs_known_logs/results-async-session-thread/xfstests_acl.log"
+assert_eq "$(awk -F '\t' 'NR > 1 && $3 == "pass" { n++ } END { print n + 0 }' "$xfs_known_logs/xfstests-results.tsv")" "2" "live xfstests only fully passing phase rows count as pass"
+ok "live xfstests runner records known limitations and Not run records without counting them as passes"
+
+xfs_pass_logs="$TMP_ROOT/xfs-pass-logs"
+MOCK_XFS_MODE=all-pass
+set +u
+output=$(run_live_xfs "$xfs_pass_logs" "$LIVE_XFS_SUITE" "$CI_STATUS_OK" 2>&1)
+status=$?
+set -u
+assert_eq "$status" "0" "live xfstests all-pass exit status"
+assert_contains "$(cat "$xfs_pass_logs/xfstests-metadata.txt")" "outcome=pass" "live xfstests all-pass outcome"
+assert_contains "$(cat "$xfs_pass_logs/xfstests-results.tsv")" $'fuse-xfstests-sync\trun-xfstests.sh --variant sync\tpass\t0' "live xfstests sync summary row"
+assert_eq "$(awk -F '\t' 'NR > 1 && $3 == "pass" { n++ } END { print n + 0 }' "$xfs_pass_logs/xfstests-results.tsv")" "8" "live xfstests all-pass phase and variant rows"
+ok "live xfstests runner reports fully passing phases as pass"
+
+xfs_port_logs="$TMP_ROOT/xfs-port-logs"
+MOCK_XFS_MODE=port-failure
+set +u
+output=$(run_live_xfs "$xfs_port_logs" "$LIVE_XFS_SUITE" "$CI_STATUS_OK" 2>&1)
+status=$?
+set -u
+MOCK_XFS_MODE=known-limitations
+if [ "$status" -eq 0 ]; then
+    fail "live xfstests unexpected fixture failure must fail"
+fi
+assert_contains "$(cat "$xfs_port_logs/xfstests-metadata.txt")" "outcome=fail" "live xfstests port failure outcome"
+assert_contains "$(cat "$xfs_port_logs/xfstests-results.tsv")" $'fuse-xfstests-sync-main-generic/999\tupstream xfstests case generic/999\tport-failure' "live xfstests port failure case row"
+ok "live xfstests runner fails unexpected fixture/toolchain failures as port-failure"
+
+xfs_missing_logs="$TMP_ROOT/xfs-missing-logs"
+MOCK_XFS_MODE=missing-summary
+set +u
+output=$(run_live_xfs "$xfs_missing_logs" "$LIVE_XFS_SUITE" "$CI_STATUS_OK" 2>&1)
+status=$?
+set -u
+MOCK_XFS_MODE=known-limitations
+if [ "$status" -eq 0 ]; then
+    fail "live xfstests missing phase summary must be not-verified"
+fi
+assert_contains "$(cat "$xfs_missing_logs/xfstests-metadata.txt")" "outcome=not-verified" "live xfstests missing summary outcome"
+assert_contains "$(cat "$xfs_missing_logs/xfstests-results.tsv")" "produced no xfstests summary line" "live xfstests missing summary note"
+ok "live xfstests runner reports missing phase summaries as not-verified"
+
+xfs_prereq_logs="$TMP_ROOT/xfs-prereq-logs"
+set +u
+output=$(run_live_xfs "$xfs_prereq_logs" "$TMP_ROOT/no-such-fuse-xfstests" "$CI_STATUS_OK" 2>&1)
+status=$?
+set -u
+if [ "$status" -eq 0 ]; then
+    fail "live xfstests missing suite must be not-verified"
+fi
+assert_contains "$(cat "$xfs_prereq_logs/xfstests-metadata.txt")" "outcome=not-verified" "live xfstests missing suite outcome"
+assert_eq "$(awk -F '\t' 'NR > 1 && $3 == "not-verified" { n++ } END { print n + 0 }' "$xfs_prereq_logs/xfstests-results.tsv")" "2" "live xfstests missing suite both variants not-verified"
+assert_eq "$(awk -F '\t' 'NR > 1 && $3 == "pass" { n++ } END { print n + 0 }' "$xfs_prereq_logs/xfstests-results.tsv")" "0" "live xfstests missing suite records no pass"
+ok "live xfstests runner reports missing prerequisites as not-verified"
+
 WORKFLOW="$REPO_ROOT/.github/workflows/live-linux.yml"
 assert_file "$WORKFLOW"
 if grep -Eq '^[[:space:]]*pull_request:' "$WORKFLOW"; then
@@ -2032,6 +2251,30 @@ assert_contains "$(cat "$WORKFLOW")" "pjdfstest-\${{ matrix.target }}" "live wor
 assert_contains "$(cat "$WORKFLOW")" "PJDFSTEST_OUTCOME" "live workflow enforces pjdfstest outcome"
 assert_contains "$(cat "$WORKFLOW")" "PREPARE_PJDFSTEST_OUTCOME" "live workflow enforces pjdfstest prepare outcome"
 assert_contains "$(cat "$WORKFLOW")" "PJDFSTEST_PREREQS_OUTCOME" "live workflow enforces pjdfstest prerequisite outcome"
+assert_contains "$(cat "$WORKFLOW")" "Create ephemeral xfstests users" "live workflow creates xfstests users"
+assert_contains "$(cat "$WORKFLOW")" "for user in fsgqa fsgqa2" "live workflow creates fsgqa users"
+assert_contains "$(cat "$WORKFLOW")" "XFSTESTS_USERS_OUTCOME" "live workflow enforces xfstests user setup"
+assert_contains "$(cat "$WORKFLOW")" "Ensure xfstests prerequisites" "live workflow checks xfstests prerequisites"
+assert_contains "$(cat "$WORKFLOW")" "Prepare pinned fuse-xfstests suite" "live workflow prepares pinned xfstests"
+assert_contains "$(cat "$WORKFLOW")" 'prepare-suites.sh --cache "$XFSTESTS_CACHE" --suite xfstests' "live workflow prepares xfstests only"
+assert_contains "$(cat "$WORKFLOW")" "Run pinned xfstests sync and async variants" "live workflow runs xfstests variants"
+assert_contains "$(cat "$WORKFLOW")" "run-live-xfstests.sh" "live workflow binds xfstests runner"
+assert_contains "$(cat "$WORKFLOW")" "Pinned fuse-xfstests metadata" "live workflow publishes xfstests metadata"
+assert_contains "$(cat "$WORKFLOW")" "Pinned fuse-xfstests results" "live workflow publishes xfstests results"
+assert_contains "$(cat "$WORKFLOW")" "Pinned fuse-xfstests Not run outcome counts" "live workflow publishes xfstests not-run counts"
+assert_contains "$(cat "$WORKFLOW")" "xfstests-\${{ matrix.target }}" "live workflow publishes separate xfstests artifact"
+assert_contains "$(cat "$WORKFLOW")" "XFSTESTS_OUTCOME" "live workflow enforces xfstests outcome"
+assert_contains "$(cat "$WORKFLOW")" "PREPARE_XFSTESTS_OUTCOME" "live workflow enforces xfstests prepare outcome"
+assert_contains "$(cat "$WORKFLOW")" "XFSTESTS_PREREQS_OUTCOME" "live workflow enforces xfstests prerequisite outcome"
+assert_contains "$(cat "$WORKFLOW")" "/code/logs" "live workflow prepares upstream xfstests mount log directory"
+assert_contains "$(cat "$WORKFLOW")" "Run legacy fusermount host-suite cases" "live workflow runs legacy fusermount cases"
+assert_contains "$(cat "$WORKFLOW")" "--case legacy-helper-sync" "live workflow selects legacy helper sync"
+assert_contains "$(cat "$WORKFLOW")" "--case legacy-helper-async" "live workflow selects legacy helper async"
+assert_contains "$(cat "$WORKFLOW")" "host-legacy" "live workflow hosts legacy helper logs"
+assert_contains "$(cat "$WORKFLOW")" "Host suite legacy fusermount metadata" "live workflow publishes legacy metadata"
+assert_contains "$(cat "$WORKFLOW")" "Host suite legacy fusermount results" "live workflow publishes legacy results"
+assert_contains "$(cat "$WORKFLOW")" "host-suite-legacy-" "live workflow publishes separate legacy artifact"
+assert_contains "$(cat "$WORKFLOW")" "HOST_LEGACY_OUTCOME" "live workflow enforces legacy helper outcome"
 prepare_line=$(grep -n 'Prepare pinned pjdfstest suite' "$WORKFLOW" | head -n 1 | cut -d: -f1)
 pjdfs_line=$(grep -n 'Run pinned pjdfstest sync and async variants' "$WORKFLOW" | head -n 1 | cut -d: -f1)
 if [ -z "$prepare_line" ] || [ -z "$pjdfs_line" ] || [ "$prepare_line" -ge "$pjdfs_line" ]; then
@@ -2040,15 +2283,24 @@ fi
 if grep -q 'prepare-suites.sh.*--suite pjdfstest.*xfstests' "$WORKFLOW"; then
     fail "pjdfstest prepare step must not build xfstests"
 fi
-ok "live workflow is dispatch/integration-branch scoped, pinned, secret-free, and preserves both lanes, host-suite phases, and pjdfstest"
+xfstests_prereqs_line=$(grep -n 'Ensure xfstests prerequisites' "$WORKFLOW" | head -n 1 | cut -d: -f1)
+host_legacy_line=$(grep -n 'Run legacy fusermount host-suite cases' "$WORKFLOW" | head -n 1 | cut -d: -f1)
+prepare_xfs_line=$(grep -n 'Prepare pinned fuse-xfstests suite' "$WORKFLOW" | head -n 1 | cut -d: -f1)
+xfs_line=$(grep -n 'Run pinned xfstests sync and async variants' "$WORKFLOW" | head -n 1 | cut -d: -f1)
+if [ -z "$xfstests_prereqs_line" ] || [ -z "$host_legacy_line" ] || [ -z "$prepare_xfs_line" ] || [ -z "$xfs_line" ] || \
+   [ "$xfstests_prereqs_line" -ge "$host_legacy_line" ] || [ "$host_legacy_line" -ge "$prepare_xfs_line" ] || \
+   [ "$prepare_xfs_line" -ge "$xfs_line" ]; then
+    fail "xfstests prerequisites, legacy helper, xfstests prepare, and xfstests run must run in order"
+fi
+ok "live workflow is dispatch/integration-branch scoped, pinned, secret-free, and preserves both lanes, host-suite phases, legacy helper, pjdfstest, and xfstests"
 
 # --- help and preparation script checks ------------------------------------
 
-for script in "$LIVE_DIR/prepare-suites.sh" "$LIVE_DIR/run-pjdfstest.sh" "$LIVE_DIR/run-xfstests.sh" "$LIVE_DIR/run-live-ci.sh" "$LIVE_DIR/probe-fuse-passthrough.sh" "$LIVE_DIR/run-host-suite.sh" "$LIVE_DIR/run-live-pjdfstest.sh"; do
+for script in "$LIVE_DIR/prepare-suites.sh" "$LIVE_DIR/run-pjdfstest.sh" "$LIVE_DIR/run-xfstests.sh" "$LIVE_DIR/run-live-ci.sh" "$LIVE_DIR/probe-fuse-passthrough.sh" "$LIVE_DIR/run-host-suite.sh" "$LIVE_DIR/run-live-pjdfstest.sh" "$LIVE_DIR/run-live-xfstests.sh"; do
     "$script" --help >/dev/null || fail "--help failed for $script"
 done
 host_case_list=$("$LIVE_DIR/run-host-suite.sh" --list)
-for case_name in direct-no-helper helper-auto-exit allow-root-sync allow-root-async acl-all-helper no-user-allow-other-sync no-user-allow-other-async; do
+for case_name in direct-no-helper helper-auto-exit legacy-helper-sync legacy-helper-async allow-root-sync allow-root-async acl-all-helper no-user-allow-other-sync no-user-allow-other-async; do
     assert_contains "$host_case_list" "$case_name" "host suite lists $case_name"
 done
 if "$LIVE_DIR/run-host-suite.sh" --case bogus >/dev/null 2>&1; then

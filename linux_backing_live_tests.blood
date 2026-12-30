@@ -898,3 +898,343 @@ test "live Linux passthrough create reply registers backing and serves bytes" {
         assert !still_attached
     }
 }
+
+@tag("live")
+@target(os: "linux")
+test "session-thread async live Linux passthrough holds one owned backing through release and serves backing bytes" {
+    provide {
+        std.sys.Host,
+        std.os.Libc,
+        MountSyscalls.Native,
+        NativeWritevSys,
+        Kernel.Libc,
+        std.tasks.PoolTasks,
+    } {
+        let dir = std.test.TempDir.with_prefix("bfuser-live-backing-async")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let mountpoint = std.path.join(dir.path().clone(), "mnt")
+        std.sys.Fs.create_dir(mountpoint)?
+        let backing_path = std.path.join(dir.path().clone(), "backing")
+        let initial: Vec<u8> = std.bytes.of_str(LIVE_INITIAL)
+        std.sys.Fs.write(backing_path, initial)?
+
+        let options: Vec<MountOption> = []
+        options.push(.FsName("bfuser-live-backing"))
+        options.push(.DefaultPermissions)
+        let config = Config {
+            mount_options: options,
+            acl: .Owner,
+            n_threads: .None,
+            clone_fd: false,
+        }
+        let init = init_options(config)?
+        let backing_fd = Kernel.open(backing_path, O_RDWR, 0)?
+        defer live_close_quiet(backing_fd)
+        let direct: DirectMountResult = try {
+            mount_direct(mountpoint, config)?
+        } catch {
+            err => {
+                if err == bfuser.errno.Errno.ENOENT
+                    || err == bfuser.errno.Errno.EACCES
+                    || err == bfuser.errno.Errno.EPERM
+                    || err == bfuser.errno.Errno.ENODEV {
+                    std.test.skip("requires privileged direct /dev/fuse mount")
+                    return
+                }
+                fail err
+            },
+        };
+        let mounted_opt: Option<Mounted> = match move direct {
+            .Fallback(_) => .None,
+            .Mounted { connection, owner } => .Some(Mounted { connection, owner }),
+        };
+        let .Some(mounted) = mounted_opt else {
+            std.test.skip("requires privileged direct /dev/fuse mount")
+            return
+        };
+        let Mounted { connection, owner } = move mounted
+        let channel = connection.backing_channel()
+        let author_state = Shared.new_mutex(LiveAuthorState {
+            channel,
+            backing: Vec.new_linear<BackingId>(),
+            backing_fd,
+        })
+        let client_obs = Shared.new_mutex(LiveClientOutcome {})
+        defer Shared.release_mutex(move client_obs)
+        let release_signal = std.sync.WaitFlag.new()
+        defer std.sync.WaitFlag.close(move release_signal)
+        let transport = LinuxTransport.new(connection)
+        let control = bfuser.session.SessionInterrupt.new_state()
+        defer bfuser.session.SessionInterrupt.release_state(move control)
+        let owner_uid = std.os.current_euid() ?? Kernel.getuid()
+        let session = bfuser.session.Session.new_with_owner(72, owner_uid)
+        defer bfuser.session.Session.release(move session)
+        let outcome_result: Result<bfuser.session.SessionOutcome, bfuser.session.SessionFailure> =
+            scope {
+                let client = fork {
+                    live_client_worker(mountpoint, backing_path, client_obs, author_state, release_signal)
+                }
+                let run_session = provide {
+                    bfuser.session.Connection.Linux(transport.state()),
+                    Filesystem.LiveBacking(author_state, release_signal),
+                    bfuser.session.SessionInterrupt.Live(control.share()),
+                    bfuser.session.SyncFilesystem.SessionThread,
+                    std.sys.Stdio.Null,
+                } {
+                    try bfuser.session.Session.run(session, init)
+                }
+                if run_session.is_err() {
+                    live_unmount(mountpoint)
+                }
+                let client_code = client.join_ok()
+                Shared.with_mutex(client_obs, { mut o => o.worker_code = client_code })
+                run_session
+            };
+        let session_ran = outcome_result.is_ok()
+        let outcome = match move outcome_result {
+            .Ok(value) => value,
+            .Err(failure) => {
+                let _ = failure
+                bfuser.session.SessionOutcome { session_id: 0, negotiated: .None, destroyed: false }
+            },
+        };
+        let client = Shared.with_mutex(client_obs, { o => o })
+        let negotiated_ok = match outcome.negotiated {
+            .Some(value) => value.version.minor >= 40
+                && value.negotiated.contains(bfuser.flags.InitFlags.FUSE_PASSTHROUGH),
+            .None => false,
+        }
+        let author = Shared.with_mutex(author_state, { s => (
+            s.negotiated_minor,
+            s.passthrough,
+            s.stack_depth,
+            s.backing_creates,
+            s.backing_raw,
+            s.opens,
+            s.releases,
+            s.getattrs,
+            s.reads,
+            s.writes,
+        ) })
+        let close_probe = close_live_author(move author_state)
+        let taken = LinuxTransport.take_connection(move transport)
+        let connection_present = taken.is_some()
+        let detached_ok = match move taken {
+            .Some(connection) => {
+                let attempt: Result<UnmountOutcome, bfuser.errno.Errno> = try {
+                    owner.try_unmount(connection)?
+                };
+                let ok = match attempt {
+                    .Ok(detached) => detached == .ConnectionGone || detached == .Detached,
+                    .Err(error) => {
+                        let _ = error
+                        false
+                    },
+                };
+                LinuxConnection.close(move connection)
+                ok
+            },
+            .None => false,
+        };
+        let still_attached = owner.is_attached()
+        assert session_ran
+        assert negotiated_ok
+        assert client.worker_code == 0
+        assert client.stage == 9
+        assert client.read1_ok
+        assert client.read2_ok
+        assert client.write_count == LIVE_UPDATED.len()
+        assert client.after_write_ok
+        assert client.tail_count == LIVE_TAIL.len()
+        assert client.backing_after_write_ok
+        assert client.stat_before == LIVE_REPORTED_SIZE
+        assert client.stat_after == LIVE_REPORTED_SIZE
+        assert client.releases_seen == 2
+        assert client.release_wait_ok
+        assert author.0 >= 40
+        assert author.1
+        assert author.2 == 2
+        assert author.3 == 1
+        assert author.4 > 0
+        assert author.5 == 2
+        assert author.6 == 2
+        assert author.7 > 0
+        assert author.8 == 0
+        assert author.9 == 0
+        assert close_probe == .Some(bfuser.errno.Errno.ENOENT)
+        assert connection_present
+        assert detached_ok
+        assert !still_attached
+    }
+}
+
+@tag("live")
+@target(os: "linux")
+test "session-thread async live Linux passthrough create reply registers backing and serves bytes" {
+    provide {
+        std.sys.Host,
+        std.os.Libc,
+        MountSyscalls.Native,
+        NativeWritevSys,
+        Kernel.Libc,
+        std.tasks.PoolTasks,
+    } {
+        let dir = std.test.TempDir.with_prefix("bfuser-live-backing-create-async")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let mountpoint = std.path.join(dir.path().clone(), "mnt")
+        std.sys.Fs.create_dir(mountpoint)?
+        let backing_path = std.path.join(dir.path().clone(), "created-backing")
+        let initial: Vec<u8> = std.bytes.of_str(LIVE_INITIAL)
+        std.sys.Fs.write(backing_path, initial)?
+
+        let options: Vec<MountOption> = []
+        options.push(.FsName("bfuser-live-backing-create"))
+        options.push(.DefaultPermissions)
+        let config = Config {
+            mount_options: options,
+            acl: .Owner,
+            n_threads: .None,
+            clone_fd: false,
+        }
+        let init = init_options(config)?
+        let backing_fd = Kernel.open(backing_path, O_RDWR, 0)?
+        defer live_close_quiet(backing_fd)
+        let direct: DirectMountResult = try {
+            mount_direct(mountpoint, config)?
+        } catch {
+            err => {
+                if err == bfuser.errno.Errno.ENOENT
+                    || err == bfuser.errno.Errno.EACCES
+                    || err == bfuser.errno.Errno.EPERM
+                    || err == bfuser.errno.Errno.ENODEV {
+                    std.test.skip("requires privileged direct /dev/fuse mount")
+                    return
+                }
+                fail err
+            },
+        };
+        let mounted_opt: Option<Mounted> = match move direct {
+            .Fallback(_) => .None,
+            .Mounted { connection, owner } => .Some(Mounted { connection, owner }),
+        };
+        let .Some(mounted) = mounted_opt else {
+            std.test.skip("requires privileged direct /dev/fuse mount")
+            return
+        };
+        let Mounted { connection, owner } = move mounted
+        let channel = connection.backing_channel()
+        let author_state = Shared.new_mutex(LiveAuthorState {
+            channel,
+            backing: Vec.new_linear<BackingId>(),
+            backing_fd,
+        })
+        let client_obs = Shared.new_mutex(LiveClientOutcome {})
+        defer Shared.release_mutex(move client_obs)
+        let release_signal = std.sync.WaitFlag.new()
+        defer std.sync.WaitFlag.close(move release_signal)
+        let transport = LinuxTransport.new(connection)
+        let control = bfuser.session.SessionInterrupt.new_state()
+        defer bfuser.session.SessionInterrupt.release_state(move control)
+        let owner_uid = std.os.current_euid() ?? Kernel.getuid()
+        let session = bfuser.session.Session.new_with_owner(74, owner_uid)
+        defer bfuser.session.Session.release(move session)
+        let outcome_result: Result<bfuser.session.SessionOutcome, bfuser.session.SessionFailure> =
+            scope {
+                let client = fork {
+                    live_create_client_worker(mountpoint, backing_path, client_obs, author_state, release_signal)
+                }
+                let run_session = provide {
+                    bfuser.session.Connection.Linux(transport.state()),
+                    Filesystem.LiveBacking(author_state, release_signal),
+                    bfuser.session.SessionInterrupt.Live(control.share()),
+                    bfuser.session.SyncFilesystem.SessionThread,
+                    std.sys.Stdio.Null,
+                } {
+                    try bfuser.session.Session.run(session, init)
+                }
+                if run_session.is_err() {
+                    live_unmount(mountpoint)
+                }
+                let client_code = client.join_ok()
+                Shared.with_mutex(client_obs, { mut o => o.worker_code = client_code })
+                run_session
+            };
+        let session_ran = outcome_result.is_ok()
+        let outcome = match move outcome_result {
+            .Ok(value) => value,
+            .Err(failure) => {
+                let _ = failure
+                bfuser.session.SessionOutcome { session_id: 0, negotiated: .None, destroyed: false }
+            },
+        };
+        let client = Shared.with_mutex(client_obs, { o => o })
+        let negotiated_ok = match outcome.negotiated {
+            .Some(value) => value.version.minor >= 40
+                && value.negotiated.contains(bfuser.flags.InitFlags.FUSE_PASSTHROUGH),
+            .None => false,
+        }
+        let author = Shared.with_mutex(author_state, { s => (
+            s.negotiated_minor,
+            s.passthrough,
+            s.stack_depth,
+            s.backing_creates,
+            s.backing_raw,
+            s.opens,
+            s.releases,
+            s.creates,
+            s.getattrs,
+            s.reads,
+            s.writes,
+        ) })
+        let close_probe = close_live_author(move author_state)
+        let taken = LinuxTransport.take_connection(move transport)
+        let connection_present = taken.is_some()
+        let detached_ok = match move taken {
+            .Some(connection) => {
+                let attempt: Result<UnmountOutcome, bfuser.errno.Errno> = try {
+                    owner.try_unmount(connection)?
+                };
+                let ok = match attempt {
+                    .Ok(detached) => detached == .ConnectionGone || detached == .Detached,
+                    .Err(error) => {
+                        let _ = error
+                        false
+                    },
+                };
+                LinuxConnection.close(move connection)
+                ok
+            },
+            .None => false,
+        };
+        let still_attached = owner.is_attached()
+        assert session_ran
+        assert negotiated_ok
+        assert client.worker_code == 0
+        assert client.stage == 9
+        assert client.read1_ok
+        assert client.read2_ok
+        assert client.write_count == LIVE_UPDATED.len()
+        assert client.after_write_ok
+        assert client.tail_count == LIVE_TAIL.len()
+        assert client.backing_after_write_ok
+        assert client.stat_before == LIVE_REPORTED_SIZE
+        assert client.stat_after == LIVE_REPORTED_SIZE
+        assert client.releases_seen == 2
+        assert client.release_wait_ok
+        assert author.0 >= 40
+        assert author.1
+        assert author.2 == 2
+        assert author.3 == 1
+        assert author.4 > 0
+        assert author.5 == 2
+        assert author.6 == 2
+        assert author.7 == 1
+        assert author.8 > 0
+        assert author.9 == 0
+        assert author.10 == 0
+        assert close_probe == .Some(bfuser.errno.Errno.ENOENT)
+        assert connection_present
+        assert detached_ok
+        assert !still_attached
+    }
+}

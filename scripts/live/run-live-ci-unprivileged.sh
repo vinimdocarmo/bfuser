@@ -351,10 +351,10 @@ meta mount_mode "helper (unprivileged fallback)"
 meta workers "1 (unprivileged helper test uses default single worker)"
 meta descriptor_mode "shared (unprivileged helper test uses clone_fd false)"
 meta connection_kind "owned mount through bfuser.linux.mount"
-meta suite_revisions "bfuser ${repo_revision} live-unprivileged helper test; pinned pjdfstest and fuse-xfstests not run"
+meta suite_revisions "bfuser ${repo_revision} live-unprivileged helper test; pinned pjdfstest and fuse-xfstests run in separate required CI steps"
 meta filters_and_exclusions "$TEST_CMD; pinned POSIX suites excluded separately"
-meta posix_suites_status "pjdfstest-separate;fuse-xfstests-not-run"
-meta posix_suites_reason "pjdfstest bound in the separate pjdfstest CI step; fuse-xfstests pending --idmap/--posix-acl and extended callbacks"
+meta posix_suites_status "pjdfstest-separate;fuse-xfstests-separate"
+meta posix_suites_reason "pjdfstest and fuse-xfstests are bound in separate required CI steps"
 meta command "$0 --log-dir $LOG_DIR"
 
 if [ "$PREREQ_OK" -ne 1 ]; then

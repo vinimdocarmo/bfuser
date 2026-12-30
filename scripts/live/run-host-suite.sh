@@ -13,7 +13,7 @@ REPO_ROOT="$(cd "$SCRIPT_DIR/../.." && pwd -P)"
 # shellcheck source=lib/live-common.sh
 . "$SCRIPT_DIR/lib/live-common.sh"
 
-ALL_CASES="direct-no-helper helper-auto-exit allow-root-sync allow-root-async acl-all-helper no-user-allow-other-sync no-user-allow-other-async"
+ALL_CASES="direct-no-helper helper-auto-exit legacy-helper-sync legacy-helper-async allow-root-sync allow-root-async acl-all-helper no-user-allow-other-sync no-user-allow-other-async"
 SELECTED_CASES=""
 LOG_DIR=""
 HELPER_PATH=""
@@ -44,6 +44,9 @@ Run selected pinned-upstream host-suite adaptations as root on GNU/Linux:
                                 content read, process kill, and manual unmount
   helper-auto-exit              helper AutoUnmount mount exits and unmounts when the
                                 server is killed (works with fusermount3 or legacy)
+  legacy-helper-sync            non-root owner helper mount through legacy
+                                fusermount; owner read and external helper unmount
+  legacy-helper-async           the same through the session-thread async API
   allow-root-sync               non-root --allow-root helper mount; root and owner
                                 read hello.txt, another user is denied
   allow-root-async              the same through the session-thread async API
@@ -311,6 +314,15 @@ unmount_external() {
     if ! is_mounted_at "$mnt"; then
         return 0
     fi
+    if [ -n "${HELPER_PATH:-}" ] && [ -x "$HELPER_PATH" ]; then
+        if "$HELPER_PATH" -u -q -z -- "$mnt" >/dev/null 2>&1 && ! is_mounted_at "$mnt"; then
+            log_case "unmounted $mnt through $HELPER_PATH"
+            return 0
+        fi
+    fi
+    if ! is_mounted_at "$mnt"; then
+        return 0
+    fi
     if command -v umount >/dev/null 2>&1; then
         umount -l -- "$mnt" >/dev/null 2>&1 || true
     fi
@@ -451,6 +463,19 @@ need_fusermount3_helper() {
             ;;
         *)
             unavailable_case "upstream allow_root_test runs only with fusermount3 (selected helper: $HELPER_PATH)"
+            return 2
+            ;;
+    esac
+}
+
+need_legacy_fusermount_helper() {
+    need_helper || return $?
+    case "$(helper_basename)" in
+        fusermount)
+            return 0
+            ;;
+        *)
+            unavailable_case "legacy helper case requires legacy fusermount (selected helper: $HELPER_PATH)"
             return 2
             ;;
     esac
@@ -638,6 +663,40 @@ case_helper_auto_exit() {
     fi
     CURRENT_MNT=""
     log_case "OK AutoUnmount helper unmounted after process exit"
+    return 0
+}
+
+case_legacy_helper() {
+    local mode=$1 flags=$2
+    CASE_NOTES="non-root owner=$OWNER_USER helper=$(helper_basename) legacy helper mount/read/external helper unmount"
+    build_binary hello || return 1
+    need_legacy_fusermount_helper || return $?
+    need_user owner "$OWNER_USER" || return $?
+    need_user other "$OTHER_USER" || return $?
+    local dir mnt out err pid
+
+    dir=$(make_case_dirs "legacy-helper-$mode" "$OWNER_USER") || return 1
+    mnt="$dir/mnt"
+    out="$LOG_DIR/legacy-helper-$mode.out"
+    err="$LOG_DIR/legacy-helper-$mode.err"
+
+    log_case "owner=$(user_desc "$OWNER_USER") other=$(user_desc "$OTHER_USER") helper=$HELPER_PATH version=$(helper_version) info=$(ls -l "$HELPER_PATH" 2>/dev/null || true)"
+    log_case "command: setpriv --reuid=$(id -u "$OWNER_USER") --regid=$(id -g "$OWNER_USER") --clear-groups env FUSERMOUNT_PATH=$HELPER_PATH $HELLO_BIN --mount-point $mnt $flags"
+    run_user "$OWNER_USER" env FUSERMOUNT_PATH="$HELPER_PATH" "$HELLO_BIN" --mount-point "$mnt" $flags >"$out" 2>"$err" &
+    pid=$!
+    CURRENT_MNT=$mnt
+    CURRENT_PID=$pid
+    if ! wait_for_mount "$mnt" "$pid"; then
+        log_case "FAIL legacy helper mount did not appear"
+        log_case_file "server stdout" "$out"
+        log_case_file "server stderr" "$err"
+        return 1
+    fi
+    check_mount_basics "$mnt" || return 1
+    assert_can_read_as_user "$OWNER_USER" "$mnt/hello.txt" "Hello World!" || return 1
+    assert_cannot_read_as_user "$OTHER_USER" "$mnt/hello.txt" || return 1
+    finish_mounted_server "$mnt" "$pid" || return 1
+    log_case "OK legacy fusermount $mode helper mount, owner read, other denied, and helper unmount"
     return 0
 }
 
@@ -896,6 +955,8 @@ for CASE_NAME in $SELECTED_CASES; do
     case "$CASE_NAME" in
         direct-no-helper) case_direct_no_helper || rc=$? ;;
         helper-auto-exit) case_helper_auto_exit || rc=$? ;;
+        legacy-helper-sync) case_legacy_helper sync "" || rc=$? ;;
+        legacy-helper-async) case_legacy_helper async "--async" || rc=$? ;;
         allow-root-sync) case_allow_root sync "" || rc=$? ;;
         allow-root-async) case_allow_root async "--async" || rc=$? ;;
         acl-all-helper) case_acl_all_helper || rc=$? ;;
