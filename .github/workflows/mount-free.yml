@@ -88,10 +88,64 @@ jobs:
           python3 scripts/check-tigerstyle.py
 
       - name: Blood check
+        id: blood-check
         run: blood check
 
       - name: Blood lint
+        id: blood-lint
         run: blood lint
 
       - name: Blood test (mount-free)
-        run: blood test --skip-tag live
+        id: mount-free-tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          results="${RUNNER_TEMP}/mount-free-results.json"
+          stderr="${RUNNER_TEMP}/mount-free-test.stderr"
+          out_dir="${RUNNER_TEMP}/parity"
+          mkdir -p "$out_dir"
+          set +e
+          BLOOD_NO_VERDICT_CACHE=1 blood test --skip-tag live --no-color --format=json \
+            > "$results" 2> "$stderr"
+          test_status=$?
+          set -e
+          cp "$results" "$out_dir/blood-results.json"
+          if [ ! -s "$results" ]; then
+            cat "$stderr" >&2 || true
+            exit "${test_status:-1}"
+          fi
+          kernel="$(uname -r)"
+          libc="$(ldd --version 2>&1 | head -n 1)"
+          set +e
+          python3 scripts/parity/record_mount_free_evidence.py \
+            --json "$results" \
+            --out-dir "$out_dir" \
+            --target "${{ matrix.target }}" \
+            --revision "${{ github.sha }}" \
+            --blood-version "${BLOOD_VERSION}" \
+            --runner "${{ matrix.runner }}" \
+            --kernel "$kernel" \
+            --libc "$libc" \
+            --blood-check-result "${{ steps.blood-check.outcome == 'success' && 'pass' || 'fail' }}" \
+            --blood-lint-result "${{ steps.blood-lint.outcome == 'success' && 'completed' || 'fail' }}" \
+            --command "BLOOD_NO_VERDICT_CACHE=1 blood test --skip-tag live --no-color --format=json" \
+            --started-at "$(date -u +%FT%TZ)" \
+            --job-url "${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
+          script_status=$?
+          set -e
+          if [ -f "$out_dir/summary.md" ]; then
+            cat "$out_dir/summary.md" >> "$GITHUB_STEP_SUMMARY"
+          fi
+          if [ "$test_status" -ne 0 ]; then
+            cat "$stderr" >&2 || true
+            exit "$test_status"
+          fi
+          exit "$script_status"
+
+      - name: Upload mount-free parity evidence
+        if: always() && steps.mount-free-tests.outcome != 'skipped'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: mount-free-parity-${{ matrix.target }}
+          path: ${{ runner.temp }}/parity
+          if-no-files-found: error
