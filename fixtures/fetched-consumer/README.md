@@ -5,7 +5,7 @@ of `bfuser`. It has no local path dependency, sibling checkout, or workspace
 membership in `bfuser`. The normal workflow uses only the canonical HTTPS Git
 source `https://github.com/vinimdocarmo/bfuser.git` and accepts either an exact
 `vX.Y.Z` semver tag or a full 40-character lowercase SHA-1 commit ID. No tag is
-checked in because the canonical repository has no release tag.
+hardcoded in the template; `materialize.sh` writes the chosen selector.
 
 ## Materialize and verify
 
@@ -69,11 +69,10 @@ pass.
 
 ## Current status
 
-- Canonical checked-in resolved locks: pending. The canonical repository is
-  still private with no release tag, so anonymous fetch cannot be claimed.
-- Canonical anonymous `F-x64` and `F-arm64` evidence: pending for the same
-  reason. Do not change visibility, create tags, or use private credentials as
-  part of the fixture workflow.
+- Canonical `v0.0.1`, `v0.0.2`, and `v0.0.3` passed independent anonymous
+  lock, build, protocol, and real-mount checks on x86-64 and arm64.
+- Canonical `v0.0.4` evidence: pending until the release verification run
+  completes. Do not claim an anonymous pass before the run exists.
 - Local non-release mechanics validation (2026-12-27): a disposable `file://`
   Git fixture containing the `cde5a47` tree and a local annotated tag passed
   equivalent lock verification and `smoke.sh` for both selectors on Linux arm64
