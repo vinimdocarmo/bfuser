@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Materialize a standalone Blood v0.0.26 consumer of the canonical bfuser
+# Materialize a standalone Blood v0.0.27 consumer of the canonical bfuser
 # repository outside any bfuser checkout.
 set -euo pipefail
 
@@ -119,7 +119,7 @@ sed "s|__BFUSER_SELECTOR__|$selector_line|" "$SCRIPT_DIR/package.blood.template"
 cat > "$dest_real/README.md" <<EOF
 # bfuser fetched consumer
 
-Standalone Blood v0.0.26 consumer generated for the canonical source
+Standalone Blood v0.0.27 consumer generated for the canonical source
 \`https://github.com/vinimdocarmo/bfuser.git\` with selector \`$selector_kind $selector_value\`.
 
 1. Generate \`package.lock\`: \`./lock.sh\`

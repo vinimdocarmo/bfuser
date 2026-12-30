@@ -5,7 +5,7 @@ This directory is the maintained source for verifying the user-facing behavior o
 ## Baseline preconditions
 
 - Run from the repository root of a `bfuser` checkout.
-- Blood `0.0.26` is on `PATH`; `workspace.blood` pins the same toolchain.
+- Blood `0.0.27` is on `PATH`; `workspace.blood` pins the same toolchain.
 - Run `.agents/skills/verify-bfuser/scripts/control-bfuser doctor` and require exit `0`. `mode=mount-free` permits only mount-free recipes; `mode=live-linux` permits direct GNU/Linux live mounts; `mode=live-docker` permits live mounts through the Docker lane. `live=docker-image-missing` means run `.agents/skills/verify-bfuser/scripts/control-bfuser prepare-docker` once; `live=blocked`/`live=unavailable` names the missing prerequisite.
 - Set `BFUSER_VERIFY_RUN_ID` and `BFUSER_VERIFY_EVIDENCE` for the run as shown in `.agents/skills/verify-bfuser/SKILL.md` (default evidence root is `${TMPDIR:-/tmp}/bfuser-verify-evidence`). `SCRATCH_ROOT="${TMPDIR:-/tmp}/bfuser-verify-scratch-$BFUSER_VERIFY_RUN_ID"` is for host-live recipes only; create it lazily and remove it with `cleanup`. Docker-live runs use container-local `/tmp/bfuser-verify-scratch` and `/tmp` and leave no host scratch.
 - Never drive a mountpoint, data directory, or server that was not started by this verification run. Use a fresh mountpoint and a fresh `--data-dir` per run; `examples/simple --data-dir` takes an exclusive lock on one store and refuses a second server on it.

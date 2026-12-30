@@ -1,6 +1,6 @@
 # Fetched consumer fixture
 
-This directory is a persistent template for a standalone Blood v0.0.26 consumer
+This directory is a persistent template for a standalone Blood v0.0.27 consumer
 of `bfuser`. It has no local path dependency, sibling checkout, or workspace
 membership in `bfuser`. The normal workflow uses only the canonical HTTPS Git
 source `https://github.com/vinimdocarmo/bfuser.git` and accepts either an exact

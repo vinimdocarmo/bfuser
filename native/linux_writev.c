@@ -1,7 +1,7 @@
 /*
  * Native writev bridge for the Blood FFI boundary.
  *
- * Blood v0.0.26 cannot pass a `[[u8]]` slice to an extern service from package
+ * Blood v0.0.27 cannot pass a `[[u8]]` slice to an extern service from package
  * code and cannot take the address of a slice without std.Unsafe. Each input
  * slice therefore becomes a descriptor referencing its existing backing bytes,
  * and bfuser_writev gathers the descriptors into one writev call. Payload bytes

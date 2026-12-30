@@ -126,5 +126,5 @@ build/live execution is not yet verified.
 ## Fork variant
 
 The runnable forked variant is [`examples/passthrough_fork`](../passthrough_fork/README.md).
-It uses a real separate broker process and documents the Blood 0.0.26-safe
+It uses a real separate broker process and documents the Blood 0.0.27-safe
 descriptor inheritance used in place of a new native `SCM_RIGHTS` sender.

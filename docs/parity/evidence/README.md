@@ -26,7 +26,7 @@ long logs outside the repository and link them from the record.
 
 - bfuser revision: <commit>
 - Reference revision: b5b0f1d681914755582087bfe8b86bf754ff6509
-- Blood version: 0.0.26
+- Blood version: 0.0.27
 - Target: <linux-x64 | linux-arm64>
 - CPU mode: <default | BLOOD_CPU=generic>
 - libc: <glibc version>
