@@ -23,9 +23,16 @@ and
 [`L-sync-arm64-20261227-h`](../../docs/parity/evidence/L-sync-arm64-20261227-h.md).
 `fuse-xfstests` is bound into hosted live CI as a separate required step for
 both `sync` and `async-session-thread` variants through `run-live-xfstests.sh`
-on both targets. Historical local arm64 baselines below are retained as
-fixture-compatibility records; the hosted runs and the final local arm64
-three-phase records are the current evidence. A historical local arm64 baseline
+on both targets, and legacy `fusermount` host-suite cases run in a separate
+hosted step. The runner and new async backing/legacy cases pass local arm64
+container validation at `b883ad7`
+([sync a](../../docs/parity/evidence/XFSTESTS-sync-arm64-20261230-a.md),
+[async a](../../docs/parity/evidence/XFSTESTS-async-arm64-20261230-a.md),
+[L-sync-arm64-20261230-a](../../docs/parity/evidence/L-sync-arm64-20261230-a.md));
+the hosted x86-64/arm64 rerun was dispatched but queued during the GitHub
+Actions incident. Historical local arm64 baselines below are retained as
+fixture-compatibility records; current evidence includes the local arm64
+three-phase records and the earlier hosted live records. A historical local arm64 baseline
 at `06551c1` recorded bounded sync and async failures
 (main-phase timeouts and rejected `--idmap`/`--posix-acl` probes); the current
 fixture now implements those flags and many extended callbacks, with bounded

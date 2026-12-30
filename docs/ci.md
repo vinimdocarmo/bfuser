@@ -346,14 +346,25 @@ resend): negotiated 7.45, offered flags `0x5ff73fffffb`, reply flags
 kernels, not all-kernel assumptions. Historical failed arm64 run
 [52109430119](https://github.com/vinimdocarmo/bfuser/actions/runs/52109430119)
 remains preserved as a resolved test-race result. The dedicated pjdfstest
-prepare/run steps passed on both hosted targets; fuse-xfstests remains pending
-and unbound, with final arm64 fixture evidence in
+prepare/run steps passed on both hosted targets. The workflow now binds pinned
+fuse-xfstests sync/async in a separate required step, runs legacy `fusermount`
+host-suite sync/async cases from an extracted setuid helper, and includes
+explicit session-thread async backing live tests; local arm64 container
+validation at `b883ad7` passes the new xfstests runner (with every `Not run`
+outcome classified as non-pass), the new async backing tests (16/16 root live),
+and legacy helper cases (2/2), recorded in
+[XFSTESTS-sync-arm64-20261230-a](parity/evidence/XFSTESTS-sync-arm64-20261230-a.md),
+[XFSTESTS-async-arm64-20261230-a](parity/evidence/XFSTESTS-async-arm64-20261230-a.md),
+and [L-sync-arm64-20261230-a](parity/evidence/L-sync-arm64-20261230-a.md).
+Final arm64 fixture evidence remains in
 [XFSTESTS-sync-arm64-20261227-e](parity/evidence/XFSTESTS-sync-arm64-20261227-e.md)
 and [XFSTESTS-async-arm64-20261227-e](parity/evidence/XFSTESTS-async-arm64-20261227-e.md),
-the historical `e589b4d` record marked fixed, and x86-64 full matrix still
-pending. The canonical fetched consumer was not exercised. Full live async
-coverage, feature-specific live rows, and parity row outcomes remain pending.
-Neither workflow marks a parity row as passing.
+the historical `e589b4d` record marked fixed. The hosted x86-64/arm64 rerun of
+the new steps was dispatched but stayed queued during the GitHub Actions
+incident, so hosted x86-64 xfstests evidence is still pending, as is the
+canonical fetched consumer. Full live async coverage, feature-specific live
+rows, and parity row outcomes remain pending. Neither workflow marks a parity
+row as passing.
 
 The live workflow's run metadata and per-case results are attached to each run
 as artifacts. A hosted live run becomes evidence only after its run record is

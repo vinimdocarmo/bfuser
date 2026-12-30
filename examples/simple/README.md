@@ -252,5 +252,10 @@ main reports only environment-limited `generic/633` (`563` not run with reasons,
 and idmapped passes `generic/656`/`698` with `633`/`644`/`689` environment-limited
 and `696`/`697` failing only on upstream linuxkit kernel O_TMPFILE EOVERFLOW
 (`539dce114465`); `generic/699` not run. Runner exit remains 1 from those
-environment/upstream-kernel limitations; x86-64 full xfstests and canonical
-consumer evidence remain in #14.
+environment/upstream-kernel limitations. The newly bound `run-live-xfstests.sh`
+runner reproduces both variants on local arm64 at `b883ad7` and records every
+`Not run`/excluded outcome separately as non-pass
+([sync a](../../docs/parity/evidence/XFSTESTS-sync-arm64-20261230-a.md),
+[async a](../../docs/parity/evidence/XFSTESTS-async-arm64-20261230-a.md));
+hosted x86-64/arm64 rerun was queued during the GitHub Actions incident and
+canonical consumer evidence remains in #14.

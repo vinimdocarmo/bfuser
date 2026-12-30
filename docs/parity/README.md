@@ -15,8 +15,8 @@ It holds one row for each in-scope public capability from the
 | Targets | GNU/Linux x86-64 (`linux-x64`) and GNU/Linux arm64 (`linux-arm64`) |
 | Planned FUSE ABI ceiling | 7.47 |
 | Backends in scope | Linux `/dev/fuse` through direct mount, `fusermount3`, and legacy `fusermount` |
-| Harness and CI | Latest hosted mount-free run [52157641756](https://github.com/vinimdocarmo/bfuser/actions/runs/52157641756) passed on native x86-64 and arm64 at `775654b`: `blood check` ok, `blood lint` completed with two advice messages (`bool_param_flag` on `configure_mount_features` and `unmarked_copy` on `Notifier`, advice only), and 377 mount-free tests passed per target (`skipped=0`). Latest hosted Live Linux CI run [52157641694](https://github.com/vinimdocarmo/bfuser/actions/runs/52157641694) passed on both targets at `775654b` with 46 root-lane rows (14/14 root-live aggregate + 45 smoke commands), the separate unprivileged helper pass (47 total rows), host-suite config-absent 4/4 and config-active 3/3 rows, and the separate required pinned pjdfstest sync and async variants passing 205 files and 2,732 assertions each, all `pass`/0, `not-applicable` count 0, and passthrough probe `result=supported`; notifier-test ABI diagnostics are scoped to those tests and hosted kernels. Historical failed arm64 run [52109430119](https://github.com/vinimdocarmo/bfuser/actions/runs/52109430119) remains a resolved backing release-race result. The [standalone fetched-consumer fixture](../../fixtures/fetched-consumer/README.md) includes lock and smoke scripts; canonical anonymous `F-x64`/`F-arm64` evidence remains pending because the canonical repository is private and has no release tag and no hosted run exercised it. |
-| Matrix state | All row outcomes remain pending. Local host smoke and backing records, hosted x86-64 and arm64 records, the pjdfstest baseline and local/hosted pass records, the bounded fuse-xfstests baseline failures, the bounded arm64 extended-simple subset record, and the final arm64 three-phase xfstests evidence at `bd0eb9f`/`775654b` are listed in [Environments and evidence](environments.md). They record only their scoped results; remaining required cells stay pending. |
+| Harness and CI | Latest hosted mount-free run [52157641756](https://github.com/vinimdocarmo/bfuser/actions/runs/52157641756) passed on native x86-64 and arm64 at `775654b`: `blood check` ok, `blood lint` completed with two advice messages (`bool_param_flag` on `configure_mount_features` and `unmarked_copy` on `Notifier`, advice only), and 377 mount-free tests passed per target (`skipped=0`). Latest hosted Live Linux CI run [52157641694](https://github.com/vinimdocarmo/bfuser/actions/runs/52157641694) passed on both targets at `775654b` with 46 root-lane rows (14/14 root-live aggregate + 45 smoke commands), the separate unprivileged helper pass (47 total rows), host-suite config-absent 4/4 and config-active 3/3 rows, and the separate required pinned pjdfstest sync and async variants passing 205 files and 2,732 assertions each, all `pass`/0, `not-applicable` count 0, and passthrough probe `result=supported`; notifier-test ABI diagnostics are scoped to those tests and hosted kernels. Historical failed arm64 run [52109430119](https://github.com/vinimdocarmo/bfuser/actions/runs/52109430119) remains a resolved backing release-race result. The workflow now also binds pinned fuse-xfstests sync/async (separate required step), legacy `fusermount` host-suite cases, the new session-thread async backing live tests, and explicit non-pass classification of every `Not run`/excluded/expected-difference/environment-limited/upstream-unsupported outcome; local arm64 container validation at `b883ad7` passes the runner and new cases, while the hosted x86-64/arm64 rerun was queued during the GitHub Actions incident and is not yet evidence. The [standalone fetched-consumer fixture](../../fixtures/fetched-consumer/README.md) includes lock and smoke scripts; canonical anonymous `F-x64`/`F-arm64` evidence remains pending because the canonical repository is private and has no release tag and no hosted run exercised it. |
+| Matrix state | All row outcomes remain pending. Local host smoke and backing records, hosted x86-64 and arm64 records, the pjdfstest baseline and local/hosted pass records, the bounded fuse-xfstests baseline failures, the bounded arm64 extended-simple subset record, the final arm64 three-phase xfstests evidence at `bd0eb9f`/`775654b`, and the local arm64 `b883ad7` validation of the bound xfstests runner, async backing live tests, and legacy `fusermount` cases are listed in [Environments and evidence](environments.md). They record only their scoped results; hosted x86-64/arm64 rerun and remaining required cells stay pending. |
 | Blood API reference | Foundation public names follow [PR #16][pr-16] at the time of writing; the foundation is not merged on this branch. Names for later session, mount, notifier, async, and backing entry points are planned names owned by their issues. |
 
 Environment metadata for the recorded and future runs is defined in [Environments and evidence](environments.md).
@@ -212,7 +212,19 @@ passes the seven executed targeted main tests in sync/async (`001`/`004`/`008`/
 each variant, idmap `696`/`697`/`698` in each variant with `644`/`689`
 environment-limited failures, and pjdfstest sync/async `Files=205, Tests=2732`
 with `Result: PASS`; it is not the full 743-test matrix or a full row outcome.
-See [Environments and evidence](environments.md).
+Local arm64 container validation at `b883ad7` of the new bound runner reproduces
+the sync and session-thread async three-phase outcomes with every `Not run`
+outcome classified separately (`environment-limited`, `upstream-unsupported`,
+`expected-difference`, `unavailable`) and exclusions recorded as `skipped`;
+it also passes the new session-thread async backing open/create live tests
+(16/16 root live) and legacy `fusermount` 2.9.9 sync/async helper cases (2/2)
+([sync a](evidence/XFSTESTS-sync-arm64-20261230-a.md),
+[async a](evidence/XFSTESTS-async-arm64-20261230-a.md),
+[L-sync-arm64-20261230-a](evidence/L-sync-arm64-20261230-a.md)). Hosted x86-64
+and arm64 execution of the newly bound steps remains unrun after the dispatched
+workflow stayed queued during the GitHub Actions incident, so no hosted
+x86-64 xfstests or full parity claim is made. See
+[Environments and evidence](environments.md).
 
 [E-arm64-20261227-b](evidence/E-arm64-20261227-b.md) adds arm64 live example
 evidence for restricted ioctl, poll wakeup, inode invalidation/store, and entry
@@ -225,7 +237,11 @@ async cells for the simple-supported metadata and namespace operations exercised
 by that suite. The bounded extended-simple arm64 subset and final arm64
 three-phase xfstests records additionally mark only scoped live cells for
 tmpfile, fallocate zero range, xattr/ACL, and setattr paths exercised; they do
-not mark a full 743-test matrix, x86-64 xfstests, or any full row outcome.
+not mark a full 743-test matrix, x86-64 xfstests, or any full row outcome. The
+local arm64 `b883ad7` record confirms the same scoped suite cells through the
+bound runner, adds explicit session-thread async backing open/create coverage,
+and records legacy `fusermount` 2.9.9 mount/read/deny/helper-unmount coverage;
+hosted x86-64/arm64 rerun remains pending.
 
 The protocol count contains 62 request, error, INIT, interrupt, async,
 notification, backing, and serialization rows plus 11 public value and flag rows.
