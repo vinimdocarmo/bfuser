@@ -17,7 +17,7 @@ It holds one row for each in-scope public capability from the
 | Backends in scope | Linux `/dev/fuse` through direct mount, `fusermount3`, and legacy `fusermount` |
 | Harness and CI | Latest hosted mount-free run [52157641756](https://github.com/vinimdocarmo/bfuser/actions/runs/52157641756) passed on native x86-64 and arm64 at `775654b`: `blood check` ok, `blood lint` completed with two advice messages (`bool_param_flag` on `configure_mount_features` and `unmarked_copy` on `Notifier`, advice only), and 377 mount-free tests passed per target (`skipped=0`). Latest hosted Live Linux CI run [52157641694](https://github.com/vinimdocarmo/bfuser/actions/runs/52157641694) passed on both targets at `775654b` with 46 root-lane rows (14/14 root-live aggregate + 45 smoke commands), the separate unprivileged helper pass (47 total rows), host-suite config-absent 4/4 and config-active 3/3 rows, and the separate required pinned pjdfstest sync and async variants passing 205 files and 2,732 assertions each, all `pass`/0, `not-applicable` count 0, and passthrough probe `result=supported`; notifier-test ABI diagnostics are scoped to those tests and hosted kernels. Historical failed arm64 run [52109430119](https://github.com/vinimdocarmo/bfuser/actions/runs/52109430119) remains a resolved backing release-race result. The [standalone fetched-consumer fixture](../../fixtures/fetched-consumer/README.md) includes lock and smoke scripts; canonical anonymous `F-x64`/`F-arm64` evidence remains pending because the canonical repository is private and has no release tag and no hosted run exercised it. |
 | Matrix state | All row outcomes remain pending. Local host smoke and backing records, hosted x86-64 and arm64 records, the pjdfstest baseline and local/hosted pass records, the bounded fuse-xfstests baseline failures, the bounded arm64 extended-simple subset record, and the final arm64 three-phase xfstests evidence at `bd0eb9f`/`775654b` are listed in [Environments and evidence](environments.md). They record only their scoped results; remaining required cells stay pending. |
-| Blood API reference | Foundation public names follow [PR #16][pr-16] at the time of writing; the foundation is not merged on this branch. Names for later session, mount, notifier, async, and backing entry points are planned names owned by their issues. |
+| Blood API reference | Foundation public names follow [PR #16][pr-16] at the time of writing; the foundation is not merged on this branch. Names for later session, mount, async, and backing entry points are planned names owned by their issues; notifier entry points are implemented in `bfuser.notifier`. |
 
 Environment metadata for the recorded and future runs is defined in [Environments and evidence](environments.md).
 The ledger includes local pass records, hosted target pass records, the two
@@ -122,7 +122,11 @@ The following rows stay visible as excluded so no capability disappears silently
 | Total | 150 | 150 | 0 |
 
 D-arm64-20261227-a marks deterministic protocol cells `pass` in 51 protocol-document
-rows, 40 callback rows, and 5 session-and-mount rows. P-arm64-20261227-a marks live
+rows, 40 callback rows, and 5 session-and-mount rows. D-arm64-20261230-a
+records deterministic notification encoding and notifier tests, marking the
+remaining notification deterministic cells `pass`; L-sync-arm64-20261230-a and
+L-async-arm64-20261230-a record live arm64 absent-entry kernel `ENOENT`
+handling for `inval_entry`, `inval_inode`, `store`, and `delete`. P-arm64-20261227-a marks live
 sync cells `pass` in protocol rows PR-53 and PR-54 and qualifies PR-51 live sync to the open-reply path on linux-arm64; P-arm64-20261227-b extends the live sync evidence to the create-reply path and create registration reuse. E-arm64-20261227-a marks qualified live
 sync and session-thread async cells `pass` for the supported hello/null/simple smoke paths, including PR-40, SM-04, SM-22, SM-26 (root helper mount), and the basic
 callback paths listed in that record. L-sync-arm64-20261227-a records the

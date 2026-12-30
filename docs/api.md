@@ -87,10 +87,13 @@ rewrites resent request IDs with `FUSE_UNIQUE_RESEND` (`1 << 63`) and accepts an
 under that resent ID; codec and session dispatch preserve the full received request ID in
 the reply header. The notifier does not add ID rewriting, cancellation, or dedup behavior.
 Privileged Linux arm64 runs record the `inval_entry` cached-entry refresh effect in
-[L-sync-arm64-20261227-a](parity/evidence/L-sync-arm64-20261227-a.md) and the delete,
+[L-sync-arm64-20261227-a](parity/evidence/L-sync-arm64-20261227-a.md), the delete,
 `inc_epoch`, prune, and single-request resend effects in
-[L-sync-arm64-20261227-d](parity/evidence/L-sync-arm64-20261227-d.md); live async and
-unverified edge behavior remain pending.
+[L-sync-arm64-20261227-d](parity/evidence/L-sync-arm64-20261227-d.md), and the live
+synchronous and session-thread async absent-entry `ENOENT` behavior in
+[L-sync-arm64-20261230-a](parity/evidence/L-sync-arm64-20261230-a.md) and
+[L-async-arm64-20261230-a](parity/evidence/L-async-arm64-20261230-a.md); other live
+async effects remain pending.
 
 `bfuser.linux` owns backing registration. `Kernel.ioctl_backing_open` and
 `Kernel.ioctl_backing_close` preserve the `fuse_backing_map { fd, flags, padding }` and `u32`
