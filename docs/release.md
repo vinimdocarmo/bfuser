@@ -15,10 +15,10 @@ Repeat these checks before a release.
 | --- | --- |
 | Canonical repository | `vinimdocarmo/bfuser`, SHA-1 object format |
 | Visibility | Public |
-| Release tags and releases | `v0.0.1`, `v0.0.2`, `v0.0.3` (preparing `v0.0.4`) |
+| Release tags and releases | `v0.0.1`, `v0.0.2`, `v0.0.3`, `v0.0.4` |
 | Anonymous GitHub API | Reachable |
 | Anonymous `git ls-remote` | Succeeds |
-| Anonymous fresh consumer | Passed for `v0.0.1`, `v0.0.2`, and `v0.0.3` on x86-64 and arm64 |
+| Anonymous fresh consumer | Passed for `v0.0.1`, `v0.0.2`, `v0.0.3`, and `v0.0.4` on x86-64 and arm64 |
 
 Do not count an authenticated run, a local path dependency, or a temporary
 fixture repository as anonymous verification. A release requires a fresh
@@ -150,8 +150,8 @@ services at the root:
 
 The package path, FFI surface, exported services, public entrypoints, and
 capability list are fixed by the landed sources and fixture. The `0.0.4`
-manifest `version` is set; publishing requires the canonical tag and fresh
-anonymous lock/evidence.
+manifest `version` is set and the canonical tag and fresh anonymous
+lock/evidence are recorded below.
 
 ## Fresh consumer procedure
 
@@ -220,7 +220,7 @@ anonymous lock/evidence.
 - [ ] Update the parity matrix with the shipped version, environments, and
       evidence links. Keep skipped and unavailable cases out of the pass claim.
 
-## Fixture status and remaining gates
+## Fixture and release evidence
 
 The standalone fixture is committed under `fixtures/fetched-consumer/`:
 
@@ -237,16 +237,13 @@ The standalone fixture is committed under `fixtures/fetched-consumer/`:
   fresh-cache lock/commit/hash verification, and the normal-build protocol plus
   real-mount smoke with an isolated fresh package cache.
 
-The public canonical repository has published `v0.0.1`, `v0.0.2`, and
-`v0.0.3` with anonymous tag and commit consumer checks on x86-64 and arm64.
-Still pending for `v0.0.4` before its release evidence can be recorded:
-
-- Anonymous canonical `F-x64` and `F-arm64` evidence records and parity matrix
-  updates. Skipped and unavailable checks do not count as passes.
-- The canonical `v0.0.4` tag and GitHub release, created only after the
-  pre-tag commit-pin and post-tag tag-pin plus commit-pin checks pass.
-- The live environment metadata required by issue #14 for the real-mount
-  cells.
+The [v0.0.4 release](https://github.com/vinimdocarmo/bfuser/releases/tag/v0.0.4)
+uses the public canonical repository. Fresh independent tag and commit pins
+passed on [native x86-64](parity/evidence/F-x64-20261230-a.md) and
+[native arm64](parity/evidence/F-arm64-20261230-a.md). Both locks matched on
+commit `45f43dac7efe6792ff70dfe455b253c3cce8de06` and package hash
+`blake3:082546cc4643b55b26d02dafc3b5c55081f1b59db938b4949fbde2b0add908a6` and
+passed the protocol and real-mount checks.
 
 A disposable local `file://` Git fixture containing the `cde5a47` tree and a
 local annotated tag validated the equivalent mechanics on Linux arm64 without

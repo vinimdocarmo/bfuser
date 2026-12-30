@@ -256,7 +256,7 @@ reported `Passed all 9 tests`. Idmap sync and async passed `generic/696`/`697`/
 setfacl output (sync idmap also recorded `generic/699` not run for overlayfs
 idmapped layers). The same record's pjdfstest recheck logs report `Files=205,
 Tests=2732` and `Result: PASS` in sync and async. Full fuse-xfstests, x86-64
-suite evidence, and the canonical fetched consumer remain pending.
+suite evidence remain pending.
 
 Hosted live run `52157641694` at `775654b` records the same five named
 notifier-test ABI diagnostics on both hosted kernels `7.0.0-1020-azure`:
@@ -299,7 +299,7 @@ as universal claims.
 | `PJDFS-async` | Pinned pjdfstest session-thread `--async` variant through `examples/simple` with no upstream exclusions | `linux-x64`, `linux-arm64` | Fixture compatibility and disposable privileged Linux environment | pass on hosted x64 and arm64 at `41a3baf`, `0e97d80`, and `775654b` (205 files, 2,732/2,732 assertions each, no exclusions) ([PJDFS-async-x64-20261227-a](evidence/PJDFS-async-x64-20261227-a.md), [PJDFS-async-arm64-20261227-c](evidence/PJDFS-async-arm64-20261227-c.md), [L-sync-x64-20261227-f](evidence/L-sync-x64-20261227-f.md), [L-sync-arm64-20261227-h](evidence/L-sync-arm64-20261227-h.md), [XFSTESTS-async-arm64-20261227-e](evidence/XFSTESTS-async-arm64-20261227-e.md)); historical baseline failures resolved |
 | `XFSTESTS-subset` | Bounded extended-simple subsets through `examples/simple` (not the full matrix) | `linux-arm64` | Fixture subset run | partial: bounded arm64 subset at `9478429` passes targeted main, ACL 9/9, and idmap `696`/`697`/`698` (sync/async), with `644`/`689` environment-limited and local pjdfstest still 205 files/2,732 assertions each ([XFSTESTS-subset-arm64-20261227-a](evidence/XFSTESTS-subset-arm64-20261227-a.md)); not full 743-test matrix |
 | `XFSTESTS-sync`, `XFSTESTS-async` | Full pinned fuse-xfstests matrix through `examples/simple` | `linux-x64`, `linux-arm64` | Fixture compatibility and disposable privileged Linux environment | partial: full arm64 runs at code `bd0eb9f`/integration `775654b` pass fixture tests; main reports only environment-limited `generic/633` (563 not run, 58 expunged), ACL `Passed all 15 tests`, idmapped `656`/`698` pass with `633`/`644`/`689` environment-limited and `696`/`697` upstream-kernel EOVERFLOW limitation, `699` not run; historical `e589b4d` fixture failures fixed ([sync e](evidence/XFSTESTS-sync-arm64-20261227-e.md), [async e](evidence/XFSTESTS-async-arm64-20261227-e.md)); x86-64 full matrix pending [live] |
-| `F-x64`, `F-arm64` | GitHub-fetched consumer build and checks | `linux-x64`, `linux-arm64` | Release pin | pending [fetched]: fixture added at `fixtures/fetched-consumer/`; canonical tag/commit locks and anonymous evidence remain pending because the canonical repository is private and has no release tag; no hosted live or mount-free run exercised the canonical consumer |
+| `F-x64`, `F-arm64` | GitHub-fetched consumer build and checks | `linux-x64`, `linux-arm64` | Release pin | pass: independent anonymous `v0.0.4` tag and commit pins passed lock verification, protocol, and real mounts ([v0.0.4 x64](evidence/F-x64-20261230-a.md), [v0.0.4 arm64](evidence/F-arm64-20261230-a.md)) |
 
 The native `/dev/fuse` workflow
 [`.github/workflows/live-linux.yml`](../../.github/workflows/live-linux.yml)
@@ -319,7 +319,9 @@ runs and resolved test-race run remain recorded in their own records.
 `fuse-xfstests` fixture parity is recorded for arm64 at `bd0eb9f`/`775654b` in
 [XFSTESTS-sync-arm64-20261227-e](evidence/XFSTESTS-sync-arm64-20261227-e.md)
 and [XFSTESTS-async-arm64-20261227-e](evidence/XFSTESTS-async-arm64-20261227-e.md);
-x86-64 full matrix and canonical fetched-consumer were not exercised. Notifier
+x86-64 full matrix was not exercised. Canonical `v0.0.4` fetched consumers
+passed on both targets ([F-x64](evidence/F-x64-20261230-a.md),
+[F-arm64](evidence/F-arm64-20261230-a.md)). Notifier
 ABI diagnostics are scoped to those tests and hosted kernels, not all kernels.
 See [`docs/ci.md`](../ci.md).
 
@@ -332,6 +334,8 @@ run and link it from the changed matrix cells.
 
 | Evidence ID | Lane | Target | Environment summary | Scope | Outcome | Record |
 | --- | --- | --- | --- | --- | --- | --- |
+| F-x64-20261230-a | F-x64 | linux-x64 | Ubuntu 24.04 hosted runner, root `/dev/fuse`, Blood 0.0.27 | Anonymous canonical `v0.0.4` tag and commit lock/build/protocol and mount checks | pass | [F-x64-20261230-a](evidence/F-x64-20261230-a.md) |
+| F-arm64-20261230-a | F-arm64 | linux-arm64 | Ubuntu 24.04 hosted runner, root `/dev/fuse`, Blood 0.0.27 | Anonymous canonical `v0.0.4` tag and commit lock/build/protocol and mount checks | pass | [F-arm64-20261230-a](evidence/F-arm64-20261230-a.md) |
 | D-arm64-20261227-a | D-arm64 | linux-arm64 | Ubuntu 20.04.6, glibc 2.31, Linux 7.0.14-linuxkit Docker container, Blood 0.0.23, mount-free | Deterministic codec/session tests for capability IDs in the run record | pass | [D-arm64-20261227-a](evidence/D-arm64-20261227-a.md) |
 | P-arm64-20261227-a | P-arm64 | linux-arm64 | Ubuntu 20.04.6, glibc 2.31, Linux 7.0.14-linuxkit privileged Docker container, Blood 0.0.23, direct `/dev/fuse`, FUSE ABI 7.45 | Linux backing passthrough live test for the PR-51 open-reply path, PR-53, and PR-54 | pass | [P-arm64-20261227-a](evidence/P-arm64-20261227-a.md) |
 | P-arm64-20261227-b | P-arm64 | linux-arm64 | Ubuntu 20.04.6, glibc 2.31, Linux 7.0.14-linuxkit privileged Docker container, Blood 0.0.23, direct `/dev/fuse`, kernel ABI 7.45 image | Linux backing passthrough live create-reply path for PR-51, PR-53, and PR-54 | pass | [P-arm64-20261227-b](evidence/P-arm64-20261227-b.md) |
