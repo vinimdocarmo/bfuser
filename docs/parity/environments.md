@@ -24,7 +24,7 @@ mount-free aggregated log does not add row-level cell evidence.
 | Field | Required value |
 | --- | --- |
 | Reference revision | [fuser `b5b0f1d681914755582087bfe8b86bf754ff6509`][reference], manifest 0.23.0 |
-| Blood version | 0.0.26 |
+| Blood version | 0.0.27 |
 | Targets | `linux-x64` and `linux-arm64`, GNU Linux with glibc |
 | Build floor | glibc 2.27 or later and Clang 16 or later on the Linux host. |
 | Default CPU output | x86-64-v3 on x86-64 and Armv8.2-A with dot product and LSE on arm64. `BLOOD_CPU=generic` changes generated code and does not change the prebuilt Blood compiler's host requirement. |
@@ -41,7 +41,7 @@ not apply to the lane.
 | `run_id` | Stable identifier that matches the evidence file name | every run |
 | `bfuser_revision` | Tested commit of this repository | every run |
 | `reference_revision` | `b5b0f1d681914755582087bfe8b86bf754ff6509` | every run |
-| `blood_version` | `0.0.26` | every run |
+| `blood_version` | `0.0.27` | every run |
 | `target` | `linux-x64` or `linux-arm64` | every run |
 | `cpu_mode` | `default` or the exact `BLOOD_CPU` setting | build and live run |
 | `libc` | glibc version | build and live run |

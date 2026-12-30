@@ -67,15 +67,15 @@ blood_host_for_platform() {
 
 blood_sha_for_platform() {
     case "$1" in
-        linux/arm64) printf '5dfb7513c951b806aa32caf6c2bfedefd07e509571634624f5f27062ad219870' ;;
-        linux/amd64) printf '48d8559540831112ae35d5699db990eec5176566eee8e3ac29505fd34e62c1e6' ;;
+        linux/arm64) printf 'ad4bcbe4fe12e65ca046b0d20f3ee0da6071c7149c9a466cf1626da9133971a8' ;;
+        linux/amd64) printf 'cf8ed8424b7a6bf28425c3464ba9f4d4c005bd0a3c424a14df612ece0e28878a' ;;
     esac
 }
 
 docker_image_name() {
     case "$1" in
-        linux/arm64) printf 'bfuser-verify-toolchain:0.0.26-arm64' ;;
-        linux/amd64) printf 'bfuser-verify-toolchain:0.0.26-x86_64' ;;
+        linux/arm64) printf 'bfuser-verify-toolchain:0.0.27-arm64' ;;
+        linux/amd64) printf 'bfuser-verify-toolchain:0.0.27-x86_64' ;;
     esac
 }
 
@@ -108,7 +108,7 @@ do_doctor() {
     fi
 
     expected="$(sed -n 's/.*toolchain: "\([^"]*\)".*/\1/p' "$REPO_ROOT/workspace.blood" 2>/dev/null | head -n 1)"
-    [ -n "$expected" ] || expected="0.0.26"
+    [ -n "$expected" ] || expected="0.0.27"
     printf 'toolchain=%s\n' "$expected"
 
     blood_bin="$(command -v blood 2>/dev/null || true)"
@@ -320,7 +320,7 @@ do_prepare_docker() {
         --tag "$image" \
         --label bfuser.verify=1 \
         --label bfuser.verify.image=toolchain \
-        --build-arg "BLOOD_VERSION=0.0.26" \
+        --build-arg "BLOOD_VERSION=0.0.27" \
         --build-arg "BLOOD_HOST=$blood_host" \
         --build-arg "BLOOD_SHA256=$sha" \
         -f "$DOCKERFILE" "$DOCKER_DIR"

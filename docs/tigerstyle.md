@@ -1,9 +1,9 @@
-# TigerStyle for bfuser (Blood v0.0.26)
+# TigerStyle for bfuser (Blood v0.0.27)
 
 This is the repo-level TigerStyle reference for the `bfuser` library core and its narrow
 native bridge. It is a faithful translation of TigerBeetle's
 [TIGER_STYLE.md](https://github.com/tigerbeetle/tigerbeetle/blob/main/docs/TIGER_STYLE.md)
-to Blood v0.0.26: the rules come from TigerBeetle's Safety, Performance, and Developer
+to Blood v0.0.27: the rules come from TigerBeetle's Safety, Performance, and Developer
 Experience guidelines, translated to Blood idioms, with no extra project-specific rules
 invented.
 
@@ -434,7 +434,7 @@ times. For foundational infrastructure, the cost of any dependency is amplified 
 the stack.
 
 For bfuser, the Blood toolchain and the narrow `native/linux_writev.c` bridge are the only
-native surface; the bridge exists solely because Blood v0.0.26 cannot pass a `[[u8]]` slice
+native surface; the bridge exists solely because Blood v0.0.27 cannot pass a `[[u8]]` slice
 to an extern service from package code and cannot take the address of a slice without
 `std.Unsafe`. Keep it narrow and dependency-free; do not add third-party Blood packages or
 system libraries.
@@ -481,7 +481,7 @@ violations are found, and `2` for usage or I/O errors.
 | `line-length` | Style By The Numbers: at most 100 columns | Checks all lines in `.blood` and C targets using Python `str.expandtabs(4)` (tab stops at four-column intervals). |
 | `recursion` | Safety: do not use recursion | Flags syntactically named self-calls and same-file call cycles (see below). |
 | `loop-bound` | Safety: put a limit on everything | Checks bare Blood `loop`, Blood and C `while`, C `for`, and braced C `do` loops for visible bound evidence (see below). |
-| `block-comment` | Blood v0.0.26 syntax + comments are prose | Flags `/* */` in `.blood`; only `//` and `///` are valid Blood comments. C block comments remain valid C and are not flagged. |
+| `block-comment` | Blood v0.0.27 syntax + comments are prose | Flags `/* */` in `.blood`; only `//` and `///` are valid Blood comments. C block comments remain valid C and are not flagged. |
 
 For Blood, the recursion check recognizes ordinary `name(...)`, `Type.method(...)`,
 fully namespace-qualified calls, and method calls on a first parameter typed as the method's
