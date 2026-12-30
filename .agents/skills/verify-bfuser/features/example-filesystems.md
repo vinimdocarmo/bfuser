@@ -18,7 +18,7 @@ A user can build and mount the runnable `hello`, `async_hello`, `null`, and othe
 - Run `bash examples/async_hello/smoke.sh` and its worker/auto-unmount variants.
 - Run `bash examples/null/smoke.sh` and its worker/auto-unmount variants.
 - Build and run directly: `blood build bfuser_example_hello.main -o <path>` then `<path> --mount-point <dir>` from [`examples/hello/README.md`](../../../../examples/hello/README.md), or the corresponding example README.
-- Mount flags: `--mount-point DIR` or positional `DIR`, `--async` (hello), `--n-threads N`, `--clone-fd`, `--auto-unmount`, `--allow-root`, `-o/--option OPTION`, `-h/--help`.
+- Mount flags: `--mount-point DIR` or positional `DIR`, `--async` (hello), `--n-threads N`, `--clone-fd`, `--auto-unmount`, `--allow-root`, `-o/--option OPTION`, `-h/--help`; `--mount-point`, `--n-threads`, and `--option` also accept `=VALUE` forms.
 
 ## Driving it with control-bfuser
 
@@ -122,6 +122,6 @@ echo "hello-direct: server exited 0; mount is gone"
 - Do not run live commands directly on a macOS host: `blood build` fails at link with Linux-only symbols (`_bfuser_slice_ref`, `_bfuser_writev`, `_umount2`), and smoke scripts exit `1` with `smoke: requires Linux`. Use `--runner docker` from a `mode=live-docker` doctor result; if the Docker lane is unavailable, report live blocked and do not count mount-free CLI tests as live verification.
 - Docker captures use `--rm` and a removal trap. After driving or after a failed/interrupted attempt run `.agents/skills/verify-bfuser/scripts/control-bfuser cleanup` and confirm `docker ps -a --filter label=bfuser.verify=1 --format '{{.Names}} {{.Status}}'` is empty. Never prune shared Docker resources; the cached image remains unless you run `cleanup --remove-image`.
 - A second server may not reuse a mounted directory; use a fresh mountpoint per run. Never kill servers by name; the smoke scripts track and clean up only their own PIDs and temp roots.
-- `--auto-unmount` and `--allow-root` mount with `allow_other`; non-root helper mounts fail when `user_allow_other` is absent from `/etc/fuse.conf` (exit `1` for hello/async_hello/null via `serve_error`; `simple` maps mount `EACCES` to exit `2`).
+- `--auto-unmount` and `--allow-root` on hello/async_hello/null mount with `allow_other`; non-root helper mounts fail when `user_allow_other` is absent from `/etc/fuse.conf` (exit `1` via `serve_error`). `simple` has no `--allow-root` (rejected as an unsupported option with exit `2`), and its `--auto-unmount` maps mount `EACCES` to exit `2`.
 - `--n-threads 0`, malformed worker counts, and unsupported options fail with exit `2`; they are rejected, not ignored. `--clone-fd` alone is accepted (one worker, one `/dev/fuse` descriptor); a worker count above the Session limit fails at serve time with exit `1`.
 - Smoke scripts delete their temp directory on exit; `control-bfuser capture` keeps the proof outside that directory.

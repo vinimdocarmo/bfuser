@@ -6,7 +6,7 @@ A user can mount the `simple` example filesystem to create, write, append, trunc
 
 - `simple-memory` exercises file and directory operations through a real mount with default `nosuid,nodev`.
 - `simple-flags` maps `--suid`, `--dev`, `--direct-io`, `--async`, `--n-threads N`, `--clone-fd`, `--auto-unmount`, and `-o/--option` to observable mount/worker behavior; the parser and README also accept `--idmap` and `--posix-acl` for kernel capability/ACL negotiation.
-- `simple-persist` writes `--data-dir` version 3 `simple-state.json` snapshots, `simple-state.log` mutations, the `.simple-state.json.lock` sentinel, and per-inode `contents/<ino>` files, rejects a second server with `persistent simple store is already locked`, and reads/writes across remounts.
+- `simple-persist` writes `--data-dir` version 3 `simple-state.json` snapshots, `simple-state.log` mutations (small trees can compact the log to zero bytes), the `.simple-state.json.lock` sentinel, and per-inode `contents/<ino>` files for regular files and symlinks, rejects a second server with `persistent simple store is already locked`, and reads/writes across remounts.
 - `simple-symlink` creates raw-byte symlink targets, reads them with `readlink`, renames/unlinks, and persists targets across remounts.
 - `simple-hardlink` links entries in the same and different directories, shares data/inode, renames, persists, and cleans up on the last name removal.
 - `simple-cli-errors` rejects `--fsck`, verbosity flags, `--n-threads 0`, and invalid worker counts with exit `2`; permission-denied mount also exits `2` while other mount/serve errors exit `1`.
@@ -27,7 +27,7 @@ Preconditions:
 - GNU/Linux with `/dev/fuse` and direct mount privilege or a working fusermount helper, or the Docker lane's privileged native-architecture Linux container.
 - On a Docker lane (`mode=live-docker`), insert `--runner docker` after `capture` in every live command below, for example:
   `.agents/skills/verify-bfuser/scripts/control-bfuser capture --runner docker --feature simple-persistence --label memory -- bash examples/simple/smoke.sh`.
-  Inside Docker the repo is `/work`, `$SCRATCH_ROOT` is `/tmp/bfuser-verify-scratch`, and `$BFUSER_VERIFY_EVIDENCE` is `/evidence`; keep `--data-dir` under container-local `/tmp` or `/evidence`, never a macOS host bind mount.
+  Inside Docker the repo is `/work`, `$SCRATCH_ROOT` is `/tmp/bfuser-verify-scratch`, and `$BFUSER_VERIFY_EVIDENCE` is `/evidence`; keep `--data-dir` under container-local `/tmp`, never a macOS host bind mount such as `/evidence`.
 - Non-root `--auto-unmount` mounts with `allow_other`, requiring active `user_allow_other` in host `/etc/fuse.conf`.
 - Use a fresh disposable `$SCRATCH_ROOT`; never point `--data-dir` at an existing store or a mountpoint owned by another run. Stop and report blocked when neither host GNU/Linux nor the Docker lane is available.
 
@@ -47,6 +47,7 @@ Preconditions:
 ## Gotchas
 
 - `--data-dir` uses a Blood-native version 3 snapshot/log format with per-inode content files; it is not Rust `rmp-serde`/upstream `fuser` layout. Do not assert upstream byte compatibility.
+- Small trees compact after mutations and can leave `simple-state.log` at 0 bytes; do not require a non-empty log. `contents/<ino>` files exist for regular files and symlinks, not directories.
 - The lock sentinel `DIR/.simple-state.json.lock` stays on disk. A second server on the same store must fail non-zero, leave no mount, print `persistent simple store is already locked`, and leave the snapshot unchanged.
 - `--fsck` and verbosity flags are rejected with exit `2`, not treated as no-ops. Permission-denied mount failures also exit `2`; other failure kinds exit `1`.
 - `--auto-unmount` sets the `All` ACL and mounts `allow_other`; non-root helper mounts need `user_allow_other`.
