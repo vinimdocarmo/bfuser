@@ -1,0 +1,2679 @@
+namespace bfuser.session
+
+// Deterministic simulation and fault-injection suite for the FUSE codec and the
+// Session state machine. Every scenario runs through the Connection service seam and a
+// scripted SyncFilesystem layer so it is mount-free, seeded, and reproducible. Budget
+// wrappers prove that the post-INIT serving hot path performs zero heap allocations.
+
+const SIM_OPS: u64 = 15
+const SIM_OP_LOOKUP: u64 = 0
+const SIM_OP_GETATTR: u64 = 1
+const SIM_OP_OPEN: u64 = 2
+const SIM_OP_READ: u64 = 3
+const SIM_OP_WRITE: u64 = 4
+const SIM_OP_READDIR: u64 = 5
+const SIM_OP_READDIRPLUS: u64 = 6
+const SIM_OP_RELEASE: u64 = 7
+const SIM_OP_STATFS: u64 = 8
+const SIM_OP_SETXATTR: u64 = 9
+const SIM_OP_GETXATTR: u64 = 10
+const SIM_OP_IOCTL: u64 = 11
+const SIM_OP_FLUSH: u64 = 12
+const SIM_OP_FORGET: u64 = 13
+const SIM_OP_BATCH_FORGET: u64 = 14
+
+@derive(Copy)
+priv struct SimRng {
+    state: u64,
+}
+
+priv fn sim_rng_new(seed: u64) -> SimRng {
+    let state = if seed == 0u64 { 0x9e37_79b9_7f4a_7c15 } else { seed }
+    let rng = SimRng { state }
+    assert rng.state != 0u64
+    rng
+}
+
+priv fn sim_rng_next(mut rng: SimRng) -> u64 {
+    assert rng.state != 0u64
+    rng.state ^= rng.state << 13
+    rng.state ^= rng.state >> 7
+    rng.state ^= rng.state << 17
+    assert rng.state != 0u64
+    rng.state
+}
+
+priv fn sim_rng_below(mut rng: SimRng, bound: u64) -> u64 {
+    assert bound > 0u64
+    let value = sim_rng_next(mut rng) % bound
+    assert value < bound
+    value
+}
+
+priv fn sim_id(value: u64) -> bfuser.values.RequestId {
+    let id = bfuser.values.RequestId { value }
+    assert id.value == value
+    id
+}
+
+priv fn sim_ino(value: u64) -> bfuser.values.INodeNo {
+    let ino = bfuser.values.INodeNo { value }
+    assert ino.value == value
+    ino
+}
+
+priv fn sim_attr(ino_value: u64) -> bfuser.values.FileAttr {
+    bfuser.values.FileAttr {
+        ino: sim_ino(ino_value),
+        size: 0,
+        blocks: 0,
+        atime: bfuser.values.Timestamp.EPOCH,
+        mtime: bfuser.values.Timestamp.EPOCH,
+        ctime: bfuser.values.Timestamp.EPOCH,
+        crtime: bfuser.values.Timestamp.EPOCH,
+        kind: .RegularFile,
+        perm: bfuser.flags.Mode.permissions_of(0o644),
+        nlink: 1,
+        uid: 1000,
+        gid: 1001,
+        rdev: 0,
+        blksize: 4096,
+        flags: 0,
+    }
+}
+
+priv fn sim_entry(ino_value: u64) -> bfuser.filesystem.EntryReply {
+    bfuser.filesystem.EntryReply {
+        attr: sim_attr(ino_value),
+        generation: bfuser.values.Generation { value: 1 },
+        entry_ttl: bfuser.filesystem.CacheTime { seconds: 1 },
+        attr_ttl: bfuser.filesystem.CacheTime { seconds: 1 },
+    }
+}
+
+priv fn sim_frame_full(
+    opcode: u32,
+    unique: u64,
+    nodeid: u64,
+    uid: u32,
+    gid: u32,
+    pid: u32,
+    total_extlen: u16,
+    payload: [u8],
+) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(40 + payload.len())
+    out.push_u32_le((40 + payload.len()).to_u32())
+    out.push_u32_le(opcode)
+    out.push_u64_le(unique)
+    out.push_u64_le(nodeid)
+    out.push_u32_le(uid)
+    out.push_u32_le(gid)
+    out.push_u32_le(pid)
+    out.push_u16_le(total_extlen)
+    out.push_u16_le(0)
+    out.push_bytes(payload)
+    out.into_vec()
+}
+
+priv fn sim_frame(opcode: u32, unique: u64, nodeid: u64, payload: [u8]) -> Vec<u8> {
+    sim_frame_full(opcode, unique, nodeid, 1000, 1001, 42, 0, payload)
+}
+
+priv fn sim_init_frame(unique: u64, offered: u64) -> Vec<u8> {
+    let payload = std.bytes.Bytes.with_capacity(64)
+    payload.push_u32_le(7)
+    payload.push_u32_le(47)
+    payload.push_u32_le(0x20000)
+    payload.push_u32_le((offered & 0xffff_ffff).to_u32())
+    payload.push_u32_le((offered >> 32).to_u32())
+    let padded = 20u64
+    while padded < 64u64 {
+        assert padded < 64u64
+        payload.push_byte(0)
+        padded += 1u64
+    }
+    assert payload.len() == 64u64
+    sim_frame(26, unique, 0, payload.view_of())
+}
+
+priv fn sim_init_offered(include_resend: bool) -> bfuser.flags.InitFlags {
+    let offered = bfuser.filesystem.DEFAULT_INIT_FLAGS
+        .union(bfuser.flags.InitFlags.FUSE_INIT_EXT)
+        .union(bfuser.flags.InitFlags.FUSE_EXPORT_SUPPORT)
+    if include_resend {
+        offered = offered.union(bfuser.flags.InitFlags.FUSE_HAS_RESEND)
+    }
+    offered
+}
+
+priv fn sim_options() -> bfuser.protocol.InitOptions {
+    bfuser.protocol.InitOptions {
+        default_permissions: false,
+        acl: .Owner,
+        page_size: 4096,
+    }
+}
+
+priv fn sim_payload_lookup(name: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(name.len() + 1)
+    out.push_bytes(name)
+    out.push_byte(0)
+    out.into_vec()
+}
+
+priv fn sim_payload_getattr(use_handle: bool, fh: u64) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(16)
+    out.push_u32_le(if use_handle { 1 } else { 0 })
+    out.push_u32_le(0)
+    out.push_u64_le(if use_handle { fh } else { 0 })
+    out.into_vec()
+}
+
+priv fn sim_payload_open(flags: u32) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(8)
+    out.push_u32_le(flags)
+    out.push_u32_le(0)
+    out.into_vec()
+}
+
+priv fn sim_payload_read(fh: u64, offset: u64, size: u32) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(40)
+    out.push_u64_le(fh)
+    out.push_u64_le(offset)
+    out.push_u32_le(size)
+    out.push_u32_le(0)
+    out.push_u64_le(0)
+    out.push_u32_le(0)
+    out.push_u32_le(0)
+    out.into_vec()
+}
+
+priv fn sim_payload_write(fh: u64, offset: u64, data: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(40 + data.len())
+    out.push_u64_le(fh)
+    out.push_u64_le(offset)
+    out.push_u32_le(data.len().to_u32())
+    out.push_u32_le(0)
+    out.push_u64_le(0)
+    out.push_u32_le(0)
+    out.push_u32_le(0)
+    out.push_bytes(data)
+    out.into_vec()
+}
+
+priv fn sim_payload_flush(fh: u64) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(24)
+    out.push_u64_le(fh)
+    out.push_u32_le(0)
+    out.push_u32_le(0)
+    out.push_u64_le(7)
+    out.into_vec()
+}
+
+priv fn sim_payload_release(fh: u64) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(24)
+    out.push_u64_le(fh)
+    out.push_u32_le(0)
+    out.push_u32_le(0)
+    out.push_u64_le(0)
+    out.into_vec()
+}
+
+priv fn sim_payload_setxattr(name: [u8], value: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(16 + name.len() + 1 + value.len())
+    out.push_u32_le(value.len().to_u32())
+    out.push_u32_le(0)
+    out.push_u32_le(0)
+    out.push_u32_le(0)
+    out.push_bytes(name)
+    out.push_byte(0)
+    out.push_bytes(value)
+    out.into_vec()
+}
+
+priv fn sim_payload_getxattr(name: [u8], size: u32) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(8 + name.len() + 1)
+    out.push_u32_le(size)
+    out.push_u32_le(0)
+    out.push_bytes(name)
+    out.push_byte(0)
+    out.into_vec()
+}
+
+priv fn sim_payload_ioctl(fh: u64, cmd: u32, input: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(32 + input.len())
+    out.push_u64_le(fh)
+    out.push_u32_le(0)
+    out.push_u32_le(cmd)
+    out.push_u64_le(0)
+    out.push_u32_le(input.len().to_u32())
+    out.push_u32_le(8)
+    out.push_bytes(input)
+    out.into_vec()
+}
+
+priv fn sim_payload_readdir(fh: u64, cookie: u64, size: u32) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(40)
+    out.push_u64_le(fh)
+    out.push_u64_le(cookie)
+    out.push_u32_le(size)
+    out.push_u32_le(0)
+    out.push_u64_le(0)
+    out.push_u32_le(0)
+    out.push_u32_le(0)
+    out.into_vec()
+}
+
+priv fn sim_payload_releasedir(fh: u64) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(24)
+    out.push_u64_le(fh)
+    out.push_u32_le(0)
+    out.push_u32_le(0)
+    out.push_u64_le(0)
+    out.into_vec()
+}
+
+priv fn sim_payload_forget(lookups: u64) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(8)
+    out.push_u64_le(lookups)
+    out.into_vec()
+}
+
+priv fn sim_payload_batch_forget(count: u64) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(8 + count * 16)
+    out.push_u32_le(count.to_u32())
+    out.push_u32_le(0)
+    let index = 0u64
+    while index < count {
+        assert index < count
+        out.push_u64_le(2 + index)
+        out.push_u64_le(1 + index)
+        index += 1u64
+    }
+    out.into_vec()
+}
+
+priv fn sim_payload_interrupt(target: u64) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(8)
+    out.push_u64_le(target)
+    out.into_vec()
+}
+
+priv fn sim_lookup_frame(unique: u64, parent: u64, name: [u8]) -> Vec<u8> {
+    sim_frame(1, unique, parent, sim_payload_lookup(name))
+}
+
+priv fn sim_getattr_frame(unique: u64, ino_value: u64) -> Vec<u8> {
+    sim_frame(3, unique, ino_value, sim_payload_getattr(false, 0))
+}
+
+priv fn sim_open_frame(unique: u64, ino_value: u64) -> Vec<u8> {
+    sim_frame(14, unique, ino_value, sim_payload_open(0))
+}
+
+priv fn sim_read_frame(unique: u64, ino_value: u64, size: u32) -> Vec<u8> {
+    sim_frame(15, unique, ino_value, sim_payload_read(11, 0, size))
+}
+
+priv fn sim_write_frame(unique: u64, ino_value: u64, data: [u8]) -> Vec<u8> {
+    sim_frame(16, unique, ino_value, sim_payload_write(11, 0, data))
+}
+
+priv fn sim_readdir_frame(unique: u64, ino_value: u64, size: u32) -> Vec<u8> {
+    sim_frame(28, unique, ino_value, sim_payload_readdir(11, 0, size))
+}
+
+priv fn sim_readdirplus_frame(unique: u64, ino_value: u64, size: u32) -> Vec<u8> {
+    sim_frame(44, unique, ino_value, sim_payload_readdir(11, 0, size))
+}
+
+priv fn sim_release_frame(unique: u64, ino_value: u64) -> Vec<u8> {
+    sim_frame(18, unique, ino_value, sim_payload_release(11))
+}
+
+priv fn sim_statfs_frame(unique: u64, ino_value: u64) -> Vec<u8> {
+    sim_frame(17, unique, ino_value, [])
+}
+
+priv fn sim_setxattr_frame(unique: u64, ino_value: u64, value: [u8]) -> Vec<u8> {
+    sim_frame(21, unique, ino_value, sim_payload_setxattr([117, 115, 101, 114, 46, 120], value))
+}
+
+priv fn sim_getxattr_frame(unique: u64, ino_value: u64, name: [u8], size: u32) -> Vec<u8> {
+    sim_frame(22, unique, ino_value, sim_payload_getxattr(name, size))
+}
+
+priv fn sim_ioctl_frame(unique: u64, ino_value: u64, input: [u8]) -> Vec<u8> {
+    sim_frame(39, unique, ino_value, sim_payload_ioctl(11, 0x1234, input))
+}
+
+priv fn sim_flush_frame(unique: u64, ino_value: u64) -> Vec<u8> {
+    sim_frame(25, unique, ino_value, sim_payload_flush(11))
+}
+
+priv fn sim_forget_frame(unique: u64, ino_value: u64, lookups: u64) -> Vec<u8> {
+    sim_frame(2, unique, ino_value, sim_payload_forget(lookups))
+}
+
+priv fn sim_batch_forget_frame(unique: u64, count: u64) -> Vec<u8> {
+    sim_frame(42, unique, 0, sim_payload_batch_forget(count))
+}
+
+priv fn sim_interrupt_frame(unique: u64, target: u64) -> Vec<u8> {
+    sim_frame(36, unique, 0, sim_payload_interrupt(target))
+}
+
+priv fn sim_destroy_frame(unique: u64) -> Vec<u8> {
+    sim_frame(38, unique, 0, [])
+}
+
+priv fn sim_short_header_frame() -> Vec<u8> {
+    let short: Vec<u8> = [1, 2, 3]
+    short
+}
+
+priv fn sim_invalid_header_len_frame(unique: u64) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(40)
+    out.push_u32_le(8)
+    out.push_u32_le(1)
+    out.push_u64_le(unique)
+    out.push_u64_le(1)
+    let pad = 0u64
+    while pad < 24 {
+        assert pad < 24
+        out.push_byte(0)
+        pad += 1u64
+    }
+    out.into_vec()
+}
+
+priv fn sim_short_read_frame(unique: u64) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(40)
+    out.push_u32_le(100)
+    out.push_u32_le(1)
+    out.push_u64_le(unique)
+    out.push_u64_le(1)
+    let pad = 0u64
+    while pad < 24 {
+        assert pad < 24
+        out.push_byte(0)
+        pad += 1u64
+    }
+    out.into_vec()
+}
+
+priv fn sim_unknown_opcode_frame(unique: u64) -> Vec<u8> {
+    sim_frame(7, unique, 1, [])
+}
+
+priv fn sim_malformed_extensions_frame(unique: u64) -> Vec<u8> {
+    sim_frame_full(1, unique, 1, 1000, 1001, 42, 1, [])
+}
+
+priv fn sim_oversized_lookup_frame(unique: u64, name_len: u64) -> Vec<u8> {
+    let name = Vec.with_capacity(name_len + 1)
+    let index = 0u64
+    while index < name_len {
+        assert index < name_len
+        name.push(97)
+        index += 1u64
+    }
+    name.push(0)
+    sim_frame(1, unique, 1, name.view_of())
+}
+
+priv fn sim_random_name(mut rng: SimRng, allow_missing: bool) -> Vec<u8> {
+    let len = 1u64 + sim_rng_below(mut rng, 8)
+    let name = Vec.with_capacity(len)
+    if allow_missing {
+        if sim_rng_below(mut rng, 5) == 0 {
+            name.push(110)
+        } else {
+            name.push((97 + sim_rng_below(mut rng, 26)).to_u8())
+        }
+    } else {
+        name.push((97 + sim_rng_below(mut rng, 26)).to_u8())
+    }
+    let index = 1u64
+    while index < len {
+        assert index < len
+        name.push((97 + sim_rng_below(mut rng, 26)).to_u8())
+        index += 1u64
+    }
+    assert name.len() == len
+    name
+}
+
+priv fn sim_random_request(
+    mut rng: SimRng,
+    unique: u64,
+    op: u64,
+) -> Vec<u8> {
+    let ino_value = 1u64 + sim_rng_below(mut rng, 32)
+    let fh = 1u64 + sim_rng_below(mut rng, 16)
+    let offset = sim_rng_below(mut rng, 65_536)
+    let request = match op {
+        SIM_OP_LOOKUP => {
+            let name = sim_random_name(mut rng, true)
+            sim_lookup_frame(unique, ino_value, name.view_of())
+        },
+        SIM_OP_GETATTR => sim_getattr_frame(unique, ino_value),
+        SIM_OP_OPEN => sim_open_frame(unique, ino_value),
+        SIM_OP_READ => {
+            let size = 1u32 + sim_rng_below(mut rng, 64).to_u32()
+            sim_frame(15, unique, ino_value, sim_payload_read(fh, offset, size))
+        },
+        SIM_OP_WRITE => {
+            let len = sim_rng_below(mut rng, 32)
+            let data = Vec.with_capacity(len)
+            let index = 0u64
+            while index < len {
+                assert index < len
+                data.push(sim_rng_below(mut rng, 256).to_u8())
+                index += 1u64
+            }
+            sim_frame(16, unique, ino_value, sim_payload_write(fh, offset, data.view_of()))
+        },
+        SIM_OP_READDIR => {
+            let size = 64u32 + sim_rng_below(mut rng, 4000).to_u32()
+            sim_frame(28, unique, ino_value, sim_payload_readdir(fh, offset, size))
+        },
+        SIM_OP_READDIRPLUS => {
+            let size = 64u32 + sim_rng_below(mut rng, 4000).to_u32()
+            sim_frame(44, unique, ino_value, sim_payload_readdir(fh, offset, size))
+        },
+        SIM_OP_RELEASE => sim_frame(18, unique, ino_value, sim_payload_release(fh)),
+        SIM_OP_STATFS => sim_statfs_frame(unique, ino_value),
+        SIM_OP_SETXATTR => {
+            let value_len = 1u64 + sim_rng_below(mut rng, 16)
+            let value = Vec.with_capacity(value_len)
+            let index = 0u64
+            while index < value_len {
+                assert index < value_len
+                value.push(sim_rng_below(mut rng, 256).to_u8())
+                index += 1u64
+            }
+            sim_setxattr_frame(unique, ino_value, value.view_of())
+        },
+        SIM_OP_GETXATTR => {
+            let name = sim_random_name(mut rng, true)
+            let size = if sim_rng_below(mut rng, 2) == 0 { 0u32 } else { 16u32 }
+            sim_getxattr_frame(unique, ino_value, name.view_of(), size)
+        },
+        SIM_OP_IOCTL => {
+            let len = sim_rng_below(mut rng, 8)
+            let input = Vec.with_capacity(len)
+            let index = 0u64
+            while index < len {
+                assert index < len
+                input.push(sim_rng_below(mut rng, 256).to_u8())
+                index += 1u64
+            }
+            sim_ioctl_frame(unique, ino_value, input.view_of())
+        },
+        SIM_OP_FLUSH => sim_flush_frame(unique, ino_value),
+        SIM_OP_FORGET => sim_forget_frame(unique, ino_value, 1 + sim_rng_below(mut rng, 4)),
+        SIM_OP_BATCH_FORGET => {
+            let count = 1u64 + sim_rng_below(mut rng, 3)
+            sim_batch_forget_frame(unique, count)
+        },
+        _ => {
+            assert false
+            sim_statfs_frame(unique, ino_value)
+        },
+    }
+    request
+}
+
+@derive(Eq)
+priv struct SimFsState {
+    init_calls: u64 = 0,
+    destroy_calls: u64 = 0,
+    lookup_calls: u64 = 0,
+    getattr_calls: u64 = 0,
+    open_calls: u64 = 0,
+    read_calls: u64 = 0,
+    write_calls: u64 = 0,
+    readdir_calls: u64 = 0,
+    readdirplus_calls: u64 = 0,
+    release_calls: u64 = 0,
+    statfs_calls: u64 = 0,
+    setxattr_calls: u64 = 0,
+    getxattr_calls: u64 = 0,
+    ioctl_calls: u64 = 0,
+    flush_calls: u64 = 0,
+    forget_calls: u64 = 0,
+    batch_forget_calls: u64 = 0,
+    batch_forget_nodes: u64 = 0,
+    interrupt_calls: u64 = 0,
+    enoent_replies: u64 = 0,
+    deferred_lookups: u64 = 0,
+    last_lookup_name_len: u64 = 0,
+    last_write_len: u64 = 0,
+    last_setxattr_value_len: u64 = 0,
+    last_interrupt_target: u64 = 0,
+    max_background: u16 = 0,
+    congestion_threshold: u16 = 0,
+    interrupt_eagain_left: u64 = 0,
+    interrupt_enosys: bool = false,
+    defer_lookup: bool = false,
+}
+
+priv fn sim_fs_callback_total(snapshot: SimFsState) -> u64 {
+    let total = snapshot.lookup_calls + snapshot.getattr_calls
+    total += snapshot.open_calls + snapshot.read_calls + snapshot.write_calls
+    total += snapshot.readdir_calls + snapshot.readdirplus_calls
+    total += snapshot.release_calls + snapshot.statfs_calls
+    total += snapshot.setxattr_calls + snapshot.getxattr_calls
+    total += snapshot.ioctl_calls + snapshot.flush_calls
+    total += snapshot.forget_calls + snapshot.batch_forget_calls
+    assert total >= snapshot.batch_forget_calls
+    total
+}
+
+priv fn sim_new_fs() -> std.sync.Shared<std.sync.Mutex<SimFsState>> {
+    let state = std.sync.Shared.new_mutex(SimFsState {})
+    assert std.sync.Shared.strong_count(state) == 1
+    state
+}
+
+priv fn sim_fs_snapshot(
+    state: std.sync.Shared<std.sync.Mutex<SimFsState>>,
+) -> SimFsState {
+    let snapshot = std.sync.Shared.with_mutex(state, { s => s.clone() })
+    snapshot
+}
+
+priv fn sim_held_new() -> std.sync.Shared<std.sync.Mutex<Vec<Reply<bfuser.filesystem.EntryReply>>>> {
+    let items = Vec.with_capacity<Reply<bfuser.filesystem.EntryReply>>(64)
+    let held = std.sync.Shared.new_mutex(items)
+    assert std.sync.Shared.strong_count(held) == 1
+    held
+}
+
+priv fn sim_held_release(
+    move held: std.sync.Shared<std.sync.Mutex<Vec<Reply<bfuser.filesystem.EntryReply>>>>,
+) {
+    std.sync.Shared.release_mutex_with(move held, |move items| {
+        items.drain_with(|move item| {
+            let _ = item.abandon()
+        })
+    })
+}
+
+priv fn sim_take_held(
+    held: std.sync.Shared<std.sync.Mutex<Vec<Reply<bfuser.filesystem.EntryReply>>>>,
+) -> Option<Reply<bfuser.filesystem.EntryReply>> {
+    let taken = std.sync.Shared.with_mutex(held, { mut items => items.try_pop() })
+    taken
+}
+
+priv fn sim_held_count(
+    held: std.sync.Shared<std.sync.Mutex<Vec<Reply<bfuser.filesystem.EntryReply>>>>,
+) -> u64 {
+    let count = std.sync.Shared.with_mutex(held, { items => items.len() })
+    count
+}
+
+priv layer SimFs(
+    move state: std.sync.Shared<std.sync.Mutex<SimFsState>>,
+    held: std.sync.Shared<std.sync.Mutex<Vec<Reply<bfuser.filesystem.EntryReply>>>>,
+): SyncFilesystem {
+    fn init(
+        req: bfuser.filesystem.RequestContext,
+        mut config: bfuser.filesystem.KernelConfig,
+    ) -> () fails { bfuser.filesystem.InitError } {
+        let _ = req
+        let max_background = config.max_background
+        let threshold = config.effective_congestion_threshold()
+        std.sync.Shared.with_mutex(state, { mut s =>
+            s.init_calls += 1
+            s.max_background = max_background
+            s.congestion_threshold = threshold
+        })
+    }
+
+    fn destroy() -> () {
+        std.sync.Shared.with_mutex(state, { mut s => s.destroy_calls += 1 })
+    }
+
+    fn interrupt(
+        req: bfuser.filesystem.RequestContext,
+        target: bfuser.values.RequestId,
+    ) -> () fails { bfuser.errno.Errno } {
+        let _ = req
+        let mode = std.sync.Shared.with_mutex(state, { mut s =>
+            s.interrupt_calls += 1
+            s.last_interrupt_target = target.value
+            if s.interrupt_eagain_left > 0u64 {
+                s.interrupt_eagain_left -= 1u64
+                1u8
+            } else if s.interrupt_enosys {
+                2u8
+            } else {
+                0u8
+            }
+        })
+        if mode == 1u8 {
+            fail bfuser.errno.Errno.EAGAIN
+        }
+        if mode == 2u8 {
+            fail bfuser.errno.Errno.ENOSYS
+        }
+        ()
+    }
+
+    fn forget(
+        req: bfuser.filesystem.RequestContext,
+        node: bfuser.filesystem.Forget,
+    ) -> () {
+        let _ = (req, node)
+        std.sync.Shared.with_mutex(state, { mut s => s.forget_calls += 1 })
+    }
+
+    fn batch_forget(
+        req: bfuser.filesystem.RequestContext,
+        nodes: [bfuser.filesystem.Forget],
+    ) -> () {
+        let _ = req
+        std.sync.Shared.with_mutex(state, { mut s =>
+            s.batch_forget_calls += 1
+            s.batch_forget_nodes += nodes.len()
+        })
+    }
+
+    fn lookup(
+        req: bfuser.filesystem.RequestContext,
+        parent: bfuser.values.INodeNo,
+        name: [u8],
+        move reply: Reply<bfuser.filesystem.EntryReply>,
+    ) -> () {
+        let _ = req
+        let deferred = std.sync.Shared.with_mutex(state, { mut s =>
+            s.lookup_calls += 1
+            s.last_lookup_name_len = name.len()
+            if s.defer_lookup {
+                s.defer_lookup = false
+                s.deferred_lookups += 1
+                true
+            } else {
+                false
+            }
+        })
+        if deferred {
+            std.sync.Shared.with_mutex(held, { mut items =>
+                items.push_linear(move reply)
+            })
+        } else {
+            if name.len() > 0u64 && name[0] == 110u8 {
+                std.sync.Shared.with_mutex(state, { mut s => s.enoent_replies += 1 })
+                let _ = reply.error(bfuser.errno.Errno.ENOENT)
+            } else {
+                let _ = reply.complete(sim_entry(parent.value + 1u64))
+            }
+        }
+    }
+
+    fn getattr(
+        req: bfuser.filesystem.RequestContext,
+        ino_value: bfuser.values.INodeNo,
+        handle: Option<bfuser.values.FileHandle>,
+        move reply: Reply<bfuser.filesystem.AttrReply>,
+    ) -> () {
+        let _ = (req, handle)
+        std.sync.Shared.with_mutex(state, { mut s => s.getattr_calls += 1 })
+        let _ = reply.complete(bfuser.filesystem.AttrReply {
+            attr: sim_attr(ino_value.value),
+            ttl: bfuser.filesystem.CacheTime { seconds: 1 },
+        })
+    }
+
+    fn open(
+        req: bfuser.filesystem.RequestContext,
+        ino_value: bfuser.values.INodeNo,
+        flags: bfuser.flags.OpenFlags,
+        kill_suid_gid: bool,
+        move reply: Reply<bfuser.filesystem.OpenReply>,
+    ) -> () {
+        let _ = (req, ino_value, flags, kill_suid_gid)
+        std.sync.Shared.with_mutex(state, { mut s => s.open_calls += 1 })
+        let _ = reply.complete(bfuser.filesystem.OpenReply.STATELESS)
+    }
+
+    fn read(
+        req: bfuser.filesystem.RequestContext,
+        file: bfuser.filesystem.FilePosition,
+        size: u32,
+        flags: bfuser.flags.OpenFlags,
+        lock_owner: Option<bfuser.values.LockOwner>,
+        move reply: Reply<bfuser.filesystem.DataReply>,
+    ) -> () {
+        let _ = (req, file, size, flags, lock_owner)
+        std.sync.Shared.with_mutex(state, { mut s => s.read_calls += 1 })
+        let data: Vec<u8> = [0xaa, 0xbb, 0xcc, 0xdd]
+        let _ = reply.complete(bfuser.filesystem.DataReply.Bytes(move data))
+    }
+
+    fn write(
+        req: bfuser.filesystem.RequestContext,
+        file: bfuser.filesystem.FilePosition,
+        data: [u8],
+        write_flags: bfuser.flags.WriteFlags,
+        flags: bfuser.flags.OpenFlags,
+        lock_owner: Option<bfuser.values.LockOwner>,
+        move reply: Reply<bfuser.filesystem.WriteReply>,
+    ) -> () {
+        let _ = (req, file, write_flags, flags, lock_owner)
+        let len = data.len()
+        std.sync.Shared.with_mutex(state, { mut s =>
+            s.write_calls += 1
+            s.last_write_len = len
+        })
+        let _ = reply.complete(bfuser.filesystem.WriteReply { count: len.to_u32() })
+    }
+
+    fn flush(
+        req: bfuser.filesystem.RequestContext,
+        ino_value: bfuser.values.INodeNo,
+        handle: bfuser.values.FileHandle,
+        lock_owner: bfuser.values.LockOwner,
+        move reply: Reply<()>,
+    ) -> () {
+        let _ = (req, ino_value, handle, lock_owner)
+        std.sync.Shared.with_mutex(state, { mut s => s.flush_calls += 1 })
+        let _ = reply.complete(())
+    }
+
+    fn release(
+        req: bfuser.filesystem.RequestContext,
+        ino_value: bfuser.values.INodeNo,
+        handle: bfuser.values.FileHandle,
+        flags: bfuser.flags.OpenFlags,
+        lock_owner: Option<bfuser.values.LockOwner>,
+        flush: bool,
+        move reply: Reply<()>,
+    ) -> () {
+        let _ = (req, ino_value, handle, flags, lock_owner, flush)
+        std.sync.Shared.with_mutex(state, { mut s => s.release_calls += 1 })
+        let _ = reply.complete(())
+    }
+
+    fn statfs(
+        req: bfuser.filesystem.RequestContext,
+        ino_value: bfuser.values.INodeNo,
+        move reply: Reply<bfuser.filesystem.StatfsReply>,
+    ) -> () {
+        let _ = (req, ino_value)
+        std.sync.Shared.with_mutex(state, { mut s => s.statfs_calls += 1 })
+        let _ = reply.complete(bfuser.filesystem.StatfsReply {})
+    }
+
+    fn setxattr(
+        req: bfuser.filesystem.RequestContext,
+        ino_value: bfuser.values.INodeNo,
+        name: [u8],
+        value: [u8],
+        flags: bfuser.flags.XattrFlags,
+        kill_sgid: bool,
+        move reply: Reply<()>,
+    ) -> () {
+        let _ = (req, ino_value, name, flags, kill_sgid)
+        let len = value.len()
+        std.sync.Shared.with_mutex(state, { mut s =>
+            s.setxattr_calls += 1
+            s.last_setxattr_value_len = len
+        })
+        let _ = reply.complete(())
+    }
+
+    fn getxattr(
+        req: bfuser.filesystem.RequestContext,
+        ino_value: bfuser.values.INodeNo,
+        name: [u8],
+        size: u32,
+        move reply: Reply<bfuser.filesystem.XattrReply>,
+    ) -> () {
+        let _ = (req, ino_value)
+        std.sync.Shared.with_mutex(state, { mut s => s.getxattr_calls += 1 })
+        if name.len() > 0u64 && name[0] == 110u8 {
+            std.sync.Shared.with_mutex(state, { mut s => s.enoent_replies += 1 })
+            let _ = reply.error(bfuser.errno.Errno.ENOENT)
+        } else if size == 0u32 {
+            let _ = reply.complete(bfuser.filesystem.XattrReply.Size(3))
+        } else {
+            let data: Vec<u8> = [1, 2, 3]
+            let _ = reply.complete(bfuser.filesystem.XattrReply.Data(move data))
+        }
+    }
+
+    fn readdir(
+        req: bfuser.filesystem.RequestContext,
+        dir: bfuser.filesystem.DirectoryPosition,
+        size: u32,
+        move reply: Reply<bfuser.filesystem.DirectoryReply>,
+    ) -> () {
+        let _ = (req, dir, size)
+        std.sync.Shared.with_mutex(state, { mut s => s.readdir_calls += 1 })
+        let entries: Vec<bfuser.filesystem.DirectoryEntry> = [
+            bfuser.filesystem.DirectoryEntry {
+                ino: sim_ino(2),
+                kind: .RegularFile,
+                name: [97, 98, 99],
+                next_cookie: bfuser.filesystem.DirectoryCookie { value: 1 },
+            },
+        ]
+        let _ = reply.complete(bfuser.filesystem.DirectoryReply { entries })
+    }
+
+    fn readdirplus(
+        req: bfuser.filesystem.RequestContext,
+        dir: bfuser.filesystem.DirectoryPosition,
+        size: u32,
+        move reply: Reply<bfuser.filesystem.DirectoryPlusReply>,
+    ) -> () {
+        let _ = (req, dir, size)
+        std.sync.Shared.with_mutex(state, { mut s => s.readdirplus_calls += 1 })
+        let entries: Vec<bfuser.filesystem.DirectoryPlusEntry> = [
+            .WithAttr {
+                name: [97, 98, 99],
+                next_cookie: bfuser.filesystem.DirectoryCookie { value: 1 },
+                entry: sim_entry(2),
+            },
+        ]
+        let _ = reply.complete(bfuser.filesystem.DirectoryPlusReply { entries })
+    }
+
+    fn ioctl(
+        req: bfuser.filesystem.RequestContext,
+        ino_value: bfuser.values.INodeNo,
+        handle: bfuser.values.FileHandle,
+        flags: bfuser.flags.IoctlFlags,
+        cmd: u32,
+        input: [u8],
+        out_size: u32,
+        move reply: Reply<bfuser.filesystem.IoctlReply>,
+    ) -> () {
+        let _ = (req, ino_value, handle, flags, cmd, input, out_size)
+        std.sync.Shared.with_mutex(state, { mut s => s.ioctl_calls += 1 })
+        let _ = reply.complete(bfuser.filesystem.IoctlReply { result: 0, data: [] })
+    }
+}
+
+priv layer SimFailInit: SyncFilesystem {
+    fn init(
+        req: bfuser.filesystem.RequestContext,
+        mut config: bfuser.filesystem.KernelConfig,
+    ) -> () fails { bfuser.filesystem.InitError } {
+        let _ = (req, config)
+        fail bfuser.filesystem.InitError {
+            error: std.sys.IoError { path: "simulated", kind: .Invalid },
+            native_errno: .Some(bfuser.errno.Errno.EIO),
+        }
+    }
+}
+
+@derive(Copy, Eq)
+priv struct SimLinkSnapshot {
+    next: u64 = 0,
+    timeout_calls: u64 = 0,
+    last_timeout_ns: u64 = 0,
+    sent_count: u64 = 0,
+    last_unique: u64 = 0,
+    last_error: i32 = 0,
+    last_total: u32 = 0,
+    last_parts: u64 = 0,
+    timeout_left: u64 = 0,
+}
+
+priv struct SimLinkState {
+    inbound: Vec<Vec<u8>>,
+    next: u64,
+    timeout_left: u64,
+    timeout_calls: u64,
+    last_timeout_ns: u64,
+    receive_error_code: i32,
+    end_kind: u8,
+    fail_send: bool,
+    sent_count: u64,
+    last_unique: u64,
+    last_error: i32,
+    last_total: u32,
+    last_parts: u64,
+}
+
+priv fn sim_link_new() -> std.sync.Shared<std.sync.Mutex<SimLinkState>> {
+    let state = std.sync.Shared.new_mutex(SimLinkState {
+        inbound: [],
+        next: 0,
+        timeout_left: 0,
+        timeout_calls: 0,
+        last_timeout_ns: 0,
+        receive_error_code: 0,
+        end_kind: 0,
+        fail_send: false,
+        sent_count: 0,
+        last_unique: 0,
+        last_error: 0,
+        last_total: 0,
+        last_parts: 0,
+    })
+    assert std.sync.Shared.strong_count(state) == 1
+    state
+}
+
+priv fn sim_link_push(
+    state: std.sync.Shared<std.sync.Mutex<SimLinkState>>,
+    move frame: Vec<u8>,
+) {
+    std.sync.Shared.with_mutex(state, { mut s => s.inbound.push(move frame) })
+}
+
+priv fn sim_link_snapshot(
+    state: std.sync.Shared<std.sync.Mutex<SimLinkState>>,
+) -> SimLinkSnapshot {
+    let snapshot = std.sync.Shared.with_mutex(state, { s =>
+        SimLinkSnapshot {
+            next: s.next,
+            timeout_calls: s.timeout_calls,
+            last_timeout_ns: s.last_timeout_ns,
+            sent_count: s.sent_count,
+            last_unique: s.last_unique,
+            last_error: s.last_error,
+            last_total: s.last_total,
+            last_parts: s.last_parts,
+            timeout_left: s.timeout_left,
+        }
+    })
+    snapshot
+}
+
+priv fn sim_link_set_timeouts(
+    state: std.sync.Shared<std.sync.Mutex<SimLinkState>>,
+    count: u64,
+) {
+    std.sync.Shared.with_mutex(state, { mut s => s.timeout_left = count })
+}
+
+priv fn sim_link_set_end_kind(
+    state: std.sync.Shared<std.sync.Mutex<SimLinkState>>,
+    kind: u8,
+) {
+    std.sync.Shared.with_mutex(state, { mut s => s.end_kind = kind })
+}
+
+priv fn sim_link_fail_receive(
+    state: std.sync.Shared<std.sync.Mutex<SimLinkState>>,
+    error: bfuser.errno.Errno,
+) {
+    let code = error.code()
+    std.sync.Shared.with_mutex(state, { mut s => s.receive_error_code = code })
+}
+
+priv fn sim_link_fail_send(
+    state: std.sync.Shared<std.sync.Mutex<SimLinkState>>,
+    fail: bool,
+) {
+    std.sync.Shared.with_mutex(state, { mut s => s.fail_send = fail })
+}
+
+priv fn sim_link_take(
+    state: std.sync.Shared<std.sync.Mutex<SimLinkState>>,
+) -> Option<Vec<u8>> {
+    let frame = std.sync.Shared.with_mutex(state, { mut s =>
+        if s.next < s.inbound.len() {
+            let index = s.next
+            s.next += 1u64
+            .Some(s.inbound[index].clone())
+        } else {
+            .None
+        }
+    })
+    frame
+}
+
+priv fn sim_link_take_error(
+    state: std.sync.Shared<std.sync.Mutex<SimLinkState>>,
+) -> i32 {
+    let code = std.sync.Shared.with_mutex(state, { mut s =>
+        let code = s.receive_error_code
+        s.receive_error_code = 0
+        code
+    })
+    code
+}
+
+priv fn sim_link_finish_event(
+    state: std.sync.Shared<std.sync.Mutex<SimLinkState>>,
+) -> ReceiveResult {
+    let disconnected = std.sync.Shared.with_mutex(state, { s => s.end_kind == 1u8 })
+    if disconnected {
+        .Incoming(.Disconnected)
+    } else {
+        .Incoming(.EndOfStream)
+    }
+}
+
+priv fn sim_link_record_send(
+    state: std.sync.Shared<std.sync.Mutex<SimLinkState>>,
+    unique: u64,
+    error: i32,
+    total: u32,
+    parts: u64,
+) {
+    std.sync.Shared.with_mutex(state, { mut s =>
+        s.sent_count += 1u64
+        s.last_unique = unique
+        s.last_error = error
+        s.last_total = total
+        s.last_parts = parts
+    })
+}
+
+priv layer SimLink(
+    move state: std.sync.Shared<std.sync.Mutex<SimLinkState>>,
+): Connection {
+    fn receive() -> Incoming fails { bfuser.errno.Errno } {
+        let next = sim_link_take(state)
+        match move next {
+            .Some(frame) => .Request(move frame),
+            .None => {
+                let code = sim_link_take_error(state)
+                if code != 0 {
+                    fail bfuser.errno.Errno.from_i32(code)
+                }
+                let disconnected = std.sync.Shared.with_mutex(state, { s =>
+                    s.end_kind == 1u8
+                })
+                if disconnected { .Disconnected } else { .EndOfStream }
+            },
+        }
+    }
+
+    fn receive_timeout(timeout_ns: u64) -> ReceiveResult fails { bfuser.errno.Errno } {
+        let next = sim_link_take(state)
+        match move next {
+            .Some(frame) => return .Incoming(.Request(move frame)),
+            .None => (),
+        }
+        let code = sim_link_take_error(state)
+        if code != 0 {
+            fail bfuser.errno.Errno.from_i32(code)
+        }
+        let timed_out = std.sync.Shared.with_mutex(state, { mut s =>
+            if s.timeout_left > 0u64 {
+                s.timeout_left -= 1u64
+                s.timeout_calls += 1u64
+                s.last_timeout_ns = timeout_ns
+                true
+            } else {
+                false
+            }
+        })
+        if timed_out {
+            return .Timeout
+        }
+        sim_link_finish_event(state)
+    }
+
+    fn send(move frame: bfuser.protocol.ReplyFrame) fails { bfuser.errno.Errno } {
+        let failed = std.sync.Shared.with_mutex(state, { s => s.fail_send })
+        if failed {
+            fail bfuser.errno.Errno.EIO
+        }
+        sim_link_record_send(
+            state,
+            frame.unique.value,
+            frame.error,
+            frame.total_len,
+            frame.parts.len(),
+        )
+    }
+}
+
+priv fn sim_run_outcome_is_destroyed(
+    outcome: Result<SessionOutcome, SessionFailure>,
+) -> bool {
+    match outcome {
+        .Ok(value) => value.destroyed,
+        .Err(_) => false,
+    }
+}
+
+priv fn sim_release_link(
+    move state: std.sync.Shared<std.sync.Mutex<SimLinkState>>,
+) {
+    std.sync.Shared.release_mutex(move state)
+}
+
+priv fn sim_release_fs(
+    move state: std.sync.Shared<std.sync.Mutex<SimFsState>>,
+) {
+    std.sync.Shared.release_mutex(move state)
+}
+
+// Handling a request that has already been answered parks the stale interrupt until it
+// expires, while an early interrupt for a future request is passed on once dispatch begins.
+test "PRNG produces reproducible fixed-seed sequences" {
+    let first = sim_rng_new(1)
+    let second = sim_rng_new(1)
+    let a = first
+    let b = second
+    let value1 = sim_rng_next(mut a)
+    let value2 = sim_rng_next(mut a)
+    assert value1 == 0x40822041u64
+    assert value2 == 0x100041060c011441u64
+    assert sim_rng_next(mut b) == value1
+    assert sim_rng_next(mut b) == value2
+    let c = sim_rng_new(2)
+    assert sim_rng_next(mut c) != value1
+    let d = sim_rng_new(0)
+    assert sim_rng_next(mut d) != 0u64
+}
+
+test "seeded randomized session simulation exercises codec dispatch and deferred replies" {
+    let seeds: [u64] = [
+        0x1111_2222_3333_4444,
+        0x0bad_f00d_cafe_beef,
+        0xdead_beef_0000_0001,
+        0x1234_5678_9abc_def0,
+    ]
+    for seed in seeds {
+        let ok = sim_run_seed(seed, 200u64)?
+        assert ok
+    }
+}
+
+priv fn sim_run_seed(seed: u64, operations: u64) -> bool fails {
+    SessionFailure,
+    SessionFrameError,
+    bfuser.filesystem.SessionLimitsError,
+} {
+    let limits = bfuser.filesystem.SessionLimits {
+        request_bytes_max: bfuser.protocol.READ_BUFFER_SIZE,
+        in_flight_requests_max: 12u64,
+        deferred_replies_max: 32u64,
+        parked_interrupts_max: 8u64,
+        worker_count_max: 4u64,
+        directory_scratch_bytes_max: 4096u64,
+        notification_bytes_max: 512u64,
+    }
+    let state = sim_new_fs()
+    defer sim_release_fs(move state)
+    let held = sim_held_new()
+    defer sim_held_release(move held)
+    let link = MemoryConnection.new()
+    defer link.release()
+    let session = Session.new_with_owner_limits(900 + seed, 1000, limits)?
+    defer session.release()
+    let offered = sim_init_offered(false)
+    let init_bytes = sim_init_frame(1000, offered.bits)
+    let rng = sim_rng_new(seed)
+    let valid_dispatched = 0u64
+    let interrupts = 0u64
+    let resent_seen = false
+    provide {
+        Connection.Memory(link.state()),
+        SimFs(state.share(), held),
+        std.sys.Stdio.Null,
+    } {
+        let step = Session.handshake_frame(session, init_bytes, sim_options())?
+        assert step == .Ready
+        assert Session.flush_replies(session).sent == 1u64
+        let snapshot_start = sim_fs_snapshot(state)
+        assert snapshot_start.max_background == 12u16
+        assert snapshot_start.congestion_threshold <= snapshot_start.max_background
+        assert snapshot_start.congestion_threshold >= 1u16
+        let scratch = bfuser.protocol.DecodeScratch.new()
+        let index = 0u64
+        while index < operations {
+            assert index < operations
+            let unique = 10_000u64 + index
+            let roll = sim_rng_below(mut rng, 100)
+            let now_ns = 1_000_000u64 + index * 1000u64
+            if index == operations / 2u64 && !resent_seen {
+                resent_seen = true
+                let resent_unique = unique | (1u64 << 63)
+                let frame = sim_statfs_frame(resent_unique, 1)
+                let result = Session.dispatch_frame_zero_alloc(
+                    session,
+                    mut scratch,
+                    frame.view_of(),
+                    now_ns,
+                )?
+                assert result == .Dispatched
+                scratch = bfuser.protocol.DecodeScratch.recycle_after_dispatch(move scratch)
+                valid_dispatched += 1u64
+                let flush = Session.flush_replies(session)
+                assert flush.failed == 0u64
+            } else if roll < 8u64 {
+                let frame = sim_random_malformed(mut rng, unique)
+                let result: Result<DispatchResult, SessionFrameError> =
+                    try Session.dispatch_frame_zero_alloc(
+                        session,
+                        mut scratch,
+                        frame.view_of(),
+                        now_ns,
+                    )
+                match result {
+                    .Err(_) => (),
+                    .Ok(_) => return false,
+                }
+                scratch = bfuser.protocol.DecodeScratch.recycle_after_dispatch(move scratch)
+            } else if roll < 15u64 {
+                interrupts += 1u64
+                let target = sim_rng_below(mut rng, unique + 10u64)
+                let frame = sim_interrupt_frame(unique, target)
+                let _ = Session.dispatch_frame_zero_alloc(
+                    session,
+                    mut scratch,
+                    frame.view_of(),
+                    now_ns,
+                )?
+                let _ = Session.flush_replies(session)
+                scratch = bfuser.protocol.DecodeScratch.recycle_after_dispatch(move scratch)
+                let handled = Session.poll_interrupts(session, now_ns + 1_100_000_000u64)
+                let _ = handled
+            } else {
+                let op = sim_rng_below(mut rng, SIM_OPS)
+                if op == SIM_OP_LOOKUP {
+                    if sim_rng_below(mut rng, 4) == 0u64 {
+                        std.sync.Shared.with_mutex(state, { mut s => s.defer_lookup = true })
+                    }
+                }
+                let frame = sim_random_request(mut rng, unique, op)
+                let result = Session.dispatch_frame_zero_alloc(
+                    session,
+                    mut scratch,
+                    frame.view_of(),
+                    now_ns,
+                )?
+                scratch = bfuser.protocol.DecodeScratch.recycle_after_dispatch(move scratch)
+                if op == SIM_OP_FORGET || op == SIM_OP_BATCH_FORGET {
+                    if result != .NoReply {
+                        return false
+                    }
+                    valid_dispatched += 1u64
+                } else if result == .Dispatched {
+                    valid_dispatched += 1u64
+                } else if result != .Backpressure {
+                    return false
+                }
+                let flush = Session.flush_replies(session)
+                if flush.failed != 0u64 {
+                    return false
+                }
+                if sim_held_count(held) > 0u64 {
+                    if sim_rng_below(mut rng, 3) == 0u64 {
+                        let deferred = sim_take_held(held)
+                        let .Some(reply) = deferred else { return false }
+                        if sim_rng_below(mut rng, 3) == 0u64 {
+                            let _ = reply.error(bfuser.errno.Errno.EINTR)
+                        } else {
+                            let _ = reply.complete(sim_entry(3))
+                        }
+                        let _ = Session.flush_replies(session)
+                    }
+                }
+            }
+            index += 1u64
+        }
+        while sim_held_count(held) > 0u64 {
+            assert sim_held_count(held) > 0u64
+            let deferred = sim_take_held(held)
+            let .Some(reply) = deferred else { return false }
+            let _ = reply.complete(sim_entry(4))
+            let _ = Session.flush_replies(session)
+        }
+        let destroy = sim_destroy_frame(2_000_000)
+        let result = Session.dispatch_frame_zero_alloc(
+            session,
+            mut scratch,
+            destroy.view_of(),
+            9_000_000u64,
+        )?
+        assert result == .Destroyed
+        let _ = Session.flush_replies(session)
+        assert Session.phase(session) == .Destroyed
+    }
+    let sent = link.sent_frames()
+    let snapshot = sim_fs_snapshot(state)
+    assert snapshot.destroy_calls == 1u64
+    assert snapshot.lookup_calls > 0u64
+    assert snapshot.getattr_calls > 0u64
+    assert snapshot.open_calls > 0u64
+    assert snapshot.read_calls > 0u64
+    assert snapshot.write_calls > 0u64
+    assert snapshot.readdir_calls > 0u64
+    assert snapshot.readdirplus_calls > 0u64
+    assert snapshot.release_calls > 0u64
+    assert snapshot.statfs_calls > 0u64
+    assert snapshot.setxattr_calls > 0u64
+    assert snapshot.getxattr_calls > 0u64
+    assert snapshot.ioctl_calls > 0u64
+    assert snapshot.flush_calls > 0u64
+    assert snapshot.forget_calls > 0u64
+    assert snapshot.batch_forget_calls > 0u64
+    assert snapshot.deferred_lookups > 0u64
+    assert snapshot.enoent_replies > 0u64
+    assert snapshot.batch_forget_nodes >= snapshot.batch_forget_calls
+    assert sim_fs_callback_total(snapshot) == valid_dispatched
+    assert sent.len() > 1u64
+    // INIT and DESTROY each have one reply; rejected interrupts may have an error reply.
+    assert sent.len() <= 2u64 + valid_dispatched + interrupts
+    let resent_reply = false
+    for frame in sent {
+        if (frame.unique.value & (1u64 << 63)) != 0u64 {
+            resent_reply = true
+            assert frame.error == 0
+        }
+    }
+    assert resent_reply
+    true
+}
+
+priv fn sim_random_malformed(mut rng: SimRng, unique: u64) -> Vec<u8> {
+    let kind = sim_rng_below(mut rng, 4)
+    let frame = if kind == 0u64 {
+        sim_short_header_frame()
+    } else if kind == 1u64 {
+        sim_invalid_header_len_frame(unique)
+    } else if kind == 2u64 {
+        sim_unknown_opcode_frame(unique)
+    } else {
+        sim_malformed_extensions_frame(unique)
+    }
+    frame
+}
+
+test "seeded randomized session run streams requests and malformed frames over a connection" {
+    let seeds: [u64] = [
+        0x1111_2222_3333_4444,
+        0x0bad_f00d_cafe_beef,
+        0xdead_beef_0000_0001,
+        0x1234_5678_9abc_def0,
+    ]
+    for seed in seeds {
+        assert sim_run_stream_seed(seed, 160u64)?
+    }
+}
+
+priv fn sim_run_stream_seed(seed: u64, operations: u64) -> bool fails { SessionFailure } {
+    let state = sim_new_fs()
+    defer sim_release_fs(move state)
+    let held = sim_held_new()
+    defer sim_held_release(move held)
+    let link = MemoryConnection.new()
+    defer link.release()
+    let session = Session.new_with_owner(3000 + seed, 1000)
+    defer session.release()
+    let rng = sim_rng_new(seed ^ 0xa5a5_5a5a_1234_5678)
+    link.push(sim_init_frame(4000, sim_init_offered(false).bits))
+    let expected_replies = 1u64
+    let index = 0u64
+    while index < operations {
+        assert index < operations
+        let unique = 50_000u64 + index
+        let roll = sim_rng_below(mut rng, 100)
+        if index == 25u64 {
+            let resent_unique = unique | (1u64 << 63)
+            link.push(sim_statfs_frame(resent_unique, 1))
+            expected_replies += 1u64
+        } else if roll < 6u64 {
+            let kind = sim_rng_below(mut rng, 3)
+            if kind == 0u64 {
+                link.push(sim_invalid_header_len_frame(unique))
+            } else if kind == 1u64 {
+                link.push(sim_unknown_opcode_frame(unique))
+            } else {
+                link.push(sim_malformed_extensions_frame(unique))
+            }
+            expected_replies += 1u64
+        } else {
+            let op = sim_rng_below(mut rng, SIM_OPS)
+            link.push(sim_random_request(mut rng, unique, op))
+            if op != SIM_OP_FORGET && op != SIM_OP_BATCH_FORGET {
+                expected_replies += 1u64
+            }
+        }
+        index += 1u64
+    }
+    link.close()
+    let outcome = provide {
+        Connection.Memory(link.state()),
+        SimFs(state.share(), held),
+        std.sys.Stdio.Null,
+    } {
+        Session.run(session, sim_options())?
+    }
+    assert outcome.session_id == 3000u64 + seed
+    assert outcome.destroyed
+    assert Session.phase(session) == .Ended
+    let sent = link.sent_frames()
+    assert sent.len() == expected_replies
+    assert sent[0].unique == sim_id(4000)
+    assert sent[0].error == 0
+    let resent_reply = false
+    for frame in sent {
+        if frame.unique.value >= 50_000u64 {
+            if (frame.unique.value & (1u64 << 63)) != 0u64 {
+                resent_reply = true
+            }
+        }
+    }
+    assert resent_reply
+    let snapshot = sim_fs_snapshot(state)
+    assert snapshot.destroy_calls == 1u64
+    assert snapshot.init_calls == 1u64
+    assert snapshot.max_background == 16u16
+    assert snapshot.lookup_calls > 0u64
+    assert snapshot.getattr_calls > 0u64
+    assert snapshot.open_calls > 0u64
+    assert snapshot.read_calls > 0u64
+    assert snapshot.write_calls > 0u64
+    assert snapshot.readdir_calls > 0u64
+    assert snapshot.readdirplus_calls > 0u64
+    assert snapshot.release_calls > 0u64
+    assert snapshot.statfs_calls > 0u64
+    assert snapshot.setxattr_calls > 0u64
+    assert snapshot.getxattr_calls > 0u64
+    assert snapshot.ioctl_calls > 0u64
+    assert snapshot.flush_calls > 0u64
+    assert snapshot.forget_calls > 0u64
+    assert snapshot.batch_forget_calls > 0u64
+    true
+}
+
+test "out-of-order interrupts before during and after dispatch resolve deterministically" {
+    let limits = bfuser.filesystem.SessionLimits {
+        in_flight_requests_max: 4u64,
+        deferred_replies_max: 8u64,
+        parked_interrupts_max: 2u64,
+        ..bfuser.filesystem.SessionLimits.default()
+    }
+    let state = sim_new_fs()
+    defer sim_release_fs(move state)
+    let held = sim_held_new()
+    defer sim_held_release(move held)
+    let link = MemoryConnection.new()
+    defer link.release()
+    let session = Session.new_with_owner_limits(4100, 1000, limits)?
+    defer session.release()
+    let scratch = bfuser.protocol.DecodeScratch.new()
+    provide {
+        Connection.Memory(link.state()),
+        SimFs(state.share(), held),
+        std.sys.Stdio.Null,
+    } {
+        let step = Session.handshake_frame(session, sim_init_frame(4100, sim_init_offered(false).bits), sim_options())?
+        assert step == .Ready
+        let _ = Session.flush_replies(session)
+        let scratch = scratch
+        let early = sim_interrupt_frame(4101, 4200)
+        let early_result = Session.dispatch_frame_zero_alloc(
+            session,
+            mut scratch,
+            early.view_of(),
+            0u64,
+        )?
+        assert early_result == .InterruptHeld
+        scratch = bfuser.protocol.DecodeScratch.recycle_after_dispatch(move scratch)
+
+        std.sync.Shared.with_mutex(state, { mut s => s.defer_lookup = true })
+        let lookup = sim_lookup_frame(4200, 1, [100, 97, 116, 97])
+        let dispatched = Session.dispatch_frame_zero_alloc(
+            session,
+            mut scratch,
+            lookup.view_of(),
+            100u64,
+        )?
+        assert dispatched == .Dispatched
+        scratch = bfuser.protocol.DecodeScratch.recycle_after_dispatch(move scratch)
+        assert Session.flush_replies(session).sent == 0u64
+        assert sim_held_count(held) == 1u64
+        assert sim_fs_snapshot(state).interrupt_calls == 1u64
+        let due = Session.poll_interrupts(session, 100u64 + INTERRUPT_AGAIN_FIRST_NS)
+        assert due == 0u64
+        let during = sim_interrupt_frame(4201, 4200)
+        let during_result = Session.dispatch_frame_zero_alloc(
+            session,
+            mut scratch,
+            during.view_of(),
+            20_000_000u64,
+        )?
+        assert during_result == .InterruptHandled
+        scratch = bfuser.protocol.DecodeScratch.recycle_after_dispatch(move scratch)
+
+        let deferred = sim_take_held(held)
+        let .Some(reply) = deferred else { assert false; return }
+        assert reply.error(bfuser.errno.Errno.EINTR)
+        assert Session.flush_replies(session).sent == 1u64
+        let after = sim_interrupt_frame(4202, 4200)
+        let after_result = Session.dispatch_frame_zero_alloc(
+            session,
+            mut scratch,
+            after.view_of(),
+            30_000_000u64,
+        )?
+        assert after_result == .InterruptHeld
+        assert sim_fs_snapshot(state).interrupt_calls == 2u64
+        scratch = bfuser.protocol.DecodeScratch.recycle_after_dispatch(move scratch)
+    }
+    let sent = link.sent_frames()
+    assert sent.len() == 2u64
+    assert sent[1].unique == sim_id(4200)
+    assert sent[1].error == -bfuser.errno.Errno.EINTR.code()
+    let snapshot = sim_fs_snapshot(state)
+    assert snapshot.lookup_calls == 1u64
+    assert snapshot.interrupt_calls >= 2u64
+    assert snapshot.last_interrupt_target == 4200u64
+}
+
+test "EAGAIN retry backoff and EINTR delayed reply answer without hanging" {
+    let state = sim_new_fs()
+    defer sim_release_fs(move state)
+    let held = sim_held_new()
+    defer sim_held_release(move held)
+    let link = MemoryConnection.new()
+    defer link.release()
+    let session = Session.new_with_owner(4300, 1000)
+    defer session.release()
+    let scratch = bfuser.protocol.DecodeScratch.new()
+    provide {
+        Connection.Memory(link.state()),
+        SimFs(state.share(), held),
+        std.sys.Stdio.Null,
+    } {
+        let _ = Session.handshake_frame(session, sim_init_frame(4300, sim_init_offered(false).bits), sim_options())?
+        let _ = Session.flush_replies(session)
+        let scratch = scratch
+        std.sync.Shared.with_mutex(state, { mut s =>
+            s.defer_lookup = true
+            s.interrupt_eagain_left = 2u64
+        })
+        let lookup = sim_lookup_frame(4301, 1, [120])
+        assert Session.dispatch_frame_zero_alloc(
+            session,
+            mut scratch,
+            lookup.view_of(),
+            0u64,
+        )? == .Dispatched
+        scratch = bfuser.protocol.DecodeScratch.recycle_after_dispatch(move scratch)
+        let interrupt = sim_interrupt_frame(4302, 4301)
+        let first = Session.dispatch_frame_zero_alloc(
+            session,
+            mut scratch,
+            interrupt.view_of(),
+            1u64,
+        )?
+        assert first == .InterruptRetryScheduled(1u64 + INTERRUPT_AGAIN_FIRST_NS)
+        scratch = bfuser.protocol.DecodeScratch.recycle_after_dispatch(move scratch)
+        assert Session.poll_interrupts(session, 1u64 + INTERRUPT_AGAIN_FIRST_NS - 1u64) == 0u64
+        assert Session.poll_interrupts(session, 1u64 + INTERRUPT_AGAIN_FIRST_NS) == 1u64
+        let second_retry = 1_000_000_001u64
+        let _ = Session.poll_interrupts(session, second_retry)
+        let deferred = sim_take_held(held)
+        let .Some(reply) = deferred else { assert false; return }
+        assert reply.error(bfuser.errno.Errno.EINTR)
+        assert Session.flush_replies(session).sent == 1u64
+    }
+    let sent = link.sent_frames()
+    assert sent.len() == 2u64
+    assert sent[1].unique == sim_id(4301)
+    assert sent[1].error == -bfuser.errno.Errno.EINTR.code()
+    assert sim_fs_snapshot(state).interrupt_calls >= 3u64
+}
+
+test "ENOSYS interrupt handler answers interrupt requests and disables later callbacks" {
+    let state = sim_new_fs()
+    defer sim_release_fs(move state)
+    let held = sim_held_new()
+    defer sim_held_release(move held)
+    let link = MemoryConnection.new()
+    defer link.release()
+    let session = Session.new_with_owner(4400, 1000)
+    defer session.release()
+    let scratch = bfuser.protocol.DecodeScratch.new()
+    provide {
+        Connection.Memory(link.state()),
+        SimFs(state.share(), held),
+        std.sys.Stdio.Null,
+    } {
+        let _ = Session.handshake_frame(session, sim_init_frame(4400, sim_init_offered(false).bits), sim_options())?
+        let _ = Session.flush_replies(session)
+        let scratch = scratch
+        std.sync.Shared.with_mutex(state, { mut s =>
+            s.defer_lookup = true
+            s.interrupt_enosys = true
+        })
+        let lookup = sim_lookup_frame(4401, 1, [120])
+        assert Session.dispatch_frame_zero_alloc(
+            session,
+            mut scratch,
+            lookup.view_of(),
+            0u64,
+        )? == .Dispatched
+        scratch = bfuser.protocol.DecodeScratch.recycle_after_dispatch(move scratch)
+        let interrupt = sim_interrupt_frame(4402, 4401)
+        assert Session.dispatch_frame_zero_alloc(
+            session,
+            mut scratch,
+            interrupt.view_of(),
+            1u64,
+        )? == .InterruptEnosys
+        scratch = bfuser.protocol.DecodeScratch.recycle_after_dispatch(move scratch)
+        assert Session.flush_replies(session).sent == 1u64
+        let later = sim_interrupt_frame(4403, 4401)
+        assert Session.dispatch_frame_zero_alloc(
+            session,
+            mut scratch,
+            later.view_of(),
+            2u64,
+        )? == .InterruptEnosys
+        scratch = bfuser.protocol.DecodeScratch.recycle_after_dispatch(move scratch)
+        assert Session.flush_replies(session).sent == 1u64
+        let deferred = sim_take_held(held)
+        let .Some(reply) = deferred else { assert false; return }
+        assert reply.abandon()
+        assert Session.flush_replies(session).sent == 1u64
+    }
+    let sent = link.sent_frames()
+    assert sent.len() == 4u64
+    assert sent[1].unique == sim_id(4402) && sent[1].error == -38
+    assert sent[2].unique == sim_id(4403) && sent[2].error == -38
+    assert sent[3].unique == sim_id(4401) && sent[3].error == -5
+    assert sim_fs_snapshot(state).interrupt_calls == 1u64
+}
+
+test "malformed truncated and invalid header frames are classified and answered" {
+    let state = sim_new_fs()
+    defer sim_release_fs(move state)
+    let held = sim_held_new()
+    defer sim_held_release(move held)
+    let link = MemoryConnection.new()
+    defer link.release()
+    let session = Session.new_with_owner(4500, 1000)
+    defer session.release()
+    link.push(sim_init_frame(4500, sim_init_offered(false).bits))
+    link.push(sim_invalid_header_len_frame(4501))
+    link.push(sim_short_read_frame(4502))
+    link.push(sim_unknown_opcode_frame(4503))
+    link.push(sim_malformed_extensions_frame(4504))
+    link.close()
+    let outcome = provide {
+        Connection.Memory(link.state()),
+        SimFs(state.share(), held),
+        std.sys.Stdio.Null,
+    } {
+        Session.run(session, sim_options())?
+    }
+    assert outcome.destroyed
+    let sent = link.sent_frames()
+    assert sent.len() == 5u64
+    assert sent[0].error == 0
+    assert sent[1].unique == sim_id(4501) && sent[1].error == -38
+    assert sent[2].unique == sim_id(4502) && sent[2].error == -38
+    assert sent[3].unique == sim_id(4503) && sent[3].error == -38
+    assert sent[4].unique == sim_id(4504) && sent[4].error == -38
+    assert sim_fs_snapshot(state).destroy_calls == 1u64
+}
+
+test "truncated header frame ends serving with protocol failure and cleanup" {
+    let state = sim_new_fs()
+    defer sim_release_fs(move state)
+    let held = sim_held_new()
+    defer sim_held_release(move held)
+    let link = MemoryConnection.new()
+    defer link.release()
+    let session = Session.new_with_owner(4550, 1000)
+    defer session.release()
+    link.push(sim_init_frame(4550, sim_init_offered(false).bits))
+    link.push(sim_short_header_frame())
+    link.close()
+    let failed = provide {
+        Connection.Memory(link.state()),
+        SimFs(state.share(), held),
+        std.sys.Stdio.Null,
+    } {
+        let outcome = try { Session.run(session, sim_options())? }
+        match outcome {
+            .Ok(_) => false,
+            .Err(.Protocol) => true,
+            .Err(_) => false,
+        }
+    }
+    assert failed
+    assert Session.phase(session) == .Ended
+    assert sim_fs_snapshot(state).destroy_calls == 1u64
+    assert link.sent_frames().len() == 1u64
+}
+
+test "receive timeouts end serving after bounded polling and clean up once" {
+    let state = sim_new_fs()
+    defer sim_release_fs(move state)
+    let held = sim_held_new()
+    defer sim_held_release(move held)
+    let link_state = sim_link_new()
+    defer sim_release_link(move link_state)
+    let session = Session.new_with_owner(4600, 1000)
+    defer session.release()
+    sim_link_push(link_state, sim_init_frame(4600, sim_init_offered(false).bits))
+    std.sync.Shared.with_mutex(state, { mut s => s.defer_lookup = true })
+    sim_link_push(link_state, sim_lookup_frame(4601, 1, [120]))
+    sim_link_set_timeouts(link_state, 3u64)
+    let outcome = provide {
+        SimLink(link_state.share()),
+        SimFs(state.share(), held),
+        std.sys.Stdio.Null,
+    } {
+        Session.run(session, sim_options())?
+    }
+    assert outcome.destroyed
+    let snapshot = sim_link_snapshot(link_state)
+    assert snapshot.timeout_calls == 3u64
+    assert snapshot.last_timeout_ns == SESSION_REPLY_POLL_NS
+    assert snapshot.sent_count == 1u64
+    assert snapshot.last_unique == 4600u64
+    assert snapshot.last_error == 0
+    let deferred = sim_take_held(held)
+    let .Some(reply) = deferred else { assert false; return }
+    assert reply.abandon()
+    assert sim_fs_snapshot(state).destroy_calls == 1u64
+}
+
+test "disconnects and receive errors end serving with explicit failures" {
+    let state = sim_new_fs()
+    defer sim_release_fs(move state)
+    let held = sim_held_new()
+    defer sim_held_release(move held)
+    let link_state = sim_link_new()
+    defer sim_release_link(move link_state)
+    sim_link_push(link_state, sim_init_frame(4700, sim_init_offered(false).bits))
+    sim_link_set_end_kind(link_state, 1u8)
+    let session1 = Session.new_with_owner(4700, 1000)
+    defer session1.release()
+    let outcome1 = provide {
+        SimLink(link_state.share()),
+        SimFs(state.share(), held),
+        std.sys.Stdio.Null,
+    } {
+        Session.run(session1, sim_options())?
+    }
+    assert outcome1.destroyed
+    assert sim_link_snapshot(link_state).sent_count == 1u64
+
+    let second_state = sim_new_fs()
+    defer sim_release_fs(move second_state)
+    let second_link = sim_link_new()
+    defer sim_release_link(move second_link)
+    sim_link_push(second_link, sim_init_frame(4710, sim_init_offered(false).bits))
+    sim_link_fail_receive(second_link, bfuser.errno.Errno.EINTR)
+    let session2 = Session.new_with_owner(4710, 1000)
+    defer session2.release()
+    let failed = provide {
+        SimLink(second_link.share()),
+        SimFs(second_state.share(), held),
+        std.sys.Stdio.Null,
+    } {
+        let result = try { Session.run(session2, sim_options())? }
+        match result {
+            .Err(.Connection(error)) => error == bfuser.errno.Errno.EINTR,
+            _ => false,
+        }
+    }
+    assert failed
+    assert sim_fs_snapshot(second_state).destroy_calls == 1u64
+    assert Session.phase(session2) == .Ended
+}
+
+test "handshake closed before INIT fails explicitly" {
+    let state = sim_new_fs()
+    defer sim_release_fs(move state)
+    let held = sim_held_new()
+    defer sim_held_release(move held)
+    let link = MemoryConnection.new()
+    defer link.release()
+    link.close()
+    let session = Session.new_with_owner(4750, 1000)
+    defer session.release()
+    let closed = provide {
+        Connection.Memory(link.state()),
+        SimFs(state.share(), held),
+        std.sys.Stdio.Null,
+    } {
+        let result = try { Session.prepare(session, sim_options())? }
+        match result {
+            .Err(.HandshakeClosed) => true,
+            _ => false,
+        }
+    }
+    assert closed
+    assert Session.phase(session) == .Handshaking
+}
+
+test "capacity saturation returns explicit backpressure instead of crashing" {
+    let limits = bfuser.filesystem.SessionLimits {
+        request_bytes_max: 128u64,
+        in_flight_requests_max: 1u64,
+        deferred_replies_max: 1u64,
+        parked_interrupts_max: 1u64,
+        worker_count_max: 1u64,
+        directory_scratch_bytes_max: 16u64,
+        notification_bytes_max: 288u64,
+    }
+    let state = sim_new_fs()
+    defer sim_release_fs(move state)
+    let held = sim_held_new()
+    defer sim_held_release(move held)
+    let link = MemoryConnection.new()
+    defer link.release()
+    let session = Session.new_with_owner_limits(4800, 1000, limits)?
+    defer session.release()
+    let scratch = bfuser.protocol.DecodeScratch.new()
+    provide {
+        Connection.Memory(link.state()),
+        SimFs(state.share(), held),
+        std.sys.Stdio.Null,
+    } {
+        let init = sim_init_frame(4800, sim_init_offered(false).bits)
+        let step = Session.handshake_frame(session, init.view_of(), sim_options())?
+        assert step == .Ready
+        let _ = Session.flush_replies(session)
+        let scratch = scratch
+        std.sync.Shared.with_mutex(state, { mut s => s.defer_lookup = true })
+        let first = sim_lookup_frame(4801, 1, [97])
+        assert Session.dispatch_frame_zero_alloc(
+            session,
+            mut scratch,
+            first.view_of(),
+            0u64,
+        )? == .Dispatched
+        scratch = bfuser.protocol.DecodeScratch.recycle_after_dispatch(move scratch)
+        assert Session.flush_replies(session).sent == 0u64
+
+        std.sync.Shared.with_mutex(state, { mut s => s.defer_lookup = true })
+        let second = sim_lookup_frame(4802, 1, [98])
+        assert Session.dispatch_frame_zero_alloc(
+            session,
+            mut scratch,
+            second.view_of(),
+            1u64,
+        )? == .Backpressure
+        scratch = bfuser.protocol.DecodeScratch.recycle_after_dispatch(move scratch)
+
+        let early_one = sim_interrupt_frame(4803, 4804)
+        assert Session.dispatch_frame_zero_alloc(
+            session,
+            mut scratch,
+            early_one.view_of(),
+            2u64,
+        )? == .InterruptHeld
+        scratch = bfuser.protocol.DecodeScratch.recycle_after_dispatch(move scratch)
+        let early_two = sim_interrupt_frame(4804, 4805)
+        assert Session.dispatch_frame_zero_alloc(
+            session,
+            mut scratch,
+            early_two.view_of(),
+            3u64,
+        )? == .InterruptAgain
+        scratch = bfuser.protocol.DecodeScratch.recycle_after_dispatch(move scratch)
+        assert Session.flush_replies(session).sent == 1u64
+
+        let oversized = sim_oversized_lookup_frame(4806, 120u64)
+        let rejected: Result<DispatchResult, SessionFrameError> =
+            try Session.dispatch_frame_zero_alloc(
+                session,
+                mut scratch,
+                oversized.view_of(),
+                4u64,
+            )
+        match rejected {
+            .Err(.Oversized) => (),
+            _ => assert false,
+        }
+        scratch = bfuser.protocol.DecodeScratch.recycle_after_dispatch(move scratch)
+
+        let small_scratch = bfuser.protocol.DecodeScratch.with_capacities(bfuser.protocol.DecodeScratchCapacities { groups_max: 1u64, security_contexts_max: 1u64, batch_forget_max: 1u64 })
+        let batch = sim_batch_forget_frame(4807, 2u64)
+        let decoded: Result<DispatchResult, SessionFrameError> =
+            try Session.dispatch_frame_zero_alloc(
+                session,
+                mut small_scratch,
+                batch.view_of(),
+                5u64,
+            )
+        match decoded {
+            .Err(.Request(.TooManyBatchForget)) => (),
+            _ => assert false,
+        }
+
+        let deferred = sim_take_held(held)
+        let .Some(reply) = deferred else { assert false; return }
+        assert reply.complete(sim_entry(2))
+        assert Session.flush_replies(session).sent == 1u64
+        std.sync.Shared.with_mutex(state, { mut s => s.defer_lookup = true })
+        let retry = sim_lookup_frame(4808, 1, [99])
+        assert Session.dispatch_frame_zero_alloc(
+            session,
+            mut scratch,
+            retry.view_of(),
+            6u64,
+        )? == .Dispatched
+        scratch = bfuser.protocol.DecodeScratch.recycle_after_dispatch(move scratch)
+        let deferred2 = sim_take_held(held)
+        let .Some(reply2) = deferred2 else { assert false; return }
+        assert reply2.complete(sim_entry(3))
+        assert Session.flush_replies(session).sent == 1u64
+
+        let readdir = sim_readdir_frame(4809, 1, 4096)
+        assert Session.dispatch_frame_zero_alloc(
+            session,
+            mut scratch,
+            readdir.view_of(),
+            7u64,
+        )? == .Dispatched
+        scratch = bfuser.protocol.DecodeScratch.recycle_after_dispatch(move scratch)
+        assert Session.flush_replies(session).sent == 1u64
+    }
+    let too_long = Vec.with_capacity(300)
+    let long_index = 0u64
+    while long_index < 300u64 {
+        assert long_index < 300u64
+        too_long.push(97)
+        long_index += 1u64
+    }
+    let notif = bfuser.protocol.NotificationView.InvalidateEntry {
+        parent: sim_ino(1),
+        name: too_long.view_of(),
+    }
+    let small_out: [u8; 320] = [0; 320]
+    let encoded: Result<u64, bfuser.protocol.EncodeError> =
+        try bfuser.protocol.encode_notification_view_flat(notif, mut small_out)
+    match encoded {
+        .Err(.MessageTooLarge) => (),
+        _ => assert false,
+    }
+    let tracker = InterruptTracker.new_with_limits(1u64, 1u64)
+    defer tracker.release()
+    assert tracker.try_dispatching(sim_id(4900))
+    assert !tracker.try_dispatching(sim_id(4901))
+    tracker.dispatched(sim_id(4900))
+    assert tracker.begin_dispatch(sim_id(4900), 0u64).tracked
+    assert tracker.begin_dispatch(sim_id(4901), 0u64).tracked == false
+    let held_notice = InterruptNotice {
+        context: bfuser.filesystem.RequestContext { id: sim_id(4904), pid: 1 },
+        target: sim_id(4910),
+    }
+    assert tracker.on_interrupt(held_notice, 0u64) == .Held
+    assert tracker.try_dispatching(sim_id(4910))
+    let dropped_notice = InterruptNotice {
+        context: bfuser.filesystem.RequestContext { id: sim_id(4905), pid: 1 },
+        target: sim_id(4911),
+    }
+    assert tracker.on_interrupt(dropped_notice, 1u64) ==
+        .AnswerAgain(dropped_notice.context.id, std.tasks.job_id())
+}
+
+test "serve replies with EAGAIN at capacity and still acknowledges DESTROY" {
+    let limits = bfuser.filesystem.SessionLimits {
+        request_bytes_max: 128,
+        in_flight_requests_max: 1,
+        deferred_replies_max: 1,
+        worker_count_max: 1,
+    }
+    let state = sim_new_fs()
+    defer sim_release_fs(move state)
+    let held = sim_held_new()
+    defer sim_held_release(move held)
+    let link = MemoryConnection.new()
+    defer link.release()
+    let session = Session.new_with_owner_limits(4810, 1000, limits)?
+    defer session.release()
+    std.sync.Shared.with_mutex(state, { mut current => current.defer_lookup = true })
+    link.push(sim_init_frame(4810, sim_init_offered(false).bits))
+    link.push(sim_lookup_frame(4811, 1, [97]))
+    link.push(sim_lookup_frame(4812, 1, [98]))
+    link.push(sim_destroy_frame(4813))
+    link.close()
+    let outcome = provide {
+        Connection.Memory(link.state()),
+        SimFs(state.share(), held),
+        std.sys.Stdio.Null,
+    } {
+        Session.run(session, sim_options())?
+    }
+    assert outcome.destroyed
+    let deferred = sim_take_held(held)
+    let .Some(reply) = deferred else { assert false; return }
+    assert reply.error(bfuser.errno.Errno.EIO)
+    let sent = link.sent_frames()
+    assert sent.len() == 3
+    assert sent[0].unique == sim_id(4810) && sent[0].error == 0
+    assert sent[1].unique == sim_id(4812) && sent[1].error == -bfuser.errno.Errno.EAGAIN.code()
+    assert sent[2].unique == sim_id(4813) && sent[2].error == 0
+    let snapshot = sim_fs_snapshot(state)
+    assert snapshot.lookup_calls == 1
+    assert snapshot.destroy_calls == 1
+}
+
+test "resend notification and high-bit resent requests preserve identity" {
+    let state = sim_new_fs()
+    defer sim_release_fs(move state)
+    let held = sim_held_new()
+    defer sim_held_release(move held)
+    let link = MemoryConnection.new()
+    defer link.release()
+    let session = Session.new_with_owner(5000, 1000)
+    defer session.release()
+    provide {
+        Connection.Memory(link.state()),
+        SimFs(state.share(), held),
+        std.sys.Stdio.Null,
+    } {
+        let offered = sim_init_offered(true)
+        let step = Session.handshake_frame(
+            session,
+            sim_init_frame(5000, offered.bits),
+            sim_options(),
+        )?
+        assert step == .Ready
+        let _ = Session.flush_replies(session)
+        let negotiated = Session.negotiated(session)
+        let .Some(neg) = negotiated else { assert false; return }
+        assert neg.kernel_capabilities.contains(bfuser.flags.InitFlags.FUSE_HAS_RESEND)
+        let notifier_opt = bfuser.notifier.Notifier.from_session(session)
+        let .Some(notifier) = notifier_opt else { assert false; return }
+        bfuser.notifier.Notifier.resend_connection(notifier)?
+        let high = (1u64 << 63) | 0x2au64
+        let high_scratch = bfuser.protocol.DecodeScratch.new()
+        let high_frame = sim_statfs_frame(high, 1)
+        let request = Session.dispatch_frame_zero_alloc(
+            session,
+            mut high_scratch,
+            high_frame.view_of(),
+            1u64,
+        )?
+        assert request == .Dispatched
+        let _ = Session.flush_replies(session)
+    }
+    let sent = link.sent_frames()
+    assert sent.len() == 3u64
+    assert sent[1].unique.value == 0u64
+    assert sent[1].error == bfuser.protocol.NotifyCode.RESEND.bits.to_i32()
+    assert sent[1].total_len == 16u32
+    assert sent[2].unique.value == ((1u64 << 63) | 0x2au64)
+}
+
+@derive(Copy, Eq)
+priv struct SimZeroAllocState {
+    interrupt_calls: u64 = 0,
+}
+
+priv layer SimZeroAllocFs(
+    held: std.sync.Shared<std.sync.Mutex<Vec<Reply<bfuser.filesystem.EntryReply>>>>,
+    move state: std.sync.Shared<std.sync.Mutex<SimZeroAllocState>>,
+): SyncFilesystem {
+    fn init(
+        req: bfuser.filesystem.RequestContext,
+        mut config: bfuser.filesystem.KernelConfig,
+    ) -> () fails { bfuser.filesystem.InitError } {
+        let _ = (req, config)
+    }
+
+    fn destroy() -> () {}
+
+    fn getattr(
+        req: bfuser.filesystem.RequestContext,
+        ino_value: bfuser.values.INodeNo,
+        handle: Option<bfuser.values.FileHandle>,
+        move reply: Reply<bfuser.filesystem.AttrReply>,
+    ) -> () {
+        let _ = (req, handle)
+        let _ = reply.complete(bfuser.filesystem.AttrReply {
+            attr: sim_attr(ino_value.value),
+            ttl: bfuser.filesystem.CacheTime { seconds: 1 },
+        })
+    }
+
+    fn lookup(
+        req: bfuser.filesystem.RequestContext,
+        parent: bfuser.values.INodeNo,
+        name: [u8],
+        move reply: Reply<bfuser.filesystem.EntryReply>,
+    ) -> () {
+        let _ = (req, name)
+        let _ = parent
+        std.sync.Shared.with_mutex(held, { mut items => items.push_linear(move reply) })
+    }
+
+    fn interrupt(
+        req: bfuser.filesystem.RequestContext,
+        target: bfuser.values.RequestId,
+    ) -> () fails { bfuser.errno.Errno } {
+        let _ = (req, target)
+        let call = std.sync.Shared.with_mutex(state, { mut s =>
+            s.interrupt_calls += 1u64
+            s.interrupt_calls
+        })
+        if call == 1u64 {
+            fail bfuser.errno.Errno.EAGAIN
+        }
+        ()
+    }
+}
+
+@derive(Copy)
+priv struct SimSinkState {
+    sent: u64 = 0,
+    last_id: u64 = 0,
+    last_error: i32 = 0,
+    last_total: u32 = 0,
+    last_parts: u64 = 0,
+}
+
+priv layer SimZeroAllocSink(
+    move state: std.sync.Shared<std.sync.Mutex<SimSinkState>>,
+): Connection {
+    fn receive() -> Incoming fails { bfuser.errno.Errno } {
+        .EndOfStream
+    }
+
+    fn receive_timeout(timeout_ns: u64) -> ReceiveResult fails { bfuser.errno.Errno } {
+        let _ = timeout_ns
+        .Incoming(.EndOfStream)
+    }
+
+    fn send(move frame: bfuser.protocol.ReplyFrame) fails { bfuser.errno.Errno } {
+        let _ = frame
+        fail bfuser.errno.Errno.ENOSYS
+    }
+
+    fn send_encoded(
+        route: u64,
+        frame: bfuser.protocol.EncodedFrame,
+    ) fails { bfuser.errno.Errno } {
+        let _ = route
+        let unique = frame.unique.value
+        let error = frame.error
+        let total = frame.total_len
+        let count = frame.part_count()
+        let views = frame.parts()
+        assert count >= 1u64
+        assert views.len() == count
+        let header = views[0]
+        assert header.len() == 16u64
+        assert std.bytes.load_u32_le(header, 0) == total
+        assert std.bytes.load_u32_le(header, 4) == error.to_u32()
+        assert std.bytes.load_u64_le(header, 8) == unique
+        std.sync.Shared.with_mutex(state, { mut sink =>
+            sink.sent += 1u64
+            sink.last_id = unique
+            sink.last_error = error
+            sink.last_total = total
+            sink.last_parts = count
+        })
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn sim_hot_path_no_alloc(
+    session: Session,
+    mut scratch: bfuser.protocol.DecodeScratch,
+    sync_frame: [u8],
+    deferred_frame: [u8],
+    interrupt_frame: [u8],
+    notification: bfuser.protocol.NotificationView,
+    held: std.sync.Shared<std.sync.Mutex<Vec<Reply<bfuser.filesystem.EntryReply>>>>,
+    now_ns: u64,
+) -> bool needs {
+    SyncFilesystem,
+    Connection,
+    std.sys.Stdio,
+} fails { SessionFrameError } {
+    let synced = Session.dispatch_frame_zero_alloc(
+        session,
+        mut scratch,
+        sync_frame,
+        now_ns,
+    )?
+    if synced != .Dispatched {
+        return false
+    }
+    if Session.flush_replies(session).sent != 1u64 {
+        return false
+    }
+
+    let deferred = Session.dispatch_frame_zero_alloc(
+        session,
+        mut scratch,
+        deferred_frame,
+        now_ns + 1u64,
+    )?
+    if deferred != .Dispatched {
+        return false
+    }
+    if Session.flush_replies(session).sent != 0u64 {
+        return false
+    }
+
+    let interrupted = Session.dispatch_frame_zero_alloc(
+        session,
+        mut scratch,
+        interrupt_frame,
+        now_ns + 2u64,
+    )?
+    if interrupted != .InterruptRetryScheduled(now_ns + 2u64 + INTERRUPT_AGAIN_FIRST_NS) {
+        return false
+    }
+    if Session.poll_interrupts(session, now_ns + 2u64 + INTERRUPT_AGAIN_FIRST_NS) != 1u64 {
+        return false
+    }
+
+    let stored = std.sync.Shared.with_mutex(held, { mut items => items.try_pop() })
+    let reply = match stored {
+        .Some(reply) => reply,
+        .None => return false,
+    }
+    if !reply.complete(sim_entry(5)) {
+        return false
+    }
+    if Session.flush_replies(session).sent != 1u64 {
+        return false
+    }
+
+    let notif_out: [u8; 65_552] = [0; 65_552]
+    let notif_result: Result<u64, bfuser.protocol.EncodeError> =
+        try bfuser.protocol.encode_notification_view_flat(notification, mut notif_out)
+    let notif_total = match notif_result {
+        .Ok(total) => total,
+        .Err(_) => return false,
+    }
+    let notif_frame = bfuser.protocol.notification_frame_from_flat(notif_out, notif_total)
+    if notif_frame.unique.value != 0u64 {
+        return false
+    }
+    if notif_frame.total_len < 16u32 {
+        return false
+    }
+    let resend_out: [u8; 65_552] = [0; 65_552]
+    let resend: Result<u64, bfuser.protocol.EncodeError> =
+        try bfuser.protocol.encode_notification_view_flat(
+            bfuser.protocol.NotificationView.Resend,
+            mut resend_out,
+        )
+    match resend {
+        .Ok(total) => {
+            let frame = bfuser.protocol.notification_frame_from_flat(resend_out, total)
+            frame.error == bfuser.protocol.NotifyCode.RESEND.bits.to_i32()
+        },
+        .Err(_) => false,
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn sim_scoped_hot_path_no_alloc(
+    session: Session,
+    mut scratch: bfuser.protocol.DecodeScratch,
+    sync_frame: [u8],
+    deferred_frame: [u8],
+    interrupt_frame: [u8],
+    notification: bfuser.protocol.NotificationView,
+    held: std.sync.Shared<std.sync.Mutex<Vec<Reply<bfuser.filesystem.EntryReply>>>>,
+    zero_state: std.sync.Shared<std.sync.Mutex<SimZeroAllocState>>,
+    sink_state: std.sync.Shared<std.sync.Mutex<SimSinkState>>,
+    now_ns: u64,
+) -> bool {
+    let result = provide {
+        SimZeroAllocFs(held, zero_state.share()),
+        SimZeroAllocSink(sink_state.share()),
+        std.sys.Stdio.Null,
+    } {
+        let outcome: Result<bool, SessionFrameError> = try sim_hot_path_no_alloc(
+            session,
+            mut scratch,
+            sync_frame,
+            deferred_frame,
+            interrupt_frame,
+            notification,
+            held,
+            now_ns,
+        )
+        match outcome {
+            .Ok(value) => value,
+            .Err(_) => false,
+        }
+    }
+    result
+}
+
+priv fn sim_budget_send(bytes: [u8]) -> Result<(), std.sys.IoError> {
+    if bytes.len() < 16u64 {
+        return .Err(std.sys.io(.Invalid, "short notification"))
+    }
+    .Ok(())
+}
+
+test "session hot path decode dispatch reply interrupt and notification allocate nothing" {
+    let held = sim_held_new()
+    defer sim_held_release(move held)
+    let zero_state = std.sync.Shared.new_mutex(SimZeroAllocState {})
+    defer std.sync.Shared.release_mutex(move zero_state)
+    let sink_state = std.sync.Shared.new_mutex(SimSinkState {})
+    defer std.sync.Shared.release_mutex(move sink_state)
+    let link = MemoryConnection.new()
+    defer link.release()
+    let session = Session.new_with_owner(5100, 1000)
+    defer session.release()
+    let scratch = bfuser.protocol.DecodeScratch.new()
+    let sync_bytes = sim_getattr_frame(5101, 1)
+    let deferred_bytes = sim_lookup_frame(5102, 1, [100])
+    let interrupt_bytes = sim_interrupt_frame(5103, 5102)
+    let name: Vec<u8> = [97, 98, 99]
+    let notification = bfuser.protocol.NotificationView.InvalidateEntry {
+        parent: sim_ino(1),
+        name: name.view_of(),
+    }
+    provide {
+        Connection.Memory(link.state()),
+        SimZeroAllocFs(held, zero_state.share()),
+        std.sys.Stdio.Null,
+    } {
+        let step = Session.handshake_frame(
+            session,
+            sim_init_frame(5100, sim_init_offered(false).bits),
+            sim_options(),
+        )?
+        assert step == .Ready
+        assert Session.flush_replies(session).sent == 1u64
+    }
+    let before = std.perf.heap_allocs()
+    let ok = sim_scoped_hot_path_no_alloc(
+        session,
+        mut scratch,
+        sync_bytes.view_of(),
+        deferred_bytes.view_of(),
+        interrupt_bytes.view_of(),
+        notification,
+        held,
+        zero_state,
+        sink_state,
+        1_000u64,
+    )
+    let after = std.perf.heap_allocs()
+    assert ok
+    assert after == before
+    let sink = std.sync.Shared.with_mutex(sink_state, { s => s })
+    assert sink.sent == 2u64
+    let zero = std.sync.Shared.with_mutex(zero_state, { s => s })
+    assert zero.interrupt_calls == 2u64
+    let notifier = bfuser.notifier.Notifier.new(
+        sim_init_offered(true),
+        .Some(bfuser.protocol.ABI_VERSION),
+    )
+    let before_notify = std.perf.heap_allocs()
+    bfuser.notifier.Notifier.resend(notifier, sim_budget_send)?
+    bfuser.notifier.Notifier.poll(
+        notifier,
+        bfuser.filesystem.PollHandle { value: 7 },
+        sim_budget_send,
+    )?
+    let notify_ok = true
+    let after_notify = std.perf.heap_allocs()
+    assert notify_ok
+    assert after_notify == before_notify
+}
+
+struct SimPartialKernelState {
+    input: Vec<u8>,
+    offset: u64 = 0,
+    rng: SimRng,
+    reads: u64 = 0,
+    closes: u64 = 0,
+}
+
+priv fn sim_partial_rng(seed: u64) -> SimRng {
+    sim_rng_new(seed ^ 0x5eed_c0de_1234_5678)
+}
+
+priv layer SimPartialKernel(
+    move state: Shared<Mutex<SimPartialKernelState>>,
+): bfuser.linux.Kernel {
+    fn open(_path: str, _flags: i32, _mode: u32) -> i32 fails { std.os.Errno } {
+        fail std.os.Errno { code: bfuser.errno.Errno.ENOENT.code() }
+    }
+
+    fn close(fd: i32) -> () fails { std.os.Errno } {
+        let _ = fd
+        Shared.with_mutex(state, { mut s => s.closes += 1u64 })
+        ()
+    }
+
+    fn read(fd: i32, mut buf: [u8]) -> u64 fails { std.os.Errno } {
+        let _ = fd
+        let outcome: Result<u64, i32> = Shared.with_mutex(state, { mut s =>
+            s.reads += 1u64
+            if sim_rng_below(mut s.rng, 12) == 0u64 {
+                return .Err(std.os.EINTR)
+            }
+            if s.offset >= s.input.len() {
+                return .Ok(0u64)
+            }
+            let remaining = s.input.len() - s.offset
+            let chunk_max = 1u64 + sim_rng_below(mut s.rng, 7)
+            let count = std.num.min(std.num.min(remaining, buf.len()), chunk_max)
+            if count == 0u64 {
+                return .Ok(0u64)
+            }
+            let index = 0u64
+            while index < count {
+                assert index < count
+                buf[index] = s.input[s.offset + index]
+                index += 1u64
+            }
+            s.offset += count
+            .Ok(count)
+        })
+        match outcome {
+            .Ok(count) => count,
+            .Err(code) => fail std.os.Errno { code },
+        }
+    }
+
+    fn writev(fd: i32, parts: [[u8]]) -> u64 fails { std.os.Errno } {
+        let _ = fd
+        let total = 0u64
+        let index = 0u64
+        while index < parts.len() {
+            assert index < parts.len()
+            total += parts[index].len()
+            index += 1u64
+        }
+        total
+    }
+
+    fn fstat_mode(fd: i32) -> u32 fails { std.os.Errno } {
+        let _ = fd
+        0o40755
+    }
+
+    fn poll_events(fd: i32, timeout_ms: i32) -> i16 fails { std.os.Errno } {
+        let _ = (fd, timeout_ms)
+        0
+    }
+
+    fn poll_read(fd: i32, timeout_ms: i32) -> i16 fails { std.os.Errno } {
+        let _ = (fd, timeout_ms)
+        std.os.POLLIN
+    }
+
+    fn ioctl_clone(target_fd: i32, source_fd: i32) -> () fails { std.os.Errno } {
+        let _ = (target_fd, source_fd)
+        fail std.os.Errno { code: std.os.ENOSYS }
+    }
+
+    fn ioctl_backing_open(
+        device_fd: i32,
+        backing_fd: i32,
+        flags: u32,
+        padding: u64,
+    ) -> u32 fails { std.os.Errno } {
+        let _ = (device_fd, backing_fd, flags, padding)
+        fail std.os.Errno { code: std.os.ENOSYS }
+    }
+
+    fn ioctl_backing_close(device_fd: i32, backing_id: u32) -> () fails { std.os.Errno } {
+        let _ = (device_fd, backing_id)
+        fail std.os.Errno { code: std.os.ENOSYS }
+    }
+
+    fn getuid() -> u32 {
+        1000
+    }
+
+    fn getgid() -> u32 {
+        1001
+    }
+
+    fn page_size() -> u32 fails { std.os.Errno } {
+        4096
+    }
+
+    fn mount(
+        _source: Option<str>,
+        _target: str,
+        _fstype: str,
+        _flags: u64,
+        _data: Option<str>,
+    ) -> () fails { std.os.Errno } {
+        ()
+    }
+
+    fn umount2(_target: str, _flags: i32) -> () fails { std.os.Errno } {
+        ()
+    }
+}
+
+priv fn sim_partial_seed(seed: u64, count: u64) -> bool fails { bfuser.errno.Errno } {
+    let rng = sim_rng_new(seed)
+    let frames: Vec<Vec<u8>> = []
+    let input: Vec<u8> = []
+    let index = 0u64
+    while index < count {
+        assert index < count
+        let op = sim_rng_below(mut rng, SIM_OPS)
+        let frame = sim_random_request(mut rng, 70_000u64 + index, op)
+        input.push_bytes(frame.view_of())
+        frames.push(move frame)
+        index += 1u64
+    }
+    assert frames.len() == count
+    let state = Shared.new_mutex(SimPartialKernelState {
+        input,
+        offset: 0u64,
+        rng: sim_partial_rng(seed),
+        reads: 0u64,
+        closes: 0u64,
+    })
+    defer Shared.release_mutex(move state)
+    provide { SimPartialKernel(Shared.share(state)) } {
+        let connection = bfuser.linux.LinuxConnection.from_external_fd_with_limit(
+            71,
+            bfuser.protocol.READ_BUFFER_SIZE,
+        )
+        defer bfuser.linux.LinuxConnection.close(move connection)
+        let destination = Vec.with_capacity(bfuser.protocol.READ_BUFFER_SIZE)
+        let frame_index = 0u64
+        while frame_index < frames.len() {
+            assert frame_index < frames.len()
+            let length = if frame_index % 3u64 == 0u64 {
+                let timed = connection.read_request_timeout_into(0u64, mut destination)?
+                match timed {
+                    .Some(.Request(length)) => length,
+                    _ => return false,
+                }
+            } else {
+                let event = connection.read_request_into(mut destination)?
+                match event {
+                    .Request(length) => length,
+                    _ => return false,
+                }
+            }
+            if length != destination.len() {
+                return false
+            }
+            let expected = frames[frame_index]
+            if length != expected.len() {
+                return false
+            }
+            let byte_index = 0u64
+            while byte_index < length {
+                assert byte_index < length
+                if destination[byte_index] != expected[byte_index] {
+                    return false
+                }
+                byte_index += 1u64
+            }
+            frame_index += 1u64
+        }
+    }
+    let snapshot_reads = Shared.with_mutex(state, { s => s.reads })
+    assert snapshot_reads >= count
+    true
+}
+
+test "seeded randomized partial reads frame complete requests without dropping bytes" {
+    let seeds: [u64] = [
+        0x0102_0304_0506_0708,
+        0x8877_6655_4433_2211,
+        0xfeed_face_cafe_0001,
+        0x1357_9bdf_2468_ace0,
+    ]
+    for seed in seeds {
+        assert sim_partial_seed(seed, 20u64)?
+    }
+}
+
+test "in-flight interrupt table saturation returns backpressure instead of dispatching" {
+    let limits = bfuser.filesystem.SessionLimits {
+        in_flight_requests_max: 1u64,
+        deferred_replies_max: 4u64,
+        parked_interrupts_max: 4u64,
+        ..bfuser.filesystem.SessionLimits.default()
+    }
+    let state = sim_new_fs()
+    defer sim_release_fs(move state)
+    let held = sim_held_new()
+    defer sim_held_release(move held)
+    let link = MemoryConnection.new()
+    defer link.release()
+    let session = Session.new_with_owner_limits(4900, 1000, limits)?
+    defer session.release()
+    let scratch = bfuser.protocol.DecodeScratch.new()
+    provide {
+        Connection.Memory(link.state()),
+        SimFs(state.share(), held),
+        std.sys.Stdio.Null,
+    } {
+        let step = Session.handshake_frame(
+            session,
+            sim_init_frame(4900, sim_init_offered(false).bits),
+            sim_options(),
+        )?
+        assert step == .Ready
+        let _ = Session.flush_replies(session)
+        std.sync.Shared.with_mutex(state, { mut s => s.defer_lookup = true })
+        let first = sim_lookup_frame(4901, 1, [97])
+        assert Session.dispatch_frame_zero_alloc(
+            session,
+            mut scratch,
+            first.view_of(),
+            0u64,
+        )? == .Dispatched
+        let second = sim_lookup_frame(4902, 1, [98])
+        assert Session.dispatch_frame_zero_alloc(
+            session,
+            mut scratch,
+            second.view_of(),
+            1u64,
+        )? == .Backpressure
+    }
+}

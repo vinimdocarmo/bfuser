@@ -68,17 +68,78 @@ test "data reply sends bytes or vectored slices" {
     ]
 }
 
-test "data reply folds more than the writev limit into one payload" {
+test "data reply coalesces only the tail needed to meet the writev limit" {
     let kept: Vec<Vec<u8>> = []
     for _ in 0..1023u64 { kept.push([1]) }
     let frame = bfuser.protocol.encode_response(id(1), .Data(.Vectored(move kept)))?
     assert frame.parts.len() == 1024
     assert frame.total_len == 16 + 1023
     let segments: Vec<Vec<u8>> = []
-    for i in 0..1024u64 { segments.push([i.to_u8()]) }
+    for i in 0..1024u64 {
+        segments.push([])
+        segments.push([i.to_u8()])
+    }
     let folded = bfuser.protocol.encode_response(id(1), .Data(.Vectored(move segments)))?
-    assert folded.parts.len() == 2
+    assert folded.parts.len() == 1024
     assert folded.total_len == 16 + 1024
+    for i in 0..1022u64 { assert folded.parts[i + 1] == [i.to_u8()] }
+    assert folded.parts[1023] == [254, 255]
+}
+
+priv const LARGE_READ_TAIL_BYTES: u64 = 65_537
+
+priv fn large_read_tail_response() -> bfuser.protocol.Response {
+    let segments: Vec<Vec<u8>> = Vec.with_capacity(1024)
+    for _ in 0..1022u64 { segments.push([1]) }
+    let first = std.bytes.Bytes.zeroed(32_768).into_vec()
+    first[32_767] = 0x11
+    let second = std.bytes.Bytes.zeroed(LARGE_READ_TAIL_BYTES - 32_768).into_vec()
+    second[0] = 0x22
+    segments.push(move first)
+    segments.push(move second)
+    .Data(.Vectored(move segments))
+}
+
+@budget(max_heap_allocs: 0)
+priv fn encode_large_read_tail(
+    mut scratch: bfuser.protocol.EncodeScratch,
+    response: bfuser.protocol.Response,
+) -> bfuser.protocol.EncodedFrame from { scratch, response } fails { bfuser.protocol.EncodeError } {
+    bfuser.protocol.encode_response_scratch(mut scratch, id(1), response)?
+}
+
+test "read coalescing uses preallocated scratch for tails larger than 64 KiB" {
+    let response = large_read_tail_response()
+    let scratch = bfuser.protocol.EncodeScratch.new()
+    let frame = encode_large_read_tail(mut scratch, response)?
+    assert frame.part_count() == 1024
+    assert frame.total_len.to_u64() == 16 + 1022 + LARGE_READ_TAIL_BYTES
+    assert frame.parts()[1022] == [1]
+    let tail = frame.parts()[1023]
+    assert tail.len() == LARGE_READ_TAIL_BYTES
+    assert tail[32_767..32_769] == [0x11, 0x22]
+
+    let owned = bfuser.protocol.encode_response(id(1), move response)?
+    assert owned.parts.len() == 1024
+    assert owned.total_len.to_u64() == 16 + 1022 + LARGE_READ_TAIL_BYTES
+    assert owned.parts[1023][32_767..32_769] == [0x11, 0x22]
+}
+
+test "read coalescing rejects a tail one byte over the session limit" {
+    let response = large_read_tail_response()
+    let limits = bfuser.filesystem.SessionLimits {
+        request_bytes_max: LARGE_READ_TAIL_BYTES - 1,
+        ..bfuser.filesystem.SessionLimits.default()
+    }
+    let small = bfuser.protocol.EncodeScratch.from_limits(limits)
+    assert (try encode_large_read_tail(mut small, response)).err() ==
+        .Some(bfuser.protocol.EncodeError.MessageTooLarge)
+    let exact = bfuser.protocol.EncodeScratch.from_limits(bfuser.filesystem.SessionLimits {
+        request_bytes_max: LARGE_READ_TAIL_BYTES,
+        ..limits
+    })
+    let frame = encode_large_read_tail(mut exact, response)?
+    assert frame.parts()[1023].len() == LARGE_READ_TAIL_BYTES
 }
 
 test "entry and attr replies match the Linux wire layout" {
@@ -1461,4 +1522,606 @@ test "forget and directory reads decode lookup counts and resume cookies" {
     assert plus_dir.handle.value == 0x11
     assert plus_dir.cookie.value == 0x1234
     assert plus_size == 4096
+}
+
+priv struct DecodeBudgetInput {
+    lookup: Vec<u8>,
+    write: Vec<u8>,
+    setxattr: Vec<u8>,
+    ioctl: Vec<u8>,
+    batch_forget: Vec<u8>,
+    extensions: Vec<u8>,
+}
+
+priv fn encoded_shape(
+    frame: bfuser.protocol.EncodedFrame,
+    total: u32,
+    parts: u64,
+) -> bool {
+    if frame.total_len != total { return false }
+    if frame.part_count() != parts { return false }
+    let views = frame.parts()
+    if views.len() != parts { return false }
+    if views.len() == 0 { return false }
+    if views[0].len() != bfuser.protocol.REPLY_HEADER_SIZE { return false }
+    if std.bytes.load_u32_le(views[0], 0) != total { return false }
+    true
+}
+
+@budget(max_heap_allocs: 0)
+priv fn decode_hot_path_no_alloc(
+    mut scratch: bfuser.protocol.DecodeScratch,
+    flags: bfuser.flags.InitFlags,
+    input: DecodeBudgetInput,
+) -> bool fails { bfuser.protocol.RequestError } {
+    let lookup = bfuser.protocol.parse_request_view(input.lookup.view_of(), flags, mut scratch)?
+    let .Lookup { name } = lookup.operation else { return false }
+    if name != [0x66, 0x6f, 0x6f] { return false }
+    if lookup.header.unique.value != 100 { return false }
+
+    let write = bfuser.protocol.parse_request_view(input.write.view_of(), flags, mut scratch)?
+    let .Write { file, data, write_flags, flags: write_open, lock_owner } = write.operation else {
+        return false
+    }
+    if file.ino.value != 5 { return false }
+    if file.handle.value != 11 { return false }
+    if file.offset != 22 { return false }
+    if data != [0xaa, 0xbb, 0xcc] { return false }
+    if write_flags.bits != 2 { return false }
+    if write_open.bits != 1 { return false }
+    if lock_owner != .Some(bfuser.values.LockOwner { value: 44 }) { return false }
+
+    let xattr = bfuser.protocol.parse_request_view(input.setxattr.view_of(), flags, mut scratch)?
+    let .SetXAttr { name: xattr_name, value: xattr_value, flags: xattr_flags, .. } =
+        xattr.operation else {
+        return false
+    }
+    if xattr_name != [0x75, 0x73, 0x65, 0x72, 0x2e, 0x78] { return false }
+    if xattr_value != [1, 2, 3] { return false }
+    if xattr_flags.bits != 1 { return false }
+
+    let ioctl = bfuser.protocol.parse_request_view(input.ioctl.view_of(), flags, mut scratch)?
+    let .IoCtl { input: ioctl_input, out_size, .. } = ioctl.operation else {
+        return false
+    }
+    if ioctl_input != [0xde, 0xad] { return false }
+    if out_size != 8 { return false }
+
+    let batch = bfuser.protocol.parse_request_view(input.batch_forget.view_of(), flags, mut scratch)?
+    let .BatchForget { nodes } = batch.operation else { return false }
+    if nodes.len() != 2 { return false }
+    if nodes[0].ino.value != 6 { return false }
+    if nodes[0].lookups != 3 { return false }
+    if nodes[1].ino.value != 7 { return false }
+    if nodes[1].lookups != 4 { return false }
+
+    let extended = bfuser.protocol.parse_request_view(input.extensions.view_of(), flags, mut scratch)?
+    let .MkDir { creation, name: dir_name } = extended.operation else { return false }
+    if dir_name != [0x64] { return false }
+    if creation.owner.supplementary_gid != .Some(2000) { return false }
+    if creation.security_contexts.len() != 1 { return false }
+    if creation.security_contexts[0].name != [0x73, 0x65, 0x6c, 0x69, 0x6e, 0x75, 0x78] { return false }
+    if creation.security_contexts[0].value != [0x99, 0x98] { return false }
+    true
+}
+
+@budget(max_heap_allocs: 0)
+priv fn fixed_reply_encode_no_alloc(
+    mut scratch: bfuser.protocol.EncodeScratch,
+    unique: bfuser.values.RequestId,
+    config: bfuser.filesystem.KernelConfig,
+) -> bool fails { bfuser.protocol.EncodeError } {
+    let empty = bfuser.protocol.encode_empty_scratch(mut scratch, unique)
+    if !encoded_shape(empty, 16, 1) { return false }
+    let err = bfuser.protocol.encode_error_scratch(mut scratch, unique, bfuser.errno.Errno.EIO)
+    if !encoded_shape(err, 16, 1) { return false }
+    if err.error != 0 - bfuser.errno.Errno.EIO.code() { return false }
+
+    let entry = bfuser.protocol.encode_response_scratch(
+        mut scratch,
+        unique,
+        .Entry(sample_entry()),
+    )?
+    if !encoded_shape(entry, 144, 2) { return false }
+    let attr = bfuser.protocol.encode_response_scratch(
+        mut scratch,
+        unique,
+        .Attr(bfuser.filesystem.AttrReply { attr: sample_attr(), ttl: ttl(1, 2) }),
+    )?
+    if !encoded_shape(attr, 120, 2) { return false }
+    let statx = bfuser.protocol.encode_response_scratch(
+        mut scratch,
+        unique,
+        .Statx(bfuser.filesystem.StatxReply {
+            attr: bfuser.values.StatxAttr.from_attr(sample_attr()),
+            ttl: ttl(3, 4),
+        }),
+    )?
+    if !encoded_shape(statx, 304, 2) { return false }
+    let opened = bfuser.protocol.encode_response_scratch(
+        mut scratch,
+        unique,
+        .Open(bfuser.filesystem.OpenReply.STATELESS),
+    )?
+    if !encoded_shape(opened, 32, 2) { return false }
+    let created = bfuser.protocol.encode_response_scratch(
+        mut scratch,
+        unique,
+        .Create(bfuser.filesystem.CreateReply {
+            entry: sample_entry(),
+            opened: bfuser.filesystem.OpenReply.STATELESS,
+        }),
+    )?
+    if !encoded_shape(created, 160, 2) { return false }
+    let written = bfuser.protocol.encode_response_scratch(
+        mut scratch,
+        unique,
+        .Write(bfuser.filesystem.WriteReply { count: 3 }),
+    )?
+    if !encoded_shape(written, 24, 2) { return false }
+    let copied = bfuser.protocol.encode_response_scratch(
+        mut scratch,
+        unique,
+        .Copy { reply: bfuser.filesystem.CopyReply { count: 9 }, wide: true },
+    )?
+    if !encoded_shape(copied, 24, 2) { return false }
+    let stats = bfuser.protocol.encode_response_scratch(
+        mut scratch,
+        unique,
+        .Statfs(bfuser.filesystem.StatfsReply {}),
+    )?
+    if !encoded_shape(stats, 96, 2) { return false }
+    let lock = bfuser.protocol.encode_response_scratch(
+        mut scratch,
+        unique,
+        .Lock(bfuser.filesystem.LockReply {
+            start: 1,
+            end: 2,
+            lock_type: .Read,
+            pid: 3,
+        }),
+    )?
+    if !encoded_shape(lock, 40, 2) { return false }
+    let block = bfuser.protocol.encode_response_scratch(
+        mut scratch,
+        unique,
+        .Block(bfuser.filesystem.BlockReply { block: 7 }),
+    )?
+    if !encoded_shape(block, 24, 2) { return false }
+    let poll = bfuser.protocol.encode_response_scratch(
+        mut scratch,
+        unique,
+        .Poll(bfuser.flags.PollEvents.POLLIN),
+    )?
+    if !encoded_shape(poll, 24, 2) { return false }
+    let seek = bfuser.protocol.encode_response_scratch(
+        mut scratch,
+        unique,
+        .Seek(bfuser.filesystem.SeekReply { offset: 7 }),
+    )?
+    if !encoded_shape(seek, 24, 2) { return false }
+    let xattr_size = bfuser.protocol.encode_response_scratch(
+        mut scratch,
+        unique,
+        .Xattr(bfuser.filesystem.XattrReply.Size(7)),
+    )?
+    if !encoded_shape(xattr_size, 24, 2) { return false }
+
+    let version_only = bfuser.protocol.encode_init_version_only_scratch(mut scratch, unique)
+    if !encoded_shape(version_only, 80, 2) { return false }
+    let init_reply = bfuser.protocol.encode_init_reply_scratch(mut scratch, unique, config)
+    if init_reply.total_len < 24 { return false }
+    if init_reply.part_count() != 2 { return false }
+    let unsupported = bfuser.protocol.encode_init_unsupported_scratch(mut scratch, unique)
+    if !encoded_shape(unsupported, 16, 1) { return false }
+    true
+}
+
+@budget(max_heap_allocs: 0)
+priv fn data_reply_encode_no_alloc(
+    mut scratch: bfuser.protocol.EncodeScratch,
+    unique: bfuser.values.RequestId,
+    vectored: bfuser.protocol.Response,
+    bytes_response: bfuser.protocol.Response,
+    ioctl_response: bfuser.protocol.Response,
+) -> bool fails { bfuser.protocol.EncodeError } {
+    let vectored_frame = bfuser.protocol.encode_response_scratch(mut scratch, unique, vectored)?
+    if !encoded_shape(vectored_frame, 21, 3) { return false }
+    let vectored_parts = vectored_frame.parts()
+    if vectored_parts[1] != [0x68, 0x65] { return false }
+    if vectored_parts[2] != [0x6c, 0x6c, 0x6f] { return false }
+
+    let bytes_frame = bfuser.protocol.encode_response_scratch(mut scratch, unique, bytes_response)?
+    if !encoded_shape(bytes_frame, 20, 2) { return false }
+    if bytes_frame.parts()[1] != [0xde, 0xad, 0xbe, 0xef] { return false }
+
+    let ioctl_frame = bfuser.protocol.encode_response_scratch(mut scratch, unique, ioctl_response)?
+    if !encoded_shape(ioctl_frame, 34, 3) { return false }
+    let ioctl_parts = ioctl_frame.parts()
+    if std.bytes.load_u32_le(ioctl_parts[1], 0) != 5 { return false }
+    if ioctl_parts[2] != [0xaa, 0xbb] { return false }
+    true
+}
+
+@budget(max_heap_allocs: 0)
+priv fn directory_reply_encode_no_alloc(
+    mut scratch: bfuser.protocol.EncodeScratch,
+    unique: bfuser.values.RequestId,
+    plain: bfuser.protocol.Response,
+    plus: bfuser.protocol.Response,
+) -> bool fails { bfuser.protocol.EncodeError } {
+    let plain_frame = bfuser.protocol.encode_response_scratch(mut scratch, unique, plain)?
+    if !encoded_shape(plain_frame, 16 + 64, 2) { return false }
+    let plain_payload = plain_frame.parts()[1]
+    if std.bytes.load_u64_le(plain_payload, 0) != 0xaabb { return false }
+    if std.bytes.load_u64_le(plain_payload, 32) != 0xccdd { return false }
+
+    let plus_frame = bfuser.protocol.encode_response_scratch(mut scratch, unique, plus)?
+    if !encoded_shape(plus_frame, 16 + 320, 2) { return false }
+    let plus_payload = plus_frame.parts()[1]
+    if std.bytes.load_u64_le(plus_payload, 0) != 0x11 { return false }
+    if std.bytes.load_u64_le(plus_payload, 160) != 0 { return false }
+    true
+}
+
+@budget(max_heap_allocs: 0)
+priv fn notification_encode_no_alloc(
+    cases: [bfuser.protocol.NotificationView],
+) -> bool fails { bfuser.protocol.EncodeError } {
+    let index: u64 = 0
+    while index < cases.len() {
+        assert index < cases.len()
+        let view = cases[index]
+        let expected: i32 = match view {
+            .Poll(_) => 1,
+            .InvalidateEntry { .. } => 3,
+            .InvalidateInode { .. } => 2,
+            .Store { .. } => 4,
+            .Delete { .. } => 6,
+            .ExpireEntry { .. } => 3,
+            .IncEpoch => 8,
+            .Prune(_) => 9,
+            .Resend => 7,
+        }
+        let out: [u8; 65_552] = [0; 65_552]
+        let total = bfuser.protocol.encode_notification_view_flat(view, mut out)?
+        let frame = bfuser.protocol.notification_frame_from_flat(out, total)
+        if frame.unique.value != 0 { return false }
+        if frame.error != expected { return false }
+        if frame.total_len < 16 { return false }
+        let expected_parts: u64 = if frame.total_len == 16 { 1 } else { 2 }
+        if frame.part_count() != expected_parts { return false }
+        if frame.parts()[0].len() != 16 { return false }
+        if std.bytes.load_u32_le(frame.parts()[0], 4) != expected.to_u32() { return false }
+        index += 1
+    }
+    assert index == cases.len()
+    true
+}
+
+priv fn decode_budget_input() -> DecodeBudgetInput {
+    let lookup = frame(1, 100, 5, [0x66, 0x6f, 0x6f, 0])
+    let write_payload = std.bytes.Bytes.new()
+    write_payload.push_u64_le(11)
+    write_payload.push_u64_le(22)
+    write_payload.push_u32_le(3)
+    write_payload.push_u32_le(2)
+    write_payload.push_u64_le(44)
+    write_payload.push_u32_le(1)
+    write_payload.push_u32_le(0)
+    write_payload.push_bytes([0xaa, 0xbb, 0xcc])
+    let write = frame(16, 101, 5, write_payload.view_of())
+    let setxattr_payload = std.bytes.Bytes.new()
+    setxattr_payload.push_u32_le(3)
+    setxattr_payload.push_u32_le(1)
+    setxattr_payload.push_bytes([0x75, 0x73, 0x65, 0x72, 0x2e, 0x78, 0x00])
+    setxattr_payload.push_bytes([1, 2, 3])
+    let setxattr = frame(21, 102, 5, setxattr_payload.view_of())
+    let ioctl_payload = std.bytes.Bytes.new()
+    ioctl_payload.push_u64_le(9)
+    ioctl_payload.push_u32_le(2)
+    ioctl_payload.push_u32_le(0x1234)
+    ioctl_payload.push_u64_le(0)
+    ioctl_payload.push_u32_le(2)
+    ioctl_payload.push_u32_le(8)
+    ioctl_payload.push_bytes([0xde, 0xad, 0xbe])
+    let ioctl = frame(39, 103, 5, ioctl_payload.view_of())
+    let batch_payload = std.bytes.Bytes.new()
+    batch_payload.push_u32_le(2)
+    batch_payload.push_u32_le(0)
+    batch_payload.push_u64_le(6)
+    batch_payload.push_u64_le(3)
+    batch_payload.push_u64_le(7)
+    batch_payload.push_u64_le(4)
+    let batch_forget = frame(42, 104, 5, batch_payload.view_of())
+    let args = std.bytes.Bytes.new()
+    args.push_u32_le(0o755)
+    args.push_u32_le(0o022)
+    args.push_bytes([0x64, 0x00])
+    let secctx = security_context_extension([0x73, 0x65, 0x6c, 0x69, 0x6e, 0x75, 0x78], [0x99, 0x98])
+    let groups = groups_extension([2000, 2001])
+    args.push_bytes(secctx.view_of())
+    args.push_bytes(groups.view_of())
+    let total_extlen = (secctx.len() + groups.len()) / 8
+    let extensions = frame_full(9, 105, 5, 1000, 1001, 42, total_extlen.to_u16(), args.view_of())
+    DecodeBudgetInput { lookup, write, setxattr, ioctl, batch_forget, extensions }
+}
+
+test "borrowed request decoding performs no heap allocations after initialization" {
+    let scratch = bfuser.protocol.DecodeScratch.new()
+    let input = decode_budget_input()
+    let flags = bfuser.flags.InitFlags.empty()
+    let before = std.perf.heap_allocs()
+    let ok = decode_hot_path_no_alloc(mut scratch, flags, input)?
+    let after = std.perf.heap_allocs()
+    assert ok
+    assert after == before
+}
+
+test "fixed reply encoding performs no heap allocations after initialization" {
+    let scratch = bfuser.protocol.EncodeScratch.new()
+    let config = bfuser.filesystem.KernelConfig.from_init(
+        bfuser.values.Version { major: 7, minor: 47 },
+        bfuser.flags.InitFlags.empty(),
+        65536,
+        true,
+        .All,
+        4096,
+    )
+    let before = std.perf.heap_allocs()
+    let ok = fixed_reply_encode_no_alloc(mut scratch, id(1), config)?
+    let after = std.perf.heap_allocs()
+    assert ok
+    assert after == before
+}
+
+test "zero-copy data and directory replies encode without heap allocations" {
+    let scratch = bfuser.protocol.EncodeScratch.new()
+    let segments: Vec<Vec<u8>> = [[0x68, 0x65], [0x6c, 0x6c, 0x6f]]
+    let vectored = bfuser.protocol.Response.Data(.Vectored(move segments))
+    let bytes_response = bfuser.protocol.Response.Data(.Bytes([0xde, 0xad, 0xbe, 0xef]))
+    let ioctl_response = bfuser.protocol.Response.Ioctl(bfuser.filesystem.IoctlReply {
+        result: 5,
+        data: [0xaa, 0xbb],
+    })
+    let before_data = std.perf.heap_allocs()
+    let data_ok = data_reply_encode_no_alloc(
+        mut scratch,
+        id(2),
+        vectored,
+        bytes_response,
+        ioctl_response,
+    )?
+    let after_data = std.perf.heap_allocs()
+    assert data_ok
+    assert after_data == before_data
+
+    let entries: Vec<bfuser.filesystem.DirectoryEntry> = [
+        bfuser.filesystem.DirectoryEntry {
+            ino: bfuser.values.INodeNo { value: 0xaabb },
+            kind: .Directory,
+            name: [0x68, 0x65, 0x6c, 0x6c, 0x6f],
+            next_cookie: bfuser.filesystem.DirectoryCookie { value: 1 },
+        },
+        bfuser.filesystem.DirectoryEntry {
+            ino: bfuser.values.INodeNo { value: 0xccdd },
+            kind: .RegularFile,
+            name: [0x77, 0x6f, 0x72, 0x6c, 0x64, 0x2e, 0x72, 0x73],
+            next_cookie: bfuser.filesystem.DirectoryCookie { value: 2 },
+        },
+    ]
+    let plain = bfuser.protocol.Response.Directory {
+        reply: bfuser.filesystem.DirectoryReply { entries },
+        size: 4096,
+    }
+    let attr = sample_attr()
+    let plus_entries: Vec<bfuser.filesystem.DirectoryPlusEntry> = [
+        .WithAttr {
+            name: [0x68, 0x65, 0x6c, 0x6c, 0x6f],
+            next_cookie: bfuser.filesystem.DirectoryCookie { value: 1 },
+            entry: bfuser.filesystem.EntryReply {
+                attr: attr.clone(),
+                generation: bfuser.values.Generation { value: 0xaa },
+                entry_ttl: bfuser.filesystem.CacheTime { seconds: 0, nanoseconds: 0 },
+                attr_ttl: bfuser.filesystem.CacheTime { seconds: 0, nanoseconds: 0 },
+            },
+        },
+        .WithoutAttr(bfuser.filesystem.DirectoryEntry {
+            ino: bfuser.values.INodeNo { value: 0xccdd },
+            kind: .Directory,
+            name: [0x77, 0x6f, 0x72, 0x6c, 0x64, 0x2e, 0x72, 0x73],
+            next_cookie: bfuser.filesystem.DirectoryCookie { value: 2 },
+        }),
+    ]
+    let plus = bfuser.protocol.Response.DirectoryPlus {
+        reply: bfuser.filesystem.DirectoryPlusReply { entries: plus_entries },
+        size: 4096,
+    }
+    let before_directory = std.perf.heap_allocs()
+    let directory_ok = directory_reply_encode_no_alloc(mut scratch, id(3), plain, plus)?
+    let after_directory = std.perf.heap_allocs()
+    assert directory_ok
+    assert after_directory == before_directory
+}
+
+test "notification encoding performs no heap allocations after initialization" {
+    let parent = bfuser.values.INodeNo { value: 0x42 }
+    let child = bfuser.values.INodeNo { value: 0x43 }
+    let name: Vec<u8> = [0x61, 0x62, 0x63]
+    let data: Vec<u8> = [0xde, 0xad, 0xbe, 0xef]
+    let inos: Vec<bfuser.values.INodeNo> = [
+        bfuser.values.INodeNo { value: 0x42 },
+        bfuser.values.INodeNo { value: 0x1234 },
+    ]
+    let cases: Vec<bfuser.protocol.NotificationView> = []
+    cases.push(.Poll(bfuser.filesystem.PollHandle { value: 0x4321 }))
+    cases.push(.InvalidateEntry { parent, name: name.view_of() })
+    cases.push(.InvalidateInode { ino: parent, offset: 100, length: 200 })
+    cases.push(.Store { ino: parent, offset: 50, data: data.view_of() })
+    cases.push(.Delete { parent, child, name: name.view_of() })
+    cases.push(.ExpireEntry { parent, name: name.view_of() })
+    cases.push(.IncEpoch)
+    cases.push(.Prune(inos.view_of()))
+    cases.push(.Resend)
+    let before = std.perf.heap_allocs()
+    let ok = notification_encode_no_alloc(cases.view_of())?
+    let after = std.perf.heap_allocs()
+    assert ok
+    assert after == before
+}
+
+test "decode scratch capacity saturation returns typed errors" {
+    let scratch = bfuser.protocol.DecodeScratch.with_capacities(bfuser.protocol.DecodeScratchCapacities { groups_max: 1, security_contexts_max: 1, batch_forget_max: 1 })
+    let flags = bfuser.flags.InitFlags.empty()
+    let batch_payload = std.bytes.Bytes.new()
+    batch_payload.push_u32_le(2)
+    batch_payload.push_u32_le(0)
+    batch_payload.push_u64_le(6)
+    batch_payload.push_u64_le(3)
+    batch_payload.push_u64_le(7)
+    batch_payload.push_u64_le(4)
+    let batch_frame = frame(42, 1, 5, batch_payload.view_of())
+    assert (try bfuser.protocol.parse_request_view(batch_frame, flags, mut scratch)).err() ==
+        .Some(bfuser.protocol.RequestError.TooManyBatchForget)
+    let args = std.bytes.Bytes.new()
+    args.push_u32_le(0o755)
+    args.push_u32_le(0)
+    args.push_bytes([0x64, 0x00])
+    let groups = groups_extension([2000, 2001])
+    args.push_bytes(groups.view_of())
+    let extlen = groups.len() / 8
+    let mkdir_ext = frame_full(9, 2, 5, 1000, 1001, 42, extlen.to_u16(), args.view_of())
+    assert (try bfuser.protocol.parse_request_view(mkdir_ext, flags, mut scratch)).err() ==
+        .Some(bfuser.protocol.RequestError.TooManyGroups)
+}
+
+test "portable decode workspace handles large forget and group requests without allocating" {
+    let batch_count = 4097u64
+    let batch = std.bytes.Bytes.with_capacity(8 + batch_count * 16)
+    batch.push_u32_le(batch_count.to_u32())
+    batch.push_u32_le(0)
+    for index in 0..batch_count {
+        batch.push_u64_le(index + 2)
+        batch.push_u64_le(index + 1)
+    }
+    let batch_frame = frame(42, 1, 0, batch.view_of())
+
+    let gids: Vec<u32> = Vec.with_capacity(257)
+    for index in 0..257u32 { gids.push(2000 + index) }
+    let groups = groups_extension(gids.view_of())
+    let args = std.bytes.Bytes.with_capacity(10 + groups.len())
+    args.push_u32_le(0o755)
+    args.push_u32_le(0)
+    args.push_bytes([0x64, 0])
+    args.push_bytes(groups.view_of())
+    let extlen = (groups.len() / 8).to_u16()
+    let mkdir_frame = frame_full(9, 2, 5, 1000, 1001, 42, extlen, args.view_of())
+
+    let workspace = bfuser.protocol.DecodeWorkspace.for_request_bytes(batch_frame.len())
+    let available: Option<bfuser.protocol.DecodeWorkspace> = .Some(move workspace)
+    let slot = Shared.new_mutex(move available)
+    defer Shared.release_mutex(move slot)
+    let .Some(storage) = Shared.with_mutex(slot, { mut value =>
+        std.mem.take(mut value)
+    }) else { assert false; return }
+
+    let flags = bfuser.flags.InitFlags.empty()
+    let before = std.perf.heap_allocs()
+    let scratch = bfuser.protocol.DecodeScratch.from_workspace(move storage)
+    let parsed = bfuser.protocol.parse_request_view(batch_frame, flags, mut scratch)?
+    let .BatchForget { nodes } = parsed.operation else { assert false; return }
+    assert nodes.len() == batch_count
+    assert nodes[0].ino.value == 2
+    assert nodes[batch_count - 1].ino.value == batch_count + 1
+    assert nodes[batch_count - 1].lookups == batch_count
+    let scratch = bfuser.protocol.DecodeScratch.from_workspace(scratch.into_workspace())
+    let parsed = bfuser.protocol.parse_request_view(mkdir_frame, flags, mut scratch)?
+    let .MkDir { creation, .. } = parsed.operation else { assert false; return }
+    assert creation.owner.supplementary_gid == .Some(2000)
+    let storage = scratch.into_workspace()
+    let after = std.perf.heap_allocs()
+    assert before == after
+    Shared.with_mutex(slot, { mut value => value = .Some(move storage) })
+}
+
+test "bounded notification encode rejects payloads that exceed the output capacity" {
+    let data: Vec<u8> = []
+    for i in 0..300u64 { data.push(i.to_u8()) }
+    let view = bfuser.protocol.NotificationView.Store {
+        ino: bfuser.values.INodeNo { value: 1 },
+        offset: 0,
+        data: data.view_of(),
+    }
+    let out: [u8; 320] = [0; 320]
+    assert (try bfuser.protocol.encode_notification_view_flat(view, mut out)).err() ==
+        .Some(bfuser.protocol.EncodeError.MessageTooLarge)
+}
+
+priv fn assert_notification_exact_fit(
+    view: bfuser.protocol.NotificationView,
+    total: u64,
+    scratch_len: u64,
+    code: u32,
+) -> Vec<u8> fails { bfuser.protocol.EncodeError } {
+    let flat_out: [u8; 48] = [0xaa; 48]
+    let part_out: [u8; 48] = [0xbb; 48]
+    let expected_error: Option<bfuser.protocol.EncodeError> = .Some(.MessageTooLarge)
+    let payload_len = total - 16
+    let flat = try bfuser.protocol.encode_notification_view_flat(view, mut flat_out[0..total - 1])
+    assert flat.err() == expected_error
+    let short = try bfuser.protocol.encode_notification_view_parts(
+        view, payload_len, mut part_out[0..scratch_len - 1],
+    )
+    assert short.err() == expected_error
+    if payload_len > 0 {
+        let limited = try bfuser.protocol.encode_notification_view_parts(
+            view, payload_len - 1, mut part_out[0..scratch_len],
+        )
+        assert limited.err() == expected_error
+    }
+    assert bfuser.protocol.encode_notification_view_flat(view, mut flat_out[0..total])? == total
+    let parts = bfuser.protocol.encode_notification_view_parts(
+        view, payload_len, mut part_out[0..scratch_len],
+    )?
+    let bytes = parts.to_bytes()
+    assert parts.total_len.to_u64() == total
+    assert bytes == flat_out[0..total]
+    assert std.bytes.load_u32_le(bytes, 4) == code
+    assert std.bytes.load_u64_le(bytes, 8) == 0
+    bytes
+}
+
+test "flat and vectored notifications accept exact-fit scratch and append one name NUL" {
+    let parent = bfuser.values.INodeNo { value: 66 }
+    let child = bfuser.values.INodeNo { value: 67 }
+    let name: Vec<u8> = [0x61, 0x62, 0xff]
+    let entry = assert_notification_exact_fit(
+        .InvalidateEntry { parent, name: name.view_of() }, 36, 33, 3,
+    )?
+    assert std.bytes.load_u32_le(entry, 24) == 3
+    assert entry[32..36] == [0x61, 0x62, 0xff, 0]
+    let expire = assert_notification_exact_fit(
+        .ExpireEntry { parent, name: name.view_of() }, 36, 33, 3,
+    )?
+    assert std.bytes.load_u32_le(expire, 28) == 1
+    assert expire[32..36] == [0x61, 0x62, 0xff, 0]
+    let deleted = assert_notification_exact_fit(
+        .Delete { parent, child, name: name.view_of() }, 44, 41, 6,
+    )?
+    assert std.bytes.load_u32_le(deleted, 32) == 3
+    assert deleted[40..44] == [0x61, 0x62, 0xff, 0]
+    let store = assert_notification_exact_fit(
+        .Store { ino: parent, offset: 0, data: name.view_of() }, 43, 40, 4,
+    )?
+    assert store[40..43] == [0x61, 0x62, 0xff]
+    let _ = assert_notification_exact_fit(
+        .Poll(bfuser.filesystem.PollHandle { value: 1 }), 24, 24, 1,
+    )?
+    let _ = assert_notification_exact_fit(
+        .InvalidateInode { ino: parent, offset: 0, length: -1 }, 40, 40, 2,
+    )?
+    let _ = assert_notification_exact_fit(.Resend, 16, 16, 7)?
+    let _ = assert_notification_exact_fit(.IncEpoch, 16, 16, 8)?
+    let nodes: [bfuser.values.INodeNo; 2] = [parent, child]
+    let _ = assert_notification_exact_fit(.Prune(nodes[0..2]), 48, 48, 9)?
 }

@@ -34,6 +34,22 @@ pub struct ServeOutcome {
     pub unmount: UnmountOutcome,
 }
 
+/// Create one session owned by the process effective UID.
+priv fn entrypoint_session(
+    session_id: u64,
+    limits: bfuser.filesystem.SessionLimits,
+) -> bfuser.session.Session needs { ProcessIdentity } fails { ServeError } {
+    let result = bfuser.session.Session.new_with_owner_limits(
+        session_id,
+        ProcessIdentity.effective_uid(),
+        limits,
+    )
+    match move result {
+        .Ok(session) => session,
+        .Err(_) => fail ServeError.UnsupportedConfig(bfuser.errno.Errno.EINVAL),
+    }
+}
+
 priv fn serve_session(
     move session: bfuser.session.Session,
     transport: LinuxTransport,
@@ -43,47 +59,92 @@ priv fn serve_session(
     bfuser.session.SyncFilesystem,
     std.sys.Stdio,
 } fails { bfuser.session.SessionFailure } {
+    assert bfuser.session.Session.phase(session) is .Handshaking
+    assert options.page_size > 0u32
     defer bfuser.session.Session.release(move session)
     provide { bfuser.session.Connection.Linux(transport.state()) } {
         bfuser.session.Session.run(session, options)?
     }
 }
 
+priv fn serve_foreground_session(
+    move session: bfuser.session.Session,
+    transport: LinuxTransport,
+    options: bfuser.protocol.InitOptions,
+) -> Result<bfuser.session.SessionOutcome, ServeError> needs {
+    Kernel,
+    bfuser.session.SyncFilesystem,
+    std.sys.Stdio,
+} {
+    let session_id = bfuser.session.Session.id(session)
+    let result: Result<bfuser.session.SessionOutcome, bfuser.session.SessionFailure> = try {
+        serve_session(move session, transport, options)?
+    }
+    match move result {
+        .Ok(outcome) => {
+            assert outcome.session_id == session_id
+            .Ok(outcome)
+        },
+        .Err(failure) => .Err(ServeError.Session(move failure)),
+    }
+}
+
+priv fn prepare_background_session(
+    session: bfuser.session.Session,
+    transport: LinuxTransport,
+    options: bfuser.protocol.InitOptions,
+    workers: u64,
+) -> Result<(), bfuser.session.SessionFailure> needs {
+    Kernel,
+    bfuser.session.SyncFilesystem,
+    std.sys.Stdio,
+} {
+    let prepared: Result<(), bfuser.session.SessionFailure> = try {
+        provide { bfuser.session.Connection.Linux(transport.state()) } {
+            bfuser.session.Session.prepare_workers(session, options, workers)?
+        }
+    }
+    match prepared {
+        .Ok(()) => {
+            assert bfuser.session.Session.is_ready(session)
+            assert bfuser.session.Session.owner_uid(session) is .Some(_)
+            .Ok(())
+        },
+        .Err(failure) => .Err(move failure),
+    }
+}
+
 priv fn validate_single_worker(config: view Config) -> () fails { ServeError } {
-    if config.clone_fd {
+    let workers = validate_background_workers(config)?
+    if config.clone_fd || workers != 1u64 {
         fail ServeError.UnsupportedConfig(bfuser.errno.Errno.ENOTSUP)
     }
-    match config.n_threads {
-        .None => (),
-        .Some(count) => {
-            if count != 1 {
-                fail ServeError.UnsupportedConfig(bfuser.errno.Errno.ENOTSUP)
-            }
-        },
-    }
-    ()
 }
 
 priv fn validate_background_workers(config: view Config) -> u64 fails { ServeError } {
-    match config.n_threads {
-        .None => 1u64,
-        .Some(count) => {
-            if count == 0u64 {
-                fail ServeError.UnsupportedConfig(bfuser.errno.Errno.ENOTSUP)
-            }
-            count
-        },
+    if (try validate_session_limits(config)).is_err() {
+        fail ServeError.UnsupportedConfig(bfuser.errno.Errno.EINVAL)
     }
+    let workers = config.n_threads ?? 1u64
+    if workers == 0u64 || workers > config.session_limits.worker_count_max {
+        fail ServeError.UnsupportedConfig(bfuser.errno.Errno.ENOTSUP)
+    }
+    workers
 }
 
 priv fn background_options(
     config: view Config,
 ) -> (bfuser.protocol.InitOptions, u64) needs { Kernel } fails { ServeError } {
     let workers = validate_background_workers(config)?
+    assert workers > 0u64
     let options: Result<bfuser.protocol.InitOptions, bfuser.errno.Errno> =
         try { init_options(config)? }
     match options {
-        .Ok(options) => (options, workers),
+        .Ok(options) => {
+            assert options.acl == config.acl
+            assert options.page_size > 0u32
+            (options, workers)
+        },
         .Err(error) => fail ServeError.InitOptions(error),
     }
 }
@@ -95,8 +156,47 @@ priv fn serving_options(
     let options: Result<bfuser.protocol.InitOptions, bfuser.errno.Errno> =
         try { init_options(config)? }
     match options {
-        .Ok(options) => options,
+        .Ok(options) => {
+            assert options.acl == config.acl
+            assert options.page_size > 0u32
+            options
+        },
         .Err(error) => fail ServeError.InitOptions(error),
+    }
+}
+
+priv fn configure_mounted_connection(
+    mut connection: LinuxConnection,
+    config: view Config,
+) -> () fails { ServeError } {
+    limit_connection_requests(mut connection, config.session_limits.request_bytes_max) catch {
+        error => fail ServeError.UnsupportedConfig(error),
+    }
+}
+
+priv fn report_unmount_cleanup(
+    result: Result<UnmountOutcome, bfuser.errno.Errno>,
+) needs { std.sys.Stdio } {
+    if result is .Err(error) {
+        std.sys.Stdio.eprintln("bfuser: unmount cleanup failed with errno ${error.code()}")
+    }
+}
+
+priv fn finish_serve_outcome(
+    move primary: Result<bfuser.session.SessionOutcome, ServeError>,
+    unmount_result: Result<UnmountOutcome, bfuser.errno.Errno>,
+) -> ServeOutcome needs { std.sys.Stdio } fails { ServeError } {
+    match move primary {
+        .Ok(outcome) => {
+            match unmount_result {
+                .Ok(unmount) => ServeOutcome { session: outcome, unmount },
+                .Err(error) => fail ServeError.Unmount(error),
+            }
+        },
+        .Err(error) => {
+            report_unmount_cleanup(unmount_result)
+            fail error
+        },
     }
 }
 
@@ -108,6 +208,7 @@ priv fn stop_mounted(
     let .Some(connection) = restored else {
         fail bfuser.errno.Errno.EIO
     };
+    assert connection.raw_fd() >= 0
     defer LinuxConnection.close(move connection)
     owner.unmount(connection)?
 }
@@ -126,45 +227,22 @@ pub fn serve_mounted(
     std.sys.Stdio,
 } fails { ServeError } {
     let Mounted { connection, owner } = move mounted
-    let transport = LinuxTransport.new(move connection)
-    let options: Result<bfuser.protocol.InitOptions, ServeError> =
-        try { serving_options(config)? }
-    let primary: Result<bfuser.session.SessionOutcome, ServeError> = match options {
-        .Ok(options) => {
-            let session = bfuser.session.Session.new_with_owner(
-                session_id,
-                ProcessIdentity.effective_uid(),
-            )
-            let result: Result<
-                bfuser.session.SessionOutcome,
-                bfuser.session.SessionFailure,
-            > = try { serve_session(move session, transport, options)? }
-            match move result {
-                .Ok(outcome) => .Ok(outcome),
-                .Err(failure) => .Err(ServeError.Session(move failure)),
-            }
-        },
-        .Err(error) => .Err(error),
+    let options: Result<bfuser.protocol.InitOptions, ServeError> = try {
+        let selected = serving_options(config)?
+        configure_mounted_connection(mut connection, config)?
+        selected
     }
+    let transport = LinuxTransport.new(move connection)
+    let primary: Result<bfuser.session.SessionOutcome, ServeError> = try { match options {
+        .Ok(options) => {
+            let session = entrypoint_session(session_id, config.session_limits)?
+            serve_foreground_session(move session, transport, options)?
+        },
+        .Err(error) => fail error,
+    } }
     let unmount: Result<UnmountOutcome, bfuser.errno.Errno> =
         try { stop_mounted(mut owner, move transport)? }
-    match primary {
-        .Ok(outcome) => match unmount {
-            .Ok(unmount) => ServeOutcome { session: outcome, unmount },
-            .Err(error) => fail ServeError.Unmount(error),
-        },
-        .Err(error) => {
-            match unmount {
-                .Ok(_) => (),
-                .Err(cleanup_error) => {
-                    std.sys.Stdio.eprintln(
-                        "bfuser: unmount cleanup failed with errno ${cleanup_error.code()}",
-                    )
-                },
-            }
-            fail error
-        },
-    }
+    finish_serve_outcome(move primary, unmount)?
 }
 
 /// Serve an externally supplied FUSE device descriptor without mount ownership. The
@@ -179,32 +257,26 @@ pub fn serve_device_fd(
     bfuser.session.SyncFilesystem,
     std.sys.Stdio,
 } fails { ServeError } {
-    let connection = LinuxConnection.from_external_fd(fd)
-    let transport = LinuxTransport.new(move connection)
+    if fd < 0 {
+        fail ServeError.Session(bfuser.session.SessionFailure.Connection(bfuser.errno.Errno.EBADF))
+    }
     let options: Result<bfuser.protocol.InitOptions, ServeError> =
         try { serving_options(config)? }
-    let primary: Result<bfuser.session.SessionOutcome, ServeError> = match options {
-        .Ok(options) => {
-            let session = bfuser.session.Session.new_with_owner(
-                session_id,
-                ProcessIdentity.effective_uid(),
-            )
-            let result: Result<
-                bfuser.session.SessionOutcome,
-                bfuser.session.SessionFailure,
-            > = try { serve_session(move session, transport, options)? }
-            match move result {
-                .Ok(outcome) => .Ok(outcome),
-                .Err(failure) => .Err(ServeError.Session(move failure)),
-            }
+    let selected = match options {
+        .Ok(selected) => selected,
+        .Err(error) => {
+            // Report the setup error; Linux does not allow retrying close on this fd.
+            close_quiet(fd)
+            fail error
         },
-        .Err(error) => .Err(error),
     }
-    LinuxTransport.close(move transport)
-    match primary {
-        .Ok(outcome) => outcome,
-        .Err(error) => fail error,
-    }
+    let connection = LinuxConnection.from_external_fd_with_limit(
+        fd, config.session_limits.request_bytes_max,
+    )
+    let transport = LinuxTransport.new(move connection)
+    defer LinuxTransport.close(move transport)
+    let session = entrypoint_session(session_id, config.session_limits)?
+    serve_foreground_session(move session, transport, selected)?
 }
 
 /// Establish an owned Linux mount from the caller's `Config` and block serving it until
@@ -220,6 +292,9 @@ pub fn mount_and_serve(
     bfuser.session.SyncFilesystem,
     std.sys.Stdio,
 } fails { ServeError } {
+    if mountpoint.is_empty() {
+        fail ServeError.Mount(bfuser.errno.Errno.EINVAL)
+    }
     validate_single_worker(config)?
     let mounted: Result<Mounted, bfuser.errno.Errno> = try { mount(mountpoint, config)? }
     let mounted = match move mounted {
@@ -230,12 +305,20 @@ pub fn mount_and_serve(
 }
 
 priv fn close_cloned_transports(move clones: Vec<LinuxTransport>) needs { Kernel } {
+    let clone_count = clones.len_linear()
+    assert WORKER_CONNECTIONS_MAX > 1u64
+    assert clone_count < WORKER_CONNECTIONS_MAX
     clones.drain_with(|move transport| LinuxTransport.close(move transport))
 }
 
-priv fn abort_prepared_session(move session: bfuser.session.Session) needs { bfuser.session.SyncFilesystem } {
+priv fn abort_prepared_session(
+    move session: bfuser.session.Session,
+) needs { bfuser.session.SyncFilesystem } {
     bfuser.session.Session.stop_delivery(session)
-    let _ = bfuser.session.Session.run_destroy(session)
+    let destroyed = bfuser.session.Session.run_destroy(session)
+    if destroyed {
+        assert bfuser.session.Session.phase(session) is .Destroyed
+    }
     bfuser.session.Session.release(move session)
 }
 
@@ -243,28 +326,260 @@ priv fn clone_worker_transports(
     transport: LinuxTransport,
     workers: u64,
 ) -> Result<Vec<LinuxTransport>, bfuser.errno.Errno> needs { Kernel } {
+    assert workers > 0u64
+    assert workers <= WORKER_CONNECTIONS_MAX
+    let clone_count = workers - 1u64
+    assert clone_count < workers
+    assert clone_count < WORKER_CONNECTIONS_MAX
     let clones = Vec.new_linear<LinuxTransport>()
-    let failure: Option<bfuser.errno.Errno> = .None
     let index = 0u64
-    while index < (workers - 1u64) {
-        if failure is .Some(_) {
-            break
-        }
+    while index < clone_count {
+        assert index < clone_count
         let attempt: Result<LinuxConnection, bfuser.errno.Errno> = try {
             LinuxTransport.clone_connection(transport)?
         }
         match attempt {
-            .Ok(connection) => clones.push_linear(LinuxTransport.new(move connection)),
-            .Err(error) => failure = .Some(error),
+            .Ok(connection) => {
+                clones.push_linear(LinuxTransport.new(move connection))
+                index += 1u64
+            },
+            .Err(error) => {
+                assert clones.len_linear() == index
+                close_cloned_transports(move clones)
+                return .Err(error)
+            },
         }
+    }
+    assert index == clone_count
+    assert clones.len_linear() == clone_count
+    .Ok(move clones)
+}
+
+priv fn populate_worker_pool(
+    pool: std.sync.Shared<std.sync.Mutex<LinuxWorkerConnectionsState>>,
+    transport: LinuxTransport,
+    clones: view Vec<LinuxTransport>,
+    workers: u64,
+) {
+    assert workers > 0u64
+    assert workers <= WORKER_CONNECTIONS_MAX
+    let clone_count = clones.len_linear()
+    assert clone_count == workers - 1u64
+    assert clone_count < WORKER_CONNECTIONS_MAX
+    LinuxWorkerConnections.add(pool, transport.state())
+    let index = 0u64
+    while index < clone_count {
+        assert index < clone_count
+        assert index < WORKER_CONNECTIONS_MAX
+        LinuxWorkerConnections.add(pool, clones.view_linear()[index].state())
         index += 1u64
     }
-    match failure {
-        .None => .Ok(move clones),
-        .Some(error) => {
-            close_cloned_transports(move clones)
-            .Err(error)
+    assert index == clone_count
+}
+
+priv fn run_background_cloned_external<T: ?Discard>(
+    move session: bfuser.session.Session,
+    transport: LinuxTransport,
+    options: bfuser.protocol.InitOptions,
+    workers: u64,
+    body: |bfuser.session.SessionControl| -> T from { body },
+) -> Result<bfuser.session.BackgroundResult<T>, ServeError> needs {
+    Kernel,
+    bfuser.session.SyncFilesystem,
+    std.sys.Stdio,
+    std.tasks.Tasks,
+} {
+    let prepared = prepare_background_session(session, transport, options, workers)
+    match prepared {
+        .Ok(()) => (),
+        .Err(failure) => {
+            abort_prepared_session(move session)
+            return .Err(ServeError.Session(move failure))
         },
+    }
+    let cloned: Result<Vec<LinuxTransport>, bfuser.errno.Errno> =
+        clone_worker_transports(transport, workers)
+    let clones = match move cloned {
+        .Ok(clones) => clones,
+        .Err(error) => {
+            abort_prepared_session(move session)
+            return .Err(ServeError.Session(
+                bfuser.session.SessionFailure.Connection(error),
+            ))
+        },
+    }
+    assert clones.len_linear() == workers - 1u64
+    let pooled: Result<
+        std.sync.Shared<std.sync.Mutex<LinuxWorkerConnectionsState>>,
+        bfuser.errno.Errno,
+    > = try LinuxWorkerConnections.new_with_max(workers)
+    let pool = match move pooled {
+        .Ok(pool) => pool,
+        .Err(error) => {
+            close_cloned_transports(move clones)
+            abort_prepared_session(move session)
+            return .Err(ServeError.Session(
+                bfuser.session.SessionFailure.Connection(error),
+            ))
+        },
+    }
+    populate_worker_pool(pool, transport, clones, workers)
+    let result: Result<
+        bfuser.session.BackgroundResult<T>,
+        bfuser.session.SessionFailure,
+    > = try {
+        provide { bfuser.session.Connection.LinuxWorkerPool(pool) } {
+            bfuser.session.Session.with_prepared_background_workers(
+                session,
+                options,
+                workers,
+                body,
+            )?
+        }
+    }
+    close_cloned_transports(move clones)
+    match move result {
+        .Ok(background) => .Ok(move background),
+        .Err(failure) => .Err(ServeError.Session(move failure)),
+    }
+}
+
+priv fn run_background_shared_external<T: ?Discard>(
+    move session: bfuser.session.Session,
+    transport: LinuxTransport,
+    options: bfuser.protocol.InitOptions,
+    workers: u64,
+    body: |bfuser.session.SessionControl| -> T from { body },
+) -> Result<bfuser.session.BackgroundResult<T>, ServeError> needs {
+    Kernel,
+    bfuser.session.SyncFilesystem,
+    std.sys.Stdio,
+    std.tasks.Tasks,
+} {
+    assert workers > 0u64
+    assert workers <= WORKER_CONNECTIONS_MAX
+    let state = transport.state()
+    let result: Result<
+        bfuser.session.BackgroundResult<T>,
+        bfuser.session.SessionFailure,
+    > = try {
+        provide { bfuser.session.Connection.Linux(state) } {
+            bfuser.session.Session.with_background_workers(
+                session,
+                options,
+                workers,
+                body,
+            )?
+        }
+    }
+    match move result {
+        .Ok(background) => .Ok(move background),
+        .Err(failure) => .Err(ServeError.Session(move failure)),
+    }
+}
+
+priv fn run_background_cloned_mounted<T: ?Discard>(
+    move session: bfuser.session.Session,
+    transport: LinuxTransport,
+    options: bfuser.protocol.InitOptions,
+    workers: u64,
+    mount_control: LinuxMountControl,
+    body: |bfuser.session.SessionControl, LinuxMountControl| -> T from { body },
+) -> Result<bfuser.session.BackgroundResult<T>, ServeError> needs {
+    Kernel,
+    bfuser.session.SyncFilesystem,
+    std.sys.Stdio,
+    std.tasks.Tasks,
+} {
+    let prepared = prepare_background_session(session, transport, options, workers)
+    match prepared {
+        .Ok(()) => (),
+        .Err(failure) => {
+            abort_prepared_session(move session)
+            return .Err(ServeError.Session(move failure))
+        },
+    }
+    let cloned: Result<Vec<LinuxTransport>, bfuser.errno.Errno> =
+        clone_worker_transports(transport, workers)
+    let clones = match move cloned {
+        .Ok(clones) => clones,
+        .Err(error) => {
+            abort_prepared_session(move session)
+            return .Err(ServeError.Session(
+                bfuser.session.SessionFailure.Connection(error),
+            ))
+        },
+    }
+    assert clones.len_linear() == workers - 1u64
+    let pooled: Result<
+        std.sync.Shared<std.sync.Mutex<LinuxWorkerConnectionsState>>,
+        bfuser.errno.Errno,
+    > = try LinuxWorkerConnections.new_with_max(workers)
+    let pool = match move pooled {
+        .Ok(pool) => pool,
+        .Err(error) => {
+            close_cloned_transports(move clones)
+            abort_prepared_session(move session)
+            return .Err(ServeError.Session(
+                bfuser.session.SessionFailure.Connection(error),
+            ))
+        },
+    }
+    populate_worker_pool(pool, transport, clones, workers)
+    let result: Result<
+        bfuser.session.BackgroundResult<T>,
+        bfuser.session.SessionFailure,
+    > = try {
+        provide { bfuser.session.Connection.LinuxWorkerPool(pool) } {
+            bfuser.session.Session.with_prepared_background_workers_context(
+                session,
+                options,
+                workers,
+                mount_control,
+                body,
+            )?
+        }
+    }
+    close_cloned_transports(move clones)
+    match move result {
+        .Ok(background) => .Ok(move background),
+        .Err(failure) => .Err(ServeError.Session(move failure)),
+    }
+}
+
+priv fn run_background_shared_mounted<T: ?Discard>(
+    move session: bfuser.session.Session,
+    transport: LinuxTransport,
+    options: bfuser.protocol.InitOptions,
+    workers: u64,
+    mount_control: LinuxMountControl,
+    body: |bfuser.session.SessionControl, LinuxMountControl| -> T from { body },
+) -> Result<bfuser.session.BackgroundResult<T>, ServeError> needs {
+    Kernel,
+    bfuser.session.SyncFilesystem,
+    std.sys.Stdio,
+    std.tasks.Tasks,
+} {
+    assert workers > 0u64
+    assert workers <= WORKER_CONNECTIONS_MAX
+    let state = transport.state()
+    let result: Result<
+        bfuser.session.BackgroundResult<T>,
+        bfuser.session.SessionFailure,
+    > = try {
+        provide { bfuser.session.Connection.Linux(state) } {
+            bfuser.session.Session.with_background_workers_context(
+                session,
+                options,
+                workers,
+                mount_control,
+                body,
+            )?
+        }
+    }
+    match move result {
+        .Ok(background) => .Ok(move background),
+        .Err(failure) => .Err(ServeError.Session(move failure)),
     }
 }
 
@@ -296,7 +611,10 @@ pub struct LinuxMountControl {
 pub fn LinuxMountControl.unmount(
     control: LinuxMountControl,
 ) -> UnmountOutcome needs { Kernel } fails { bfuser.errno.Errno } {
-    let alive: bool = background_fd_alive(control.fd)?
+    assert control.fd >= 0
+    assert std.sync.Shared.strong_count(control.owner) >= 1
+    let alive = connection_fd_alive(control.fd)?
+    assert std.sync.Shared.strong_count(control.owner) >= 1
     let outcome: Result<UnmountOutcome, bfuser.errno.Errno> =
         std.sync.Shared.with_mutex(control.owner, { mut owner =>
             try { owner.try_unmount_alive(alive)? }
@@ -307,39 +625,24 @@ pub fn LinuxMountControl.unmount(
     }
 }
 
-priv fn background_fd_alive(fd: i32) -> bool needs { Kernel } fails { bfuser.errno.Errno } {
-    loop {
-        let events: Option<i16> = try {
-            .Some(Kernel.poll_events(fd, 0)?)
-        } catch {
-            std.os.Errno { code } => {
-                if code == std.os.EINTR {
-                    .None
-                } else {
-                    fail bfuser.errno.Errno.from_i32(code)
-                }
-            },
-        };
-        if events is .Some(ready) {
-            return (ready & std.os.POLLERR) == 0
-        }
-    }
-}
-
 priv fn stop_mounted_shared(
     move owner_shared: std.sync.Shared<std.sync.Mutex<MountOwner>>,
     move transport: LinuxTransport,
 ) -> UnmountOutcome needs { Kernel, MountHelperHost } fails { bfuser.errno.Errno } {
+    assert std.sync.Shared.strong_count(owner_shared) >= 1
     let restored = LinuxTransport.take_connection(move transport)
     let .Some(connection) = restored else {
         std.sync.Shared.release_mutex(move owner_shared)
         fail bfuser.errno.Errno.EIO
     };
+    assert connection.raw_fd() >= 0
     defer LinuxConnection.close(move connection)
+    assert std.sync.Shared.strong_count(owner_shared) >= 1
     let outcome: Result<UnmountOutcome, bfuser.errno.Errno> =
         std.sync.Shared.with_mutex(owner_shared, { mut owner =>
             try { owner.unmount(connection)? }
         })
+    assert std.sync.Shared.strong_count(owner_shared) >= 1
     std.sync.Shared.release_mutex(move owner_shared)
     match outcome {
         .Ok(value) => value,
@@ -347,11 +650,11 @@ priv fn stop_mounted_shared(
     }
 }
 
-/// Serve an externally supplied FUSE device descriptor on one scoped background worker while
-/// `body` runs on the caller's thread. INIT runs synchronously before the worker starts; the
-/// caller's `SessionControl` can request stop at any time. The worker is stopped and joined
-/// once and the descriptor is closed once afterwards. This is one worker; multi-worker
-/// configurations remain unsupported.
+/// Serve an externally supplied FUSE device descriptor on scoped background workers while
+/// `body` runs on the caller's thread. INIT runs synchronously before the workers start; the
+/// caller's `SessionControl` can request stop at any time. Workers are stopped and joined
+/// once and the descriptor is closed once afterwards. `Config.clone_fd` clones one
+/// descriptor per worker after INIT.
 pub fn serve_device_fd_background<T: ?Discard>(
     fd: i32,
     config: view Config,
@@ -364,110 +667,34 @@ pub fn serve_device_fd_background<T: ?Discard>(
     std.sys.Stdio,
     std.tasks.Tasks,
 } fails { ServeError } {
-    serve_device_fd_background_impl(fd, config, session_id, body)?
-}
-
-priv fn serve_device_fd_background_impl<T: ?Discard>(
-    fd: i32,
-    config: view Config,
-    session_id: u64,
-    body: |bfuser.session.SessionControl| -> T from { body },
-) -> BackgroundServeResult<T> needs {
-    Kernel,
-    ProcessIdentity,
-    bfuser.session.SyncFilesystem,
-    std.sys.Stdio,
-    std.tasks.Tasks,
-} fails { ServeError } {
-    let connection = LinuxConnection.from_external_fd(fd)
-    let transport = LinuxTransport.new(move connection)
+    if fd < 0 {
+        fail ServeError.Session(bfuser.session.SessionFailure.Connection(bfuser.errno.Errno.EBADF))
+    }
     let options: Result<(bfuser.protocol.InitOptions, u64), ServeError> =
         try { background_options(config)? }
-    let primary: Result<BackgroundServeResult<T>, ServeError> = match options {
-        .Ok(selected) => {
-            let (options, workers) = selected
-            let session = bfuser.session.Session.new_with_owner(
-                session_id,
-                ProcessIdentity.effective_uid(),
-            )
-            if config.clone_fd {
-                let prepare_result: Result<(), bfuser.session.SessionFailure> = try {
-                    provide { bfuser.session.Connection.Linux(transport.state()) } {
-                        bfuser.session.Session.prepare(session, options)?
-                    }
-                }
-                match move prepare_result {
-                    .Ok(()) => {
-                        let cloned = clone_worker_transports(transport, workers)
-                        match move cloned {
-                            .Ok(clones) => {
-                                let pool = LinuxWorkerConnections.new()
-                                LinuxWorkerConnections.add(pool, transport.state())
-                                for i in 0..clones.len_linear() {
-                                    LinuxWorkerConnections.add(pool, clones.view_linear()[i].state())
-                                }
-                                let result: Result<
-                                    bfuser.session.BackgroundResult<T>,
-                                    bfuser.session.SessionFailure,
-                                > = try {
-                                    provide { bfuser.session.Connection.LinuxWorkerPool(pool) } {
-                                        bfuser.session.Session.with_prepared_background_workers(
-                                            session,
-                                            options,
-                                            workers,
-                                            body,
-                                        )?
-                                    }
-                                }
-                                close_cloned_transports(move clones)
-                                match move result {
-                                    .Ok(background) => .Ok(BackgroundServeResult {
-                                        value: background.value,
-                                        session: background.outcome,
-                                    }),
-                                    .Err(failure) => .Err(ServeError.Session(move failure)),
-                                }
-                            },
-                            .Err(error) => {
-                                abort_prepared_session(move session)
-                                .Err(ServeError.Session(bfuser.session.SessionFailure.Connection(error)))
-                            },
-                        }
-                    },
-                    .Err(failure) => {
-                        abort_prepared_session(move session)
-                        .Err(ServeError.Session(move failure))
-                    },
-                }
-            } else {
-                let connection_state = transport.state()
-                let result: Result<
-                    bfuser.session.BackgroundResult<T>,
-                    bfuser.session.SessionFailure,
-                > = try {
-                    provide { bfuser.session.Connection.Linux(connection_state) } {
-                        bfuser.session.Session.with_background_workers(
-                            session,
-                            options,
-                            workers,
-                            body,
-                        )?
-                    }
-                }
-                match move result {
-                    .Ok(background) => .Ok(BackgroundServeResult {
-                        value: background.value,
-                        session: background.outcome,
-                    }),
-                    .Err(failure) => .Err(ServeError.Session(move failure)),
-                }
-            }
+    let (options, workers) = match options {
+        .Ok(selected) => selected,
+        .Err(error) => {
+            close_quiet(fd)
+            fail error
         },
-        .Err(error) => .Err(error),
     }
-    LinuxTransport.close(move transport)
-    match primary {
-        .Ok(result) => result,
+    let connection = LinuxConnection.from_external_fd_with_limit(
+        fd, config.session_limits.request_bytes_max,
+    )
+    let transport = LinuxTransport.new(move connection)
+    defer LinuxTransport.close(move transport)
+    let session = entrypoint_session(session_id, config.session_limits)?
+    let result: Result<bfuser.session.BackgroundResult<T>, ServeError> = if config.clone_fd {
+        run_background_cloned_external(move session, transport, options, workers, body)
+    } else {
+        run_background_shared_external(move session, transport, options, workers, body)
+    }
+    match move result {
+        .Ok(background) => {
+            let bfuser.session.BackgroundResult { value, outcome } = move background
+            BackgroundServeResult { value, session: outcome }
+        },
         .Err(error) => fail error,
     }
 }
@@ -492,108 +719,67 @@ pub fn serve_mounted_background<T: ?Discard>(
 } fails { ServeError } {
     let Mounted { connection, owner } = move mounted
     let fd = LinuxConnection.raw_fd(connection)
+    let options: Result<(bfuser.protocol.InitOptions, u64), ServeError> = try {
+        let selected = background_options(config)?
+        configure_mounted_connection(mut connection, config)?
+        selected
+    }
     let transport = LinuxTransport.new(move connection)
     let mount_control = LinuxMountControl {
         owner: std.sync.Shared.new_mutex(owner),
         fd,
-    }
-    let options: Result<(bfuser.protocol.InitOptions, u64), ServeError> =
-        try { background_options(config)? }
-    let primary: Result<bfuser.session.BackgroundResult<T>, ServeError> = match options {
-        .Ok(selected) => {
-            let (options, workers) = selected
-            let session = bfuser.session.Session.new_with_owner(
-                session_id,
-                ProcessIdentity.effective_uid(),
-            )
-            if config.clone_fd {
-                let prepare_result: Result<(), bfuser.session.SessionFailure> = try {
-                    provide { bfuser.session.Connection.Linux(transport.state()) } {
-                        bfuser.session.Session.prepare(session, options)?
-                    }
+    };
+    assert std.sync.Shared.strong_count(mount_control.owner) == 1
+    let primary: Result<bfuser.session.BackgroundResult<T>, ServeError> =
+        match options {
+            .Ok(selected) => try {
+                let (options, workers) = selected
+                let session = entrypoint_session(session_id, config.session_limits)?
+                if config.clone_fd {
+                    run_background_cloned_mounted(
+                        move session,
+                        transport,
+                        options,
+                        workers,
+                        mount_control,
+                        body,
+                    )?
+                } else {
+                    run_background_shared_mounted(
+                        move session,
+                        transport,
+                        options,
+                        workers,
+                        mount_control,
+                        body,
+                    )?
                 }
-                match move prepare_result {
-                    .Ok(()) => {
-                        let cloned = clone_worker_transports(transport, workers)
-                        match move cloned {
-                            .Ok(clones) => {
-                                let pool = LinuxWorkerConnections.new()
-                                LinuxWorkerConnections.add(pool, transport.state())
-                                for i in 0..clones.len_linear() {
-                                    LinuxWorkerConnections.add(pool, clones.view_linear()[i].state())
-                                }
-                                let result: Result<
-                                    bfuser.session.BackgroundResult<T>,
-                                    bfuser.session.SessionFailure,
-                                > = try {
-                                    provide { bfuser.session.Connection.LinuxWorkerPool(pool) } {
-                                        bfuser.session.Session.with_prepared_background_workers_context(
-                                            session,
-                                            options,
-                                            workers,
-                                            mount_control,
-                                            body,
-                                        )?
-                                    }
-                                }
-                                close_cloned_transports(move clones)
-                                match move result {
-                                    .Ok(background) => .Ok(background),
-                                    .Err(failure) => .Err(ServeError.Session(move failure)),
-                                }
-                            },
-                            .Err(error) => {
-                                abort_prepared_session(move session)
-                                .Err(ServeError.Session(bfuser.session.SessionFailure.Connection(error)))
-                            },
-                        }
-                    },
-                    .Err(failure) => {
-                        abort_prepared_session(move session)
-                        .Err(ServeError.Session(move failure))
-                    },
-                }
-            } else {
-                let connection_state = transport.state()
-                let result: Result<
-                    bfuser.session.BackgroundResult<T>,
-                    bfuser.session.SessionFailure,
-                > = try {
-                    provide { bfuser.session.Connection.Linux(connection_state) } {
-                        bfuser.session.Session.with_background_workers_context(
-                            session,
-                            options,
-                            workers,
-                            mount_control,
-                            body,
-                        )?
-                    }
-                }
-                match move result {
-                    .Ok(background) => .Ok(background),
-                    .Err(failure) => .Err(ServeError.Session(move failure)),
-                }
-            }
-        },
-        .Err(error) => .Err(error),
-    }
+            },
+            .Err(error) => .Err(error),
+        }
     let unmount_result: Result<UnmountOutcome, bfuser.errno.Errno> = try {
         stop_mounted_control(move mount_control, move transport)?
     }
+    finish_background_mount(move primary, unmount_result)?
+}
+
+priv fn finish_background_mount<T: ?Discard>(
+    move primary: Result<bfuser.session.BackgroundResult<T>, ServeError>,
+    unmount_result: Result<UnmountOutcome, bfuser.errno.Errno>,
+) -> BackgroundMountResult<T> needs { std.sys.Stdio } fails { ServeError } {
     match move primary {
         .Ok(background) => {
             let bfuser.session.BackgroundResult { value, outcome } = move background
-            BackgroundMountResult { value, session: outcome, unmount: unmount_result }
+            let result = BackgroundMountResult {
+                value,
+                session: outcome,
+                unmount: unmount_result,
+            };
+            assert result.unmount == unmount_result
+            result
         },
         .Err(error) => {
-            match unmount_result {
-                .Ok(_) => (),
-                .Err(cleanup_error) => {
-                    std.sys.Stdio.eprintln(
-                        "bfuser: unmount cleanup failed with errno ${cleanup_error.code()}",
-                    )
-                },
-            }
+            report_unmount_cleanup(unmount_result)
             fail error
         },
     }
@@ -604,14 +790,15 @@ priv fn stop_mounted_control(
     move transport: LinuxTransport,
 ) -> UnmountOutcome needs { Kernel, MountHelperHost } fails { bfuser.errno.Errno } {
     let LinuxMountControl { owner, fd } = move control
-    let _ = fd
+    assert fd >= 0
+    assert std.sync.Shared.strong_count(owner) >= 1
     stop_mounted_shared(owner, move transport)?
 }
 
-/// Establish an owned Linux mount from `config` and serve it on one scoped background
-/// worker while `body` runs on the caller's thread with independent stop and unmount
-/// actions. Cleanup always joins the worker, unmounts if still attached, and closes the
-/// connection once. Multi-worker configurations remain unsupported.
+/// Establish an owned Linux mount from `config` and serve it on scoped background workers
+/// while `body` runs on the caller's thread with independent stop and unmount actions.
+/// Cleanup always joins the workers, unmounts if still attached, and closes the connection
+/// once.
 pub fn mount_and_serve_background<T: ?Discard>(
     mountpoint: str,
     config: view Config,
@@ -625,7 +812,10 @@ pub fn mount_and_serve_background<T: ?Discard>(
     std.sys.Stdio,
     std.tasks.Tasks,
 } fails { ServeError } {
-    let _workers = validate_background_workers(config)?
+    if mountpoint.is_empty() {
+        fail ServeError.Mount(bfuser.errno.Errno.EINVAL)
+    }
+    let _ = validate_background_workers(config)?
     let mounted: Result<Mounted, bfuser.errno.Errno> = try { mount(mountpoint, config)? }
     let mounted = match move mounted {
         .Ok(mounted) => mounted,

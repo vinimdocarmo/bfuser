@@ -25,7 +25,9 @@ test "file kinds preserve their Linux mode and survive native JSON" {
     let kinds: [bfuser.values.FileType; 7] = [
         .NamedPipe, .CharDevice, .BlockDevice, .Directory, .RegularFile, .Symlink, .Socket,
     ]
-    let modes: [u32; 7] = [0o010000, 0o020000, 0o060000, 0o040000, 0o100000, 0o120000, 0o140000]
+    let modes: [u32; 7] = [
+        0o010000, 0o020000, 0o060000, 0o040000, 0o100000, 0o120000, 0o140000,
+    ]
     for i in 0..7 {
         let kind = kinds[i]
         assert kind.to_linux_mode() == modes[i]
@@ -36,13 +38,23 @@ test "file kinds preserve their Linux mode and survive native JSON" {
     assert bfuser.values.FileType.from_linux_mode(0o030644).is_none()
 }
 
+test "file type decoding rejects unknown and high mode bits" {
+    assert bfuser.values.FileType.from_linux_mode(0o030000).is_none()
+    assert bfuser.values.FileType.from_linux_mode(0o100000 | 0x1000).is_none()
+    assert bfuser.values.FileType.from_linux_mode(0x8000_0000).is_none()
+    assert bfuser.values.FileType.from_linux_mode(0o170000 | 0o644).is_none()
+}
+
 priv fn example_attr() -> bfuser.values.FileAttr {
     bfuser.values.FileAttr {
         ino: bfuser.values.INodeNo { value: std.u64.MAX },
         size: std.u64.MAX - 4,
         blocks: 8,
         atime: bfuser.values.Timestamp { seconds: -2, nanoseconds: 800_000_000 },
-        mtime: bfuser.values.Timestamp { seconds: 1_700_000_000, nanoseconds: 123_456_789 },
+        mtime: bfuser.values.Timestamp {
+            seconds: 1_700_000_000,
+            nanoseconds: 123_456_789,
+        },
         ctime: bfuser.values.Timestamp { seconds: 33, nanoseconds: 999_999_999 },
         crtime: bfuser.values.Timestamp.EPOCH,
         kind: .RegularFile,
@@ -68,7 +80,9 @@ test "native JSON preserves attributes including pre-epoch time and allocated bl
 }
 
 test "native JSON rejects a timestamp with invalid nanoseconds" {
-    let result = try std.json.decode<bfuser.values.Timestamp>(r#"{"seconds":0,"nanoseconds":1000000000}"#)
+    let result = try std.json.decode<bfuser.values.Timestamp>(
+        r#"{"seconds":0,"nanoseconds":1000000000}"#,
+    )
     assert result.is_err()
 }
 
@@ -81,8 +95,13 @@ test "statx advertises birth time only when present" {
     assert basic.attributes_mask.bits == 0
     assert basic.mask().bits == 0x07ff
 
-    let with_birth = bfuser.values.StatxAttr { btime: .Some(bfuser.values.Timestamp.EPOCH), ..basic }
+    let with_birth = bfuser.values.StatxAttr {
+        btime: .Some(bfuser.values.Timestamp.EPOCH),
+        ..basic
+    }
     assert with_birth.mask().bits == 0x0fff
+    assert with_birth.mask().contains(bfuser.flags.StatxMask.BASIC_STATS)
+    assert with_birth.mask().contains(bfuser.flags.StatxMask.BTIME)
 }
 
 test "setattr distinguishes unspecified fields from explicit time requests" {

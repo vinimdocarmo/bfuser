@@ -9,49 +9,73 @@ The target is GNU/Linux on x86-64 and arm64. The API can be compiled and tested 
 | Module | Responsibility |
 | --- | --- |
 | `bfuser.filesystem` | Filesystem service, request context, typed results, reply payloads, and `KernelConfig` negotiation defaults, capabilities, and limits. |
-| `bfuser.protocol` | Pure Linux FUSE ABI 7.47 codec: request framing and records, reply frames, notification records, and INIT handshake steps. |
-| `bfuser.notifier` | Linux notification capability and ABI gates, `ENOENT` policy, `PollNotifier`, and callback plus session `Connection` delivery over `protocol.encode_notification`. |
+| `bfuser.protocol` | Linux FUSE ABI 7.47 codec: request framing and records, reply frames, flat and vectored notification encoding, and INIT handshake steps. |
+| `bfuser.notifier` | Linux notification capability and ABI gates, `ENOENT` policy, `PollNotifier`, and callback plus session `Connection` delivery over the single flat protocol notification encoder. |
 | `bfuser.values`, `bfuser.flags`, `bfuser.errno` | IDs, inode metadata, native serialization, flag domains, and positive Linux error codes. |
-| `bfuser.session` | Notification inputs. [#4][session] adds dispatch, mount-independent connection handling, reply lifetimes, interrupts, and teardown. |
+| `bfuser.session` | Mount-independent connection handling, dispatch, reply lifetimes, interrupts, notification inputs, and teardown. |
 | `bfuser.linux` | Linux mount configuration, `LinuxConnection`, `LinuxTransport` and `Connection.Linux`, mount ownership, direct-to-helper fallback, backing registration, the effective-UID process identity, and the synchronous mount/serve entrypoint. `mount` returns `Mounted { connection, owner }`. |
 | `bfuser.mount_helper` | Narrow native handoff boundary: Unix socket pair, child-only `_FUSE_COMMFD` inheritance, `SCM_RIGHTS` descriptor receipt, captured helper output, wait, and reap. FUSE framing and filesystem logic stay in Blood. |
 
-The protocol layer has no OS or session dependencies. `parse_request` turns complete request
-bytes and the negotiated `InitFlags` into an owned `Request` and `Operation`, with
-`RequestError.errno()` mapping decoding outcomes. `encode_response` consumes the typed reply
-payloads and returns a `ReplyFrame` whose first part is the output header and whose remaining
-parts are payload slices for `writev`; `encode_error`, `encode_empty`, and
-`encode_notification` cover the remaining output records. `start_init` classifies an INIT
-request into a newer-major retry, an unsupported-version rejection (`EPROTO`), or a
-`KernelConfig`; `encode_init_reply`, `encode_init_version_only`, and `encode_init_unsupported`
-produce the handshake replies. Directory encoding bounds payload bytes by the request limit,
-including entry headers and 8-byte alignment. Sizing constants such as `READ_BUFFER_SIZE`,
-`MAX_WRITE_SIZE`, and `MAX_IOVECS` live in `bfuser.protocol`.
+The protocol codec does not perform I/O. Its owned notification wrapper accepts the
+`bfuser.session.Notification` input type. `parse_request_view` decodes a complete frame
+into borrowed `OperationView` slices using a pre-allocated `DecodeScratch`;
+`parse_request` remains the legacy owned wrapper. `RequestError.errno()` maps decoding
+outcomes. `encode_response_scratch` writes into pre-allocated `EncodeScratch` and returns a
+borrowed `EncodedFrame` whose parts feed `Connection.send_encoded`; `encode_response` is the
+owned wrapper. The notification encoders share a wire layout: `encode_notification_view_flat`
+writes contiguous bytes and `encode_notification_view_parts` borrows names and STORE data
+for vectored sends. `encode_notification` is the legacy owned wrapper. `start_init` classifies
+an INIT request into a newer-major retry, an unsupported-version rejection (`EPROTO`),
+or a `KernelConfig`. `encode_init_reply`, `encode_init_version_only`, and `encode_init_unsupported` produce the
+handshake replies. Directory encoding bounds payload bytes by the request limit, including
+entry headers and 8-byte alignment. Sizing constants such as `READ_BUFFER_SIZE`,
+`MAX_WRITE_SIZE`, and `MAX_IOVECS` live in `bfuser.protocol`. `DirectoryBuilder` and
+`DirectoryPlusBuilder` build owned entries. Reply-taking callbacks can instead serialize
+entries into `DirectoryScratch` and transfer it through `Reply.complete_directory_scratch`
+or `Reply.complete_directory_plus_scratch`. The reply checks the request's byte limit and
+borrows the serialized bytes when sending.
 
 `InitOptions` carries the session's ACL, default-permissions choice, and page size for
-`max_pages`; the session or Linux adapter must supply the real page size. Request decoding
-preserves the setxattr extension flags and non-wide `copy_file_range` length so dispatch can
-apply the upstream `ENOTSUP` and 32-bit-count policies.
+`max_pages`; the session or Linux adapter must supply the real page size.
+`SessionLimits.validate` rejects out-of-range request, in-flight, deferred, interrupt,
+worker, directory-scratch, and notification bounds; `Session.new_with_limits` and
+`Session.new_with_owner_limits` return typed `SessionLimitsError` values instead of
+asserting. `Session` dispatches operations borrowed from its request buffer and allocates
+each serving worker's decode workspace before INIT. `DecodeScratch` pairs that workspace
+with request-local borrows. Transports implementing the borrowed receive and send methods
+can reuse the session's buffers. The default `Connection` methods adapt the owned frame API
+and may copy or allocate. Request decoding preserves
+the setxattr extension flags and non-wide `copy_file_range` length so dispatch can apply
+the upstream `ENOTSUP` and 32-bit-count policies.
 
-`bfuser.notifier` owns notification gating and delivery. `Notifier` retains the kernel's
-offered capabilities and offered ABI through `Notifier.new`, `Notifier.from_config`,
-`Notifier.from_negotiated`, or `Notifier.from_session` and is cloneable. `from_session`
-returns `None` while the session is handshaking; both it and `from_negotiated` use
-`Negotiated.kernel_capabilities` and the kernel-offered `Negotiated.version`, not the
-`negotiated` requested intersection. Every operation uses one shared gating and encoding
-path over `bfuser.protocol.encode_notification`. The connection-bound methods
-(`inval_entry_connection`, `inval_inode_connection`, `store_connection`, `delete_connection`,
-`expire_entry_connection`, `inc_epoch_connection`, `prune_connection`, `resend_connection`,
-and `poll_connection`, plus `PollNotifier.notify_connection`) send the complete `ReplyFrame`
-through `bfuser.session.Connection.send` without flattening its parts and preserve native
-errno values in `NotifierError.Connection`. Invoke them inside the `provide` block that
+For manually driven sessions, `Session.handshake_frame` returns `.Ready` when the final
+INIT reply is queued. `Session.flush_replies` sends it and transitions the session to
+Serving. The built-in serve loops send `EAGAIN` when a request that needs a reply cannot
+enter the ordinary in-flight or deferred-reply table. FUSE_DESTROY has a reserved
+acknowledgment path after the filesystem's `destroy` callback completes.
+
+`bfuser.notifier` owns notification gating and delivery. `Notifier` is a small `Copy`
+metadata handle that retains the kernel's offered capabilities and offered ABI through
+`Notifier.new`, `Notifier.from_config`, `Notifier.from_negotiated`, or
+`Notifier.from_session`. `from_session` returns `None` while the session is handshaking;
+both it and `from_negotiated` use `Negotiated.kernel_capabilities` and the kernel-offered
+`Negotiated.version`, not the `negotiated` requested intersection. Every operation gates
+once and encodes through the shared notification layout. The
+connection-bound methods (`inval_entry_connection`, `inval_inode_connection`,
+`store_connection`, `delete_connection`, `expire_entry_connection`, `inc_epoch_connection`,
+`prune_connection`, `resend_connection`, and `poll_connection`, plus
+`PollNotifier.notify_connection`) send through `bfuser.session.Connection.send_encoded`
+and preserve native errno values in `NotifierError.Connection`. The Linux implementation
+accepts borrowed parts; the default Connection implementation makes an owned copy.
+Inode range arguments use `InodeInvalidateRange { offset, length }`. Invoke these methods
+inside the `provide` block that
 supplies the owning session's `Connection`, such as the block serving `Session.run` or around
 `Connection.Linux(transport.state())`; the notifier holds no connection or mount state and
 does not create a rival connection. The callback methods (`inval_entry`, `inval_inode`,
 `store`, `delete`, `expire_entry`, `inc_epoch`, `prune`, `resend`, `poll`, and
-`PollNotifier.notify`) remain the flattened byte seam for tests and examples, with callback
-I/O failures in `NotifierError.Transport`. `PollNotifier` pairs a `PollHandle` with a
-notifier clone, exposes `handle()`, and consumes itself on `notify` or `notify_connection`.
+`PollNotifier.notify`) are the flattened byte seam for tests and examples, with callback I/O
+failures in `NotifierError.Transport`. `PollNotifier` pairs a `PollHandle` with a notifier
+value, exposes `handle()`, and consumes itself on `notify` or `notify_connection`.
 `Unsupported` maps to `ENOTSUP`, `Encode` preserves record limit failures, and `.errno()`
 keeps native connection errno values. Invalidation-style records (`inval_entry`, `inval_inode`,
 `store`, `delete`, and `expire_entry`) ignore kernel `ENOENT` for an already absent cache
@@ -113,11 +137,18 @@ open/create handlers through `RequestContext` remains pending; the live author l
 its own channel share instead.
 
 `bfuser.linux.LinuxTransport` wraps one owned `LinuxConnection` for the session's
-shareable `Connection` seam as `Connection.Linux`. `receive` maps `ReadEvent` directly to
-`Incoming` (`Request`, `EndOfStream`, `Disconnected`) and propagates fatal read errno values
-unchanged. `send` hands the complete vectored `ReplyFrame` to `LinuxConnection.write_frame`
-so payload parts are not flattened, maps write errno values unchanged, and reports a short
-write as `EIO`. The connection remains the descriptor owner: session end never closes it,
+shareable `Connection` seam as `Connection.Linux`. `receive_into` and
+`receive_timeout_into` deliver a complete frame to the Session's reusable request buffer;
+the Linux reader retains partial frames and unread bytes from combined reads. It copies
+each complete frame into the session's preallocated buffer.
+`receive` is the legacy owned `ReadEvent` mapping. `send` hands the complete
+vectored `ReplyFrame` to `LinuxConnection.write_frame`; `send_encoded` hands borrowed
+`EncodedFrame` parts to `LinuxConnection.write_encoded_frame`, which uses the connection's
+init-time pre-allocated `WritevScratch` via `Kernel.writev_with_scratch` instead of
+allocating descriptors per write. A reply that would exceed the `writev` iovec limit
+coalesces its excess tail into bounded scratch. Both map write errno values unchanged and
+report a short write as `EIO`. The C bridge builds the `iovec` array on the stack. The connection remains
+the descriptor owner: session end never closes it,
 `close` closes it once through `LinuxConnection.close`, and `take_connection` hands the
 same ownership back without closing. Read buffering and write serialization use separate
 connection lanes, and each in-flight receive or send holds a strong `LinuxConnection`
@@ -125,14 +156,16 @@ handle over the shared `BackingChannel`; a blocked receive therefore does not bl
 concurrent reply or notification, and `take_connection`/`close` defer the actual close
 until in-flight syscalls finish rather than issuing them on a stale descriptor. This pure
 transport adapter does not construct a `Session`. The Linux entrypoint constructs
-`Session.new_with_owner` with
+`Session.new_with_owner_limits` with `Config.session_limits` and
 `ProcessIdentity.effective_uid()` (`geteuid`, not `getuid`) before serving so the default
 `SessionAcl.Owner` and `RootAndOwner` checks have the process effective owner UID.
 
 `bfuser.linux.mount_and_serve`, `serve_mounted`, and `serve_device_fd` connect the mount,
 ACL, transport, and synchronous session seams without duplicating session dispatch. They
 accept the default single-worker configuration (`n_threads` absent or one, `clone_fd`
-false) and reject other worker configurations with `ENOTSUP`. A mounted owner is unmounted
+false) and reject other worker configurations with `ENOTSUP`. Linux validates the configured
+frame bound before opening the device and caps INIT `max_write` to leave space for the request
+headers. A mounted owner is unmounted
 before the connection descriptor is closed on normal completion and on setup, session, or
 unmount failures; an external device descriptor is closed after serving. `ServeOutcome`
 carries the session outcome and unmount outcome, and `ServeError` identifies the failing
@@ -163,7 +196,7 @@ owned mount. With `n_threads: Some(n)` they run `n` scoped workers with one sync
 INIT, concurrent callbacks on different workers, one destroy/finish/flush, and one join.
 `clone_fd: false` uses the shared `/dev/fuse` descriptor through the transport's
 independent read and write lanes; `clone_fd: true` performs INIT on the original
-connection through `Session.prepare`, clones `n - 1` additional descriptors with
+connection through `Session.prepare_workers`, clones `n - 1` additional descriptors with
 `LinuxConnection.clone_fd`, keeps the original descriptor for the mount control and
 unmount liveness, and selects each worker task's own `LinuxTransport` state by
 `std.tasks.job_id()` through `Connection.LinuxWorkerPool`. Replies carry the route of the
@@ -191,11 +224,12 @@ before the workers start; callbacks may execute concurrently on the scoped tasks
 may complete or flush from any worker or deferred caller, and interrupt tracking is shared
 across workers. Each worker decrements the shared worker count on exit; while a destroy
 request waits for active callbacks, idle workers keep receiving interrupts, and the last
-worker runs the one-shot destroy/finish/flush. `SessionInterrupt.Live` keys its active
-request and cancellation state by `std.tasks.job_id()` per worker task, so concurrent async
-session-thread workers cannot overwrite each other's current request; `cancel` and
-`cancel_all` still scan every worker's active entries, and `finish` removes only the
-calling task's entry.
+worker runs the one-shot destroy/finish/flush. `SessionInterrupt.Live` uses one
+`in_flight_requests_max`-sized request table shared by the worker tasks. It keeps each
+worker's current request separate by `std.tasks.job_id()`. `cancel` and `cancel_all`
+scan the shared table, and `finish` removes only the calling task's entry.
+`SessionInterrupt.new_state_with_limits` validates limits before allocating the tables
+and returns a typed `SessionLimitsError` on invalid configuration.
 
 Foreground `mount_and_serve`, `serve_mounted`, and `serve_device_fd` remain single-worker
 and reject `n_threads > 1` and `clone_fd` with `ENOTSUP`. The shared-FD background path

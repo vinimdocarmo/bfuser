@@ -202,3 +202,117 @@ test "xattr reply can report a size, return raw bytes, or refuse a short buffer"
     }
     assert bytes == [255, 0, 254, 0]
 }
+
+test "directory builders with capacity reset and reuse without changing bounds" {
+    let plain = DirectoryBuilder.with_capacity(64, 2)
+    assert plain.remaining_capacity() == 64
+    assert plain.add(INO, .Directory, [46], DirectoryCookie { value: 1 }).is_ok()
+    assert plain.remaining_capacity() == 32
+    plain.reset()
+    assert plain.remaining_capacity() == 64
+    assert plain.add(INO, .RegularFile, [97], DirectoryCookie { value: 2 }).is_ok()
+    let built = plain.build()
+    assert built.entries.len() == 1
+    assert built.entries[0].name == [97]
+
+    let plus = DirectoryPlusBuilder.with_capacity(320, 2)
+    assert plus.remaining_capacity() == 320
+    assert plus.add([46], DirectoryCookie { value: 1 }, create_sample_entry()).is_ok()
+    assert plus.lookup_count() == 0
+    assert plus.remaining_capacity() == 160
+    plus.reset()
+    assert plus.lookup_count() == 0
+    assert plus.remaining_capacity() == 320
+    assert plus.add([102, 105, 108, 101], DirectoryCookie { value: 2 }, create_sample_entry()).is_ok()
+    assert plus.lookup_count() == 1
+    let built_plus = plus.build()
+    assert built_plus.entries.len() == 1
+
+    let capped = DirectoryBuilder.with_capacity(128, 1)
+    assert capped.add(INO, .RegularFile, [97], DirectoryCookie { value: 1 }).is_ok()
+    assert capped.add(INO, .RegularFile, [98], DirectoryCookie { value: 2 }).is_err()
+    capped.reset()
+    assert capped.add(INO, .RegularFile, [99], DirectoryCookie { value: 3 }).is_ok()
+    assert capped.build().entries[0].name == [99]
+}
+
+test "directory scratch encodes bounded plain and plus entries and resets" {
+    let plain = DirectoryScratch.with_capacity(64)
+    assert plain.remaining_capacity() == 64
+    assert plain.len() == 0
+    assert plain.add(INO, .Directory, [46], DirectoryCookie { value: 1 }).is_ok()
+    assert plain.len() == 32
+    assert plain.remaining_capacity() == 32
+    assert plain.add(INO, .RegularFile, [97], DirectoryCookie { value: 2 }).is_ok()
+    assert plain.len() == 64
+    assert plain.remaining_capacity() == 0
+    assert plain.add(INO, .RegularFile, [98], DirectoryCookie { value: 3 }).is_err()
+    assert plain.len() == 64
+    assert plain.view().len() == 64
+    plain.reset()
+    assert plain.len() == 0
+    assert plain.remaining_capacity() == 64
+
+    let tight = DirectoryScratch.with_capacity(31)
+    assert tight.add(INO, .RegularFile, [97], DirectoryCookie { value: 1 }).is_err()
+    assert tight.len() == 0
+    assert tight.remaining_capacity() == 31
+
+    let limits = bfuser.filesystem.SessionLimits.default()
+    let plus = DirectoryScratch.from_limits(limits)
+    assert plus.remaining_capacity() == limits.directory_scratch_bytes_max
+    assert plus.add_plus([46], DirectoryCookie { value: 1 }, create_sample_entry()).is_ok()
+    assert plus.lookup_count() == 0
+    assert plus.len() == 160
+    assert plus.add_plus_without_attr(
+        INO,
+        .RegularFile,
+        [102, 105, 108, 101],
+        DirectoryCookie { value: 2 },
+    ).is_ok()
+    assert plus.lookup_count() == 0
+    assert plus.add_plus([102, 105, 108, 101], DirectoryCookie { value: 3 }, create_sample_entry()).is_ok()
+    assert plus.lookup_count() == 1
+    assert plus.add(INO, .RegularFile, [120], DirectoryCookie { value: 4 }).is_err()
+    assert plus.view().len() == plus.len()
+    plus.reset()
+    assert plus.len() == 0
+    assert plus.lookup_count() == 0
+    assert plus.remaining_capacity() == limits.directory_scratch_bytes_max
+}
+
+test "directory reply scratch respects the request size and reports an oversized first entry" {
+    let plain = DirectoryBuilder.new(64)
+    assert plain.add(INO, .Directory, [46], DirectoryCookie { value: 1 }).is_ok()
+    assert plain.add(INO, .RegularFile, [97], DirectoryCookie { value: 2 }).is_ok()
+    let reply = plain.build()
+
+    let scratch = DirectoryScratch.with_capacity(32)
+    scratch.write_reply(reply, 64)?
+    assert scratch.len() == 32
+    assert std.bytes.load_u64_le(scratch.view(), 8) == 1
+    assert scratch.view()[24..32] == [46, 0, 0, 0, 0, 0, 0, 0]
+    scratch.write_reply(reply, 31)?
+    assert scratch.len() == 0
+
+    let small = DirectoryScratch.with_capacity(31)
+    assert (try small.write_reply(reply, 32)).err() ==
+        .Some(bfuser.protocol.EncodeError.MessageTooLarge)
+    assert small.len() == 0
+}
+
+test "directory plus scratch counts only attributed entries that fit in the frame" {
+    let builder = DirectoryPlusBuilder.new(480)
+    assert builder.add([46], DirectoryCookie { value: 1 }, create_sample_entry()).is_ok()
+    assert builder.add([97], DirectoryCookie { value: 2 }, create_sample_entry()).is_ok()
+    assert builder.add([98], DirectoryCookie { value: 3 }, create_sample_entry()).is_ok()
+    let reply = builder.build()
+    let scratch = DirectoryScratch.with_capacity(320)
+    scratch.write_plus_reply(reply, 480)?
+    assert scratch.len() == 320
+    assert scratch.lookup_count() == 1
+    assert std.bytes.load_u64_le(scratch.view(), 160 + 128 + 8) == 2
+    scratch.write_plus_reply(reply, 160)?
+    assert scratch.len() == 160
+    assert scratch.lookup_count() == 0
+}

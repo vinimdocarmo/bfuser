@@ -18,6 +18,12 @@ test "permission bits are exported as the Mode.Bits associated type" {
     assert mode.bits == 0o7777
 }
 
+test "permission extraction masks non-permission mode bits" {
+    assert bfuser.flags.Mode.permissions_of(0xffff_ffff).bits == 0o7777
+    assert bfuser.flags.Mode.permissions_of(0).bits == 0
+    assert bfuser.flags.Mode.empty() == bfuser.flags.Mode { bits: 0 }
+}
+
 test "Linux open request access mode ignores the other bits" {
     let read = bfuser.flags.OpenFlags { bits: 0x800 }
     let write = bfuser.flags.OpenFlags { bits: 0x801 }
@@ -47,12 +53,15 @@ test "Linux operation flags keep the documented wire values" {
     assert bfuser.flags.RenameFlags.RENAME_WHITEOUT.bits == 4
     assert bfuser.flags.WriteFlags.FUSE_WRITE_CACHE.bits == 1
     assert bfuser.flags.WriteFlags.FUSE_WRITE_KILL_SUIDGID.bits == 4
-    assert bfuser.flags.FallocateFlags.FALLOC_FL_PUNCH_HOLE.union(bfuser.flags.FallocateFlags.FALLOC_FL_KEEP_SIZE).bits == 3
+    let punch = bfuser.flags.FallocateFlags.FALLOC_FL_PUNCH_HOLE
+    let keep = bfuser.flags.FallocateFlags.FALLOC_FL_KEEP_SIZE
+    assert punch.union(keep).bits == 3
     assert bfuser.flags.FallocateFlags.FALLOC_FL_ZERO_RANGE.bits == 0x10
     assert bfuser.flags.XattrFlags.XATTR_CREATE.bits == 1
     assert bfuser.flags.XattrFlags.XATTR_REPLACE.bits == 2
     assert bfuser.flags.PollFlags.FUSE_POLL_SCHEDULE_NOTIFY.bits == 1
-    assert bfuser.flags.PollEvents.POLLIN.union(bfuser.flags.PollEvents.POLLHUP).bits == 0x11
+    let ready = bfuser.flags.PollEvents.POLLIN.union(bfuser.flags.PollEvents.POLLHUP)
+    assert ready.bits == 0x11
     assert bfuser.flags.IoctlFlags.FUSE_IOCTL_UNRESTRICTED.bits == 2
     assert bfuser.flags.CopyFileRangeFlags.empty().bits == 0
 }
@@ -82,4 +91,50 @@ test "INIT keeps both capability words and unknown bits" {
     assert offered.contains(async.union(syncfs))
     assert offered.intersection(syncfs) == syncfs
     assert offered.difference(async.union(syncfs)) == unknown
+}
+
+test "flag helpers assert positive and negative membership" {
+    let empty = bfuser.flags.Mode.empty()
+    let user_read = bfuser.flags.Mode.S_IRUSR
+    assert empty.bits == 0
+    assert !empty.contains(user_read)
+    assert user_read.contains(empty)
+    let pair = user_read.union(bfuser.flags.Mode.S_IWUSR)
+    assert pair.contains(user_read)
+    assert !user_read.contains(pair)
+}
+
+test "statx masks and attributes combine known bits" {
+    let basic = bfuser.flags.StatxMask.BASIC_STATS
+    let with_btime = basic.union(bfuser.flags.StatxMask.BTIME)
+    assert with_btime.contains(basic)
+    assert !basic.contains(bfuser.flags.StatxMask.BTIME)
+    let attrs = bfuser.flags.StatxAttributes.APPEND
+        .union(bfuser.flags.StatxAttributes.NODUMP)
+    assert attrs.contains(bfuser.flags.StatxAttributes.APPEND)
+    assert !attrs.contains(bfuser.flags.StatxAttributes.IMMUTABLE)
+    assert bfuser.flags.StatxAttributes.empty().bits == 0
+}
+
+test "request flag domains expose empty and contains helpers" {
+    let poll = bfuser.flags.PollFlags.FUSE_POLL_SCHEDULE_NOTIFY
+    assert poll.contains(poll)
+    assert bfuser.flags.GetattrFlags.empty().bits == 0
+    assert bfuser.flags.GetattrFlags.FUSE_GETATTR_FH.contains(
+        bfuser.flags.GetattrFlags.FUSE_GETATTR_FH,
+    )
+    let mode = bfuser.flags.FattrFlags.FATTR_MODE
+    assert mode.contains(mode)
+    assert !mode.contains(bfuser.flags.FattrFlags.FATTR_UID)
+    assert bfuser.flags.OpenInFlags.FUSE_OPEN_KILL_SUIDGID.contains(
+        bfuser.flags.OpenInFlags.empty(),
+    )
+    let read = bfuser.flags.ReadFlags.FUSE_READ_LOCKOWNER
+    assert read.contains(read)
+    let release = bfuser.flags.ReleaseFlags.FUSE_RELEASE_FLUSH
+    assert !release.contains(bfuser.flags.ReleaseFlags.FUSE_RELEASE_FLOCK_UNLOCK)
+    let fsync = bfuser.flags.FsyncFlags.FUSE_FSYNC_FDATASYNC
+    assert fsync.contains(fsync)
+    let acl = bfuser.flags.SetXattrExtFlags.FUSE_SETXATTR_ACL_KILL_SGID
+    assert acl.contains(bfuser.flags.SetXattrExtFlags.empty())
 }

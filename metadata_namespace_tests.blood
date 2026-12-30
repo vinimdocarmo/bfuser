@@ -947,3 +947,109 @@ test "lifecycle defaults and no-reply dispatch preserve the session handoff cont
     }
     assert outbox.pending_count() == 0
 }
+
+priv fn mn_security_init_frame(unique: u64) -> Vec<u8> {
+    let payload = std.bytes.Bytes.with_capacity(16)
+    payload.push_u32_le(7)
+    payload.push_u32_le(47)
+    payload.push_u32_le(0x20000)
+    payload.push_u32_le(0)
+    mn_frame(26, unique, 0, payload.view_of())
+}
+
+priv fn mn_security_frames() -> Vec<Vec<u8>> {
+    let extension = mn_creation_extension()
+    let frames: Vec<Vec<u8>> = []
+    let mknod = std.bytes.Bytes.new()
+    mknod.push_u32_le(0o020600)
+    mknod.push_u32_le(0x103)
+    mknod.push_u32_le(0o022)
+    mknod.push_u32_le(0)
+    mknod.push_bytes([0x61, 0xff, 0])
+    frames.push(mn_extension_frame(8, 201, 5, mknod.view_of(), extension))
+    let mkdir = std.bytes.Bytes.new()
+    mkdir.push_u32_le(0o755)
+    mkdir.push_u32_le(0o027)
+    mkdir.push_bytes([0x64, 0xff, 0])
+    frames.push(mn_extension_frame(9, 202, 5, mkdir.view_of(), extension))
+    let symlink = std.bytes.Bytes.new()
+    symlink.push_bytes([0x6c, 0xff, 0])
+    symlink.push_bytes([0x74, 0xfe, 0])
+    frames.push(mn_extension_frame(6, 203, 5, symlink.view_of(), extension))
+    let create = std.bytes.Bytes.new()
+    create.push_u32_le(0x801)
+    create.push_u32_le(0o644)
+    create.push_u32_le(0o022)
+    create.push_u32_le(1)
+    create.push_bytes([0x63, 0xff, 0])
+    frames.push(mn_extension_frame(35, 212, 5, create.view_of(), extension))
+    let tmpfile = std.bytes.Bytes.new()
+    tmpfile.push_u32_le(0x802)
+    tmpfile.push_u32_le(0o600)
+    tmpfile.push_u32_le(0)
+    tmpfile.push_u32_le(1)
+    tmpfile.push_bytes([0x2f, 0])
+    frames.push(mn_extension_frame(51, 213, 5, tmpfile.view_of(), extension))
+    frames
+}
+
+@budget(max_heap_allocs: 0)
+priv fn mn_security_dispatch_no_alloc(
+    session: Session,
+    move scratch_in: bfuser.protocol.DecodeScratch,
+    frames: [Vec<u8>],
+    now_ns: u64,
+) -> bool needs { SyncFilesystem } fails { SessionFrameError } {
+    let scratch = scratch_in
+    let index = 0u64
+    while index < frames.len() {
+        assert index < frames.len()
+        let dispatched = Session.dispatch_frame_zero_alloc(
+            session,
+            mut scratch,
+            frames[index].view_of(),
+            now_ns + index,
+        )?
+        if dispatched != .Dispatched {
+            return false
+        }
+        scratch = bfuser.protocol.DecodeScratch.recycle_after_dispatch(move scratch)
+        index += 1u64
+    }
+    assert index == frames.len()
+    true
+}
+
+test "borrowed dispatch of creation and symlink security contexts allocates nothing" {
+    let session = Session.new_with_owner(600, 1000)
+    defer session.release()
+    let init_link = MemoryConnection.new()
+    defer init_link.release()
+    provide { SyncFilesystem.Default, Connection.Memory(init_link.state()), std.sys.Stdio.Null } {
+        let step = Session.handshake_frame(
+            session,
+            mn_security_init_frame(601),
+            bfuser.protocol.InitOptions {
+                default_permissions: false,
+                acl: .Owner,
+                page_size: 4096,
+            },
+        )?
+        assert step == .Ready
+        assert Session.flush_replies(session).sent == 1
+    }
+    let frames = mn_security_frames()
+    let scratch = bfuser.protocol.DecodeScratch.new()
+    provide { NamespaceAnswers, SyncFilesystem.Adapter } {
+        let before = std.perf.heap_allocs()
+        let ok = mn_security_dispatch_no_alloc(
+            session,
+            move scratch,
+            frames.view_of(),
+            1_000u64,
+        )?
+        let after = std.perf.heap_allocs()
+        assert ok
+        assert after == before
+    }
+}

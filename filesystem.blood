@@ -1,3 +1,4 @@
+/// Author-facing filesystem callbacks, shared request types, and INIT negotiation.
 namespace bfuser.filesystem
 
 /// Caller IDs can be hidden on an idmapped mount. Creation ownership travels separately.
@@ -15,18 +16,21 @@ pub struct Forget {
     pub lookups: u64,
 }
 
+@derive(Copy, Eq)
 pub struct SecurityContext {
-    pub name: Vec<u8>,
-    pub value: Vec<u8>,
+    pub name: [u8],
+    pub value: [u8],
 }
 
-/// Shared creation inputs used for both named and unnamed inodes.
+/// Shared creation inputs used for both named and unnamed inodes. Security contexts
+/// borrow the request frame, so an author that keeps them must copy them.
+@derive(Copy, Eq)
 pub struct Creation {
     pub parent: bfuser.values.INodeNo,
     pub mode: bfuser.flags.Mode,
     pub umask: bfuser.flags.Mode,
     pub owner: bfuser.values.Owner,
-    pub security_contexts: Vec<SecurityContext>,
+    pub security_contexts: [SecurityContext],
 }
 
 /// A poll registration is handed out only when the kernel requests wakeups.
@@ -89,14 +93,105 @@ pub struct KernelConfig {
     priv page_size: u32,
 }
 
+/// Session-wide worker bound; also limits the Linux cloned descriptor pool.
+pub const SESSION_WORKER_COUNT_MAX: u64 = 64
+/// Tracked requests are scanned by the interrupt handlers, including per-worker tracking.
+pub const SESSION_IN_FLIGHT_REQUESTS_MAX: u64 = 1024
+/// Bound the size and scan cost of the deferred reply table.
+pub const SESSION_DEFERRED_REPLIES_MAX: u64 = 4096
+/// Bound the number of early interrupts retained before their requests arrive.
+pub const SESSION_PARKED_INTERRUPTS_MAX: u64 = 1024
+/// Match the directory encoder's supported scratch capacity.
+pub const SESSION_DIRECTORY_SCRATCH_BYTES_MAX: u64 = bfuser.protocol.ENCODE_DIRECTORY_BYTES_MAX
+/// Match the notification encoder's supported payload capacity.
+pub const SESSION_NOTIFICATION_BYTES_MAX: u64 = bfuser.protocol.ENCODE_PAYLOAD_BYTES_MAX
+
+/// Explicit init-time capacity bounds for preallocated session and connection state.
+/// Every bound is positive and chosen before serving begins; hot paths never grow past it.
+@derive(Copy, Eq, Show)
+pub struct SessionLimits {
+    /// Maximum framed request size, including the FUSE request header.
+    pub request_bytes_max: u64 = bfuser.protocol.READ_BUFFER_SIZE,
+    /// Maximum in-flight requests, also the FUSE INIT `max_background` cap.
+    pub in_flight_requests_max: u64 = 16,
+    /// Maximum deferred reply slots owned by one session.
+    pub deferred_replies_max: u64 = 256,
+    /// Maximum parked early interrupts retained by one session.
+    pub parked_interrupts_max: u64 = 256,
+    /// Maximum worker interrupt states preallocated per session.
+    pub worker_count_max: u64 = SESSION_WORKER_COUNT_MAX,
+    /// Bytes preallocated for scratch-backed directory encoding.
+    pub directory_scratch_bytes_max: u64 = SESSION_DIRECTORY_SCRATCH_BYTES_MAX,
+    /// Bytes preallocated for encoded kernel notifications.
+    pub notification_bytes_max: u64 = SESSION_NOTIFICATION_BYTES_MAX,
+}
+
+/// Which session limit is outside its supported range.
+@derive(Copy, Eq, Show)
+pub enum SessionLimitsError {
+    RequestBytesMax,
+    InFlightRequestsMax,
+    DeferredRepliesMax,
+    ParkedInterruptsMax,
+    WorkerCountMax,
+    DirectoryScratchBytesMax,
+    NotificationBytesMax,
+}
+
+/// Construct the default bounded capacity profile.
+pub fn SessionLimits.default() -> SessionLimits {
+    SessionLimits {}
+}
+
+/// Validate every bound before allocation so invalid configuration fails with a typed error.
+pub fn SessionLimits.validate(limits: SessionLimits) -> Result<(), SessionLimitsError> {
+    if limits.request_bytes_max < bfuser.protocol.REQUEST_HEADER_SIZE
+        || limits.request_bytes_max > bfuser.protocol.READ_BUFFER_SIZE {
+        return .Err(.RequestBytesMax)
+    }
+    if limits.in_flight_requests_max == 0
+        || limits.in_flight_requests_max > SESSION_IN_FLIGHT_REQUESTS_MAX {
+        return .Err(.InFlightRequestsMax)
+    }
+    if limits.deferred_replies_max == 0
+        || limits.deferred_replies_max > SESSION_DEFERRED_REPLIES_MAX {
+        return .Err(.DeferredRepliesMax)
+    }
+    if limits.parked_interrupts_max == 0
+        || limits.parked_interrupts_max > SESSION_PARKED_INTERRUPTS_MAX {
+        return .Err(.ParkedInterruptsMax)
+    }
+    if limits.worker_count_max == 0 || limits.worker_count_max > SESSION_WORKER_COUNT_MAX {
+        return .Err(.WorkerCountMax)
+    }
+    if limits.directory_scratch_bytes_max == 0
+        || limits.directory_scratch_bytes_max > SESSION_DIRECTORY_SCRATCH_BYTES_MAX {
+        return .Err(.DirectoryScratchBytesMax)
+    }
+    if limits.notification_bytes_max < bfuser.protocol.ENCODE_FIXED_PAYLOAD_BYTES_MIN
+        || limits.notification_bytes_max > SESSION_NOTIFICATION_BYTES_MAX {
+        return .Err(.NotificationBytesMax)
+    }
+    .Ok(())
+}
+
 /// The session returns the original error to the mounter.
 pub struct InitError {
     pub error: std.sys.IoError,
     pub native_errno: Option<bfuser.errno.Errno> = .None,
 }
 
-pub fn InitError.wire_errno(error: InitError) -> bfuser.errno.Errno {
-    error.native_errno ?? bfuser.errno.Errno.EIO
+pub fn InitError.wire_errno(error: InitError) -> bfuser.errno.Errno
+    ensures { errno => errno.value > 0 }
+{
+    let errno = error.native_errno ?? bfuser.errno.Errno.EIO
+    match error.native_errno {
+        .Some(value) => assert errno == value,
+        .None => assert errno == bfuser.errno.Errno.EIO,
+    }
+    assert errno.value > 0
+    assert errno.code() > 0
+    errno
 }
 
 /// Typed Linux filesystem callbacks. A layer can override any subset of the operations.
@@ -108,7 +203,10 @@ pub service Filesystem {
     fn destroy() -> () {}
 
     /// ENOSYS tells the session to disable further interrupt delivery.
-    fn interrupt(_req: RequestContext, _target: bfuser.values.RequestId) -> () fails { bfuser.errno.Errno } {
+    fn interrupt(
+        _req: RequestContext,
+        _target: bfuser.values.RequestId,
+    ) -> () fails { bfuser.errno.Errno } {
         fail bfuser.errno.Errno.ENOSYS
     }
 
@@ -116,146 +214,321 @@ pub service Filesystem {
     fn forget(_req: RequestContext, _node: Forget) -> () {}
 
     /// There is no reply to a batch forget.
-    fn batch_forget(req: RequestContext, nodes: [Forget]) -> () {
+    fn batch_forget(request: RequestContext, nodes: [Forget]) -> () {
         for node in nodes {
-            Filesystem.forget(req, node)
+            Filesystem.forget(request, node)
         }
     }
 
-    fn lookup(_req: RequestContext, _parent: bfuser.values.INodeNo, _name: [u8]) -> EntryReply fails { bfuser.errno.Errno } {
+    fn lookup(
+        _req: RequestContext,
+        _parent: bfuser.values.INodeNo,
+        _name: [u8],
+    ) -> EntryReply fails { bfuser.errno.Errno } {
         fail bfuser.errno.Errno.ENOSYS
     }
 
-    fn getattr(_req: RequestContext, _ino: bfuser.values.INodeNo, _handle: Option<bfuser.values.FileHandle>) -> AttrReply fails { bfuser.errno.Errno } {
+    fn getattr(
+        _req: RequestContext,
+        _ino: bfuser.values.INodeNo,
+        _handle: Option<bfuser.values.FileHandle>,
+    ) -> AttrReply fails { bfuser.errno.Errno } {
         fail bfuser.errno.Errno.ENOSYS
     }
 
-    fn statx(_req: RequestContext, _ino: bfuser.values.INodeNo, _handle: Option<bfuser.values.FileHandle>, _mask: bfuser.flags.StatxMask) -> StatxReply fails { bfuser.errno.Errno } {
+    fn statx(
+        _req: RequestContext,
+        _ino: bfuser.values.INodeNo,
+        _handle: Option<bfuser.values.FileHandle>,
+        _mask: bfuser.flags.StatxMask,
+    ) -> StatxReply fails { bfuser.errno.Errno } {
         fail bfuser.errno.Errno.ENOSYS
     }
 
-    fn setattr(_req: RequestContext, _ino: bfuser.values.INodeNo, _handle: Option<bfuser.values.FileHandle>, _changes: bfuser.values.SetAttr, _kill_suid_gid: bool) -> AttrReply fails { bfuser.errno.Errno } {
+    fn setattr(
+        _req: RequestContext,
+        _ino: bfuser.values.INodeNo,
+        _handle: Option<bfuser.values.FileHandle>,
+        _changes: bfuser.values.SetAttr,
+        _kill_suid_gid: bool,
+    ) -> AttrReply fails { bfuser.errno.Errno } {
         fail bfuser.errno.Errno.ENOSYS
     }
 
-    fn readlink(_req: RequestContext, _ino: bfuser.values.INodeNo) -> DataReply fails { bfuser.errno.Errno } {
+    fn readlink(
+        _req: RequestContext,
+        _ino: bfuser.values.INodeNo,
+    ) -> DataReply fails { bfuser.errno.Errno } {
         fail bfuser.errno.Errno.ENOSYS
     }
 
-    fn mknod(_req: RequestContext, _creation: Creation, _name: [u8], _kind: bfuser.values.FileType, _rdev: u32) -> EntryReply fails { bfuser.errno.Errno } {
+    fn mknod(
+        _req: RequestContext,
+        _creation: Creation,
+        _name: [u8],
+        _kind: bfuser.values.FileType,
+        _rdev: u32,
+    ) -> EntryReply fails { bfuser.errno.Errno } {
         fail bfuser.errno.Errno.ENOSYS
     }
 
-    fn mkdir(_req: RequestContext, _creation: Creation, _name: [u8]) -> EntryReply fails { bfuser.errno.Errno } {
+    fn mkdir(
+        _req: RequestContext,
+        _creation: Creation,
+        _name: [u8],
+    ) -> EntryReply fails { bfuser.errno.Errno } {
         fail bfuser.errno.Errno.ENOSYS
     }
 
-    fn unlink(_req: RequestContext, _parent: bfuser.values.INodeNo, _name: [u8]) -> () fails { bfuser.errno.Errno } {
+    fn unlink(
+        _req: RequestContext,
+        _parent: bfuser.values.INodeNo,
+        _name: [u8],
+    ) -> () fails { bfuser.errno.Errno } {
         fail bfuser.errno.Errno.ENOSYS
     }
 
-    fn rmdir(_req: RequestContext, _parent: bfuser.values.INodeNo, _name: [u8]) -> () fails { bfuser.errno.Errno } {
+    fn rmdir(
+        _req: RequestContext,
+        _parent: bfuser.values.INodeNo,
+        _name: [u8],
+    ) -> () fails { bfuser.errno.Errno } {
         fail bfuser.errno.Errno.ENOSYS
     }
 
-    fn symlink(_req: RequestContext, _parent: bfuser.values.INodeNo, _name: [u8], _target: [u8], _owner: bfuser.values.Owner, _security_contexts: [SecurityContext]) -> EntryReply fails { bfuser.errno.Errno } {
+    fn symlink(
+        _req: RequestContext,
+        _parent: bfuser.values.INodeNo,
+        _name: [u8],
+        _target: [u8],
+        _owner: bfuser.values.Owner,
+        _security_contexts: [SecurityContext],
+    ) -> EntryReply fails { bfuser.errno.Errno } {
         fail bfuser.errno.Errno.EPERM
     }
 
     /// Whiteout creation is the only rename that carries an owner.
-    fn rename(_req: RequestContext, _parent: bfuser.values.INodeNo, _name: [u8], _new_parent: bfuser.values.INodeNo, _new_name: [u8], _flags: bfuser.flags.RenameFlags, _owner: Option<bfuser.values.Owner>) -> () fails { bfuser.errno.Errno } {
+    fn rename(
+        _req: RequestContext,
+        _parent: bfuser.values.INodeNo,
+        _name: [u8],
+        _new_parent: bfuser.values.INodeNo,
+        _new_name: [u8],
+        _flags: bfuser.flags.RenameFlags,
+        _owner: Option<bfuser.values.Owner>,
+    ) -> () fails { bfuser.errno.Errno } {
         fail bfuser.errno.Errno.ENOSYS
     }
 
-    fn link(_req: RequestContext, _ino: bfuser.values.INodeNo, _new_parent: bfuser.values.INodeNo, _new_name: [u8]) -> EntryReply fails { bfuser.errno.Errno } {
+    fn link(
+        _req: RequestContext,
+        _ino: bfuser.values.INodeNo,
+        _new_parent: bfuser.values.INodeNo,
+        _new_name: [u8],
+    ) -> EntryReply fails { bfuser.errno.Errno } {
         fail bfuser.errno.Errno.EPERM
     }
 
-    fn create(_req: RequestContext, _creation: Creation, _name: [u8], _flags: bfuser.flags.OpenFlags, _kill_suid_gid: bool) -> CreateReply fails { bfuser.errno.Errno } {
+    fn create(
+        _req: RequestContext,
+        _creation: Creation,
+        _name: [u8],
+        _flags: bfuser.flags.OpenFlags,
+        _kill_suid_gid: bool,
+    ) -> CreateReply fails { bfuser.errno.Errno } {
         fail bfuser.errno.Errno.ENOSYS
     }
 
-    fn tmpfile(_req: RequestContext, _creation: Creation, _flags: bfuser.flags.OpenFlags, _kill_suid_gid: bool) -> CreateReply fails { bfuser.errno.Errno } {
+    fn tmpfile(
+        _req: RequestContext,
+        _creation: Creation,
+        _flags: bfuser.flags.OpenFlags,
+        _kill_suid_gid: bool,
+    ) -> CreateReply fails { bfuser.errno.Errno } {
         fail bfuser.errno.Errno.ENOSYS
     }
 
-    fn open(_req: RequestContext, _ino: bfuser.values.INodeNo, _flags: bfuser.flags.OpenFlags, _kill_suid_gid: bool) -> OpenReply fails { bfuser.errno.Errno } {
+    fn open(
+        _req: RequestContext,
+        _ino: bfuser.values.INodeNo,
+        _flags: bfuser.flags.OpenFlags,
+        _kill_suid_gid: bool,
+    ) -> OpenReply fails { bfuser.errno.Errno } {
         OpenReply.STATELESS
     }
 
-    fn read(_req: RequestContext, _file: FilePosition, _size: u32, _flags: bfuser.flags.OpenFlags, _lock_owner: Option<bfuser.values.LockOwner>) -> DataReply fails { bfuser.errno.Errno } {
+    fn read(
+        _req: RequestContext,
+        _file: FilePosition,
+        _size: u32,
+        _flags: bfuser.flags.OpenFlags,
+        _lock_owner: Option<bfuser.values.LockOwner>,
+    ) -> DataReply fails { bfuser.errno.Errno } {
         fail bfuser.errno.Errno.ENOSYS
     }
 
-    fn write(_req: RequestContext, _file: FilePosition, _data: [u8], _write_flags: bfuser.flags.WriteFlags, _flags: bfuser.flags.OpenFlags, _lock_owner: Option<bfuser.values.LockOwner>) -> WriteReply fails { bfuser.errno.Errno } {
+    fn write(
+        _req: RequestContext,
+        _file: FilePosition,
+        _data: [u8],
+        _write_flags: bfuser.flags.WriteFlags,
+        _flags: bfuser.flags.OpenFlags,
+        _lock_owner: Option<bfuser.values.LockOwner>,
+    ) -> WriteReply fails { bfuser.errno.Errno } {
         fail bfuser.errno.Errno.ENOSYS
     }
 
     /// Flush may run more than once for the same handle. It is separate from fsync.
-    fn flush(_req: RequestContext, _ino: bfuser.values.INodeNo, _handle: bfuser.values.FileHandle, _lock_owner: bfuser.values.LockOwner) -> () fails { bfuser.errno.Errno } {
+    fn flush(
+        _req: RequestContext,
+        _ino: bfuser.values.INodeNo,
+        _handle: bfuser.values.FileHandle,
+        _lock_owner: bfuser.values.LockOwner,
+    ) -> () fails { bfuser.errno.Errno } {
         fail bfuser.errno.Errno.ENOSYS
     }
 
-    fn release(_req: RequestContext, _ino: bfuser.values.INodeNo, _handle: bfuser.values.FileHandle, _flags: bfuser.flags.OpenFlags, _lock_owner: Option<bfuser.values.LockOwner>, _flush: bool) -> () fails { bfuser.errno.Errno } {}
+    fn release(
+        _req: RequestContext,
+        _ino: bfuser.values.INodeNo,
+        _handle: bfuser.values.FileHandle,
+        _flags: bfuser.flags.OpenFlags,
+        _lock_owner: Option<bfuser.values.LockOwner>,
+        _flush: bool,
+    ) -> () fails { bfuser.errno.Errno } {}
 
-    fn fsync(_req: RequestContext, _ino: bfuser.values.INodeNo, _handle: bfuser.values.FileHandle, _datasync: bool) -> () fails { bfuser.errno.Errno } {
+    fn fsync(
+        _req: RequestContext,
+        _ino: bfuser.values.INodeNo,
+        _handle: bfuser.values.FileHandle,
+        _datasync: bool,
+    ) -> () fails { bfuser.errno.Errno } {
         fail bfuser.errno.Errno.ENOSYS
     }
 
-    fn opendir(_req: RequestContext, _ino: bfuser.values.INodeNo, _flags: bfuser.flags.OpenFlags) -> OpenReply fails { bfuser.errno.Errno } {
+    fn opendir(
+        _req: RequestContext,
+        _ino: bfuser.values.INodeNo,
+        _flags: bfuser.flags.OpenFlags,
+    ) -> OpenReply fails { bfuser.errno.Errno } {
         OpenReply.STATELESS
     }
 
     /// The size is the limit in serialized bytes.
-    fn readdir(_req: RequestContext, _dir: DirectoryPosition, _size: u32) -> DirectoryReply fails { bfuser.errno.Errno } {
+    fn readdir(
+        _req: RequestContext,
+        _dir: DirectoryPosition,
+        _size: u32,
+    ) -> DirectoryReply fails { bfuser.errno.Errno } {
         fail bfuser.errno.Errno.ENOSYS
     }
 
-    fn readdirplus(_req: RequestContext, _dir: DirectoryPosition, _size: u32) -> DirectoryPlusReply fails { bfuser.errno.Errno } {
+    fn readdirplus(
+        _req: RequestContext,
+        _dir: DirectoryPosition,
+        _size: u32,
+    ) -> DirectoryPlusReply fails { bfuser.errno.Errno } {
         fail bfuser.errno.Errno.ENOSYS
     }
 
-    fn releasedir(_req: RequestContext, _ino: bfuser.values.INodeNo, _handle: bfuser.values.FileHandle, _flags: bfuser.flags.OpenFlags) -> () fails { bfuser.errno.Errno } {}
+    fn releasedir(
+        _req: RequestContext,
+        _ino: bfuser.values.INodeNo,
+        _handle: bfuser.values.FileHandle,
+        _flags: bfuser.flags.OpenFlags,
+    ) -> () fails { bfuser.errno.Errno } {}
 
-    fn fsyncdir(_req: RequestContext, _ino: bfuser.values.INodeNo, _handle: bfuser.values.FileHandle, _datasync: bool) -> () fails { bfuser.errno.Errno } {
+    fn fsyncdir(
+        _req: RequestContext,
+        _ino: bfuser.values.INodeNo,
+        _handle: bfuser.values.FileHandle,
+        _datasync: bool,
+    ) -> () fails { bfuser.errno.Errno } {
         fail bfuser.errno.Errno.ENOSYS
     }
 
-    fn statfs(_req: RequestContext, _ino: bfuser.values.INodeNo) -> StatfsReply fails { bfuser.errno.Errno } {
+    fn statfs(
+        _req: RequestContext,
+        _ino: bfuser.values.INodeNo,
+    ) -> StatfsReply fails { bfuser.errno.Errno } {
         StatfsReply {}
     }
 
-    fn access(_req: RequestContext, _ino: bfuser.values.INodeNo, _mask: bfuser.flags.AccessFlags) -> () fails { bfuser.errno.Errno } {
+    fn access(
+        _req: RequestContext,
+        _ino: bfuser.values.INodeNo,
+        _mask: bfuser.flags.AccessFlags,
+    ) -> () fails { bfuser.errno.Errno } {
         fail bfuser.errno.Errno.ENOSYS
     }
 
-    fn setxattr(_req: RequestContext, _ino: bfuser.values.INodeNo, _name: [u8], _value: [u8], _flags: bfuser.flags.XattrFlags, _kill_sgid: bool) -> () fails { bfuser.errno.Errno } {
+    fn setxattr(
+        _req: RequestContext,
+        _ino: bfuser.values.INodeNo,
+        _name: [u8],
+        _value: [u8],
+        _flags: bfuser.flags.XattrFlags,
+        _kill_sgid: bool,
+    ) -> () fails { bfuser.errno.Errno } {
         fail bfuser.errno.Errno.ENOSYS
     }
 
     /// Size zero queries the value's length. An undersized buffer gets ERANGE.
-    fn getxattr(_req: RequestContext, _ino: bfuser.values.INodeNo, _name: [u8], _size: u32) -> XattrReply fails { bfuser.errno.Errno } {
+    fn getxattr(
+        _req: RequestContext,
+        _ino: bfuser.values.INodeNo,
+        _name: [u8],
+        _size: u32,
+    ) -> XattrReply fails { bfuser.errno.Errno } {
         fail bfuser.errno.Errno.ENOSYS
     }
 
     /// Same size contract as getxattr, with a NUL-separated name list.
-    fn listxattr(_req: RequestContext, _ino: bfuser.values.INodeNo, _size: u32) -> XattrReply fails { bfuser.errno.Errno } {
+    fn listxattr(
+        _req: RequestContext,
+        _ino: bfuser.values.INodeNo,
+        _size: u32,
+    ) -> XattrReply fails { bfuser.errno.Errno } {
         fail bfuser.errno.Errno.ENOSYS
     }
 
-    fn removexattr(_req: RequestContext, _ino: bfuser.values.INodeNo, _name: [u8]) -> () fails { bfuser.errno.Errno } {
+    fn removexattr(
+        _req: RequestContext,
+        _ino: bfuser.values.INodeNo,
+        _name: [u8],
+    ) -> () fails { bfuser.errno.Errno } {
         fail bfuser.errno.Errno.ENOSYS
     }
 
-    fn getlk(_req: RequestContext, _ino: bfuser.values.INodeNo, _handle: bfuser.values.FileHandle, _owner: bfuser.values.LockOwner, _range: LockRange, _lock_type: bfuser.flags.LockType) -> LockReply fails { bfuser.errno.Errno } {
+    fn getlk(
+        _req: RequestContext,
+        _ino: bfuser.values.INodeNo,
+        _handle: bfuser.values.FileHandle,
+        _owner: bfuser.values.LockOwner,
+        _range: LockRange,
+        _lock_type: bfuser.flags.LockType,
+    ) -> LockReply fails { bfuser.errno.Errno } {
         fail bfuser.errno.Errno.ENOSYS
     }
 
-    fn setlk(_req: RequestContext, _ino: bfuser.values.INodeNo, _handle: bfuser.values.FileHandle, _lock: SetLock) -> () fails { bfuser.errno.Errno } {
+    fn setlk(
+        _req: RequestContext,
+        _ino: bfuser.values.INodeNo,
+        _handle: bfuser.values.FileHandle,
+        _lock: SetLock,
+    ) -> () fails { bfuser.errno.Errno } {
         fail bfuser.errno.Errno.ENOSYS
     }
 
-    fn flock(req: RequestContext, ino: bfuser.values.INodeNo, handle: bfuser.values.FileHandle, owner: bfuser.values.LockOwner, lock_type: bfuser.flags.LockType, pid: u32, wait: bool) -> () fails { bfuser.errno.Errno } {
+    fn flock(
+        req: RequestContext,
+        ino: bfuser.values.INodeNo,
+        handle: bfuser.values.FileHandle,
+        owner: bfuser.values.LockOwner,
+        lock_type: bfuser.flags.LockType,
+        pid: u32,
+        wait: bool,
+    ) -> () fails { bfuser.errno.Errno } {
         Filesystem.setlk(req, ino, handle, SetLock {
             owner,
             range: LockRange { start: 0, end: std.i64.MAX.to_u64() },
@@ -265,29 +538,63 @@ pub service Filesystem {
         })?
     }
 
-    fn bmap(_req: RequestContext, _ino: bfuser.values.INodeNo, _block_size: u32, _index: u64) -> BlockReply fails { bfuser.errno.Errno } {
+    fn bmap(
+        _req: RequestContext,
+        _ino: bfuser.values.INodeNo,
+        _block_size: u32,
+        _index: u64,
+    ) -> BlockReply fails { bfuser.errno.Errno } {
         fail bfuser.errno.Errno.ENOSYS
     }
 
     /// Only restricted ioctl is delivered. Output data may be shorter than out_size; a longer
     /// reply makes the kernel fail the call with EIO.
-    fn ioctl(_req: RequestContext, _ino: bfuser.values.INodeNo, _handle: bfuser.values.FileHandle, _flags: bfuser.flags.IoctlFlags, _cmd: u32, _input: [u8], _out_size: u32) -> IoctlReply fails { bfuser.errno.Errno } {
+    fn ioctl(
+        _req: RequestContext,
+        _ino: bfuser.values.INodeNo,
+        _handle: bfuser.values.FileHandle,
+        _flags: bfuser.flags.IoctlFlags,
+        _cmd: u32,
+        _input: [u8],
+        _out_size: u32,
+    ) -> IoctlReply fails { bfuser.errno.Errno } {
         fail bfuser.errno.Errno.ENOSYS
     }
 
-    fn poll(_req: RequestContext, _ino: bfuser.values.INodeNo, _handle: bfuser.values.FileHandle, _events: bfuser.flags.PollEvents, _wake_handle: Option<PollHandle>) -> bfuser.flags.PollEvents fails { bfuser.errno.Errno } {
+    fn poll(
+        _req: RequestContext,
+        _ino: bfuser.values.INodeNo,
+        _handle: bfuser.values.FileHandle,
+        _events: bfuser.flags.PollEvents,
+        _wake_handle: Option<PollHandle>,
+    ) -> bfuser.flags.PollEvents fails { bfuser.errno.Errno } {
         fail bfuser.errno.Errno.ENOSYS
     }
 
-    fn fallocate(_req: RequestContext, _file: FilePosition, _length: u64, _mode: bfuser.flags.FallocateFlags) -> () fails { bfuser.errno.Errno } {
+    fn fallocate(
+        _req: RequestContext,
+        _file: FilePosition,
+        _length: u64,
+        _mode: bfuser.flags.FallocateFlags,
+    ) -> () fails { bfuser.errno.Errno } {
         fail bfuser.errno.Errno.ENOSYS
     }
 
-    fn lseek(_req: RequestContext, _file: FilePosition, _whence: bfuser.flags.Whence) -> SeekReply fails { bfuser.errno.Errno } {
+    fn lseek(
+        _req: RequestContext,
+        _file: FilePosition,
+        _whence: bfuser.flags.Whence,
+    ) -> SeekReply fails { bfuser.errno.Errno } {
         fail bfuser.errno.Errno.ENOSYS
     }
 
-    fn copy_file_range(_req: RequestContext, _source: FilePosition, _destination: FilePosition, _length: u64, _flags: bfuser.flags.CopyFileRangeFlags) -> CopyReply fails { bfuser.errno.Errno } {
+    fn copy_file_range(
+        _req: RequestContext,
+        _source: FilePosition,
+        _destination: FilePosition,
+        _length: u64,
+        _flags: bfuser.flags.CopyFileRangeFlags,
+    ) -> CopyReply fails { bfuser.errno.Errno } {
         fail bfuser.errno.Errno.ENOSYS
     }
 
@@ -295,9 +602,465 @@ pub service Filesystem {
     /// On ordinary mounts the kernel offers `FUSE_HAS_SYNCFS` from 7.47 only with
     /// `CAP_SYS_ADMIN` in the initial user namespace; otherwise `syncfs(2)` succeeds without
     /// calling the filesystem. `fuseblk` and virtiofs connections from `from_fd` call it anyway.
-    fn syncfs(_req: RequestContext, _ino: bfuser.values.INodeNo) -> () fails { bfuser.errno.Errno } {
+    fn syncfs(
+        _req: RequestContext,
+        _ino: bfuser.values.INodeNo,
+    ) -> () fails { bfuser.errno.Errno } {
         fail bfuser.errno.Errno.ENOSYS
     }
 }
 
 pub layer Filesystem.Default: Filesystem {}
+
+/// Capabilities the Linux port never negotiates.
+/// FUSE_SUBMOUNTS | FUSE_MAP_ALIGNMENT | FUSE_HAS_INODE_DAX |
+/// FUSE_OVER_IO_URING | FUSE_HAS_IO_URING_BUFPOOL | FUSE_PASSTHROUGH_V2.
+pub const UNSUPPORTED_CAPABILITIES: bfuser.flags.InitFlags =
+    bfuser.flags.InitFlags { bits: 0x0000_2a02_0c00_0000 }
+
+/// Linux default request flags: FUSE_ASYNC_READ | FUSE_BIG_WRITES |
+/// FUSE_ASYNC_DIO | FUSE_SETXATTR_EXT.
+pub const DEFAULT_INIT_FLAGS: bfuser.flags.InitFlags =
+    bfuser.flags.InitFlags { bits: 0x2000_8021 }
+
+/// A capability request that included bits the kernel did not offer or
+/// that the Linux port cannot honor. Nothing was added.
+@derive(Copy, Eq)
+pub struct CapabilitiesError {
+    pub refused: bfuser.flags.InitFlags,
+}
+
+pub fn KernelConfig.from_init(
+    version: bfuser.values.Version,
+    offered: bfuser.flags.InitFlags,
+    max_readahead: u32,
+    default_permissions: bool,
+    acl: bfuser.linux.SessionAcl,
+    page_size: u32,
+) -> KernelConfig {
+    let requested = DEFAULT_INIT_FLAGS
+    if offered.contains(bfuser.flags.InitFlags.FUSE_MAX_PAGES) {
+        requested = requested.union(bfuser.flags.InitFlags.FUSE_MAX_PAGES)
+    }
+    assert requested.contains(DEFAULT_INIT_FLAGS)
+    assert requested.contains(bfuser.flags.InitFlags.FUSE_MAX_PAGES)
+        == offered.contains(bfuser.flags.InitFlags.FUSE_MAX_PAGES)
+    let resolved_page_size = if page_size == 0 { 4096 } else { page_size }
+    assert resolved_page_size > 0
+    let config = KernelConfig {
+        version,
+        offered,
+        requested,
+        max_readahead,
+        max_write: bfuser.protocol.MAX_WRITE_SIZE,
+        max_background: 16,
+        congestion_threshold: .None,
+        time_granularity_ns: 1,
+        max_stack_depth: 0,
+        request_timeout_seconds: 0,
+        max_readahead_limit: max_readahead,
+        default_permissions,
+        acl,
+        page_size: resolved_page_size,
+    }
+    assert config.version == version
+    assert config.offered == offered
+    assert config.max_write >= bfuser.protocol.MIN_WRITE_SIZE
+    assert config.max_write <= bfuser.protocol.MAX_WRITE_SIZE
+    assert config.max_background > 0
+    assert config.page_size == resolved_page_size
+    assert config.page_size > 0
+    assert config.congestion_threshold is .None
+    config
+}
+
+/// Kernel capabilities offered during INIT, without the transport-only
+/// FUSE_INIT_EXT bit.
+pub fn KernelConfig.capabilities(config: KernelConfig) -> bfuser.flags.InitFlags {
+    let capabilities = config.offered.difference(bfuser.flags.InitFlags.FUSE_INIT_EXT)
+    assert !capabilities.contains(bfuser.flags.InitFlags.FUSE_INIT_EXT)
+    assert config.offered.contains(capabilities)
+    assert capabilities.bits ==
+        (config.offered.bits & ~bfuser.flags.InitFlags.FUSE_INIT_EXT.bits)
+    capabilities
+}
+
+pub fn KernelConfig.kernel_abi(config: KernelConfig) -> bfuser.values.Version {
+    let version = config.version
+    assert version == config.version
+    assert version.major == config.version.major
+    version
+}
+
+/// Offered capabilities intersected with the requested set.
+pub fn KernelConfig.negotiated(config: KernelConfig) -> bfuser.flags.InitFlags {
+    let negotiated = config.offered.intersection(config.requested)
+    assert negotiated.bits == (config.offered.bits & config.requested.bits)
+    assert config.offered.contains(negotiated)
+    assert config.requested.contains(negotiated)
+    negotiated
+}
+
+/// Flags written in the INIT reply: requested flags plus the extended-init
+/// marker, intersected with what the kernel offered.
+pub fn KernelConfig.reply_flags(config: KernelConfig) -> bfuser.flags.InitFlags {
+    let with_ext = config.requested.union(bfuser.flags.InitFlags.FUSE_INIT_EXT)
+    let flags = with_ext.intersection(config.offered)
+    assert config.offered.contains(flags)
+    assert flags.difference(bfuser.flags.InitFlags.FUSE_INIT_EXT)
+        == config.requested.intersection(config.offered)
+    if flags.contains(bfuser.flags.InitFlags.FUSE_INIT_EXT) {
+        assert config.offered.contains(bfuser.flags.InitFlags.FUSE_INIT_EXT)
+    } else {
+        assert !config.offered.contains(bfuser.flags.InitFlags.FUSE_INIT_EXT)
+    }
+    flags
+}
+
+pub fn KernelConfig.effective_congestion_threshold(config: KernelConfig) -> u16 {
+    assert config.max_background > 0
+    match config.congestion_threshold {
+        .None => {
+            let scaled = (config.max_background.to_u32() * 3u32) / 4u32
+            assert scaled <= config.max_background.to_u32()
+            assert scaled <= std.u16.MAX.to_u32()
+            let bounded = if scaled < 1u32 { 1u32 } else { scaled }
+            assert bounded >= 1u32
+            assert bounded.to_u64() <= config.max_background.to_u64()
+            let threshold = bounded.to_u16()
+            assert threshold.to_u32() == bounded
+            assert threshold >= 1u16
+            assert threshold <= config.max_background
+            threshold
+        }
+        .Some(value) => {
+            let capped = if value > config.max_background {
+                config.max_background
+            } else {
+                value
+            }
+            assert capped <= config.max_background
+            let threshold = if capped < 1u16 { 1u16 } else { capped }
+            assert threshold >= 1u16
+            assert threshold <= config.max_background
+            threshold
+        }
+    }
+}
+
+/// The current `fuse_write_in` is 40 bytes. Linux requires room for it and
+/// `fuse_in_header` in addition to the advertised WRITE payload in each read.
+priv const WRITE_FRAME_OVERHEAD: u64 = bfuser.protocol.REQUEST_HEADER_SIZE + 40
+
+/// Keep INIT's write payload and background concurrency within the session's capacities.
+pub fn KernelConfig.tie_session_limits(
+    mut config: KernelConfig,
+    limits: SessionLimits,
+) -> KernelConfig
+    requires limits.in_flight_requests_max > 0
+    requires limits.in_flight_requests_max <= std.u16.MAX.to_u64()
+    requires config.max_background > 0
+{
+    // Generic transports may use synthetic frame limits too small for a WRITE.
+    let payload_max = limits.request_bytes_max - std.num.min(
+        limits.request_bytes_max,
+        WRITE_FRAME_OVERHEAD,
+    )
+    config.max_write = std.num.min(config.max_write.to_u64(), payload_max).to_u32()
+    let max_background = limits.in_flight_requests_max.to_u16()
+    config.max_background = std.num.min(config.max_background, max_background)
+    if config.congestion_threshold is .Some(value) {
+        config.congestion_threshold = .Some(std.num.min(value, config.max_background))
+    }
+    config
+}
+
+pub fn KernelConfig.max_pages(config: KernelConfig) -> u16 {
+    assert config.page_size > 0
+    let highest = if config.max_write > config.max_readahead {
+        config.max_write
+    } else {
+        config.max_readahead
+    }
+    if highest == 0 {
+        return 1
+    }
+    assert highest > 0
+    let highest_u64 = highest.to_u64()
+    let page_size = config.page_size.to_u64()
+    assert page_size > 0
+    let pages = ((highest_u64 - 1) / page_size) + 1
+    assert pages >= 1
+    assert pages <= highest_u64
+    let bounded = std.num.min(pages, std.u16.MAX.to_u64())
+    assert bounded >= 1
+    assert bounded <= std.u16.MAX.to_u64()
+    let result = bounded.to_u16()
+    assert result.to_u64() == bounded
+    assert result >= 1
+    result
+}
+
+priv fn KernelConfig.idmap_available(
+    config: KernelConfig,
+    also_adding: bfuser.flags.InitFlags,
+) -> bool {
+    let combined = config.requested.union(also_adding).intersection(config.offered)
+    let acl_forces = combined.contains(bfuser.flags.InitFlags.FUSE_POSIX_ACL)
+    assert combined.contains(bfuser.flags.InitFlags.FUSE_POSIX_ACL) == acl_forces
+    let permission_source = if config.default_permissions {
+        true
+    } else {
+        acl_forces
+    }
+    let result = if config.acl == .All {
+        permission_source
+    } else {
+        false
+    }
+    if result {
+        assert config.acl == .All
+        assert permission_source
+    } else {
+        assert config.acl != .All || !permission_source
+    }
+    result
+}
+
+priv fn KernelConfig.capability_conditionals(
+    config: KernelConfig,
+    also_adding: bfuser.flags.InitFlags,
+) -> bfuser.flags.InitFlags {
+    let conditional = bfuser.flags.InitFlags.empty()
+    let idmap_ok = config.idmap_available(also_adding)
+    if idmap_ok {
+        assert !conditional.contains(bfuser.flags.InitFlags.FUSE_ALLOW_IDMAP)
+    } else {
+        conditional = conditional.union(bfuser.flags.InitFlags.FUSE_ALLOW_IDMAP)
+    }
+    let old_security = config.version < (bfuser.values.Version { major: 7, minor: 38 })
+    if old_security {
+        conditional = conditional.union(bfuser.flags.InitFlags.FUSE_SECURITY_CTX)
+    }
+    if conditional.contains(bfuser.flags.InitFlags.FUSE_ALLOW_IDMAP) {
+        assert !idmap_ok
+    } else {
+        assert idmap_ok
+    }
+    if conditional.contains(bfuser.flags.InitFlags.FUSE_SECURITY_CTX) {
+        assert old_security
+    } else {
+        assert !old_security
+    }
+    conditional
+}
+
+/// Add requested capabilities atomically. Refuses the whole set when any bit
+/// was not offered, is unsupported, or cannot be honored on this connection.
+pub fn KernelConfig.add_capabilities(
+    mut config: KernelConfig,
+    capabilities_to_add: bfuser.flags.InitFlags,
+) -> () fails { CapabilitiesError } {
+    let conditional = config.capability_conditionals(capabilities_to_add)
+    let unavailable = bfuser.flags.InitFlags { bits: ~config.offered.bits }
+        .union(UNSUPPORTED_CAPABILITIES)
+        .union(conditional)
+    let refused = capabilities_to_add.intersection(unavailable)
+    assert refused.bits == (capabilities_to_add.bits & unavailable.bits)
+    if !refused.is_empty() {
+        assert !config.requested.contains(refused)
+        fail CapabilitiesError { refused }
+    }
+    assert refused.is_empty()
+    let previous = config.requested
+    config.requested = previous.union(capabilities_to_add)
+    assert config.requested.contains(previous)
+    assert config.requested.contains(capabilities_to_add)
+    assert config.requested.intersection(capabilities_to_add) == capabilities_to_add
+}
+
+/// Remove requested capabilities. Removing FUSE_REQUEST_TIMEOUT clears the
+/// timeout and removing FUSE_POSIX_ACL drops an idmap that depended on it.
+pub fn KernelConfig.remove_capabilities(
+    mut config: KernelConfig,
+    capabilities_to_remove: bfuser.flags.InitFlags,
+) -> () {
+    let previous = config.requested
+    config.requested = previous.difference(capabilities_to_remove)
+    assert config.requested.intersection(previous) == config.requested
+    assert config.requested.intersection(capabilities_to_remove)
+        == bfuser.flags.InitFlags.empty()
+    if !config.requested.contains(bfuser.flags.InitFlags.FUSE_REQUEST_TIMEOUT) {
+        config.request_timeout_seconds = 0
+        assert config.request_timeout_seconds == 0
+    } else {
+        assert config.requested.contains(bfuser.flags.InitFlags.FUSE_REQUEST_TIMEOUT)
+    }
+    if !config.idmap_available(bfuser.flags.InitFlags.empty()) {
+        config.requested = config.requested.difference(bfuser.flags.InitFlags.FUSE_ALLOW_IDMAP)
+        assert !config.requested.contains(bfuser.flags.InitFlags.FUSE_ALLOW_IDMAP)
+    } else {
+        assert config.idmap_available(bfuser.flags.InitFlags.empty())
+    }
+    assert config.requested.intersection(previous) == config.requested
+}
+
+pub fn KernelConfig.set_max_stack_depth(
+    mut config: KernelConfig,
+    value: u32,
+) -> Result<u32, u32> {
+    if value > 2 {
+        return .Err(2)
+    }
+    assert value <= 2
+    let previous = config.max_stack_depth
+    assert previous <= 2
+    config.max_stack_depth = value
+    assert config.max_stack_depth == value
+    assert config.max_stack_depth <= 2
+    .Ok(previous)
+}
+
+pub fn KernelConfig.set_request_timeout_seconds(
+    mut config: KernelConfig,
+    seconds: u32,
+) -> Result<u16, u32> {
+    let maximum = std.u16.MAX.to_u32()
+    assert maximum == 65_535
+    if seconds == 0 {
+        let previous = config.request_timeout_seconds
+        config.request_timeout_seconds = 0
+        config.requested = config.requested.difference(
+            bfuser.flags.InitFlags.FUSE_REQUEST_TIMEOUT,
+        )
+        assert config.request_timeout_seconds == 0
+        assert !config.requested.contains(bfuser.flags.InitFlags.FUSE_REQUEST_TIMEOUT)
+        return .Ok(previous)
+    }
+    assert seconds > 0
+    if !config.offered.contains(bfuser.flags.InitFlags.FUSE_REQUEST_TIMEOUT) {
+        return .Err(0)
+    }
+    if seconds > maximum {
+        return .Err(maximum)
+    }
+    assert seconds <= maximum
+    let bounded = seconds.to_u16()
+    assert bounded.to_u32() == seconds
+    let previous = config.request_timeout_seconds
+    config.request_timeout_seconds = bounded
+    config.requested = config.requested.union(bfuser.flags.InitFlags.FUSE_REQUEST_TIMEOUT)
+    assert config.request_timeout_seconds == bounded
+    assert config.requested.contains(bfuser.flags.InitFlags.FUSE_REQUEST_TIMEOUT)
+    .Ok(previous)
+}
+
+pub fn KernelConfig.set_time_granularity(
+    mut config: KernelConfig,
+    nanoseconds: u32,
+) -> Result<u32, u32> {
+    let limit: u32 = 1_000_000_000
+    if nanoseconds == 0 {
+        return .Err(1)
+    }
+    if nanoseconds > limit {
+        return .Err(limit)
+    }
+    assert nanoseconds > 0
+    assert nanoseconds <= limit
+    let power: u32 = 1
+    let steps: u64 = 0
+    while power < nanoseconds {
+        assert steps < 9
+        assert power <= limit / 10
+        let next = power * 10
+        assert next <= limit
+        if nanoseconds < next {
+            return .Err(power)
+        }
+        power = next
+        steps += 1
+    }
+    assert power >= nanoseconds
+    assert power <= limit
+    assert steps <= 9
+    let previous = config.time_granularity_ns
+    assert previous > 0
+    assert previous <= limit
+    config.time_granularity_ns = nanoseconds
+    assert config.time_granularity_ns == nanoseconds
+    assert config.time_granularity_ns <= limit
+    .Ok(previous)
+}
+
+pub fn KernelConfig.set_max_write(
+    mut config: KernelConfig,
+    value: u32,
+) -> Result<u32, u32> {
+    if value < bfuser.protocol.MIN_WRITE_SIZE {
+        return .Err(bfuser.protocol.MIN_WRITE_SIZE)
+    }
+    if value > bfuser.protocol.MAX_WRITE_SIZE {
+        return .Err(bfuser.protocol.MAX_WRITE_SIZE)
+    }
+    assert value >= bfuser.protocol.MIN_WRITE_SIZE
+    assert value <= bfuser.protocol.MAX_WRITE_SIZE
+    let previous = config.max_write
+    assert previous <= bfuser.protocol.MAX_WRITE_SIZE
+    config.max_write = value
+    assert config.max_write == value
+    assert config.max_write <= bfuser.protocol.MAX_WRITE_SIZE
+    .Ok(previous)
+}
+
+pub fn KernelConfig.set_max_readahead(
+    mut config: KernelConfig,
+    value: u32,
+) -> Result<u32, u32> {
+    if value == 0 {
+        return .Err(1)
+    }
+    if value > config.max_readahead_limit {
+        return .Err(config.max_readahead_limit)
+    }
+    assert value > 0
+    assert value <= config.max_readahead_limit
+    let previous = config.max_readahead
+    assert previous <= config.max_readahead_limit
+    config.max_readahead = value
+    assert config.max_readahead == value
+    assert config.max_readahead <= config.max_readahead_limit
+    .Ok(previous)
+}
+
+pub fn KernelConfig.set_max_background(
+    mut config: KernelConfig,
+    value: u16,
+) -> Result<u16, u16> {
+    if value == 0 {
+        return .Err(1)
+    }
+    assert value > 0
+    let previous = config.max_background
+    assert previous > 0
+    config.max_background = value
+    assert config.max_background == value
+    assert config.max_background > 0
+    .Ok(previous)
+}
+
+pub fn KernelConfig.set_congestion_threshold(
+    mut config: KernelConfig,
+    value: u16,
+) -> Result<u16, u16> {
+    if value == 0 {
+        return .Err(1)
+    }
+    assert value > 0
+    let previous = config.effective_congestion_threshold()
+    assert previous <= config.max_background
+    config.congestion_threshold = .Some(value)
+    assert config.congestion_threshold is .Some(_)
+    assert config.effective_congestion_threshold() <= config.max_background
+    .Ok(previous)
+}

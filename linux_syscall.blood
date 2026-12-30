@@ -10,11 +10,22 @@ pub shareable service Kernel {
     /// Closes a raw descriptor.
     fn close(fd: i32) -> () fails { std.os.Errno };
 
-    /// Reads at most `buf.len()` bytes. A return of zero is end of file.
-    fn read(fd: i32, mut buf: [u8]) -> u64 fails { std.os.Errno };
+    /// Reads at most `buffer.len()` bytes. A return of zero is end of file.
+    fn read(fd: i32, mut buffer: [u8]) -> u64 fails { std.os.Errno };
 
     /// Writes the supplied byte segments with one vectored `writev(2)` call.
     fn writev(fd: i32, parts: [[u8]]) -> u64 fails { std.os.Errno };
+
+    /// Vectored write using caller-owned preallocated descriptors. The default delegates
+    /// to `writev` so scripted test kernels keep working; `Kernel.Libc` uses the scratch.
+    fn writev_with_scratch(
+        fd: i32,
+        parts: [[u8]],
+        mut scratch: WritevScratch,
+    ) -> u64 fails { std.os.Errno } {
+        scratch.clear()
+        Kernel.writev(fd, parts)?
+    }
 
     /// Returns the full `st_mode` of an open descriptor, including file-type bits.
     fn fstat_mode(fd: i32) -> u32 fails { std.os.Errno };
@@ -28,7 +39,10 @@ pub shareable service Kernel {
     /// existing test kernels keep compiling; `Kernel.Libc` overrides it to request `POLLIN`
     /// without changing liveness polling's error-only interest.
     fn poll_read(fd: i32, timeout_ms: i32) -> i16 fails { std.os.Errno } {
-        Kernel.poll_events(fd, timeout_ms)?
+        assert timeout_ms >= 0
+        let events = Kernel.poll_events(fd, timeout_ms)?
+        assert events >= 0
+        events
     }
 
     /// Performs `FUSE_DEV_IOC_CLONE`: clones `source_fd` into the newly opened
@@ -95,6 +109,76 @@ pub struct NativeSlice {
     priv len: u64,
 }
 
+/// Linux `UIO_MAXIOV`, the most iovecs one `writev(2)` call accepts. Matches the C
+/// bridge bound and `bfuser.protocol.MAX_IOVECS`.
+pub const WRITEV_PARTS_MAX: u64 = 1024
+
+/// Pre-allocated descriptors for one vectored write. Callers keep one per connection
+/// or hot thread and reuse it so `writev` never allocates on the serving path.
+pub struct WritevScratch {
+    priv slices: [NativeSlice; 1024],
+    priv count: u64,
+    priv total_bytes: u64,
+}
+
+pub fn WritevScratch.new() -> WritevScratch {
+    let scratch = WritevScratch {
+        slices: [NativeSlice { data: 0, len: 0 }; 1024],
+        count: 0,
+        total_bytes: 0,
+    }
+    assert scratch.count == 0
+    assert scratch.total_bytes == 0
+    assert scratch.slices.len() == WRITEV_PARTS_MAX
+    scratch
+}
+
+pub fn WritevScratch.count(scratch: view WritevScratch) -> u64 {
+    let count = scratch.count
+    assert count <= WRITEV_PARTS_MAX
+    assert scratch.slices.len() == WRITEV_PARTS_MAX
+    count
+}
+
+pub fn WritevScratch.total_bytes(scratch: view WritevScratch) -> u64 {
+    let total_bytes = scratch.total_bytes
+    assert scratch.count <= WRITEV_PARTS_MAX
+    assert scratch.slices.len() == WRITEV_PARTS_MAX
+    total_bytes
+}
+
+pub fn WritevScratch.clear(mut scratch: WritevScratch) {
+    scratch.count = 0
+    scratch.total_bytes = 0
+    assert scratch.count == 0
+    assert scratch.total_bytes == 0
+    assert scratch.slices.len() == WRITEV_PARTS_MAX
+}
+
+/// Loads `parts` into the pre-allocated descriptor slots. Fails with `EINVAL` when
+/// the caller supplies more than `WRITEV_PARTS_MAX` segments.
+pub fn WritevScratch.prepare(
+    mut scratch: WritevScratch,
+    parts: [[u8]],
+) -> () needs { NativeWritevSys } fails { std.os.Errno } {
+    let part_count = parts.len()
+    if part_count > WRITEV_PARTS_MAX {
+        fail std.os.Errno { code: std.os.EINVAL }
+    }
+    assert part_count <= WRITEV_PARTS_MAX
+    scratch.clear()
+    for index in 0..part_count {
+        assert index < part_count
+        let part = parts[index]
+        assert part.len() <= std.u64.MAX - scratch.total_bytes
+        scratch.slices[index] = NativeWritevSys.slice_ref(part)
+        scratch.total_bytes += part.len()
+        scratch.count = index + 1
+    }
+    assert scratch.count == part_count
+    assert scratch.count <= WRITEV_PARTS_MAX
+}
+
 /// Narrow C bridge for Blood v0.0.26. `slice_ref` exposes the existing backing
 /// pointer of a `[u8]` slice; `writev` passes the descriptor array to one real
 /// `writev(2)` syscall without copying or flattening payload bytes.
@@ -104,7 +188,29 @@ pub struct NativeSlice {
 /// It is intentionally narrow: it carries only slice descriptors and the writev call.
 pub shareable extern service NativeWritevSys {
     fn slice_ref(data: [u8]) -> NativeSlice = "bfuser_slice_ref";
-    fn writev(fd: i32, iov: [NativeSlice]) -> i64 fails { std.os.Errno } = "bfuser_writev";
+    fn writev(fd: i32, iovecs: [NativeSlice]) -> i64 fails { std.os.Errno } = "bfuser_writev";
+}
+
+/// Scatter-gathers `parts` through one `writev(2)` call using caller-owned scratch.
+/// A partial write returns the positive byte count; a negative syscall result fails.
+pub fn writev_with_scratch(
+    fd: i32,
+    parts: [[u8]],
+    mut scratch: WritevScratch,
+) -> u64 needs { NativeWritevSys } fails { std.os.Errno } {
+    let part_count = parts.len()
+    if part_count > WRITEV_PARTS_MAX {
+        fail std.os.Errno { code: std.os.EINVAL }
+    }
+    assert part_count <= WRITEV_PARTS_MAX
+    scratch.prepare(parts)?
+    assert scratch.count == part_count
+    let view = scratch.slices[0..part_count]
+    let written = NativeWritevSys.writev(fd, view)?
+    assert written >= 0
+    let total = written.to_u64()
+    assert total <= scratch.total_bytes
+    total
 }
 
 /// Linux FUSE device ioctls used by backing registration. The request values are
@@ -115,16 +221,26 @@ pub const FUSE_DEV_IOC_BACKING_CLOSE: u64 = 0x4004_e502
 /// `struct fuse_backing_map` is `{ int32_t fd; uint32_t flags; uint64_t padding }`.
 pub const FUSE_BACKING_MAP_BYTES: u64 = 16
 
+priv fn int32_bits(value: i32) -> u32 {
+    // Equal-width signed-to-unsigned conversion preserves the exact bit pattern.
+    let bits = value.to_u32()
+    assert bits.to_i32() == value
+    bits
+}
+
 /// Pack the exact `fuse_backing_map` payload for `FUSE_DEV_IOC_BACKING_OPEN`.
 pub fn backing_open_ioctl_value(
     backing_fd: i32,
     flags: u32,
     padding: u64,
 ) -> std.os.SockValue {
+    assert FUSE_BACKING_MAP_BYTES == 16
     let value = std.os.SockValue { bytes: [0; 128] }
-    value.put_u32_le(0, backing_fd.to_u32())
+    value.put_u32_le(0, int32_bits(backing_fd))
     value.put_u32_le(4, flags)
     value.put_u64_le(8, padding)
+    assert value.load_u32_le(0) == int32_bits(backing_fd)
+    assert value.load_u64_le(8) == padding
     value
 }
 
@@ -132,7 +248,28 @@ pub fn backing_open_ioctl_value(
 pub fn backing_close_ioctl_value(backing_id: u32) -> std.os.SockValue {
     let value = std.os.SockValue { bytes: [0; 128] }
     value.put_u32_le(0, backing_id)
+    assert value.load_u32_le(0) == backing_id
+    assert value.load_u32_le(4) == 0
     value
+}
+
+priv fn poll_once(
+    fd: i32,
+    events: i16,
+    timeout_ms: i32,
+) -> i16 needs { std.os.Libc } fails { std.os.Errno } {
+    let batch = std.os.poll_batch(fd, events)
+    let nfds = std.ffi.CNfds.from_u64(1)
+    assert std.ffi.CNfds.to_u64(nfds) == 1
+    let ready = std.os.Libc.poll(mut batch, nfds, timeout_ms)?
+    assert ready >= 0
+    assert ready <= 1
+    if ready == 0 {
+        return 0
+    }
+    let revents = batch.items[0].revents
+    assert batch.items.len() == 16
+    revents
 }
 
 /// Device I/O, liveness, and ioctls use `std.os.Libc`. Vectored writes use
@@ -142,7 +279,9 @@ pub fn backing_close_ioctl_value(backing_id: u32) -> std.os.SockValue {
 /// with `allow_ffi: true` on its dependency.
 pub layer Kernel.Libc: Kernel needs { std.os.Libc, MountSyscalls, NativeWritevSys } {
     fn open(path: str, flags: i32, mode: u32) -> i32 fails { std.os.Errno } {
-        std.os.Libc.open(path, flags, mode)?
+        let fd = std.os.Libc.open(path, flags, mode)?
+        assert fd >= 0
+        fd
     }
 
     fn close(fd: i32) -> () fails { std.os.Errno } {
@@ -151,50 +290,67 @@ pub layer Kernel.Libc: Kernel needs { std.os.Libc, MountSyscalls, NativeWritevSy
         ()
     }
 
-    fn read(fd: i32, mut buf: [u8]) -> u64 fails { std.os.Errno } {
-        std.os.Libc.read(fd, mut buf)?.to_u64()
+    fn read(fd: i32, mut buffer: [u8]) -> u64 fails { std.os.Errno } {
+        let requested_bytes = buffer.len()
+        let count = std.os.Libc.read(fd, mut buffer)?
+        assert count >= 0
+        assert count.to_u64() <= requested_bytes
+        let read_bytes = count.to_u64()
+        read_bytes
     }
 
     fn writev(fd: i32, parts: [[u8]]) -> u64 fails { std.os.Errno } {
-        let iov: Vec<NativeSlice> = []
-        for part in parts {
-            iov.push(NativeWritevSys.slice_ref(part))
+        let part_count = parts.len()
+        if part_count > WRITEV_PARTS_MAX {
+            fail std.os.Errno { code: std.os.EINVAL }
         }
-        NativeWritevSys.writev(fd, iov.view_of())?.to_u64()
+        assert part_count <= WRITEV_PARTS_MAX
+        let scratch = WritevScratch.new()
+        assert scratch.count() == 0
+        let written = bfuser.linux.writev_with_scratch(fd, parts, mut scratch)?
+        assert written <= scratch.total_bytes()
+        written
+    }
+
+    fn writev_with_scratch(
+        fd: i32,
+        parts: [[u8]],
+        mut scratch: WritevScratch,
+    ) -> u64 fails { std.os.Errno } {
+        let part_count = parts.len()
+        if part_count > WRITEV_PARTS_MAX {
+            fail std.os.Errno { code: std.os.EINVAL }
+        }
+        assert part_count <= WRITEV_PARTS_MAX
+        let written = bfuser.linux.writev_with_scratch(fd, parts, mut scratch)?
+        assert written <= scratch.total_bytes()
+        written
     }
 
     fn fstat_mode(fd: i32) -> u32 fails { std.os.Errno } {
         let stat = std.sys.stat_of(0, 0)
-        let rc = std.os.Libc.fstat(fd, mut stat)?
-        let _ = rc
-        std.sys.stat_mode(stat).to_u32()
+        let result_code = std.os.Libc.fstat(fd, mut stat)?
+        assert result_code == 0
+        let mode = std.sys.stat_mode(stat)
+        let mode_bits = mode.to_u32()
+        assert mode_bits <= std.u16.MAX.to_u32()
+        mode_bits
     }
 
     fn poll_events(fd: i32, timeout_ms: i32) -> i16 fails { std.os.Errno } {
-        let batch = std.os.poll_batch(fd, 0)
-        let ready = std.os.Libc.poll(mut batch, std.ffi.CNfds.from_u64(1), timeout_ms)?
-        if ready > 0 {
-            batch.items[0].revents
-        } else {
-            0
-        }
+        poll_once(fd, 0, timeout_ms)?
     }
 
     fn poll_read(fd: i32, timeout_ms: i32) -> i16 fails { std.os.Errno } {
-        let batch = std.os.poll_batch(fd, std.os.POLLIN)
-        let ready = std.os.Libc.poll(mut batch, std.ffi.CNfds.from_u64(1), timeout_ms)?
-        if ready > 0 {
-            batch.items[0].revents
-        } else {
-            0
-        }
+        poll_once(fd, std.os.POLLIN, timeout_ms)?
     }
 
     fn ioctl_clone(target_fd: i32, source_fd: i32) -> () fails { std.os.Errno } {
         let value = std.os.SockValue { bytes: [0; 128] }
-        value.put_u32_le(0, source_fd.to_u32())
-        let rc = std.os.Libc.ioctl(target_fd, FUSE_DEV_IOC_CLONE, mut value)?
-        let _ = rc
+        value.put_u32_le(0, int32_bits(source_fd))
+        assert value.load_u32_le(0) == int32_bits(source_fd)
+        let result_code = std.os.Libc.ioctl(target_fd, FUSE_DEV_IOC_CLONE, mut value)?
+        assert result_code == 0
         ()
     }
 
@@ -205,13 +361,20 @@ pub layer Kernel.Libc: Kernel needs { std.os.Libc, MountSyscalls, NativeWritevSy
         padding: u64,
     ) -> u32 fails { std.os.Errno } {
         let value = backing_open_ioctl_value(backing_fd, flags, padding)
-        let id = std.os.Libc.ioctl(device_fd, FUSE_DEV_IOC_BACKING_OPEN, mut value)?
-        id.to_u32()
+        let raw_id = std.os.Libc.ioctl(device_fd, FUSE_DEV_IOC_BACKING_OPEN, mut value)?
+        if raw_id < 0 {
+            fail std.os.Errno { code: std.os.EINVAL }
+        }
+        assert raw_id >= 0
+        assert raw_id.to_u64() <= std.u32.MAX.to_u64()
+        let backing_id = raw_id.to_u32()
+        backing_id
     }
 
     fn ioctl_backing_close(device_fd: i32, backing_id: u32) -> () fails { std.os.Errno } {
         let value = backing_close_ioctl_value(backing_id)
-        let _ = std.os.Libc.ioctl(device_fd, FUSE_DEV_IOC_BACKING_CLOSE, mut value)?
+        let result_code = std.os.Libc.ioctl(device_fd, FUSE_DEV_IOC_BACKING_CLOSE, mut value)?
+        assert result_code == 0
         ()
     }
 

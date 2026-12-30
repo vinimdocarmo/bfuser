@@ -22,49 +22,83 @@ pub enum BackingEligibility {
 const MINIMUM_BACKING_ABI: bfuser.values.Version = bfuser.values.Version { major: 7, minor: 40 }
 const MAXIMUM_BACKING_STACK_DEPTH: u32 = 2
 
-fn capped_abi(version: bfuser.values.Version) -> bfuser.values.Version {
+/// Cap a negotiated ABI at the protocol ceiling before checking passthrough eligibility.
+priv fn capped_abi(version: bfuser.values.Version) -> bfuser.values.Version {
     let ceiling = bfuser.protocol.ABI_VERSION
     if version.major > ceiling.major {
+        assert version.major > ceiling.major
         return ceiling
     }
-    if version.major == ceiling.major && version.minor > ceiling.minor {
-        return bfuser.values.Version { major: version.major, minor: ceiling.minor }
+    if version.major == ceiling.major {
+        if version.minor > ceiling.minor {
+            assert version.minor > ceiling.minor
+            return bfuser.values.Version { major: version.major, minor: ceiling.minor }
+        }
+        assert version.minor <= ceiling.minor
+        return version
     }
+    assert version.major < ceiling.major
     version
 }
 
 pub fn BackingEligibility.from_config(
     config: bfuser.filesystem.KernelConfig,
 ) -> BackingEligibility {
-    if capped_abi(config.version) < MINIMUM_BACKING_ABI {
+    let abi = capped_abi(config.version)
+    assert abi <= bfuser.protocol.ABI_VERSION
+    if abi < MINIMUM_BACKING_ABI {
+        assert abi < MINIMUM_BACKING_ABI
         return .UnsupportedAbi
     }
     let flags = config.reply_flags()
     if !flags.contains(bfuser.flags.InitFlags.FUSE_PASSTHROUGH) {
+        assert abi >= MINIMUM_BACKING_ABI
         return .CapabilityNotNegotiated
     }
-    if config.max_stack_depth == 0 || config.max_stack_depth > MAXIMUM_BACKING_STACK_DEPTH {
+    if config.max_stack_depth == 0 {
+        assert flags.contains(bfuser.flags.InitFlags.FUSE_PASSTHROUGH)
+        return .InvalidStackDepth
+    }
+    if config.max_stack_depth > MAXIMUM_BACKING_STACK_DEPTH {
+        assert flags.contains(bfuser.flags.InitFlags.FUSE_PASSTHROUGH)
         return .InvalidStackDepth
     }
     if flags.contains(bfuser.flags.InitFlags.FUSE_WRITEBACK_CACHE) {
+        assert config.max_stack_depth >= 1
         return .WritebackCacheConflict
     }
+    assert abi >= MINIMUM_BACKING_ABI
+    assert config.max_stack_depth >= 1
+    assert config.max_stack_depth <= MAXIMUM_BACKING_STACK_DEPTH
     .Eligible
 }
 
 pub fn BackingEligibility.is_eligible(eligibility: BackingEligibility) -> bool {
-    eligibility == .Eligible
+    let eligible = eligibility == .Eligible
+    if eligible {
+        assert eligibility == .Eligible
+    } else {
+        assert eligibility != .Eligible
+    }
+    eligible
 }
 
 /// Shared lifetime state for one Linux connection. The connection owns one strong handle;
 /// `BackingChannel.share` adds strong handles that keep the descriptor open, while managed
 /// IDs retain only an observer reference (upstream `Weak<DevFuse>`). All descriptor closes
 /// and backing ioctls run under this state's mutex so close cannot race an ioctl on a reused
-/// descriptor.
+/// descriptor. A closed state always has owner count zero and fd `-1`.
 @derive(Copy)
-struct BackingChannelState {
+priv struct BackingChannelState {
     priv fd: i32,
-    priv owners: u64,
+    priv owner_count: u64,
+}
+
+/// A channel can own an invalid input descriptor; I/O on it returns `EBADF`.
+priv fn assert_channel_state_locked(state: BackingChannelState) -> () {
+    if state.owner_count == 0 {
+        assert state.fd == -1
+    }
 }
 
 /// A connection's backing liveness handle. `LinuxConnection` owns one strong handle and
@@ -77,39 +111,62 @@ pub linear struct BackingChannel {
 /// Take ownership of `device_fd` as a standalone channel. The last close releases the
 /// descriptor through `Kernel.close`.
 pub fn BackingChannel.new(device_fd: i32) -> BackingChannel {
-    BackingChannel {
-        state: Shared.new_mutex(BackingChannelState { fd: device_fd, owners: 1 }),
-    }
+    let state = BackingChannelState { fd: device_fd, owner_count: 1 }
+    assert state.owner_count == 1
+    assert state.fd == device_fd
+    assert_channel_state_locked(state)
+    let channel = BackingChannel { state: Shared.new_mutex(state) }
+    assert channel.is_alive()
+    assert channel.raw_fd() == device_fd
+    channel
 }
 
 /// Add a strong handle over the same connection lifetime. The descriptor stays open until
 /// every strong handle closes.
 pub fn BackingChannel.share(channel: BackingChannel) -> BackingChannel {
-    Shared.with_mutex(channel.state, { mut s => { s.owners += 1 } })
-    BackingChannel { state: channel.state.share() }
+    Shared.with_mutex(channel.state, { mut current => {
+        assert_channel_state_locked(current)
+        assert current.owner_count > 0
+        assert current.owner_count < std.u64.MAX
+        current.owner_count += 1
+        assert current.owner_count > 1
+        assert_channel_state_locked(current)
+    } })
+    let shared = BackingChannel { state: channel.state.share() }
+    assert shared.is_alive()
+    assert shared.raw_fd() == channel.raw_fd()
+    shared
 }
 
 pub fn BackingChannel.is_alive(channel: BackingChannel) -> bool {
-    Shared.with_mutex(channel.state, { s => s.owners > 0 })
+    Shared.with_mutex(channel.state, { current => {
+        assert_channel_state_locked(current)
+        current.owner_count > 0
+    } })
 }
 
 /// The owned descriptor, or `-1` after the last strong handle closed it.
 pub fn BackingChannel.raw_fd(channel: BackingChannel) -> i32 {
-    Shared.with_mutex(channel.state, { s => s.fd })
+    Shared.with_mutex(channel.state, { current => {
+        assert_channel_state_locked(current)
+        current.fd
+    } })
 }
 
-fn close_descriptor_quiet(fd: i32) needs { Kernel } {
-    let closed: bool = try {
-        Kernel.close(fd)?
-        true
-    } catch {
-        std.os.Errno { code } => {
-            let _ = code
-            false
-        }
-    };
-    let _ = closed
-    ()
+/// Close errors are ignored during teardown, matching upstream `Drop`.
+priv fn close_descriptor_quiet(fd: i32) needs { Kernel } {
+    let result: Result<(), std.os.Errno> = try Kernel.close(fd)
+    match result {
+        .Ok(()) => {
+            assert result.is_ok()
+        },
+        .Err(error) => {
+            // Upstream `Drop` ignores close errors while releasing a descriptor.
+            assert result.is_err()
+            assert error.code > 0
+            let _ = error
+        },
+    }
 }
 
 /// Releases one strong handle under the lifetime lock. Closing the last strong handle
@@ -117,51 +174,51 @@ fn close_descriptor_quiet(fd: i32) needs { Kernel } {
 /// observe or use a stale descriptor number.
 pub fn BackingChannel.close(move channel: BackingChannel) -> () needs { Kernel } {
     let BackingChannel { state } = move channel
-    Shared.with_mutex(state, { mut s => {
-        if s.owners > 0 {
-            s.owners -= 1
-            if s.owners == 0 {
-                let fd = s.fd
-                s.fd = -1
+    Shared.with_mutex(state, { mut current => {
+        assert_channel_state_locked(current)
+        assert current.owner_count > 0
+        current.owner_count -= 1
+        if current.owner_count == 0 {
+            let fd = current.fd
+            current.fd = -1
+            if fd >= 0 {
                 close_descriptor_quiet(fd)
             }
         }
+        assert_channel_state_locked(current)
     } })
     Shared.release_mutex(move state)
 }
 
-fn observer(
-    channel: BackingChannel,
-) -> Shared<Mutex<BackingChannelState>> {
-    channel.state.share()
+/// Map a kernel errno into the positive wire-safe errno domain.
+priv fn backing_mapped(error: std.os.Errno) -> bfuser.errno.Errno {
+    assert error.code > 0
+    let mapped = bfuser.errno.Errno.from_i32(error.code)
+    assert mapped.code() > 0
+    mapped
 }
 
-fn backing_mapped(error: std.os.Errno) -> bfuser.errno.Errno {
-    bfuser.errno.Errno.from_i32(error.code)
-}
-
-fn backing_open_locked(
-    fuse_dev_fd: i32,
-    backing_fd: i32,
-) -> Result<u32, bfuser.errno.Errno> needs { Kernel } {
-    try BackingId.create_raw(fuse_dev_fd, backing_fd)
-}
-
-fn backing_close_quiet(
+/// Managed close errors are ignored during teardown, matching upstream `Drop`.
+priv fn backing_close_quiet(
     fuse_dev_fd: i32,
     backing_id: u32,
 ) -> () needs { Kernel } {
-    let closed: bool = try {
-        BackingId.close_raw(fuse_dev_fd, backing_id)?
-        true
-    } catch {
-        error => {
-            let _ = error
-            false
+    assert backing_id <= std.u32.MAX
+    let result: Result<(), bfuser.errno.Errno> = try BackingId.close_raw(
+        fuse_dev_fd,
+        backing_id,
+    )
+    match result {
+        .Ok(()) => {
+            assert result.is_ok()
+            assert backing_id <= std.u32.MAX
         },
-    };
-    let _ = closed
-    ()
+        .Err(error) => {
+            // Managed IDs mirror upstream `Drop`: close errors are ignored.
+            assert result.is_err()
+            assert error.code() > 0
+        },
+    }
 }
 
 /// A managed backing registration tied to one connection. Blood has no destructor, so a
@@ -181,12 +238,23 @@ pub fn BackingId.create_raw(
     fuse_dev_fd: i32,
     backing_fd: i32,
 ) -> u32 needs { Kernel } fails { bfuser.errno.Errno } {
-    let id: u32 = try {
-        Kernel.ioctl_backing_open(fuse_dev_fd, backing_fd, 0, 0)?
-    } catch {
-        error => fail backing_mapped(error),
-    };
-    id
+    let attempt: Result<u32, std.os.Errno> = try Kernel.ioctl_backing_open(
+        fuse_dev_fd,
+        backing_fd,
+        0,
+        0,
+    )
+    match attempt {
+        .Ok(raw) => {
+            assert raw <= std.u32.MAX
+            raw
+        },
+        .Err(error) => {
+            let mapped = backing_mapped(error)
+            assert mapped.code() > 0
+            fail mapped
+        },
+    }
 }
 
 /// Close a raw backing ID on a raw FUSE device fd. Kernel failures keep their errno.
@@ -194,14 +262,21 @@ pub fn BackingId.close_raw(
     fuse_dev_fd: i32,
     backing_id: u32,
 ) -> () needs { Kernel } fails { bfuser.errno.Errno } {
-    let closed: bool = try {
-        Kernel.ioctl_backing_close(fuse_dev_fd, backing_id)?
-        true
-    } catch {
-        error => fail backing_mapped(error),
-    };
-    let _ = closed
-    ()
+    assert backing_id <= std.u32.MAX
+    let attempt: Result<(), std.os.Errno> = try Kernel.ioctl_backing_close(
+        fuse_dev_fd,
+        backing_id,
+    )
+    match attempt {
+        .Ok(()) => {
+            assert backing_id <= std.u32.MAX
+        },
+        .Err(error) => {
+            let mapped = backing_mapped(error)
+            assert mapped.code() > 0
+            fail mapped
+        },
+    }
 }
 
 /// Register `backing_fd` on a connection's `channel` and return a managed ID. The kernel
@@ -213,43 +288,78 @@ pub fn BackingId.create(
     channel: BackingChannel,
     backing_fd: i32,
 ) -> BackingId needs { Kernel } fails { bfuser.errno.Errno } {
-    let outcome: Result<u32, bfuser.errno.Errno> = Shared.with_mutex(channel.state, { s => {
-        if s.owners == 0 {
-            .Err(bfuser.errno.Errno.ENODEV)
-        } else {
-            backing_open_locked(s.fd, backing_fd)
-        }
-    } })
+    let outcome: Result<u32, bfuser.errno.Errno> = Shared.with_mutex(
+        channel.state,
+        { s => {
+            assert_channel_state_locked(s)
+            if s.owner_count == 0 {
+                assert s.fd == -1
+                .Err(bfuser.errno.Errno.ENODEV)
+            } else if s.fd < 0 {
+                .Err(bfuser.errno.Errno.EBADF)
+            } else {
+                assert s.owner_count > 0
+                try BackingId.create_raw(s.fd, backing_fd)
+            }
+        } },
+    )
     let raw = match outcome {
-        .Ok(id) => id,
-        .Err(error) => fail error,
+        .Ok(id) => {
+            assert id <= std.u32.MAX
+            id
+        },
+        .Err(error) => {
+            assert error.code() > 0
+            fail error
+        },
     }
-    BackingId { raw, state: observer(channel) }
+    let state = channel.state.share()
+    let backing = BackingId { raw, state }
+    assert backing.raw() == raw
+    assert backing.wire().raw == raw
+    backing
 }
 
 /// Take ownership of an existing raw backing ID that belongs to `channel`'s connection.
 /// The caller must ensure the ID is open and not already owned elsewhere; `BackingId.close`
 /// will send `FUSE_DEV_IOC_BACKING_CLOSE` if the connection still exists.
 pub fn BackingId.wrap_raw(channel: BackingChannel, backing_id: u32) -> BackingId {
-    BackingId { raw: backing_id, state: observer(channel) }
+    assert backing_id <= std.u32.MAX
+    Shared.with_mutex(channel.state, { s => {
+        assert_channel_state_locked(s)
+    } })
+    let backing = BackingId { raw: backing_id, state: channel.state.share() }
+    assert backing.raw() == backing_id
+    assert backing.wire().raw == backing_id
+    backing
 }
 
 /// The numeric backing ID for reply payloads or reuse checks.
 pub fn BackingId.raw(backing: BackingId) -> u32 {
-    backing.raw
+    let raw = backing.raw
+    assert raw <= std.u32.MAX
+    raw
 }
 
 /// The copyable wire form accepted by `OpenReply.passthrough` and `CreateReply`. Reuse this
 /// while any open handle still references the registration.
 pub fn BackingId.wire(backing: BackingId) -> bfuser.filesystem.BackingId {
-    bfuser.filesystem.BackingId { raw: backing.raw }
+    let wire = bfuser.filesystem.BackingId { raw: backing.raw }
+    assert wire.raw == backing.raw
+    assert wire.raw <= std.u32.MAX
+    wire
 }
 
 /// Consume this managed ID and transfer close responsibility to the caller. No close ioctl
 /// is sent; the returned raw ID may be passed back to `BackingId.wrap_raw` later.
 pub fn BackingId.into_raw(move backing: BackingId) -> u32 {
     let BackingId { raw, state } = move backing
+    assert raw <= std.u32.MAX
+    Shared.with_mutex(state, { s => {
+        assert_channel_state_locked(s)
+    } })
     Shared.release_mutex(move state)
+    assert raw <= std.u32.MAX
     raw
 }
 
@@ -260,12 +370,36 @@ pub fn BackingId.into_raw(move backing: BackingId) -> u32 {
 /// still open or marked closed before a close could run.
 pub fn BackingId.close(move backing: BackingId) -> () needs { Kernel } {
     let BackingId { raw, state } = move backing
+    assert raw <= std.u32.MAX
     Shared.with_mutex(state, { s => {
-        if s.owners > 0 {
+        assert_channel_state_locked(s)
+        if s.owner_count == 0 {
+            assert s.fd == -1
+            assert s.owner_count == 0
+        } else if s.fd >= 0 {
+            assert s.owner_count > 0
             backing_close_quiet(s.fd, raw)
         }
+        assert_channel_state_locked(s)
     } })
     Shared.release_mutex(move state)
+}
+
+/// Assert that a reply carries `FOPEN_PASSTHROUGH` and the expected backing ID.
+priv fn assert_passthrough_mode(
+    mode: bfuser.filesystem.OpenMode,
+    wire: bfuser.filesystem.BackingId,
+) -> () {
+    match mode {
+        .Passthrough(flags, backing_id) => {
+            assert flags.contains(bfuser.flags.FopenFlags.FOPEN_PASSTHROUGH)
+            assert backing_id == wire
+        },
+        .Ordinary(flags) => {
+            let _ = flags
+            assert false
+        },
+    }
 }
 
 /// Build an ordinary typed open reply for this passthrough registration. The managed ID is
@@ -275,7 +409,12 @@ pub fn BackingId.open_reply(
     handle: bfuser.values.FileHandle,
     flags: bfuser.flags.FopenFlags,
 ) -> bfuser.filesystem.OpenReply {
-    bfuser.filesystem.OpenReply.passthrough(handle, flags, backing.wire())
+    let wire = backing.wire()
+    assert wire.raw == backing.raw()
+    let reply = bfuser.filesystem.OpenReply.passthrough(handle, flags, wire)
+    assert reply.handle == handle
+    assert_passthrough_mode(reply.mode(), wire)
+    reply
 }
 
 /// Build a create reply whose entry and open handle use this passthrough registration.
@@ -286,10 +425,17 @@ pub fn BackingId.create_reply(
     handle: bfuser.values.FileHandle,
     flags: bfuser.flags.FopenFlags,
 ) -> bfuser.filesystem.CreateReply {
-    bfuser.filesystem.CreateReply.passthrough(
+    let wire = backing.wire()
+    assert wire.raw == backing.raw()
+    let expected_generation = entry.generation
+    let reply = bfuser.filesystem.CreateReply.passthrough(
         move entry,
         handle,
         flags,
-        backing.wire(),
+        wire,
     )
+    assert reply.entry.generation == expected_generation
+    assert reply.opened.handle == handle
+    assert_passthrough_mode(reply.opened.mode(), wire)
+    reply
 }

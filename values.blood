@@ -46,20 +46,23 @@ pub enum FileType {
 /// for mknod; unrecognized type or high bits are invalid.
 pub fn FileType.from_linux_mode(raw_mode: u32) -> Option<FileType> {
     match raw_mode & 0xffff_f000 {
-        0 => .Some(.RegularFile),
+        0 | 0o100000 => .Some(.RegularFile),
         0o010000 => .Some(.NamedPipe),
         0o020000 => .Some(.CharDevice),
         0o040000 => .Some(.Directory),
         0o060000 => .Some(.BlockDevice),
-        0o100000 => .Some(.RegularFile),
         0o120000 => .Some(.Symlink),
         0o140000 => .Some(.Socket),
         _ => .None,
     }
 }
 
-pub fn FileType.to_linux_mode(kind: FileType) -> u32 {
-    match kind {
+/// Encodes a file type as the Linux `S_IFMT` bits used in mode words.
+pub fn FileType.to_linux_mode(kind: FileType) -> u32
+    ensures { mode => mode != 0 }
+    ensures { mode => (mode & 0xffff_f000) == mode }
+{
+    let result = match kind {
         .NamedPipe => 0o010000,
         .CharDevice => 0o020000,
         .BlockDevice => 0o060000,
@@ -68,6 +71,10 @@ pub fn FileType.to_linux_mode(kind: FileType) -> u32 {
         .Symlink => 0o120000,
         .Socket => 0o140000,
     }
+    assert result != 0
+    assert (result & 0xffff_f000) == result
+    assert FileType.from_linux_mode(result) == .Some(kind)
+    result
 }
 
 /// Time since the Unix epoch. Nanoseconds count forward from the signed whole second.
@@ -114,21 +121,38 @@ pub struct StatxAttr {
     pub attributes_mask: bfuser.flags.StatxAttributes,
 }
 
-pub fn StatxAttr.from_attr(move attr: FileAttr) -> StatxAttr {
-    StatxAttr {
+/// Start a statx reply with unknown birth time and no file attributes.
+pub fn StatxAttr.from_attr(move attr: FileAttr) -> StatxAttr
+    ensures { statx => statx.btime is .None }
+    ensures { statx => statx.attributes.bits == 0 }
+    ensures { statx => statx.attributes_mask.bits == 0 }
+{
+    let result = StatxAttr {
         attr: attr,
         btime: .None,
         attributes: bfuser.flags.StatxAttributes.empty(),
         attributes_mask: bfuser.flags.StatxAttributes.empty(),
     }
+    assert result.btime is .None
+    assert result.attributes.bits == 0
+    assert result.attributes_mask.bits == 0
+    result
 }
 
-pub fn StatxAttr.mask(value: StatxAttr) -> bfuser.flags.StatxMask {
+/// Advertise birth time only when it is present so kernels ignore unknown fields.
+pub fn StatxAttr.mask(value: StatxAttr) -> bfuser.flags.StatxMask
+    ensures { statx_mask =>
+        statx_mask.bits == (if value.btime is .Some(_) { 0x0fff } else { 0x07ff }) }
+{
     let basic = bfuser.flags.StatxMask.BASIC_STATS
-    if value.btime.is_some() {
-        return basic.union(bfuser.flags.StatxMask.BTIME)
+    assert basic.bits == 0x07ff
+    let result = if value.btime is .Some(_) {
+        basic.union(bfuser.flags.StatxMask.BTIME)
+    } else {
+        basic
     }
-    basic
+    assert result.contains(basic)
+    result
 }
 
 @derive(Copy, Eq)

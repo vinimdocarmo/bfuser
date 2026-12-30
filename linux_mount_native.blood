@@ -18,17 +18,25 @@ pub shareable extern service NativeMountSyscalls {
 priv const SC_PAGESIZE: i32 = 30
 
 priv fn cstr(value: str) -> std.ffi.CStr needs { std.mem.Arena } fails { std.os.Errno } {
+    assert value.len() <= std.u64.MAX - 1u64
     let out = try {
         std.ffi.CStr.from_str(value)?
     } catch {
         std.Malformed { .. } => fail std.os.Errno { code: std.os.EINVAL },
     };
+    assert out.len() == value.len()
     out
 }
 
-priv fn optional_cstr(value: Option<str>) -> Option<std.ffi.CStr> needs { std.mem.Arena } fails { std.os.Errno } {
+priv fn optional_cstr(
+    value: Option<str>,
+) -> Option<std.ffi.CStr> needs { std.mem.Arena } fails { std.os.Errno } {
     match value {
-        .Some(text) => .Some(cstr(text)?),
+        .Some(text) => {
+            let converted = cstr(text)?
+            assert converted.len() == text.len()
+            .Some(converted)
+        },
         .None => .None,
     }
 }
@@ -49,7 +57,14 @@ pub layer MountSyscalls.Native: MountSyscalls needs { NativeMountSyscalls } {
         if value <= 0 {
             fail std.os.Errno { code: std.os.EINVAL }
         }
-        value.to_u32()
+        if value > std.u32.MAX.to_i64() {
+            fail std.os.Errno { code: std.os.EINVAL }
+        }
+        assert value > 0
+        assert value <= std.u32.MAX.to_i64()
+        let page_bytes = value.to_u32()
+        assert page_bytes > 0
+        page_bytes
     }
 
     fn mount(
@@ -64,13 +79,16 @@ pub layer MountSyscalls.Native: MountSyscalls needs { NativeMountSyscalls } {
             let target_c = cstr(target)?
             let fstype_c = cstr(fstype)?
             let data_c = optional_cstr(data)?
-            let _ = NativeMountSyscalls.mount(
+            let flags_c = std.ffi.CULong.from_u64(flags)
+            assert std.ffi.CULong.to_u64(flags_c) == flags
+            let result_code = NativeMountSyscalls.mount(
                 source_c,
                 target_c,
                 fstype_c,
-                std.ffi.CULong.from_u64(flags),
+                flags_c,
                 data_c,
             )?
+            assert result_code == 0
             ()
         }
     }
@@ -78,7 +96,9 @@ pub layer MountSyscalls.Native: MountSyscalls needs { NativeMountSyscalls } {
     fn umount2(target: str, flags: i32) -> () fails { std.os.Errno } {
         provide { std.mem.Arena } {
             let target_c = cstr(target)?
-            let _ = NativeMountSyscalls.umount2(target_c, flags)?
+            assert target_c.len() == target.len()
+            let result_code = NativeMountSyscalls.umount2(target_c, flags)?
+            assert result_code == 0
             ()
         }
     }

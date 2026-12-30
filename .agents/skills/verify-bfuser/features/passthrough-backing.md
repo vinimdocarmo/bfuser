@@ -11,7 +11,7 @@ A user can mount the `passthrough` example over a caller-supplied backing file a
 
 ## How to get to it (user POV)
 
-- Probe prerequisites: `scripts/live/probe-fuse-passthrough.sh` (exit `0` supported, `2` not-applicable, `1` error).
+- Probe prerequisites: `scripts/live/probe-fuse-passthrough.sh [--device PATH]` (also honors `BFUSER_LIVE_DEV_FUSE`; exit `0` supported, `2` not-applicable, `1` error).
 - Run `bash examples/passthrough/smoke.sh`, `bash examples/passthrough/smoke.sh --async`, or `bash examples/passthrough/smoke.sh --auto-unmount --allow-root`.
 - Run `bash examples/passthrough_fork/smoke.sh`, with `--async` or `--auto-unmount --allow-root`.
 - Build and run directly: `blood build bfuser_example_passthrough.main -o <path>` then `<path> --mount-point <dir> --backing-file <path>`; the backing file is required and must be caller-supplied (no `/etc/profile` fallback). See [`examples/passthrough/README.md`](../../../../examples/passthrough/README.md) and [`examples/passthrough_fork/README.md`](../../../../examples/passthrough_fork/README.md).
@@ -28,8 +28,9 @@ Preconditions:
   Inside Docker the repo is `/work`, `$SCRATCH_ROOT` is `/tmp/bfuser-verify-scratch`, and `$BFUSER_VERIFY_EVIDENCE` is `/evidence`; keep backing files and scratch under container-local `/tmp`, never a macOS host bind mount.
 - Probe passthrough support first: `.agents/skills/verify-bfuser/scripts/control-bfuser capture --feature passthrough-backing --label probe -- bash scripts/live/probe-fuse-passthrough.sh`.
   - Exit `0` with stdout `probe: result=supported`: proceed to smokes.
-  - Exit `2` with `probe: result=unsupported`: record the passthrough paths `not-applicable` with the probe log; do not run or claim the smokes as passes.
+  - Exit `2` with `probe: result=unsupported` (with a `reason=...` suffix): record the passthrough paths `not-applicable` with the probe log; do not run or claim the smokes as passes.
   - Any other exit / `probe: result=error`: record `not-verified` and report the probe reason.
+  - Evidence lines inspected by the hosted lane are `probe: fuse_passthrough_offered=`, `probe: backing_open=`, and `probe: result=` (the probe log also records `init_offer` and `backing_close` for diagnostics).
 - Non-root `--auto-unmount`/`--allow-root` helper mounts on host GNU/Linux need active `user_allow_other` in `/etc/fuse.conf`. Use a fresh scratch root and backing file; stop and report blocked when neither host GNU/Linux nor the Docker lane is available.
 
 - **Probe prerequisites.** Run the probe capture above. Exit `0`; output contains `probe: result=supported` (evidence includes the INIT offer/ABI and backing_open/close results).
@@ -38,7 +39,7 @@ Preconditions:
 - **Managed AutoUnmount variant.** Run `... capture --feature passthrough-backing --label managed-auto -- bash examples/passthrough/smoke.sh --auto-unmount --allow-root`. Exit code `0`; same `passthrough smoke passed:` line through the helper `RootAndOwner` mount.
 - **Broker passthrough smoke.** Run `.agents/skills/verify-bfuser/scripts/control-bfuser capture --feature passthrough-backing --label forked -- bash examples/passthrough_fork/smoke.sh`. Exit code `0`; output ends with `passthrough_fork smoke passed: separate broker process, inherited device fd, concurrent reuse, backing bytes, release-close reopen, external unmount`. The harness checks the broker is a live child process of the server, observes reuse/fresh-registration counters, verifies backing bytes, and checks the broker does not survive server exit.
 - **Broker async/auto variants.** Run `... --label forked-async -- bash examples/passthrough_fork/smoke.sh --async` and `... --label forked-auto -- bash examples/passthrough_fork/smoke.sh --auto-unmount --allow-root`. Both exit `0` with the `passthrough_fork smoke passed:` line.
-- **Live backing tests.** As root run `control-bfuser capture --feature passthrough-backing --label live-tests -- blood test --no-color --show-output --engine native --tag live --skip-tag live-unprivileged linux_backing_live_tests.blood`. Exit code `0`; summary `failed=0` and both live backing tests pass. The hosted lane gates these behind the probe.
+- **Live backing tests.** As root run `control-bfuser capture --feature passthrough-backing --label live-tests -- blood test --no-color --show-output --engine native --tag live --skip-tag live-unprivileged linux_backing_live_tests.blood`. Exit code `0`; summary `failed=0` and both live backing tests pass (owned release/reuse and create-reply registration). These two tests run unconditionally in the root live selection before the probe; the probe gates only the six passthrough smoke rows.
 - **Proof.** Keep the probe log, smoke `passed:` lines, server/broker logs if copied, live test summary, and mount-table absence after teardown. `not-applicable` probe evidence is a valid recorded outcome, not a pass.
 
 ## Gotchas

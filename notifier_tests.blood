@@ -77,10 +77,7 @@ priv fn assert_reply_frame(
     assert actual.unique == expected.unique
     assert actual.error == expected.error
     assert actual.total_len == expected.total_len
-    assert actual.parts.len() == expected.parts.len()
-    for i in 0..actual.parts.len() {
-        assert actual.parts[i] == expected.parts[i]
-    }
+    assert actual.to_bytes() == expected.to_bytes()
 }
 
 priv fn notifier_init_frame(
@@ -138,7 +135,7 @@ test "notifier sends every notification record through the transport callback" {
     let sent: Vec<Vec<u8>> = []
     Notifier.poll(notifier, handle, { bytes => { sent.push(bytes.to_vec()); .Ok(()) } })?
     Notifier.inval_entry(notifier, parent, name, { bytes => { sent.push(bytes.to_vec()); .Ok(()) } })?
-    Notifier.inval_inode(notifier, parent, 100, 200, { bytes => { sent.push(bytes.to_vec()); .Ok(()) } })?
+    Notifier.inval_inode(notifier, parent, InodeInvalidateRange { offset: 100, length: 200 }, { bytes => { sent.push(bytes.to_vec()); .Ok(()) } })?
     Notifier.store(notifier, parent, 50, data, { bytes => { sent.push(bytes.to_vec()); .Ok(()) } })?
     Notifier.delete(notifier, parent, child, name, { bytes => { sent.push(bytes.to_vec()); .Ok(()) } })?
     Notifier.expire_entry(notifier, parent, name, { bytes => { sent.push(bytes.to_vec()); .Ok(()) } })?
@@ -173,7 +170,7 @@ test "unconditional notifications need no capability or ABI offer" {
     let sent: Vec<Vec<u8>> = []
     Notifier.poll(notifier, bfuser.filesystem.PollHandle { value: 1 }, { bytes => { sent.push(bytes.to_vec()); .Ok(()) } })?
     Notifier.inval_entry(notifier, parent, name, { bytes => { sent.push(bytes.to_vec()); .Ok(()) } })?
-    Notifier.inval_inode(notifier, parent, 0, -1, { bytes => { sent.push(bytes.to_vec()); .Ok(()) } })?
+    Notifier.inval_inode(notifier, parent, InodeInvalidateRange { offset: 0, length: -1 }, { bytes => { sent.push(bytes.to_vec()); .Ok(()) } })?
     Notifier.store(notifier, parent, 0, data, { bytes => { sent.push(bytes.to_vec()); .Ok(()) } })?
     Notifier.delete(notifier, parent, child, name, { bytes => { sent.push(bytes.to_vec()); .Ok(()) } })?
     assert sent.len() == 5
@@ -275,7 +272,7 @@ test "cache invalidations ignore kernel ENOENT and preserve other transport erro
     let data: Vec<u8> = [0xde, 0xad]
     Notifier.inval_entry(notifier, parent, name, enoent_transport)?
     Notifier.inval_entry(notifier, parent, name, not_found_transport)?
-    Notifier.inval_inode(notifier, parent, 0, -1, enoent_transport)?
+    Notifier.inval_inode(notifier, parent, InodeInvalidateRange { offset: 0, length: -1 }, enoent_transport)?
     Notifier.store(notifier, parent, 0, data, enoent_transport)?
     Notifier.delete(notifier, parent, child, name, enoent_transport)?
     Notifier.expire_entry(notifier, parent, name, enoent_transport)?
@@ -327,30 +324,18 @@ test "cache invalidations ignore kernel ENOENT and preserve other transport erro
 
 test "notifier preserves encoding failures and sends complete frames" {
     let sent: Vec<Vec<u8>> = []
-    let failed = try resolve(.Err(bfuser.protocol.EncodeError.NameTooLong), .Ignore)
-    let .Err(error) = failed else {
-        assert false
-        return
-    }
-    assert error == NotifierError.Encode(.NameTooLong)
-    assert error.errno() == bfuser.errno.Errno.EIO
+    let failed = map_encode_error(bfuser.protocol.EncodeError.NameTooLong)
+    assert failed == NotifierError.Encode(.NameTooLong)
+    assert failed.errno() == bfuser.errno.Errno.EIO
     assert sent.is_empty()
-    let message = try resolve(.Err(bfuser.protocol.EncodeError.MessageTooLarge), .Preserve)
-    let .Err(message_error) = message else {
-        assert false
-        return
-    }
-    assert message_error == NotifierError.Encode(.MessageTooLarge)
-    let entries = try resolve(.Err(bfuser.protocol.EncodeError.TooManyEntries), .Preserve)
-    let .Err(entries_error) = entries else {
-        assert false
-        return
-    }
-    assert entries_error == NotifierError.Encode(.TooManyEntries)
+    let message = map_encode_error(bfuser.protocol.EncodeError.MessageTooLarge)
+    assert message == NotifierError.Encode(.MessageTooLarge)
+    let entries = map_encode_error(bfuser.protocol.EncodeError.TooManyEntries)
+    assert entries == NotifierError.Encode(.TooManyEntries)
 
+    let notifier = Notifier.new(expire_resend_offer(), .Some(version(7, 47)))
     let expected = bfuser.protocol.encode_notification(.Resend)?.to_bytes()
-    let prepared = resolve(try bfuser.protocol.encode_notification(.Resend), .Preserve)?
-    deliver_callback(move prepared, { bytes => { sent.push(bytes.to_vec()); .Ok(()) } })?
+    Notifier.resend(notifier, { bytes => { sent.push(bytes.to_vec()); .Ok(()) } })?
     assert sent.len() == 1
     assert sent[0] == expected
     assert NotifierError.Transport(std.sys.io(.NotFound, "transport")).errno() == bfuser.errno.Errno.ENOENT
@@ -374,13 +359,13 @@ test "notifier from KernelConfig uses the kernel offer and offered ABI" {
     expect_unsupported(try Notifier.prune(notifier, nodes, send_ok))
 }
 
-test "notifier clones keep gates and PollNotifier retains handle, clones, and consumes on notify" {
+test "notifier copies keep gates and PollNotifier retains handle, copies, and consumes on notify" {
     let original = Notifier.new(bfuser.flags.InitFlags.FUSE_HAS_RESEND, .Some(version(7, 44)))
-    let retained = original.clone()
+    let retained = original
     let handle = bfuser.filesystem.PollHandle { value: 0x99 }
     let poll = PollNotifier.new(handle, retained)
     assert poll.handle() == handle
-    let copy = poll.clone()
+    let copy = poll
     assert copy.handle() == handle
     let sent: Vec<Vec<u8>> = []
     poll.notify({ bytes => { sent.push(bytes.to_vec()); .Ok(()) } })?
@@ -390,7 +375,7 @@ test "notifier clones keep gates and PollNotifier retains handle, clones, and co
     assert sent[0] == expected
     assert sent[1] == expected
 
-    Notifier.resend(original.clone(), { bytes => { sent.push(bytes.to_vec()); .Ok(()) } })?
+    Notifier.resend(original, { bytes => { sent.push(bytes.to_vec()); .Ok(()) } })?
     Notifier.inc_epoch(retained, { bytes => { sent.push(bytes.to_vec()); .Ok(()) } })?
     assert sent.len() == 4
     assert sent[2] == bfuser.protocol.encode_notification(.Resend)?.to_bytes()
@@ -413,7 +398,7 @@ test "connection notifier sends every notification frame through Connection with
     provide { bfuser.session.Connection.Scripted(Shared.share(state)) } {
         Notifier.poll_connection(notifier, handle)?
         Notifier.inval_entry_connection(notifier, parent, name)?
-        Notifier.inval_inode_connection(notifier, parent, 100, 200)?
+        Notifier.inval_inode_connection(notifier, parent, InodeInvalidateRange { offset: 100, length: 200 })?
         Notifier.store_connection(notifier, parent, 50, data)?
         Notifier.delete_connection(notifier, parent, child, name)?
         Notifier.expire_entry_connection(notifier, parent, name)?
@@ -437,9 +422,15 @@ test "connection notifier sends every notification frame through Connection with
     assert_reply_frame(sent[8], bfuser.protocol.encode_notification(.Resend)?)
     assert_reply_frame(sent[9], bfuser.protocol.encode_notification(.Poll(handle))?)
 
-    // Payload-bearing notifications stay header plus payload parts, not one flattened part.
+    // Name and STORE bytes each get a separate borrowed iovec.
     assert sent[0].parts.len() == 2
-    assert sent[3].parts.len() == 2
+    assert sent[1].parts.len() == 4
+    assert sent[1].parts[2] == name
+    assert sent[1].parts[3] == [0]
+    assert sent[3].parts.len() == 3
+    assert sent[3].parts[2] == data
+    assert sent[4].parts.len() == 4
+    assert sent[5].parts.len() == 4
     assert sent[7].parts.len() == 2
 }
 
@@ -459,7 +450,7 @@ test "connection notifier ignores native ENOENT for cache records and preserves 
 
     provide { bfuser.session.Connection.Scripted(Shared.share(state)) } {
         Notifier.inval_entry_connection(notifier, parent, name)?
-        Notifier.inval_inode_connection(notifier, parent, 0, -1)?
+        Notifier.inval_inode_connection(notifier, parent, InodeInvalidateRange { offset: 0, length: -1 })?
         Notifier.store_connection(notifier, parent, 0, data)?
         Notifier.delete_connection(notifier, parent, child, name)?
         Notifier.expire_entry_connection(notifier, parent, name)?
@@ -533,6 +524,11 @@ test "notifier metadata from a negotiated session uses the kernel offer and offe
         assert step == .Ready
     }
 
+    assert Notifier.from_session(session) is .None
+    provide { bfuser.session.Connection.Memory(link.state()), std.sys.Stdio.Null } {
+        assert bfuser.session.Session.flush_replies(session).sent == 1
+    }
+
     let negotiated = bfuser.session.Session.negotiated(session)
     let .Some(view) = negotiated else { assert false; return }
     assert !view.negotiated.contains(bfuser.flags.InitFlags.FUSE_HAS_EXPIRE_ONLY)
@@ -554,8 +550,222 @@ test "notifier metadata from a negotiated session uses the kernel offer and offe
     }
 
     let sent = link.sent_frames()
-    assert sent.len() == 3
-    assert_reply_frame(sent[0], bfuser.protocol.encode_notification(.ExpireEntry { parent: root, name: name.clone() })?)
-    assert_reply_frame(sent[1], bfuser.protocol.encode_notification(.Resend)?)
-    assert_reply_frame(sent[2], bfuser.protocol.encode_notification(.IncEpoch)?)
+    assert sent.len() == 4
+    assert sent[0].unique.value == 700
+    assert_reply_frame(sent[1], bfuser.protocol.encode_notification(.ExpireEntry { parent: root, name: name.clone() })?)
+    assert_reply_frame(sent[2], bfuser.protocol.encode_notification(.Resend)?)
+    assert_reply_frame(sent[3], bfuser.protocol.encode_notification(.IncEpoch)?)
+}
+
+test "session notifier enforces the configured connection payload budget" {
+    let link = bfuser.session.MemoryConnection.new()
+    defer link.release()
+    let limits = bfuser.filesystem.SessionLimits {
+        notification_bytes_max: 288,
+        ..bfuser.filesystem.SessionLimits.default()
+    }
+    let session = bfuser.session.Session.new_with_owner_limits(71, 1000, limits)?
+    defer session.release()
+    provide { bfuser.session.SyncFilesystem.Default } {
+        let step = bfuser.session.Session.handshake_frame(
+            session,
+            notifier_init_frame(701, 7, 47, bfuser.flags.InitFlags.empty()),
+            notifier_init_options(),
+        )?
+        assert step == .Ready
+    }
+    provide { bfuser.session.Connection.Memory(link.state()), std.sys.Stdio.Null } {
+        assert bfuser.session.Session.flush_replies(session).sent == 1
+        let .Some(notifier) = Notifier.from_session(session) else { assert false; return }
+        let data: [u8; 265] = [0xaa; 265]
+        let ino = bfuser.values.INodeNo.ROOT
+        Notifier.store_connection(notifier, ino, 0, data[0..264])?
+        let refused = try Notifier.store_connection(notifier, ino, 0, data[0..265])
+        assert refused.err() == .Some(NotifierError.Encode(.MessageTooLarge))
+    }
+    let sent = link.sent_frames()
+    assert sent.len() == 2
+    assert sent[1].total_len == 304
+    assert sent[1].parts[2].len() == 264
+}
+
+priv fn send_frame_nonempty(bytes: [u8]) -> Result<(), std.sys.IoError> {
+    if bytes.len() < 16 {
+        return .Err(std.sys.io(.Invalid, "short notification"))
+    }
+    if bytes.len() > NOTIFICATION_FRAME_BYTES_MAX {
+        return .Err(std.sys.io(.Invalid, "oversized notification"))
+    }
+    let total = std.bytes.load_u32_le(bytes, 0).to_u64()
+    if total != bytes.len() {
+        return .Err(std.sys.io(.Invalid, "length mismatch"))
+    }
+    let unique = std.bytes.load_u64_le(bytes, 8)
+    if unique != 0 {
+        return .Err(std.sys.io(.Invalid, "nonzero unique"))
+    }
+    .Ok(())
+}
+
+@budget(max_heap_allocs: 0)
+priv fn notification_callback_no_alloc(
+    notifier: Notifier,
+    handle: bfuser.filesystem.PollHandle,
+    parent: bfuser.values.INodeNo,
+    child: bfuser.values.INodeNo,
+    name: [u8],
+    data: [u8],
+    inos: [bfuser.values.INodeNo],
+) -> bool fails { NotifierError } {
+    Notifier.poll(notifier, handle, send_frame_nonempty)?
+    Notifier.inval_entry(notifier, parent, name, send_frame_nonempty)?
+    Notifier.inval_inode(notifier, parent, InodeInvalidateRange { offset: 100, length: 200 }, send_frame_nonempty)?
+    Notifier.store(notifier, parent, 50, data, send_frame_nonempty)?
+    Notifier.delete(notifier, parent, child, name, send_frame_nonempty)?
+    Notifier.expire_entry(notifier, parent, name, send_frame_nonempty)?
+    Notifier.inc_epoch(notifier, send_frame_nonempty)?
+    Notifier.prune(notifier, inos, send_frame_nonempty)?
+    Notifier.resend(notifier, send_frame_nonempty)?
+
+    let refused = Notifier.new(bfuser.flags.InitFlags.empty(), .None)
+    let expire_refused = try Notifier.expire_entry(refused, parent, name, send_frame_nonempty)
+    match expire_refused {
+        .Err(error) => {
+            if error != NotifierError.Unsupported { return false }
+        },
+        .Ok(()) => return false,
+    }
+    let resend_refused = try Notifier.resend(refused, send_frame_nonempty)
+    match resend_refused {
+        .Err(error) => {
+            if error != NotifierError.Unsupported { return false }
+        },
+        .Ok(()) => return false,
+    }
+    let epoch_refused = try Notifier.inc_epoch(refused, send_frame_nonempty)
+    match epoch_refused {
+        .Err(error) => {
+            if error != NotifierError.Unsupported { return false }
+        },
+        .Ok(()) => return false,
+    }
+    let prune_refused = try Notifier.prune(refused, inos, send_frame_nonempty)
+    match prune_refused {
+        .Err(error) => {
+            if error != NotifierError.Unsupported { return false }
+        },
+        .Ok(()) => return false,
+    }
+    true
+}
+
+@derive(Copy)
+priv struct NoAllocSinkState {
+    sent: u64 = 0,
+    last_total: u32 = 0,
+}
+
+priv layer NoAllocConnection(
+    move state: std.sync.Shared<std.sync.Mutex<NoAllocSinkState>>,
+): bfuser.session.Connection {
+    fn receive() -> bfuser.session.Incoming fails { bfuser.errno.Errno } {
+        .Disconnected
+    }
+
+    fn send(move frame: bfuser.protocol.ReplyFrame) fails { bfuser.errno.Errno } {
+        let _ = frame
+        fail bfuser.errno.Errno.ENOSYS
+    }
+
+    fn send_encoded(
+        route: u64,
+        frame: bfuser.protocol.EncodedFrame,
+    ) fails { bfuser.errno.Errno } {
+        let _ = route
+        let count = frame.part_count()
+        let views = frame.parts()
+        assert count >= 1u64
+        assert views.len() == count
+        assert views[0].len() == 16u64
+        std.sync.Shared.with_mutex(state, { mut sink =>
+            sink.sent += 1u64
+            sink.last_total = frame.total_len
+        })
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn notification_connection_no_alloc(
+    notifier: Notifier,
+    handle: bfuser.filesystem.PollHandle,
+    parent: bfuser.values.INodeNo,
+    child: bfuser.values.INodeNo,
+    name: [u8],
+    data: [u8],
+    inos: [bfuser.values.INodeNo],
+) -> bool needs { bfuser.session.Connection } fails { NotifierError } {
+    Notifier.poll_connection(notifier, handle)?
+    Notifier.inval_entry_connection(notifier, parent, name)?
+    Notifier.inval_inode_connection(notifier, parent, InodeInvalidateRange { offset: 100, length: 200 })?
+    Notifier.store_connection(notifier, parent, 50, data)?
+    Notifier.delete_connection(notifier, parent, child, name)?
+    Notifier.expire_entry_connection(notifier, parent, name)?
+    Notifier.inc_epoch_connection(notifier)?
+    Notifier.prune_connection(notifier, inos)?
+    Notifier.resend_connection(notifier)?
+    let wrapped = PollNotifier.new(handle, notifier)
+    wrapped.notify_connection()?
+    true
+}
+
+test "notification callback hot path performs no heap allocations after initialization" {
+    let notifier = Notifier.new(expire_resend_offer(), .Some(version(7, 47)))
+    let handle = bfuser.filesystem.PollHandle { value: 0x4321 }
+    let parent = bfuser.values.INodeNo { value: 0x42 }
+    let child = bfuser.values.INodeNo { value: 0x43 }
+    let name: Vec<u8> = [0x61, 0x62, 0x63]
+    let data: Vec<u8> = [0xde, 0xad, 0xbe, 0xef]
+    let inos: Vec<bfuser.values.INodeNo> = [parent, child]
+    let before = std.perf.heap_allocs()
+    let ok = notification_callback_no_alloc(
+        notifier,
+        handle,
+        parent,
+        child,
+        name,
+        data,
+        inos,
+    )?
+    let after = std.perf.heap_allocs()
+    assert ok
+    assert after == before
+}
+
+test "notification connection hot path performs no heap allocations after initialization" {
+    let sink_state = std.sync.Shared.new_mutex(NoAllocSinkState {})
+    defer std.sync.Shared.release_mutex(move sink_state)
+    let notifier = Notifier.new(expire_resend_offer(), .Some(version(7, 47)))
+    let handle = bfuser.filesystem.PollHandle { value: 0x4321 }
+    let parent = bfuser.values.INodeNo { value: 0x42 }
+    let child = bfuser.values.INodeNo { value: 0x43 }
+    let name: Vec<u8> = [0x61, 0x62, 0x63]
+    let data: Vec<u8> = [0xde, 0xad, 0xbe, 0xef]
+    let inos: Vec<bfuser.values.INodeNo> = [parent, child]
+    provide { NoAllocConnection(Shared.share(sink_state)) } {
+        let before = std.perf.heap_allocs()
+        let ok = notification_connection_no_alloc(
+            notifier,
+            handle,
+            parent,
+            child,
+            name,
+            data,
+            inos,
+        )?
+        let after = std.perf.heap_allocs()
+        assert ok
+        assert after == before
+    }
+    let sent = std.sync.Shared.with_mutex(sink_state, { state => state.sent })
+    assert sent == 10u64
 }

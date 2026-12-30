@@ -3,115 +3,366 @@ namespace bfuser.session
 /// Session-facing synchronous filesystem API. Each reply-taking callback owns a typed
 /// request-bound reply token that it completes inline or moves to deferred work.
 pub service SyncFilesystem {
-    fn init(req: bfuser.filesystem.RequestContext, mut config: bfuser.filesystem.KernelConfig) -> () fails { bfuser.filesystem.InitError } {}
+    fn init(
+        req: bfuser.filesystem.RequestContext,
+        mut config: bfuser.filesystem.KernelConfig,
+    ) -> () fails { bfuser.filesystem.InitError } {}
     fn destroy() -> () {}
-    fn interrupt(req: bfuser.filesystem.RequestContext, target: bfuser.values.RequestId) -> () fails { bfuser.errno.Errno } { fail bfuser.errno.Errno.ENOSYS }
-    fn forget(req: bfuser.filesystem.RequestContext, node: bfuser.filesystem.Forget) -> () {}
-    fn batch_forget(req: bfuser.filesystem.RequestContext, nodes: [bfuser.filesystem.Forget]) -> () {
+    fn interrupt(
+        req: bfuser.filesystem.RequestContext,
+        target: bfuser.values.RequestId,
+    ) -> () fails { bfuser.errno.Errno } { fail bfuser.errno.Errno.ENOSYS }
+    fn forget(request: bfuser.filesystem.RequestContext, node: bfuser.filesystem.Forget) -> () {}
+    fn batch_forget(
+        req: bfuser.filesystem.RequestContext,
+        nodes: [bfuser.filesystem.Forget],
+    ) -> () {
         for node in nodes {
             SyncFilesystem.forget(req, node)
         }
     }
-    fn lookup(req: bfuser.filesystem.RequestContext, parent: bfuser.values.INodeNo, name: [u8], move reply: Reply<bfuser.filesystem.EntryReply>) -> () {
-        let _ = reply.error(bfuser.errno.Errno.ENOSYS)
+    fn lookup(
+        req: bfuser.filesystem.RequestContext,
+        parent: bfuser.values.INodeNo,
+        name: [u8],
+        move reply: Reply<bfuser.filesystem.EntryReply>,
+    ) -> () {
+        let errored = reply.error(bfuser.errno.Errno.ENOSYS)
+        assert errored
     }
-    fn getattr(req: bfuser.filesystem.RequestContext, ino: bfuser.values.INodeNo, handle: Option<bfuser.values.FileHandle>, move reply: Reply<bfuser.filesystem.AttrReply>) -> () {
-        let _ = reply.error(bfuser.errno.Errno.ENOSYS)
+    fn getattr(
+        req: bfuser.filesystem.RequestContext,
+        ino: bfuser.values.INodeNo,
+        handle: Option<bfuser.values.FileHandle>,
+        move reply: Reply<bfuser.filesystem.AttrReply>,
+    ) -> () {
+        let errored = reply.error(bfuser.errno.Errno.ENOSYS)
+        assert errored
     }
-    fn statx(req: bfuser.filesystem.RequestContext, ino: bfuser.values.INodeNo, handle: Option<bfuser.values.FileHandle>, mask: bfuser.flags.StatxMask, move reply: Reply<bfuser.filesystem.StatxReply>) -> () {
-        let _ = reply.error(bfuser.errno.Errno.ENOSYS)
+    fn statx(
+        req: bfuser.filesystem.RequestContext,
+        ino: bfuser.values.INodeNo,
+        handle: Option<bfuser.values.FileHandle>,
+        mask: bfuser.flags.StatxMask,
+        move reply: Reply<bfuser.filesystem.StatxReply>,
+    ) -> () {
+        let errored = reply.error(bfuser.errno.Errno.ENOSYS)
+        assert errored
     }
-    fn setattr(req: bfuser.filesystem.RequestContext, ino: bfuser.values.INodeNo, handle: Option<bfuser.values.FileHandle>, changes: bfuser.values.SetAttr, kill_suid_gid: bool, move reply: Reply<bfuser.filesystem.AttrReply>) -> () {
-        let _ = reply.error(bfuser.errno.Errno.ENOSYS)
+    fn setattr(
+        req: bfuser.filesystem.RequestContext,
+        ino: bfuser.values.INodeNo,
+        handle: Option<bfuser.values.FileHandle>,
+        changes: bfuser.values.SetAttr,
+        kill_suid_gid: bool,
+        move reply: Reply<bfuser.filesystem.AttrReply>,
+    ) -> () {
+        let errored = reply.error(bfuser.errno.Errno.ENOSYS)
+        assert errored
     }
-    fn readlink(req: bfuser.filesystem.RequestContext, ino: bfuser.values.INodeNo, move reply: Reply<bfuser.filesystem.DataReply>) -> () {
-        let _ = reply.error(bfuser.errno.Errno.ENOSYS)
+    fn readlink(
+        req: bfuser.filesystem.RequestContext,
+        ino: bfuser.values.INodeNo,
+        move reply: Reply<bfuser.filesystem.DataReply>,
+    ) -> () {
+        let errored = reply.error(bfuser.errno.Errno.ENOSYS)
+        assert errored
     }
-    fn mknod(req: bfuser.filesystem.RequestContext, creation: bfuser.filesystem.Creation, name: [u8], kind: bfuser.values.FileType, rdev: u32, move reply: Reply<bfuser.filesystem.EntryReply>) -> () {
-        let _ = reply.error(bfuser.errno.Errno.ENOSYS)
+    fn mknod(
+        req: bfuser.filesystem.RequestContext,
+        creation: bfuser.filesystem.Creation,
+        name: [u8],
+        kind: bfuser.values.FileType,
+        rdev: u32,
+        move reply: Reply<bfuser.filesystem.EntryReply>,
+    ) -> () {
+        let errored = reply.error(bfuser.errno.Errno.ENOSYS)
+        assert errored
     }
-    fn mkdir(req: bfuser.filesystem.RequestContext, creation: bfuser.filesystem.Creation, name: [u8], move reply: Reply<bfuser.filesystem.EntryReply>) -> () {
-        let _ = reply.error(bfuser.errno.Errno.ENOSYS)
+    fn mkdir(
+        req: bfuser.filesystem.RequestContext,
+        creation: bfuser.filesystem.Creation,
+        name: [u8],
+        move reply: Reply<bfuser.filesystem.EntryReply>,
+    ) -> () {
+        let errored = reply.error(bfuser.errno.Errno.ENOSYS)
+        assert errored
     }
-    fn unlink(req: bfuser.filesystem.RequestContext, parent: bfuser.values.INodeNo, name: [u8], move reply: Reply<()>) -> () {
-        let _ = reply.error(bfuser.errno.Errno.ENOSYS)
+    fn unlink(
+        req: bfuser.filesystem.RequestContext,
+        parent: bfuser.values.INodeNo,
+        name: [u8],
+        move reply: Reply<()>,
+    ) -> () {
+        let errored = reply.error(bfuser.errno.Errno.ENOSYS)
+        assert errored
     }
-    fn rmdir(req: bfuser.filesystem.RequestContext, parent: bfuser.values.INodeNo, name: [u8], move reply: Reply<()>) -> () {
-        let _ = reply.error(bfuser.errno.Errno.ENOSYS)
+    fn rmdir(
+        req: bfuser.filesystem.RequestContext,
+        parent: bfuser.values.INodeNo,
+        name: [u8],
+        move reply: Reply<()>,
+    ) -> () {
+        let errored = reply.error(bfuser.errno.Errno.ENOSYS)
+        assert errored
     }
-    fn symlink(req: bfuser.filesystem.RequestContext, parent: bfuser.values.INodeNo, name: [u8], target: [u8], owner: bfuser.values.Owner, security_contexts: [bfuser.filesystem.SecurityContext], move reply: Reply<bfuser.filesystem.EntryReply>) -> () {
-        let _ = reply.error(bfuser.errno.Errno.EPERM)
+    fn symlink(
+        req: bfuser.filesystem.RequestContext,
+        parent: bfuser.values.INodeNo,
+        name: [u8],
+        target: [u8],
+        owner: bfuser.values.Owner,
+        security_contexts: [bfuser.filesystem.SecurityContext],
+        move reply: Reply<bfuser.filesystem.EntryReply>,
+    ) -> () {
+        let errored = reply.error(bfuser.errno.Errno.EPERM)
+        assert errored
     }
-    fn rename(req: bfuser.filesystem.RequestContext, parent: bfuser.values.INodeNo, name: [u8], new_parent: bfuser.values.INodeNo, new_name: [u8], flags: bfuser.flags.RenameFlags, owner: Option<bfuser.values.Owner>, move reply: Reply<()>) -> () {
-        let _ = reply.error(bfuser.errno.Errno.ENOSYS)
+    fn rename(
+        req: bfuser.filesystem.RequestContext,
+        parent: bfuser.values.INodeNo,
+        name: [u8],
+        new_parent: bfuser.values.INodeNo,
+        new_name: [u8],
+        flags: bfuser.flags.RenameFlags,
+        owner: Option<bfuser.values.Owner>,
+        move reply: Reply<()>,
+    ) -> () {
+        let errored = reply.error(bfuser.errno.Errno.ENOSYS)
+        assert errored
     }
-    fn link(req: bfuser.filesystem.RequestContext, ino: bfuser.values.INodeNo, new_parent: bfuser.values.INodeNo, new_name: [u8], move reply: Reply<bfuser.filesystem.EntryReply>) -> () {
-        let _ = reply.error(bfuser.errno.Errno.EPERM)
+    fn link(
+        req: bfuser.filesystem.RequestContext,
+        ino: bfuser.values.INodeNo,
+        new_parent: bfuser.values.INodeNo,
+        new_name: [u8],
+        move reply: Reply<bfuser.filesystem.EntryReply>,
+    ) -> () {
+        let errored = reply.error(bfuser.errno.Errno.EPERM)
+        assert errored
     }
-    fn create(req: bfuser.filesystem.RequestContext, creation: bfuser.filesystem.Creation, name: [u8], flags: bfuser.flags.OpenFlags, kill_suid_gid: bool, move reply: Reply<bfuser.filesystem.CreateReply>) -> () {
-        let _ = reply.error(bfuser.errno.Errno.ENOSYS)
+    fn create(
+        req: bfuser.filesystem.RequestContext,
+        creation: bfuser.filesystem.Creation,
+        name: [u8],
+        flags: bfuser.flags.OpenFlags,
+        kill_suid_gid: bool,
+        move reply: Reply<bfuser.filesystem.CreateReply>,
+    ) -> () {
+        let errored = reply.error(bfuser.errno.Errno.ENOSYS)
+        assert errored
     }
-    fn tmpfile(req: bfuser.filesystem.RequestContext, creation: bfuser.filesystem.Creation, flags: bfuser.flags.OpenFlags, kill_suid_gid: bool, move reply: Reply<bfuser.filesystem.CreateReply>) -> () {
-        let _ = reply.error(bfuser.errno.Errno.ENOSYS)
+    fn tmpfile(
+        req: bfuser.filesystem.RequestContext,
+        creation: bfuser.filesystem.Creation,
+        flags: bfuser.flags.OpenFlags,
+        kill_suid_gid: bool,
+        move reply: Reply<bfuser.filesystem.CreateReply>,
+    ) -> () {
+        let errored = reply.error(bfuser.errno.Errno.ENOSYS)
+        assert errored
     }
-    fn open(req: bfuser.filesystem.RequestContext, ino: bfuser.values.INodeNo, flags: bfuser.flags.OpenFlags, kill_suid_gid: bool, move reply: Reply<bfuser.filesystem.OpenReply>) -> () {
-        let _ = reply.complete(bfuser.filesystem.OpenReply.STATELESS)
+    fn open(
+        req: bfuser.filesystem.RequestContext,
+        ino: bfuser.values.INodeNo,
+        flags: bfuser.flags.OpenFlags,
+        kill_suid_gid: bool,
+        move reply: Reply<bfuser.filesystem.OpenReply>,
+    ) -> () {
+        let completed = reply.complete(bfuser.filesystem.OpenReply.STATELESS)
+        assert completed
     }
-    fn read(req: bfuser.filesystem.RequestContext, file: bfuser.filesystem.FilePosition, size: u32, flags: bfuser.flags.OpenFlags, lock_owner: Option<bfuser.values.LockOwner>, move reply: Reply<bfuser.filesystem.DataReply>) -> () {
-        let _ = reply.error(bfuser.errno.Errno.ENOSYS)
+    fn read(
+        req: bfuser.filesystem.RequestContext,
+        file: bfuser.filesystem.FilePosition,
+        size: u32,
+        flags: bfuser.flags.OpenFlags,
+        lock_owner: Option<bfuser.values.LockOwner>,
+        move reply: Reply<bfuser.filesystem.DataReply>,
+    ) -> () {
+        let errored = reply.error(bfuser.errno.Errno.ENOSYS)
+        assert errored
     }
-    fn write(req: bfuser.filesystem.RequestContext, file: bfuser.filesystem.FilePosition, data: [u8], write_flags: bfuser.flags.WriteFlags, flags: bfuser.flags.OpenFlags, lock_owner: Option<bfuser.values.LockOwner>, move reply: Reply<bfuser.filesystem.WriteReply>) -> () {
-        let _ = reply.error(bfuser.errno.Errno.ENOSYS)
+    fn write(
+        req: bfuser.filesystem.RequestContext,
+        file: bfuser.filesystem.FilePosition,
+        data: [u8],
+        write_flags: bfuser.flags.WriteFlags,
+        flags: bfuser.flags.OpenFlags,
+        lock_owner: Option<bfuser.values.LockOwner>,
+        move reply: Reply<bfuser.filesystem.WriteReply>,
+    ) -> () {
+        let errored = reply.error(bfuser.errno.Errno.ENOSYS)
+        assert errored
     }
-    fn flush(req: bfuser.filesystem.RequestContext, ino: bfuser.values.INodeNo, handle: bfuser.values.FileHandle, lock_owner: bfuser.values.LockOwner, move reply: Reply<()>) -> () {
-        let _ = reply.error(bfuser.errno.Errno.ENOSYS)
+    fn flush(
+        req: bfuser.filesystem.RequestContext,
+        ino: bfuser.values.INodeNo,
+        handle: bfuser.values.FileHandle,
+        lock_owner: bfuser.values.LockOwner,
+        move reply: Reply<()>,
+    ) -> () {
+        let errored = reply.error(bfuser.errno.Errno.ENOSYS)
+        assert errored
     }
-    fn release(req: bfuser.filesystem.RequestContext, ino: bfuser.values.INodeNo, handle: bfuser.values.FileHandle, flags: bfuser.flags.OpenFlags, lock_owner: Option<bfuser.values.LockOwner>, flush: bool, move reply: Reply<()>) -> () {
-        let _ = reply.complete(())
+    fn release(
+        req: bfuser.filesystem.RequestContext,
+        ino: bfuser.values.INodeNo,
+        handle: bfuser.values.FileHandle,
+        flags: bfuser.flags.OpenFlags,
+        lock_owner: Option<bfuser.values.LockOwner>,
+        flush: bool,
+        move reply: Reply<()>,
+    ) -> () {
+        let completed = reply.complete(())
+        assert completed
     }
-    fn fsync(req: bfuser.filesystem.RequestContext, ino: bfuser.values.INodeNo, handle: bfuser.values.FileHandle, datasync: bool, move reply: Reply<()>) -> () {
-        let _ = reply.error(bfuser.errno.Errno.ENOSYS)
+    fn fsync(
+        req: bfuser.filesystem.RequestContext,
+        ino: bfuser.values.INodeNo,
+        handle: bfuser.values.FileHandle,
+        datasync: bool,
+        move reply: Reply<()>,
+    ) -> () {
+        let errored = reply.error(bfuser.errno.Errno.ENOSYS)
+        assert errored
     }
-    fn opendir(req: bfuser.filesystem.RequestContext, ino: bfuser.values.INodeNo, flags: bfuser.flags.OpenFlags, move reply: Reply<bfuser.filesystem.OpenReply>) -> () {
-        let _ = reply.complete(bfuser.filesystem.OpenReply.STATELESS)
+    fn opendir(
+        req: bfuser.filesystem.RequestContext,
+        ino: bfuser.values.INodeNo,
+        flags: bfuser.flags.OpenFlags,
+        move reply: Reply<bfuser.filesystem.OpenReply>,
+    ) -> () {
+        let completed = reply.complete(bfuser.filesystem.OpenReply.STATELESS)
+        assert completed
     }
-    fn readdir(req: bfuser.filesystem.RequestContext, dir: bfuser.filesystem.DirectoryPosition, size: u32, move reply: Reply<bfuser.filesystem.DirectoryReply>) -> () {
-        let _ = reply.error(bfuser.errno.Errno.ENOSYS)
+    fn readdir(
+        req: bfuser.filesystem.RequestContext,
+        dir: bfuser.filesystem.DirectoryPosition,
+        size: u32,
+        move reply: Reply<bfuser.filesystem.DirectoryReply>,
+    ) -> () {
+        let errored = reply.error(bfuser.errno.Errno.ENOSYS)
+        assert errored
     }
-    fn readdirplus(req: bfuser.filesystem.RequestContext, dir: bfuser.filesystem.DirectoryPosition, size: u32, move reply: Reply<bfuser.filesystem.DirectoryPlusReply>) -> () {
-        let _ = reply.error(bfuser.errno.Errno.ENOSYS)
+    fn readdirplus(
+        req: bfuser.filesystem.RequestContext,
+        dir: bfuser.filesystem.DirectoryPosition,
+        size: u32,
+        move reply: Reply<bfuser.filesystem.DirectoryPlusReply>,
+    ) -> () {
+        let errored = reply.error(bfuser.errno.Errno.ENOSYS)
+        assert errored
     }
-    fn releasedir(req: bfuser.filesystem.RequestContext, ino: bfuser.values.INodeNo, handle: bfuser.values.FileHandle, flags: bfuser.flags.OpenFlags, move reply: Reply<()>) -> () {
-        let _ = reply.complete(())
+    fn releasedir(
+        req: bfuser.filesystem.RequestContext,
+        ino: bfuser.values.INodeNo,
+        handle: bfuser.values.FileHandle,
+        flags: bfuser.flags.OpenFlags,
+        move reply: Reply<()>,
+    ) -> () {
+        let completed = reply.complete(())
+        assert completed
     }
-    fn fsyncdir(req: bfuser.filesystem.RequestContext, ino: bfuser.values.INodeNo, handle: bfuser.values.FileHandle, datasync: bool, move reply: Reply<()>) -> () {
-        let _ = reply.error(bfuser.errno.Errno.ENOSYS)
+    fn fsyncdir(
+        req: bfuser.filesystem.RequestContext,
+        ino: bfuser.values.INodeNo,
+        handle: bfuser.values.FileHandle,
+        datasync: bool,
+        move reply: Reply<()>,
+    ) -> () {
+        let errored = reply.error(bfuser.errno.Errno.ENOSYS)
+        assert errored
     }
-    fn statfs(req: bfuser.filesystem.RequestContext, ino: bfuser.values.INodeNo, move reply: Reply<bfuser.filesystem.StatfsReply>) -> () {
-        let _ = reply.complete(bfuser.filesystem.StatfsReply {})
+    fn statfs(
+        req: bfuser.filesystem.RequestContext,
+        ino: bfuser.values.INodeNo,
+        move reply: Reply<bfuser.filesystem.StatfsReply>,
+    ) -> () {
+        let completed = reply.complete(bfuser.filesystem.StatfsReply {})
+        assert completed
     }
-    fn access(req: bfuser.filesystem.RequestContext, ino: bfuser.values.INodeNo, mask: bfuser.flags.AccessFlags, move reply: Reply<()>) -> () {
-        let _ = reply.error(bfuser.errno.Errno.ENOSYS)
+    fn access(
+        req: bfuser.filesystem.RequestContext,
+        ino: bfuser.values.INodeNo,
+        mask: bfuser.flags.AccessFlags,
+        move reply: Reply<()>,
+    ) -> () {
+        let errored = reply.error(bfuser.errno.Errno.ENOSYS)
+        assert errored
     }
-    fn setxattr(req: bfuser.filesystem.RequestContext, ino: bfuser.values.INodeNo, name: [u8], value: [u8], flags: bfuser.flags.XattrFlags, kill_sgid: bool, move reply: Reply<()>) -> () {
-        let _ = reply.error(bfuser.errno.Errno.ENOSYS)
+    fn setxattr(
+        req: bfuser.filesystem.RequestContext,
+        ino: bfuser.values.INodeNo,
+        name: [u8],
+        value: [u8],
+        flags: bfuser.flags.XattrFlags,
+        kill_sgid: bool,
+        move reply: Reply<()>,
+    ) -> () {
+        let errored = reply.error(bfuser.errno.Errno.ENOSYS)
+        assert errored
     }
-    fn getxattr(req: bfuser.filesystem.RequestContext, ino: bfuser.values.INodeNo, name: [u8], size: u32, move reply: Reply<bfuser.filesystem.XattrReply>) -> () {
-        let _ = reply.error(bfuser.errno.Errno.ENOSYS)
+    fn getxattr(
+        req: bfuser.filesystem.RequestContext,
+        ino: bfuser.values.INodeNo,
+        name: [u8],
+        size: u32,
+        move reply: Reply<bfuser.filesystem.XattrReply>,
+    ) -> () {
+        let errored = reply.error(bfuser.errno.Errno.ENOSYS)
+        assert errored
     }
-    fn listxattr(req: bfuser.filesystem.RequestContext, ino: bfuser.values.INodeNo, size: u32, move reply: Reply<bfuser.filesystem.XattrReply>) -> () {
-        let _ = reply.error(bfuser.errno.Errno.ENOSYS)
+    fn listxattr(
+        req: bfuser.filesystem.RequestContext,
+        ino: bfuser.values.INodeNo,
+        size: u32,
+        move reply: Reply<bfuser.filesystem.XattrReply>,
+    ) -> () {
+        let errored = reply.error(bfuser.errno.Errno.ENOSYS)
+        assert errored
     }
-    fn removexattr(req: bfuser.filesystem.RequestContext, ino: bfuser.values.INodeNo, name: [u8], move reply: Reply<()>) -> () {
-        let _ = reply.error(bfuser.errno.Errno.ENOSYS)
+    fn removexattr(
+        req: bfuser.filesystem.RequestContext,
+        ino: bfuser.values.INodeNo,
+        name: [u8],
+        move reply: Reply<()>,
+    ) -> () {
+        let errored = reply.error(bfuser.errno.Errno.ENOSYS)
+        assert errored
     }
-    fn getlk(req: bfuser.filesystem.RequestContext, ino: bfuser.values.INodeNo, handle: bfuser.values.FileHandle, owner: bfuser.values.LockOwner, range: bfuser.filesystem.LockRange, lock_type: bfuser.flags.LockType, move reply: Reply<bfuser.filesystem.LockReply>) -> () {
-        let _ = reply.error(bfuser.errno.Errno.ENOSYS)
+    fn getlk(
+        req: bfuser.filesystem.RequestContext,
+        ino: bfuser.values.INodeNo,
+        handle: bfuser.values.FileHandle,
+        owner: bfuser.values.LockOwner,
+        range: bfuser.filesystem.LockRange,
+        lock_type: bfuser.flags.LockType,
+        move reply: Reply<bfuser.filesystem.LockReply>,
+    ) -> () {
+        let errored = reply.error(bfuser.errno.Errno.ENOSYS)
+        assert errored
     }
-    fn setlk(req: bfuser.filesystem.RequestContext, ino: bfuser.values.INodeNo, handle: bfuser.values.FileHandle, lock: bfuser.filesystem.SetLock, move reply: Reply<()>) -> () {
-        let _ = reply.error(bfuser.errno.Errno.ENOSYS)
+    fn setlk(
+        req: bfuser.filesystem.RequestContext,
+        ino: bfuser.values.INodeNo,
+        handle: bfuser.values.FileHandle,
+        lock: bfuser.filesystem.SetLock,
+        move reply: Reply<()>,
+    ) -> () {
+        let errored = reply.error(bfuser.errno.Errno.ENOSYS)
+        assert errored
     }
-    fn flock(req: bfuser.filesystem.RequestContext, ino: bfuser.values.INodeNo, handle: bfuser.values.FileHandle, owner: bfuser.values.LockOwner, lock_type: bfuser.flags.LockType, pid: u32, wait: bool, move reply: Reply<()>) -> () {
+    fn flock(
+        req: bfuser.filesystem.RequestContext,
+        ino: bfuser.values.INodeNo,
+        handle: bfuser.values.FileHandle,
+        owner: bfuser.values.LockOwner,
+        lock_type: bfuser.flags.LockType,
+        pid: u32,
+        wait: bool,
+        move reply: Reply<()>,
+    ) -> () {
         SyncFilesystem.setlk(req, ino, handle, bfuser.filesystem.SetLock {
             owner,
             range: bfuser.filesystem.LockRange { start: 0, end: std.i64.MAX.to_u64() },
@@ -120,26 +371,77 @@ pub service SyncFilesystem {
             wait,
         }, reply)
     }
-    fn bmap(req: bfuser.filesystem.RequestContext, ino: bfuser.values.INodeNo, block_size: u32, index: u64, move reply: Reply<bfuser.filesystem.BlockReply>) -> () {
-        let _ = reply.error(bfuser.errno.Errno.ENOSYS)
+    fn bmap(
+        req: bfuser.filesystem.RequestContext,
+        ino: bfuser.values.INodeNo,
+        block_size: u32,
+        index: u64,
+        move reply: Reply<bfuser.filesystem.BlockReply>,
+    ) -> () {
+        let errored = reply.error(bfuser.errno.Errno.ENOSYS)
+        assert errored
     }
-    fn ioctl(req: bfuser.filesystem.RequestContext, ino: bfuser.values.INodeNo, handle: bfuser.values.FileHandle, flags: bfuser.flags.IoctlFlags, cmd: u32, input: [u8], out_size: u32, move reply: Reply<bfuser.filesystem.IoctlReply>) -> () {
-        let _ = reply.error(bfuser.errno.Errno.ENOSYS)
+    fn ioctl(
+        req: bfuser.filesystem.RequestContext,
+        ino: bfuser.values.INodeNo,
+        handle: bfuser.values.FileHandle,
+        flags: bfuser.flags.IoctlFlags,
+        cmd: u32,
+        input: [u8],
+        out_size: u32,
+        move reply: Reply<bfuser.filesystem.IoctlReply>,
+    ) -> () {
+        let errored = reply.error(bfuser.errno.Errno.ENOSYS)
+        assert errored
     }
-    fn poll(req: bfuser.filesystem.RequestContext, ino: bfuser.values.INodeNo, handle: bfuser.values.FileHandle, events: bfuser.flags.PollEvents, wake_handle: Option<bfuser.filesystem.PollHandle>, move reply: Reply<bfuser.flags.PollEvents>) -> () {
-        let _ = reply.error(bfuser.errno.Errno.ENOSYS)
+    fn poll(
+        req: bfuser.filesystem.RequestContext,
+        ino: bfuser.values.INodeNo,
+        handle: bfuser.values.FileHandle,
+        events: bfuser.flags.PollEvents,
+        wake_handle: Option<bfuser.filesystem.PollHandle>,
+        move reply: Reply<bfuser.flags.PollEvents>,
+    ) -> () {
+        let errored = reply.error(bfuser.errno.Errno.ENOSYS)
+        assert errored
     }
-    fn fallocate(req: bfuser.filesystem.RequestContext, file: bfuser.filesystem.FilePosition, length: u64, mode: bfuser.flags.FallocateFlags, move reply: Reply<()>) -> () {
-        let _ = reply.error(bfuser.errno.Errno.ENOSYS)
+    fn fallocate(
+        req: bfuser.filesystem.RequestContext,
+        file: bfuser.filesystem.FilePosition,
+        length: u64,
+        mode: bfuser.flags.FallocateFlags,
+        move reply: Reply<()>,
+    ) -> () {
+        let errored = reply.error(bfuser.errno.Errno.ENOSYS)
+        assert errored
     }
-    fn lseek(req: bfuser.filesystem.RequestContext, file: bfuser.filesystem.FilePosition, whence: bfuser.flags.Whence, move reply: Reply<bfuser.filesystem.SeekReply>) -> () {
-        let _ = reply.error(bfuser.errno.Errno.ENOSYS)
+    fn lseek(
+        req: bfuser.filesystem.RequestContext,
+        file: bfuser.filesystem.FilePosition,
+        whence: bfuser.flags.Whence,
+        move reply: Reply<bfuser.filesystem.SeekReply>,
+    ) -> () {
+        let errored = reply.error(bfuser.errno.Errno.ENOSYS)
+        assert errored
     }
-    fn copy_file_range(req: bfuser.filesystem.RequestContext, source: bfuser.filesystem.FilePosition, destination: bfuser.filesystem.FilePosition, length: u64, flags: bfuser.flags.CopyFileRangeFlags, move reply: Reply<bfuser.filesystem.CopyReply>) -> () {
-        let _ = reply.error(bfuser.errno.Errno.ENOSYS)
+    fn copy_file_range(
+        req: bfuser.filesystem.RequestContext,
+        source: bfuser.filesystem.FilePosition,
+        destination: bfuser.filesystem.FilePosition,
+        length: u64,
+        flags: bfuser.flags.CopyFileRangeFlags,
+        move reply: Reply<bfuser.filesystem.CopyReply>,
+    ) -> () {
+        let errored = reply.error(bfuser.errno.Errno.ENOSYS)
+        assert errored
     }
-    fn syncfs(req: bfuser.filesystem.RequestContext, ino: bfuser.values.INodeNo, move reply: Reply<()>) -> () {
-        let _ = reply.error(bfuser.errno.Errno.ENOSYS)
+    fn syncfs(
+        req: bfuser.filesystem.RequestContext,
+        ino: bfuser.values.INodeNo,
+        move reply: Reply<()>,
+    ) -> () {
+        let errored = reply.error(bfuser.errno.Errno.ENOSYS)
+        assert errored
     }
 }
 
@@ -148,255 +450,496 @@ pub layer SyncFilesystem.Default: SyncFilesystem {}
 
 /// Adapt the foundation `Filesystem` service to reply-taking synchronous callbacks.
 pub layer SyncFilesystem.Adapter: SyncFilesystem needs { bfuser.filesystem.Filesystem } {
-    fn init(req: bfuser.filesystem.RequestContext, mut config: bfuser.filesystem.KernelConfig) -> () fails { bfuser.filesystem.InitError } { bfuser.filesystem.Filesystem.init(req, mut config)? }
-    fn destroy() -> () { bfuser.filesystem.Filesystem.destroy() }
-    fn interrupt(req: bfuser.filesystem.RequestContext, target: bfuser.values.RequestId) -> () fails { bfuser.errno.Errno } { bfuser.filesystem.Filesystem.interrupt(req, target)? }
-    fn forget(req: bfuser.filesystem.RequestContext, node: bfuser.filesystem.Forget) -> () { bfuser.filesystem.Filesystem.forget(req, node) }
-    fn batch_forget(req: bfuser.filesystem.RequestContext, nodes: [bfuser.filesystem.Forget]) -> () { bfuser.filesystem.Filesystem.batch_forget(req, nodes) }
-    fn lookup(req: bfuser.filesystem.RequestContext, parent: bfuser.values.INodeNo, name: [u8], move reply: Reply<bfuser.filesystem.EntryReply>) -> () {
-        match try { bfuser.filesystem.Filesystem.lookup(req, parent, name)? } {
-            .Ok(completed) => { let _ = reply.complete(completed) },
-            .Err(error) => { let _ = reply.error(error) },
-        }
+    fn init(
+        req: bfuser.filesystem.RequestContext,
+        mut config: bfuser.filesystem.KernelConfig,
+    ) -> () fails { bfuser.filesystem.InitError } {
+        assert config.page_size > 0u32
+        assert config.version.major == 7u32
+        bfuser.filesystem.Filesystem.init(req, mut config)?
     }
-    fn getattr(req: bfuser.filesystem.RequestContext, ino: bfuser.values.INodeNo, handle: Option<bfuser.values.FileHandle>, move reply: Reply<bfuser.filesystem.AttrReply>) -> () {
-        match try { bfuser.filesystem.Filesystem.getattr(req, ino, handle)? } {
-            .Ok(completed) => { let _ = reply.complete(completed) },
-            .Err(error) => { let _ = reply.error(error) },
-        }
+    fn destroy() -> () {
+        assert bfuser.protocol.ABI_VERSION.major == 7u32
+        bfuser.filesystem.Filesystem.destroy()
     }
-    fn statx(req: bfuser.filesystem.RequestContext, ino: bfuser.values.INodeNo, handle: Option<bfuser.values.FileHandle>, mask: bfuser.flags.StatxMask, move reply: Reply<bfuser.filesystem.StatxReply>) -> () {
-        match try { bfuser.filesystem.Filesystem.statx(req, ino, handle, mask)? } {
-            .Ok(completed) => { let _ = reply.complete(completed) },
-            .Err(error) => { let _ = reply.error(error) },
-        }
+    fn interrupt(
+        request: bfuser.filesystem.RequestContext,
+        target: bfuser.values.RequestId,
+    ) -> () fails { bfuser.errno.Errno } {
+        bfuser.filesystem.Filesystem.interrupt(request, target)?
     }
-    fn setattr(req: bfuser.filesystem.RequestContext, ino: bfuser.values.INodeNo, handle: Option<bfuser.values.FileHandle>, changes: bfuser.values.SetAttr, kill_suid_gid: bool, move reply: Reply<bfuser.filesystem.AttrReply>) -> () {
-        match try { bfuser.filesystem.Filesystem.setattr(req, ino, handle, changes, kill_suid_gid)? } {
-            .Ok(completed) => { let _ = reply.complete(completed) },
-            .Err(error) => { let _ = reply.error(error) },
-        }
+    fn forget(
+        request: bfuser.filesystem.RequestContext,
+        node: bfuser.filesystem.Forget,
+    ) -> () {
+        bfuser.filesystem.Filesystem.forget(request, node)
     }
-    fn readlink(req: bfuser.filesystem.RequestContext, ino: bfuser.values.INodeNo, move reply: Reply<bfuser.filesystem.DataReply>) -> () {
-        match try { bfuser.filesystem.Filesystem.readlink(req, ino)? } {
-            .Ok(completed) => { let _ = reply.complete(completed) },
-            .Err(error) => { let _ = reply.error(error) },
-        }
+    fn batch_forget(
+        request: bfuser.filesystem.RequestContext,
+        nodes: [bfuser.filesystem.Forget],
+    ) -> () {
+        bfuser.filesystem.Filesystem.batch_forget(request, nodes)
     }
-    fn mknod(req: bfuser.filesystem.RequestContext, creation: bfuser.filesystem.Creation, name: [u8], kind: bfuser.values.FileType, rdev: u32, move reply: Reply<bfuser.filesystem.EntryReply>) -> () {
-        match try { bfuser.filesystem.Filesystem.mknod(req, creation, name, kind, rdev)? } {
-            .Ok(completed) => { let _ = reply.complete(completed) },
-            .Err(error) => { let _ = reply.error(error) },
-        }
+    fn lookup(
+        req: bfuser.filesystem.RequestContext,
+        parent: bfuser.values.INodeNo,
+        name: [u8],
+        move reply: Reply<bfuser.filesystem.EntryReply>,
+    ) -> () {
+        reply.settle(try { bfuser.filesystem.Filesystem.lookup(req, parent, name)? })
     }
-    fn mkdir(req: bfuser.filesystem.RequestContext, creation: bfuser.filesystem.Creation, name: [u8], move reply: Reply<bfuser.filesystem.EntryReply>) -> () {
-        match try { bfuser.filesystem.Filesystem.mkdir(req, creation, name)? } {
-            .Ok(completed) => { let _ = reply.complete(completed) },
-            .Err(error) => { let _ = reply.error(error) },
-        }
+    fn getattr(
+        req: bfuser.filesystem.RequestContext,
+        ino: bfuser.values.INodeNo,
+        handle: Option<bfuser.values.FileHandle>,
+        move reply: Reply<bfuser.filesystem.AttrReply>,
+    ) -> () {
+        reply.settle(try { bfuser.filesystem.Filesystem.getattr(req, ino, handle)? })
     }
-    fn unlink(req: bfuser.filesystem.RequestContext, parent: bfuser.values.INodeNo, name: [u8], move reply: Reply<()>) -> () {
-        match try { bfuser.filesystem.Filesystem.unlink(req, parent, name)? } {
-            .Ok(completed) => { let _ = reply.complete(completed) },
-            .Err(error) => { let _ = reply.error(error) },
-        }
+    fn statx(
+        req: bfuser.filesystem.RequestContext,
+        ino: bfuser.values.INodeNo,
+        handle: Option<bfuser.values.FileHandle>,
+        mask: bfuser.flags.StatxMask,
+        move reply: Reply<bfuser.filesystem.StatxReply>,
+    ) -> () {
+        reply.settle(try { bfuser.filesystem.Filesystem.statx(req, ino, handle, mask)? })
     }
-    fn rmdir(req: bfuser.filesystem.RequestContext, parent: bfuser.values.INodeNo, name: [u8], move reply: Reply<()>) -> () {
-        match try { bfuser.filesystem.Filesystem.rmdir(req, parent, name)? } {
-            .Ok(completed) => { let _ = reply.complete(completed) },
-            .Err(error) => { let _ = reply.error(error) },
-        }
+    fn setattr(
+        req: bfuser.filesystem.RequestContext,
+        ino: bfuser.values.INodeNo,
+        handle: Option<bfuser.values.FileHandle>,
+        changes: bfuser.values.SetAttr,
+        kill_suid_gid: bool,
+        move reply: Reply<bfuser.filesystem.AttrReply>,
+    ) -> () {
+        reply.settle(try {
+            bfuser.filesystem.Filesystem.setattr(
+                req,
+                ino,
+                handle,
+                changes,
+                kill_suid_gid,
+            )?
+        })
     }
-    fn symlink(req: bfuser.filesystem.RequestContext, parent: bfuser.values.INodeNo, name: [u8], target: [u8], owner: bfuser.values.Owner, security_contexts: [bfuser.filesystem.SecurityContext], move reply: Reply<bfuser.filesystem.EntryReply>) -> () {
-        match try { bfuser.filesystem.Filesystem.symlink(req, parent, name, target, owner, security_contexts)? } {
-            .Ok(completed) => { let _ = reply.complete(completed) },
-            .Err(error) => { let _ = reply.error(error) },
-        }
+    fn readlink(
+        req: bfuser.filesystem.RequestContext,
+        ino: bfuser.values.INodeNo,
+        move reply: Reply<bfuser.filesystem.DataReply>,
+    ) -> () {
+        reply.settle(try { bfuser.filesystem.Filesystem.readlink(req, ino)? })
     }
-    fn rename(req: bfuser.filesystem.RequestContext, parent: bfuser.values.INodeNo, name: [u8], new_parent: bfuser.values.INodeNo, new_name: [u8], flags: bfuser.flags.RenameFlags, owner: Option<bfuser.values.Owner>, move reply: Reply<()>) -> () {
-        match try { bfuser.filesystem.Filesystem.rename(req, parent, name, new_parent, new_name, flags, owner)? } {
-            .Ok(completed) => { let _ = reply.complete(completed) },
-            .Err(error) => { let _ = reply.error(error) },
-        }
+    fn mknod(
+        req: bfuser.filesystem.RequestContext,
+        creation: bfuser.filesystem.Creation,
+        name: [u8],
+        kind: bfuser.values.FileType,
+        rdev: u32,
+        move reply: Reply<bfuser.filesystem.EntryReply>,
+    ) -> () {
+        reply.settle(try { bfuser.filesystem.Filesystem.mknod(req, creation, name, kind, rdev)? })
     }
-    fn link(req: bfuser.filesystem.RequestContext, ino: bfuser.values.INodeNo, new_parent: bfuser.values.INodeNo, new_name: [u8], move reply: Reply<bfuser.filesystem.EntryReply>) -> () {
-        match try { bfuser.filesystem.Filesystem.link(req, ino, new_parent, new_name)? } {
-            .Ok(completed) => { let _ = reply.complete(completed) },
-            .Err(error) => { let _ = reply.error(error) },
-        }
+    fn mkdir(
+        req: bfuser.filesystem.RequestContext,
+        creation: bfuser.filesystem.Creation,
+        name: [u8],
+        move reply: Reply<bfuser.filesystem.EntryReply>,
+    ) -> () {
+        reply.settle(try { bfuser.filesystem.Filesystem.mkdir(req, creation, name)? })
     }
-    fn create(req: bfuser.filesystem.RequestContext, creation: bfuser.filesystem.Creation, name: [u8], flags: bfuser.flags.OpenFlags, kill_suid_gid: bool, move reply: Reply<bfuser.filesystem.CreateReply>) -> () {
-        match try { bfuser.filesystem.Filesystem.create(req, creation, name, flags, kill_suid_gid)? } {
-            .Ok(completed) => { let _ = reply.complete(completed) },
-            .Err(error) => { let _ = reply.error(error) },
-        }
+    fn unlink(
+        req: bfuser.filesystem.RequestContext,
+        parent: bfuser.values.INodeNo,
+        name: [u8],
+        move reply: Reply<()>,
+    ) -> () {
+        reply.settle(try { bfuser.filesystem.Filesystem.unlink(req, parent, name)? })
     }
-    fn tmpfile(req: bfuser.filesystem.RequestContext, creation: bfuser.filesystem.Creation, flags: bfuser.flags.OpenFlags, kill_suid_gid: bool, move reply: Reply<bfuser.filesystem.CreateReply>) -> () {
-        match try { bfuser.filesystem.Filesystem.tmpfile(req, creation, flags, kill_suid_gid)? } {
-            .Ok(completed) => { let _ = reply.complete(completed) },
-            .Err(error) => { let _ = reply.error(error) },
-        }
+    fn rmdir(
+        req: bfuser.filesystem.RequestContext,
+        parent: bfuser.values.INodeNo,
+        name: [u8],
+        move reply: Reply<()>,
+    ) -> () {
+        reply.settle(try { bfuser.filesystem.Filesystem.rmdir(req, parent, name)? })
     }
-    fn open(req: bfuser.filesystem.RequestContext, ino: bfuser.values.INodeNo, flags: bfuser.flags.OpenFlags, kill_suid_gid: bool, move reply: Reply<bfuser.filesystem.OpenReply>) -> () {
-        match try { bfuser.filesystem.Filesystem.open(req, ino, flags, kill_suid_gid)? } {
-            .Ok(completed) => { let _ = reply.complete(completed) },
-            .Err(error) => { let _ = reply.error(error) },
-        }
+    fn symlink(
+        req: bfuser.filesystem.RequestContext,
+        parent: bfuser.values.INodeNo,
+        name: [u8],
+        target: [u8],
+        owner: bfuser.values.Owner,
+        security_contexts: [bfuser.filesystem.SecurityContext],
+        move reply: Reply<bfuser.filesystem.EntryReply>,
+    ) -> () {
+        reply.settle(try {
+            bfuser.filesystem.Filesystem.symlink(
+                req,
+                parent,
+                name,
+                target,
+                owner,
+                security_contexts,
+            )?
+        })
     }
-    fn read(req: bfuser.filesystem.RequestContext, file: bfuser.filesystem.FilePosition, size: u32, flags: bfuser.flags.OpenFlags, lock_owner: Option<bfuser.values.LockOwner>, move reply: Reply<bfuser.filesystem.DataReply>) -> () {
-        match try { bfuser.filesystem.Filesystem.read(req, file, size, flags, lock_owner)? } {
-            .Ok(completed) => { let _ = reply.complete(completed) },
-            .Err(error) => { let _ = reply.error(error) },
-        }
+    fn rename(
+        req: bfuser.filesystem.RequestContext,
+        parent: bfuser.values.INodeNo,
+        name: [u8],
+        new_parent: bfuser.values.INodeNo,
+        new_name: [u8],
+        flags: bfuser.flags.RenameFlags,
+        owner: Option<bfuser.values.Owner>,
+        move reply: Reply<()>,
+    ) -> () {
+        reply.settle(try { bfuser.filesystem.Filesystem.rename(
+                req,
+                parent,
+                name,
+                new_parent,
+                new_name,
+                flags,
+                owner,
+            )? })
     }
-    fn write(req: bfuser.filesystem.RequestContext, file: bfuser.filesystem.FilePosition, data: [u8], write_flags: bfuser.flags.WriteFlags, flags: bfuser.flags.OpenFlags, lock_owner: Option<bfuser.values.LockOwner>, move reply: Reply<bfuser.filesystem.WriteReply>) -> () {
-        match try { bfuser.filesystem.Filesystem.write(req, file, data, write_flags, flags, lock_owner)? } {
-            .Ok(completed) => { let _ = reply.complete(completed) },
-            .Err(error) => { let _ = reply.error(error) },
-        }
+    fn link(
+        req: bfuser.filesystem.RequestContext,
+        ino: bfuser.values.INodeNo,
+        new_parent: bfuser.values.INodeNo,
+        new_name: [u8],
+        move reply: Reply<bfuser.filesystem.EntryReply>,
+    ) -> () {
+        reply.settle(try { bfuser.filesystem.Filesystem.link(req, ino, new_parent, new_name)? })
     }
-    fn flush(req: bfuser.filesystem.RequestContext, ino: bfuser.values.INodeNo, handle: bfuser.values.FileHandle, lock_owner: bfuser.values.LockOwner, move reply: Reply<()>) -> () {
-        match try { bfuser.filesystem.Filesystem.flush(req, ino, handle, lock_owner)? } {
-            .Ok(completed) => { let _ = reply.complete(completed) },
-            .Err(error) => { let _ = reply.error(error) },
-        }
+    fn create(
+        req: bfuser.filesystem.RequestContext,
+        creation: bfuser.filesystem.Creation,
+        name: [u8],
+        flags: bfuser.flags.OpenFlags,
+        kill_suid_gid: bool,
+        move reply: Reply<bfuser.filesystem.CreateReply>,
+    ) -> () {
+        reply.settle(try { bfuser.filesystem.Filesystem.create(
+                req,
+                creation,
+                name,
+                flags,
+                kill_suid_gid,
+            )? })
     }
-    fn release(req: bfuser.filesystem.RequestContext, ino: bfuser.values.INodeNo, handle: bfuser.values.FileHandle, flags: bfuser.flags.OpenFlags, lock_owner: Option<bfuser.values.LockOwner>, flush: bool, move reply: Reply<()>) -> () {
-        match try { bfuser.filesystem.Filesystem.release(req, ino, handle, flags, lock_owner, flush)? } {
-            .Ok(completed) => { let _ = reply.complete(completed) },
-            .Err(error) => { let _ = reply.error(error) },
-        }
+    fn tmpfile(
+        req: bfuser.filesystem.RequestContext,
+        creation: bfuser.filesystem.Creation,
+        flags: bfuser.flags.OpenFlags,
+        kill_suid_gid: bool,
+        move reply: Reply<bfuser.filesystem.CreateReply>,
+    ) -> () {
+        reply.settle(try {
+            bfuser.filesystem.Filesystem.tmpfile(req, creation, flags, kill_suid_gid)?
+        })
     }
-    fn fsync(req: bfuser.filesystem.RequestContext, ino: bfuser.values.INodeNo, handle: bfuser.values.FileHandle, datasync: bool, move reply: Reply<()>) -> () {
-        match try { bfuser.filesystem.Filesystem.fsync(req, ino, handle, datasync)? } {
-            .Ok(completed) => { let _ = reply.complete(completed) },
-            .Err(error) => { let _ = reply.error(error) },
-        }
+    fn open(
+        req: bfuser.filesystem.RequestContext,
+        ino: bfuser.values.INodeNo,
+        flags: bfuser.flags.OpenFlags,
+        kill_suid_gid: bool,
+        move reply: Reply<bfuser.filesystem.OpenReply>,
+    ) -> () {
+        reply.settle(try { bfuser.filesystem.Filesystem.open(req, ino, flags, kill_suid_gid)? })
     }
-    fn opendir(req: bfuser.filesystem.RequestContext, ino: bfuser.values.INodeNo, flags: bfuser.flags.OpenFlags, move reply: Reply<bfuser.filesystem.OpenReply>) -> () {
-        match try { bfuser.filesystem.Filesystem.opendir(req, ino, flags)? } {
-            .Ok(completed) => { let _ = reply.complete(completed) },
-            .Err(error) => { let _ = reply.error(error) },
-        }
+    fn read(
+        req: bfuser.filesystem.RequestContext,
+        file: bfuser.filesystem.FilePosition,
+        size: u32,
+        flags: bfuser.flags.OpenFlags,
+        lock_owner: Option<bfuser.values.LockOwner>,
+        move reply: Reply<bfuser.filesystem.DataReply>,
+    ) -> () {
+        reply.settle(try { bfuser.filesystem.Filesystem.read(req, file, size, flags, lock_owner)? })
     }
-    fn readdir(req: bfuser.filesystem.RequestContext, dir: bfuser.filesystem.DirectoryPosition, size: u32, move reply: Reply<bfuser.filesystem.DirectoryReply>) -> () {
-        match try { bfuser.filesystem.Filesystem.readdir(req, dir, size)? } {
-            .Ok(completed) => { let _ = reply.complete(completed) },
-            .Err(error) => { let _ = reply.error(error) },
-        }
+    fn write(
+        req: bfuser.filesystem.RequestContext,
+        file: bfuser.filesystem.FilePosition,
+        data: [u8],
+        write_flags: bfuser.flags.WriteFlags,
+        flags: bfuser.flags.OpenFlags,
+        lock_owner: Option<bfuser.values.LockOwner>,
+        move reply: Reply<bfuser.filesystem.WriteReply>,
+    ) -> () {
+        reply.settle(try { bfuser.filesystem.Filesystem.write(
+                req,
+                file,
+                data,
+                write_flags,
+                flags,
+                lock_owner,
+            )? })
     }
-    fn readdirplus(req: bfuser.filesystem.RequestContext, dir: bfuser.filesystem.DirectoryPosition, size: u32, move reply: Reply<bfuser.filesystem.DirectoryPlusReply>) -> () {
-        match try { bfuser.filesystem.Filesystem.readdirplus(req, dir, size)? } {
-            .Ok(completed) => { let _ = reply.complete(completed) },
-            .Err(error) => { let _ = reply.error(error) },
-        }
+    fn flush(
+        req: bfuser.filesystem.RequestContext,
+        ino: bfuser.values.INodeNo,
+        handle: bfuser.values.FileHandle,
+        lock_owner: bfuser.values.LockOwner,
+        move reply: Reply<()>,
+    ) -> () {
+        reply.settle(try { bfuser.filesystem.Filesystem.flush(req, ino, handle, lock_owner)? })
     }
-    fn releasedir(req: bfuser.filesystem.RequestContext, ino: bfuser.values.INodeNo, handle: bfuser.values.FileHandle, flags: bfuser.flags.OpenFlags, move reply: Reply<()>) -> () {
-        match try { bfuser.filesystem.Filesystem.releasedir(req, ino, handle, flags)? } {
-            .Ok(completed) => { let _ = reply.complete(completed) },
-            .Err(error) => { let _ = reply.error(error) },
-        }
+    fn release(
+        req: bfuser.filesystem.RequestContext,
+        ino: bfuser.values.INodeNo,
+        handle: bfuser.values.FileHandle,
+        flags: bfuser.flags.OpenFlags,
+        lock_owner: Option<bfuser.values.LockOwner>,
+        flush: bool,
+        move reply: Reply<()>,
+    ) -> () {
+        reply.settle(try { bfuser.filesystem.Filesystem.release(
+                req,
+                ino,
+                handle,
+                flags,
+                lock_owner,
+                flush,
+            )? })
     }
-    fn fsyncdir(req: bfuser.filesystem.RequestContext, ino: bfuser.values.INodeNo, handle: bfuser.values.FileHandle, datasync: bool, move reply: Reply<()>) -> () {
-        match try { bfuser.filesystem.Filesystem.fsyncdir(req, ino, handle, datasync)? } {
-            .Ok(completed) => { let _ = reply.complete(completed) },
-            .Err(error) => { let _ = reply.error(error) },
-        }
+    fn fsync(
+        req: bfuser.filesystem.RequestContext,
+        ino: bfuser.values.INodeNo,
+        handle: bfuser.values.FileHandle,
+        datasync: bool,
+        move reply: Reply<()>,
+    ) -> () {
+        reply.settle(try { bfuser.filesystem.Filesystem.fsync(req, ino, handle, datasync)? })
     }
-    fn statfs(req: bfuser.filesystem.RequestContext, ino: bfuser.values.INodeNo, move reply: Reply<bfuser.filesystem.StatfsReply>) -> () {
-        match try { bfuser.filesystem.Filesystem.statfs(req, ino)? } {
-            .Ok(completed) => { let _ = reply.complete(completed) },
-            .Err(error) => { let _ = reply.error(error) },
-        }
+    fn opendir(
+        req: bfuser.filesystem.RequestContext,
+        ino: bfuser.values.INodeNo,
+        flags: bfuser.flags.OpenFlags,
+        move reply: Reply<bfuser.filesystem.OpenReply>,
+    ) -> () {
+        reply.settle(try { bfuser.filesystem.Filesystem.opendir(req, ino, flags)? })
     }
-    fn access(req: bfuser.filesystem.RequestContext, ino: bfuser.values.INodeNo, mask: bfuser.flags.AccessFlags, move reply: Reply<()>) -> () {
-        match try { bfuser.filesystem.Filesystem.access(req, ino, mask)? } {
-            .Ok(completed) => { let _ = reply.complete(completed) },
-            .Err(error) => { let _ = reply.error(error) },
-        }
+    fn readdir(
+        req: bfuser.filesystem.RequestContext,
+        dir: bfuser.filesystem.DirectoryPosition,
+        size: u32,
+        move reply: Reply<bfuser.filesystem.DirectoryReply>,
+    ) -> () {
+        reply.settle(try { bfuser.filesystem.Filesystem.readdir(req, dir, size)? })
     }
-    fn setxattr(req: bfuser.filesystem.RequestContext, ino: bfuser.values.INodeNo, name: [u8], value: [u8], flags: bfuser.flags.XattrFlags, kill_sgid: bool, move reply: Reply<()>) -> () {
-        match try { bfuser.filesystem.Filesystem.setxattr(req, ino, name, value, flags, kill_sgid)? } {
-            .Ok(completed) => { let _ = reply.complete(completed) },
-            .Err(error) => { let _ = reply.error(error) },
-        }
+    fn readdirplus(
+        req: bfuser.filesystem.RequestContext,
+        dir: bfuser.filesystem.DirectoryPosition,
+        size: u32,
+        move reply: Reply<bfuser.filesystem.DirectoryPlusReply>,
+    ) -> () {
+        reply.settle(try { bfuser.filesystem.Filesystem.readdirplus(req, dir, size)? })
     }
-    fn getxattr(req: bfuser.filesystem.RequestContext, ino: bfuser.values.INodeNo, name: [u8], size: u32, move reply: Reply<bfuser.filesystem.XattrReply>) -> () {
-        match try { bfuser.filesystem.Filesystem.getxattr(req, ino, name, size)? } {
-            .Ok(completed) => { let _ = reply.complete(completed) },
-            .Err(error) => { let _ = reply.error(error) },
-        }
+    fn releasedir(
+        req: bfuser.filesystem.RequestContext,
+        ino: bfuser.values.INodeNo,
+        handle: bfuser.values.FileHandle,
+        flags: bfuser.flags.OpenFlags,
+        move reply: Reply<()>,
+    ) -> () {
+        reply.settle(try { bfuser.filesystem.Filesystem.releasedir(req, ino, handle, flags)? })
     }
-    fn listxattr(req: bfuser.filesystem.RequestContext, ino: bfuser.values.INodeNo, size: u32, move reply: Reply<bfuser.filesystem.XattrReply>) -> () {
-        match try { bfuser.filesystem.Filesystem.listxattr(req, ino, size)? } {
-            .Ok(completed) => { let _ = reply.complete(completed) },
-            .Err(error) => { let _ = reply.error(error) },
-        }
+    fn fsyncdir(
+        req: bfuser.filesystem.RequestContext,
+        ino: bfuser.values.INodeNo,
+        handle: bfuser.values.FileHandle,
+        datasync: bool,
+        move reply: Reply<()>,
+    ) -> () {
+        reply.settle(try { bfuser.filesystem.Filesystem.fsyncdir(req, ino, handle, datasync)? })
     }
-    fn removexattr(req: bfuser.filesystem.RequestContext, ino: bfuser.values.INodeNo, name: [u8], move reply: Reply<()>) -> () {
-        match try { bfuser.filesystem.Filesystem.removexattr(req, ino, name)? } {
-            .Ok(completed) => { let _ = reply.complete(completed) },
-            .Err(error) => { let _ = reply.error(error) },
-        }
+    fn statfs(
+        req: bfuser.filesystem.RequestContext,
+        ino: bfuser.values.INodeNo,
+        move reply: Reply<bfuser.filesystem.StatfsReply>,
+    ) -> () {
+        reply.settle(try { bfuser.filesystem.Filesystem.statfs(req, ino)? })
     }
-    fn getlk(req: bfuser.filesystem.RequestContext, ino: bfuser.values.INodeNo, handle: bfuser.values.FileHandle, owner: bfuser.values.LockOwner, range: bfuser.filesystem.LockRange, lock_type: bfuser.flags.LockType, move reply: Reply<bfuser.filesystem.LockReply>) -> () {
-        match try { bfuser.filesystem.Filesystem.getlk(req, ino, handle, owner, range, lock_type)? } {
-            .Ok(completed) => { let _ = reply.complete(completed) },
-            .Err(error) => { let _ = reply.error(error) },
-        }
+    fn access(
+        req: bfuser.filesystem.RequestContext,
+        ino: bfuser.values.INodeNo,
+        mask: bfuser.flags.AccessFlags,
+        move reply: Reply<()>,
+    ) -> () {
+        reply.settle(try { bfuser.filesystem.Filesystem.access(req, ino, mask)? })
     }
-    fn setlk(req: bfuser.filesystem.RequestContext, ino: bfuser.values.INodeNo, handle: bfuser.values.FileHandle, lock: bfuser.filesystem.SetLock, move reply: Reply<()>) -> () {
-        match try { bfuser.filesystem.Filesystem.setlk(req, ino, handle, lock)? } {
-            .Ok(completed) => { let _ = reply.complete(completed) },
-            .Err(error) => { let _ = reply.error(error) },
-        }
+    fn setxattr(
+        req: bfuser.filesystem.RequestContext,
+        ino: bfuser.values.INodeNo,
+        name: [u8],
+        value: [u8],
+        flags: bfuser.flags.XattrFlags,
+        kill_sgid: bool,
+        move reply: Reply<()>,
+    ) -> () {
+        reply.settle(try { bfuser.filesystem.Filesystem.setxattr(
+                req,
+                ino,
+                name,
+                value,
+                flags,
+                kill_sgid,
+            )? })
     }
-    fn flock(req: bfuser.filesystem.RequestContext, ino: bfuser.values.INodeNo, handle: bfuser.values.FileHandle, owner: bfuser.values.LockOwner, lock_type: bfuser.flags.LockType, pid: u32, wait: bool, move reply: Reply<()>) -> () {
-        match try { bfuser.filesystem.Filesystem.flock(req, ino, handle, owner, lock_type, pid, wait)? } {
-            .Ok(completed) => { let _ = reply.complete(completed) },
-            .Err(error) => { let _ = reply.error(error) },
-        }
+    fn getxattr(
+        req: bfuser.filesystem.RequestContext,
+        ino: bfuser.values.INodeNo,
+        name: [u8],
+        size: u32,
+        move reply: Reply<bfuser.filesystem.XattrReply>,
+    ) -> () {
+        reply.settle(try { bfuser.filesystem.Filesystem.getxattr(req, ino, name, size)? })
     }
-    fn bmap(req: bfuser.filesystem.RequestContext, ino: bfuser.values.INodeNo, block_size: u32, index: u64, move reply: Reply<bfuser.filesystem.BlockReply>) -> () {
-        match try { bfuser.filesystem.Filesystem.bmap(req, ino, block_size, index)? } {
-            .Ok(completed) => { let _ = reply.complete(completed) },
-            .Err(error) => { let _ = reply.error(error) },
-        }
+    fn listxattr(
+        req: bfuser.filesystem.RequestContext,
+        ino: bfuser.values.INodeNo,
+        size: u32,
+        move reply: Reply<bfuser.filesystem.XattrReply>,
+    ) -> () {
+        reply.settle(try { bfuser.filesystem.Filesystem.listxattr(req, ino, size)? })
     }
-    fn ioctl(req: bfuser.filesystem.RequestContext, ino: bfuser.values.INodeNo, handle: bfuser.values.FileHandle, flags: bfuser.flags.IoctlFlags, cmd: u32, input: [u8], out_size: u32, move reply: Reply<bfuser.filesystem.IoctlReply>) -> () {
-        match try { bfuser.filesystem.Filesystem.ioctl(req, ino, handle, flags, cmd, input, out_size)? } {
-            .Ok(completed) => { let _ = reply.complete(completed) },
-            .Err(error) => { let _ = reply.error(error) },
-        }
+    fn removexattr(
+        req: bfuser.filesystem.RequestContext,
+        ino: bfuser.values.INodeNo,
+        name: [u8],
+        move reply: Reply<()>,
+    ) -> () {
+        reply.settle(try { bfuser.filesystem.Filesystem.removexattr(req, ino, name)? })
     }
-    fn poll(req: bfuser.filesystem.RequestContext, ino: bfuser.values.INodeNo, handle: bfuser.values.FileHandle, events: bfuser.flags.PollEvents, wake_handle: Option<bfuser.filesystem.PollHandle>, move reply: Reply<bfuser.flags.PollEvents>) -> () {
-        match try { bfuser.filesystem.Filesystem.poll(req, ino, handle, events, wake_handle)? } {
-            .Ok(completed) => { let _ = reply.complete(completed) },
-            .Err(error) => { let _ = reply.error(error) },
-        }
+    fn getlk(
+        req: bfuser.filesystem.RequestContext,
+        ino: bfuser.values.INodeNo,
+        handle: bfuser.values.FileHandle,
+        owner: bfuser.values.LockOwner,
+        range: bfuser.filesystem.LockRange,
+        lock_type: bfuser.flags.LockType,
+        move reply: Reply<bfuser.filesystem.LockReply>,
+    ) -> () {
+        reply.settle(try { bfuser.filesystem.Filesystem.getlk(
+                req,
+                ino,
+                handle,
+                owner,
+                range,
+                lock_type,
+            )? })
     }
-    fn fallocate(req: bfuser.filesystem.RequestContext, file: bfuser.filesystem.FilePosition, length: u64, mode: bfuser.flags.FallocateFlags, move reply: Reply<()>) -> () {
-        match try { bfuser.filesystem.Filesystem.fallocate(req, file, length, mode)? } {
-            .Ok(completed) => { let _ = reply.complete(completed) },
-            .Err(error) => { let _ = reply.error(error) },
-        }
+    fn setlk(
+        req: bfuser.filesystem.RequestContext,
+        ino: bfuser.values.INodeNo,
+        handle: bfuser.values.FileHandle,
+        lock: bfuser.filesystem.SetLock,
+        move reply: Reply<()>,
+    ) -> () {
+        reply.settle(try { bfuser.filesystem.Filesystem.setlk(req, ino, handle, lock)? })
     }
-    fn lseek(req: bfuser.filesystem.RequestContext, file: bfuser.filesystem.FilePosition, whence: bfuser.flags.Whence, move reply: Reply<bfuser.filesystem.SeekReply>) -> () {
-        match try { bfuser.filesystem.Filesystem.lseek(req, file, whence)? } {
-            .Ok(completed) => { let _ = reply.complete(completed) },
-            .Err(error) => { let _ = reply.error(error) },
-        }
+    fn flock(
+        req: bfuser.filesystem.RequestContext,
+        ino: bfuser.values.INodeNo,
+        handle: bfuser.values.FileHandle,
+        owner: bfuser.values.LockOwner,
+        lock_type: bfuser.flags.LockType,
+        pid: u32,
+        wait: bool,
+        move reply: Reply<()>,
+    ) -> () {
+        assert reply.id() == req.id
+        reply.settle(try { bfuser.filesystem.Filesystem.flock(
+                req,
+                ino,
+                handle,
+                owner,
+                lock_type,
+                pid,
+                wait,
+            )? })
     }
-    fn copy_file_range(req: bfuser.filesystem.RequestContext, source: bfuser.filesystem.FilePosition, destination: bfuser.filesystem.FilePosition, length: u64, flags: bfuser.flags.CopyFileRangeFlags, move reply: Reply<bfuser.filesystem.CopyReply>) -> () {
-        match try { bfuser.filesystem.Filesystem.copy_file_range(req, source, destination, length, flags)? } {
-            .Ok(completed) => { let _ = reply.complete(completed) },
-            .Err(error) => { let _ = reply.error(error) },
-        }
+    fn bmap(
+        req: bfuser.filesystem.RequestContext,
+        ino: bfuser.values.INodeNo,
+        block_size: u32,
+        index: u64,
+        move reply: Reply<bfuser.filesystem.BlockReply>,
+    ) -> () {
+        reply.settle(try { bfuser.filesystem.Filesystem.bmap(req, ino, block_size, index)? })
     }
-    fn syncfs(req: bfuser.filesystem.RequestContext, ino: bfuser.values.INodeNo, move reply: Reply<()>) -> () {
-        match try { bfuser.filesystem.Filesystem.syncfs(req, ino)? } {
-            .Ok(completed) => { let _ = reply.complete(completed) },
-            .Err(error) => { let _ = reply.error(error) },
-        }
+    fn ioctl(
+        req: bfuser.filesystem.RequestContext,
+        ino: bfuser.values.INodeNo,
+        handle: bfuser.values.FileHandle,
+        flags: bfuser.flags.IoctlFlags,
+        cmd: u32,
+        input: [u8],
+        out_size: u32,
+        move reply: Reply<bfuser.filesystem.IoctlReply>,
+    ) -> () {
+        reply.settle(try { bfuser.filesystem.Filesystem.ioctl(
+                req,
+                ino,
+                handle,
+                flags,
+                cmd,
+                input,
+                out_size,
+            )? })
+    }
+    fn poll(
+        req: bfuser.filesystem.RequestContext,
+        ino: bfuser.values.INodeNo,
+        handle: bfuser.values.FileHandle,
+        events: bfuser.flags.PollEvents,
+        wake_handle: Option<bfuser.filesystem.PollHandle>,
+        move reply: Reply<bfuser.flags.PollEvents>,
+    ) -> () {
+        reply.settle(try {
+            bfuser.filesystem.Filesystem.poll(req, ino, handle, events, wake_handle)?
+        })
+    }
+    fn fallocate(
+        req: bfuser.filesystem.RequestContext,
+        file: bfuser.filesystem.FilePosition,
+        length: u64,
+        mode: bfuser.flags.FallocateFlags,
+        move reply: Reply<()>,
+    ) -> () {
+        reply.settle(try { bfuser.filesystem.Filesystem.fallocate(req, file, length, mode)? })
+    }
+    fn lseek(
+        req: bfuser.filesystem.RequestContext,
+        file: bfuser.filesystem.FilePosition,
+        whence: bfuser.flags.Whence,
+        move reply: Reply<bfuser.filesystem.SeekReply>,
+    ) -> () {
+        reply.settle(try { bfuser.filesystem.Filesystem.lseek(req, file, whence)? })
+    }
+    fn copy_file_range(
+        req: bfuser.filesystem.RequestContext,
+        source: bfuser.filesystem.FilePosition,
+        destination: bfuser.filesystem.FilePosition,
+        length: u64,
+        flags: bfuser.flags.CopyFileRangeFlags,
+        move reply: Reply<bfuser.filesystem.CopyReply>,
+    ) -> () {
+        reply.settle(try { bfuser.filesystem.Filesystem.copy_file_range(
+                req,
+                source,
+                destination,
+                length,
+                flags,
+            )? })
+    }
+    fn syncfs(
+        req: bfuser.filesystem.RequestContext,
+        ino: bfuser.values.INodeNo,
+        move reply: Reply<()>,
+    ) -> () {
+        reply.settle(try { bfuser.filesystem.Filesystem.syncfs(req, ino)? })
     }
 }

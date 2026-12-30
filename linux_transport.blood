@@ -1,5 +1,8 @@
 namespace bfuser.linux
 
+/// Fixed upper bound on worker transports and worker assignment slots in one pool.
+pub const WORKER_CONNECTIONS_MAX: u64 = bfuser.filesystem.SESSION_WORKER_COUNT_MAX
+
 /// Shared ownership state for one Linux device connection lent to the session through
 /// `bfuser.session.Connection`. `None` means the connection was closed or taken out.
 pub struct LinuxTransportState {
@@ -9,46 +12,60 @@ pub struct LinuxTransportState {
 /// Owns one Linux FUSE device connection and adapts it to the session transport seam.
 /// The descriptor stays owned here; a session ending or disconnecting never closes it.
 /// Call `close` after the `provide` block that serves the connection finishes.
-///
-/// This pure transport adapter does not construct a `Session`. After the #4 session
-/// owner-ACL work is integrated, the future Linux mount/start entrypoint must supply the
-/// process effective UID (`geteuid`, not `getuid`) to the session before serving, so the
-/// default `SessionAcl.Owner` and `SessionAcl.RootAndOwner` checks do not reject callers
-/// with an absent owner UID.
 pub linear struct LinuxTransport {
     priv state: std.sync.Shared<std.sync.Mutex<LinuxTransportState>>,
 }
 
 pub fn LinuxTransport.new(move connection: LinuxConnection) -> LinuxTransport {
-    LinuxTransport {
+    assert connection.request_bytes_max >= FUSE_IN_HEADER_BYTES
+    assert connection.request_bytes_max <= MAX_REQUEST_BYTES
+    let transport = LinuxTransport {
         state: std.sync.Shared.new_mutex(LinuxTransportState {
             connection: .Some(move connection),
         }),
     }
+    assert std.sync.Shared.strong_count(transport.state) == 1
+    assert transport.raw_fd() is .Some(_)
+    transport
 }
 
 /// A shared handle for `Connection.Linux`. The layer releases its reference when its
 /// `provide` block ends.
-pub fn LinuxTransport.state(transport: LinuxTransport) -> std.sync.Shared<std.sync.Mutex<LinuxTransportState>> {
-    transport.state.share()
+pub fn LinuxTransport.state(
+    transport: LinuxTransport,
+) -> std.sync.Shared<std.sync.Mutex<LinuxTransportState>> {
+    assert std.sync.Shared.strong_count(transport.state) >= 1
+    let shared = transport.state.share()
+    assert std.sync.Shared.strong_count(shared) >= 2
+    shared
 }
 
 /// The raw descriptor while it is owned here, or `None` after `close`.
 pub fn LinuxTransport.raw_fd(transport: LinuxTransport) -> Option<i32> {
-    std.sync.Shared.with_mutex(transport.state, { state =>
+    assert std.sync.Shared.strong_count(transport.state) >= 1
+    let fd = std.sync.Shared.with_mutex(transport.state, { state =>
         if state.connection is .Some(connection) {
             .Some(connection.raw_fd())
         } else {
             .None
         }
     })
+    assert std.sync.Shared.strong_count(transport.state) >= 1
+    fd
 }
 
-priv fn release_state(move state: std.sync.Shared<std.sync.Mutex<LinuxTransportState>>) needs { Kernel } {
+priv fn release_state(
+    move state: std.sync.Shared<std.sync.Mutex<LinuxTransportState>>,
+) needs { Kernel } {
+    assert std.sync.Shared.strong_count(state) >= 1
     std.sync.Shared.release_mutex_with<LinuxTransportState>(move state, |move current| {
         let LinuxTransportState { connection } = move current
         match move connection {
-            .Some(owned) => LinuxConnection.close(move owned),
+            .Some(owned) => {
+                assert owned.request_bytes_max >= FUSE_IN_HEADER_BYTES
+                assert owned.request_bytes_max <= MAX_REQUEST_BYTES
+                LinuxConnection.close(move owned)
+            },
             .None => (),
         }
     })
@@ -57,13 +74,21 @@ priv fn release_state(move state: std.sync.Shared<std.sync.Mutex<LinuxTransportS
 /// Take the owned descriptor back without closing it. The caller becomes responsible for
 /// closing it through `LinuxConnection.close`; a later `receive` reports `.Disconnected`
 /// and a later `send` fails with `EBADF`.
-pub fn LinuxTransport.take_connection(move transport: LinuxTransport) -> Option<LinuxConnection> needs { Kernel } {
+pub fn LinuxTransport.take_connection(
+    move transport: LinuxTransport,
+) -> Option<LinuxConnection> needs { Kernel } {
+    assert std.sync.Shared.strong_count(transport.state) >= 1
     let LinuxTransport { state } = move transport
     let connection: Option<LinuxConnection> = std.sync.Shared.with_mutex(state, { mut current =>
         let taken = move current.connection
         current.connection = .None
+        assert current.connection is .None
         taken
     })
+    if connection is .Some(owned) {
+        assert owned.request_bytes_max >= FUSE_IN_HEADER_BYTES
+        assert owned.request_bytes_max <= MAX_REQUEST_BYTES
+    }
     release_state(move state)
     connection
 }
@@ -72,16 +97,24 @@ pub fn LinuxTransport.take_connection(move transport: LinuxTransport) -> Option<
 /// the serving `provide` block drops the layer's reference is the normal path; a later
 /// `receive` reports `.Disconnected` and a later `send` fails with `EBADF`.
 pub fn LinuxTransport.close(move transport: LinuxTransport) -> () needs { Kernel } {
+    assert std.sync.Shared.strong_count(transport.state) >= 1
     let connection: Option<LinuxConnection> = LinuxTransport.take_connection(move transport)
     match move connection {
-        .Some(owned) => owned.close(),
+        .Some(owned) => {
+            assert owned.request_bytes_max >= FUSE_IN_HEADER_BYTES
+            owned.close()
+        },
         .None => (),
     }
 }
 
 priv fn incoming_from_event(move outcome: ReadEvent) -> bfuser.session.Incoming {
     match move outcome {
-        .Request(frame) => .Request(move frame),
+        .Request(frame) => {
+            assert frame.len() >= FUSE_IN_HEADER_BYTES
+            assert frame.len() <= MAX_REQUEST_BYTES
+            .Request(move frame)
+        },
         .EndOfStream => .EndOfStream,
         .Disconnected => .Disconnected,
     }
@@ -93,62 +126,142 @@ priv fn incoming_from_event(move outcome: ReadEvent) -> bfuser.session.Incoming 
 priv fn shared_connection(
     state: view std.sync.Shared<std.sync.Mutex<LinuxTransportState>>,
 ) -> Option<LinuxConnection> {
-    std.sync.Shared.with_mutex(state, { current =>
+    assert std.sync.Shared.strong_count(state) >= 1
+    let shared = std.sync.Shared.with_mutex(state, { current =>
         if current.connection is .Some(connection) {
             .Some(connection.share())
         } else {
             .None
         }
     })
+    assert std.sync.Shared.strong_count(state) >= 1
+    shared
 }
 
 priv fn receive_event(
     state: view std.sync.Shared<std.sync.Mutex<LinuxTransportState>>,
 ) -> ReadEvent needs { Kernel } fails { bfuser.errno.Errno } {
+    assert std.sync.Shared.strong_count(state) >= 1
     let shared = shared_connection(state)
     let .Some(connection) = shared else {
         return .Disconnected
     };
+    assert connection.request_bytes_max >= FUSE_IN_HEADER_BYTES
+    assert connection.request_bytes_max <= MAX_REQUEST_BYTES
     defer LinuxConnection.close(move connection)
-    let event: Result<ReadEvent, bfuser.errno.Errno> = try connection.read_request()
-    match event {
-        .Ok(event) => event,
-        .Err(error) => fail error,
-    }
+    let outcome: ReadEvent = connection.read_request()?
+    outcome
 }
 
 priv fn receive_timeout_event(
     state: view std.sync.Shared<std.sync.Mutex<LinuxTransportState>>,
     timeout_ns: u64,
 ) -> bfuser.session.ReceiveResult needs { Kernel } fails { bfuser.errno.Errno } {
+    assert std.sync.Shared.strong_count(state) >= 1
     let shared = shared_connection(state)
     let .Some(connection) = shared else {
         return .Incoming(.Disconnected)
     };
+    assert connection.request_bytes_max >= FUSE_IN_HEADER_BYTES
+    assert connection.request_bytes_max <= MAX_REQUEST_BYTES
     defer LinuxConnection.close(move connection)
-    let timed: Result<Option<ReadEvent>, bfuser.errno.Errno> =
-        try connection.read_request_timeout(timeout_ns)
+    let timed: Option<ReadEvent> = connection.read_request_timeout(timeout_ns)?
     match timed {
-        .Ok(.Some(event)) => .Incoming(incoming_from_event(move event)),
-        .Ok(.None) => .Timeout,
-        .Err(error) => fail error,
+        .Some(event) => .Incoming(incoming_from_event(move event)),
+        .None => .Timeout,
     }
+}
+
+priv fn receive_event_into(
+    state: view std.sync.Shared<std.sync.Mutex<LinuxTransportState>>,
+    mut destination: Vec<u8>,
+) -> bfuser.session.ReceiveIntoResult needs { Kernel } fails { bfuser.errno.Errno } {
+    assert std.sync.Shared.strong_count(state) >= 1
+    let shared = shared_connection(state)
+    let .Some(connection) = shared else {
+        return .Disconnected
+    };
+    assert connection.request_bytes_max >= FUSE_IN_HEADER_BYTES
+    assert connection.request_bytes_max <= MAX_REQUEST_BYTES
+    defer LinuxConnection.close(move connection)
+    let outcome = connection.read_request_into(mut destination)?
+    match outcome {
+        .Request(length) => .Request(length),
+        .EndOfStream => .EndOfStream,
+        .Disconnected => .Disconnected,
+    }
+}
+
+priv fn receive_timeout_event_into(
+    state: view std.sync.Shared<std.sync.Mutex<LinuxTransportState>>,
+    timeout_ns: u64,
+    mut destination: Vec<u8>,
+) -> bfuser.session.ReceiveIntoResult needs { Kernel } fails { bfuser.errno.Errno } {
+    assert std.sync.Shared.strong_count(state) >= 1
+    let shared = shared_connection(state)
+    let .Some(connection) = shared else {
+        return .Disconnected
+    };
+    assert connection.request_bytes_max >= FUSE_IN_HEADER_BYTES
+    assert connection.request_bytes_max <= MAX_REQUEST_BYTES
+    defer LinuxConnection.close(move connection)
+    let timed = connection.read_request_timeout_into(timeout_ns, mut destination)?
+    match timed {
+        .Some(.Request(length)) => .Request(length),
+        .Some(.EndOfStream) => .EndOfStream,
+        .Some(.Disconnected) => .Disconnected,
+        .None => .Timeout,
+    }
+}
+
+priv fn send_encoded_verified(
+    state: view std.sync.Shared<std.sync.Mutex<LinuxTransportState>>,
+    frame: bfuser.protocol.EncodedFrame,
+) -> () needs { Kernel } fails { bfuser.errno.Errno } {
+    assert std.sync.Shared.strong_count(state) >= 1
+    assert frame.part_count() >= 1u64
+    let shared = shared_connection(state)
+    let .Some(connection) = shared else {
+        fail bfuser.errno.Errno.EBADF
+    };
+    defer LinuxConnection.close(move connection)
+    let expected = frame.total_len.to_u64()
+    let written: u64 = connection.write_encoded_frame(frame)?
+    assert written <= expected
+    if written != expected {
+        fail bfuser.errno.Errno.EIO
+    }
+    assert written == expected
+    ()
 }
 
 priv fn send_frame(
     state: view std.sync.Shared<std.sync.Mutex<LinuxTransportState>>,
     frame: bfuser.protocol.ReplyFrame,
 ) -> u64 needs { Kernel } fails { bfuser.errno.Errno } {
+    assert std.sync.Shared.strong_count(state) >= 1
     let shared = shared_connection(state)
     let .Some(connection) = shared else {
         fail bfuser.errno.Errno.EBADF
     };
     defer LinuxConnection.close(move connection)
-    let written: Result<u64, bfuser.errno.Errno> = try connection.write_frame(frame)
-    match written {
-        .Ok(written) => written,
-        .Err(error) => fail error,
+    let written: u64 = connection.write_frame(frame)?
+    assert written <= frame.total_len.to_u64()
+    written
+}
+
+/// Send one frame and verify the vectored write completed the full encoded frame.
+priv fn send_verified_frame(
+    state: view std.sync.Shared<std.sync.Mutex<LinuxTransportState>>,
+    frame: bfuser.protocol.ReplyFrame,
+) -> () needs { Kernel } fails { bfuser.errno.Errno } {
+    let expected = frame.total_len.to_u64()
+    let actual: u64 = send_frame(state, frame)?
+    if actual != expected {
+        fail bfuser.errno.Errno.EIO
     }
+    assert actual == expected
+    ()
 }
 
 /// Adapt the Linux device connection to the session's shareable `Connection` seam.
@@ -164,17 +277,34 @@ pub layer bfuser.session.Connection.Linux(
         incoming_from_event(move outcome)
     }
 
-    fn receive_timeout(timeout_ns: u64) -> bfuser.session.ReceiveResult fails { bfuser.errno.Errno } {
+    fn receive_timeout(
+        timeout_ns: u64,
+    ) -> bfuser.session.ReceiveResult fails { bfuser.errno.Errno } {
         receive_timeout_event(state, timeout_ns)?
     }
 
+    fn receive_into(
+        mut buffer: Vec<u8>,
+    ) -> bfuser.session.ReceiveIntoResult fails { bfuser.errno.Errno } {
+        receive_event_into(state, mut buffer)?
+    }
+
+    fn receive_timeout_into(
+        timeout_ns: u64,
+        mut buffer: Vec<u8>,
+    ) -> bfuser.session.ReceiveIntoResult fails { bfuser.errno.Errno } {
+        receive_timeout_event_into(state, timeout_ns, mut buffer)?
+    }
+
     fn send(move frame: bfuser.protocol.ReplyFrame) fails { bfuser.errno.Errno } {
-        let expected = frame.total_len.to_u64()
-        let actual: u64 = send_frame(state, frame)?
-        if actual != expected {
-            fail bfuser.errno.Errno.EIO
-        }
-        ()
+        send_verified_frame(state, frame)?
+    }
+
+    fn send_encoded(
+        _route: u64,
+        frame: bfuser.protocol.EncodedFrame,
+    ) fails { bfuser.errno.Errno } {
+        send_encoded_verified(state, frame)?
     }
 }
 
@@ -183,35 +313,90 @@ pub layer bfuser.session.Connection.Linux(
 pub fn LinuxTransport.clone_connection(
     transport: LinuxTransport,
 ) -> LinuxConnection needs { Kernel } fails { bfuser.errno.Errno } {
+    assert std.sync.Shared.strong_count(transport.state) >= 1
     let shared = shared_connection(transport.state)
     let .Some(connection) = shared else {
         fail bfuser.errno.Errno.EBADF
-    }
+    };
+    assert connection.request_bytes_max >= FUSE_IN_HEADER_BYTES
+    assert connection.request_bytes_max <= MAX_REQUEST_BYTES
     defer LinuxConnection.close(move connection)
-    LinuxConnection.clone_fd(connection)?
+    let cloned = LinuxConnection.clone_fd(connection)?
+    assert cloned.request_bytes_max == connection.request_bytes_max
+    cloned
 }
 
-@derive(Copy)
+/// One worker's assignment slot in the pre-allocated pool table.
+@derive(Copy, Eq)
 priv struct LinuxWorkerAssignment {
+    occupied: bool,
     worker: u64,
-    index: u64,
+    transport_index: u64,
+}
+
+priv fn empty_worker_assignment() -> LinuxWorkerAssignment {
+    let slot = LinuxWorkerAssignment {
+        occupied: false,
+        worker: 0,
+        transport_index: 0,
+    }
+    assert !slot.occupied
+    assert slot.worker == 0
+    assert slot.transport_index == 0
+    slot
 }
 
 /// Shared pool of one Linux transport per scoped session worker. The original transport
 /// plus `n - 1` cloned connections are resolved by the current worker job id so replies
-/// and reads stay on that worker's own descriptor.
+/// and reads stay on that worker's own descriptor. Both `transports` and `assignments`
+/// are pre-sized at init so resolving a worker never allocates on the hot path.
 pub struct LinuxWorkerConnectionsState {
     priv transports: Vec<std.sync.Shared<std.sync.Mutex<LinuxTransportState>>>,
     priv assignments: Vec<LinuxWorkerAssignment>,
     priv next: u64,
 }
 
-pub fn LinuxWorkerConnections.new() -> std.sync.Shared<std.sync.Mutex<LinuxWorkerConnectionsState>> {
-    std.sync.Shared.new_mutex(LinuxWorkerConnectionsState {
-        transports: [],
-        assignments: [],
+priv fn assert_worker_pool_state(state: view LinuxWorkerConnectionsState) -> () {
+    let slot_count = state.assignments.len()
+    assert slot_count > 0
+    assert slot_count <= WORKER_CONNECTIONS_MAX
+    assert state.next <= state.transports.len()
+    assert state.transports.len() <= slot_count
+    assert state.next <= slot_count
+}
+
+pub fn LinuxWorkerConnections.new_with_max(
+    worker_count_max: u64,
+) -> std.sync.Shared<std.sync.Mutex<LinuxWorkerConnectionsState>> fails { bfuser.errno.Errno } {
+    if worker_count_max == 0 || worker_count_max > WORKER_CONNECTIONS_MAX {
+        fail bfuser.errno.Errno.EINVAL
+    }
+    LinuxWorkerConnections.build(worker_count_max)
+}
+
+priv fn LinuxWorkerConnections.build(
+    worker_count_max: u64,
+) -> std.sync.Shared<std.sync.Mutex<LinuxWorkerConnectionsState>> {
+    assert worker_count_max > 0
+    assert worker_count_max <= WORKER_CONNECTIONS_MAX
+    let assignments = Vec.filled(worker_count_max, empty_worker_assignment())
+    let transports: Vec<std.sync.Shared<std.sync.Mutex<LinuxTransportState>>> =
+        Vec.with_capacity(worker_count_max)
+    assert assignments.len() == worker_count_max
+    assert transports.len() == 0
+    let pool = std.sync.Shared.new_mutex(LinuxWorkerConnectionsState {
+        transports: transports,
+        assignments: assignments,
         next: 0u64,
     })
+    assert std.sync.Shared.strong_count(pool) == 1
+    pool
+}
+
+pub fn LinuxWorkerConnections.new()
+    -> std.sync.Shared<std.sync.Mutex<LinuxWorkerConnectionsState>>
+{
+    LinuxWorkerConnections.build(WORKER_CONNECTIONS_MAX)
 }
 
 /// Add one transport state share to the worker pool in worker-assignment order.
@@ -219,52 +404,103 @@ pub fn LinuxWorkerConnections.add(
     pool: std.sync.Shared<std.sync.Mutex<LinuxWorkerConnectionsState>>,
     move state: std.sync.Shared<std.sync.Mutex<LinuxTransportState>>,
 ) {
+    assert std.sync.Shared.strong_count(pool) >= 1
     std.sync.Shared.with_mutex(pool, { mut current =>
+        assert_worker_pool_state(current)
+        let transport_count = current.transports.len()
+        assert transport_count < current.assignments.len()
         current.transports.push(move state)
+        assert current.transports.len() == transport_count + 1u64
+        assert_worker_pool_state(current)
     })
 }
 
 priv fn release_worker_pool(
     move pool: std.sync.Shared<std.sync.Mutex<LinuxWorkerConnectionsState>>,
 ) needs { Kernel } {
+    assert std.sync.Shared.strong_count(pool) >= 1
     std.sync.Shared.release_mutex_with<LinuxWorkerConnectionsState>(move pool, |move current| {
+        assert_worker_pool_state(current)
         let LinuxWorkerConnectionsState { transports, .. } = move current
         transports.drain_with(|move state| release_state(move state))
     })
 }
 
+priv fn assigned_transport_index(
+    state: view LinuxWorkerConnectionsState,
+    worker: u64,
+) -> Option<u64> {
+    assert_worker_pool_state(state)
+    let index = 0u64
+    while index < state.next {
+        assert index < state.next
+        assert index < state.assignments.len()
+        let slot = state.assignments[index]
+        if slot.occupied {
+            if slot.worker == worker {
+                assert slot.transport_index < state.transports.len()
+                return .Some(slot.transport_index)
+            }
+        }
+        index += 1u64
+    }
+    assert index == state.next
+    .None
+}
+
 priv fn resolve_worker_transport(
     pool: view std.sync.Shared<std.sync.Mutex<LinuxWorkerConnectionsState>>,
 ) -> Option<std.sync.Shared<std.sync.Mutex<LinuxTransportState>>> {
+    assert std.sync.Shared.strong_count(pool) >= 1
     let worker = std.tasks.job_id()
-    std.sync.Shared.with_mutex(pool, { mut current =>
-        for i in 0..current.assignments.len() {
-            if current.assignments[i].worker == worker {
-                return .Some(current.transports[current.assignments[i].index].share())
-            }
+    let resolved = std.sync.Shared.with_mutex(pool, { mut current =>
+        assert_worker_pool_state(current)
+        let existing = assigned_transport_index(current, worker)
+        if existing is .Some(transport_index) {
+            assert transport_index < current.transports.len()
+            return .Some(current.transports[transport_index].share())
         }
         if current.next >= current.transports.len() {
             return .None
         }
+        if current.next >= current.assignments.len() {
+            return .None
+        }
         let index = current.next
-        current.next += 1u64
-        current.assignments.push(LinuxWorkerAssignment { worker, index })
+        assert index < current.transports.len()
+        assert index < current.assignments.len()
+        current.assignments[index] = LinuxWorkerAssignment {
+            occupied: true,
+            worker,
+            transport_index: index,
+        }
+        current.next = index + 1u64
+        assert current.assignments[index].occupied
+        assert current.next <= current.transports.len()
         .Some(current.transports[index].share())
     })
+    assert std.sync.Shared.strong_count(pool) >= 1
+    resolved
 }
 
 priv fn lookup_worker_transport(
     pool: view std.sync.Shared<std.sync.Mutex<LinuxWorkerConnectionsState>>,
     worker: u64,
 ) -> Option<std.sync.Shared<std.sync.Mutex<LinuxTransportState>>> {
-    std.sync.Shared.with_mutex(pool, { current =>
-        for i in 0..current.assignments.len() {
-            if current.assignments[i].worker == worker {
-                return .Some(current.transports[current.assignments[i].index].share())
-            }
+    assert std.sync.Shared.strong_count(pool) >= 1
+    let resolved = std.sync.Shared.with_mutex(pool, { current =>
+        assert_worker_pool_state(current)
+        let existing = assigned_transport_index(current, worker)
+        match existing {
+            .Some(transport_index) => {
+                assert transport_index < current.transports.len()
+                .Some(current.transports[transport_index].share())
+            },
+            .None => .None,
         }
-        .None
     })
+    assert std.sync.Shared.strong_count(pool) >= 1
+    resolved
 }
 
 /// Worker-local Linux connection pool for cloned-FD background sessions. Each worker task
@@ -285,7 +521,9 @@ pub layer bfuser.session.Connection.LinuxWorkerPool(
         incoming_from_event(move outcome)
     }
 
-    fn receive_timeout(timeout_ns: u64) -> bfuser.session.ReceiveResult fails { bfuser.errno.Errno } {
+    fn receive_timeout(
+        timeout_ns: u64,
+    ) -> bfuser.session.ReceiveResult fails { bfuser.errno.Errno } {
         let resolved = resolve_worker_transport(pool)
         let .Some(state) = resolved else {
             return .Incoming(.Disconnected)
@@ -295,21 +533,42 @@ pub layer bfuser.session.Connection.LinuxWorkerPool(
         result
     }
 
+    fn receive_into(
+        mut buffer: Vec<u8>,
+    ) -> bfuser.session.ReceiveIntoResult fails { bfuser.errno.Errno } {
+        let resolved = resolve_worker_transport(pool)
+        let .Some(state) = resolved else {
+            return .Disconnected
+        };
+        defer release_state(move state)
+        receive_event_into(state, mut buffer)?
+    }
+
+    fn receive_timeout_into(
+        timeout_ns: u64,
+        mut buffer: Vec<u8>,
+    ) -> bfuser.session.ReceiveIntoResult fails { bfuser.errno.Errno } {
+        let resolved = resolve_worker_transport(pool)
+        let .Some(state) = resolved else {
+            return .Disconnected
+        };
+        defer release_state(move state)
+        receive_timeout_event_into(state, timeout_ns, mut buffer)?
+    }
+
     fn send(move frame: bfuser.protocol.ReplyFrame) fails { bfuser.errno.Errno } {
         let resolved = resolve_worker_transport(pool)
         let .Some(state) = resolved else {
             fail bfuser.errno.Errno.EBADF
         };
         defer release_state(move state)
-        let expected = frame.total_len.to_u64()
-        let actual: u64 = send_frame(state, frame)?
-        if actual != expected {
-            fail bfuser.errno.Errno.EIO
-        }
-        ()
+        send_verified_frame(state, frame)?
     }
 
-    fn send_routed(route: u64, move frame: bfuser.protocol.ReplyFrame) fails { bfuser.errno.Errno } {
+    fn send_routed(
+        route: u64,
+        move frame: bfuser.protocol.ReplyFrame,
+    ) fails { bfuser.errno.Errno } {
         let resolved = if route == 0u64 {
             resolve_worker_transport(pool)
         } else {
@@ -319,11 +578,22 @@ pub layer bfuser.session.Connection.LinuxWorkerPool(
             fail bfuser.errno.Errno.EBADF
         };
         defer release_state(move state)
-        let expected = frame.total_len.to_u64()
-        let actual: u64 = send_frame(state, frame)?
-        if actual != expected {
-            fail bfuser.errno.Errno.EIO
+        send_verified_frame(state, frame)?
+    }
+
+    fn send_encoded(
+        route: u64,
+        frame: bfuser.protocol.EncodedFrame,
+    ) fails { bfuser.errno.Errno } {
+        let resolved = if route == 0u64 {
+            resolve_worker_transport(pool)
+        } else {
+            lookup_worker_transport(pool, route)
         }
-        ()
+        let .Some(state) = resolved else {
+            fail bfuser.errno.Errno.EBADF
+        };
+        defer release_state(move state)
+        send_encoded_verified(state, frame)?
     }
 }

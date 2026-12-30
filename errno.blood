@@ -1,3 +1,5 @@
+/// Linux FUSE errno values are positive numbers on the wire. The kernel negates
+/// them when encoding replies, so every stored code must remain strictly positive.
 namespace bfuser.errno
 
 /// A positive Linux FUSE error number.
@@ -97,16 +99,29 @@ pub const Errno.ENOTSUP: Errno = Errno.EOPNOTSUPP
 pub const Errno.NO_XATTR: Errno = Errno.ENODATA
 
 /// Preserve positive Linux errno numbers, including unknown codes. Nonpositive
-/// values yield `EIO`.
-pub fn Errno.from_i32(code: i32) -> Errno {
-    if code > 0 {
+/// values yield `EIO` so the wire encoding can never carry a nonpositive error.
+pub fn Errno.from_i32(code: i32) -> Errno ensures { error => error.value > 0 } {
+    let result = if code > 0 {
         Errno { value: code }
     } else {
         Errno.EIO
     }
+    if code > 0 {
+        assert result.value == code
+        assert result.value > 0
+    } else {
+        assert code <= 0
+        assert result == Errno.EIO
+    }
+    result
 }
 
-pub fn Errno.code(error: Errno) -> i32 {
+/// Read the positive wire code for an `Errno`.
+pub fn Errno.code(error: Errno) -> i32
+    requires error.value > 0
+    ensures { code => code > 0 }
+{
+    assert error.value > 0
     error.value
 }
 
@@ -153,8 +168,10 @@ pub enum IoKind {
 
 /// `Unsupported` maps to `ENOTSUP`. The kernel treats `ENOSYS` as a signal that
 /// the filesystem does not implement the operation.
-pub fn Errno.from_io_kind(kind: IoKind) -> Errno {
-    match kind {
+pub fn Errno.from_io_kind(kind: IoKind) -> Errno
+    ensures { error => error.value > 0 }
+{
+    let result = match kind {
         .NotFound => Errno.ENOENT,
         .PermissionDenied => Errno.EACCES,
         .ConnectionRefused => Errno.ECONNREFUSED,
@@ -192,19 +209,33 @@ pub fn Errno.from_io_kind(kind: IoKind) -> Errno {
         .UnexpectedEof => Errno.EIO,
         .Other => Errno.EIO,
     }
+    assert result.value > 0
+    result
 }
 
-pub fn Errno.from_io_parts(raw: Option<i32>, kind: IoKind) -> Errno {
-    match raw {
+/// Prefer an explicit raw Linux code. Fall back to the portable kind only when
+/// the platform layer could not supply one.
+pub fn Errno.from_io_parts(raw: Option<i32>, kind: IoKind) -> Errno
+    ensures { error => error.value > 0 }
+{
+    let result = match raw {
         .Some(code) => Errno.from_i32(code),
         .None => Errno.from_io_kind(kind),
     }
+    match raw {
+        .Some(code) => assert result.value == code || code <= 0,
+        .None => assert result == Errno.from_io_kind(kind),
+    }
+    assert result.value > 0
+    result
 }
 
 /// Convert an I/O error from Blood's system services. Blood may collapse native
 /// codes into one kind. Use `from_i32` when you have the exact Linux code.
-pub fn Errno.from_io_error(error: std.sys.IoError) -> Errno {
-    match error.kind {
+pub fn Errno.from_io_error(error: std.sys.IoError) -> Errno
+    ensures { errno => errno.value > 0 }
+{
+    let result = match error.kind {
         .NotFound => Errno.ENOENT,
         .Denied => Errno.EACCES,
         .NotPermitted => Errno.EPERM,
@@ -219,4 +250,7 @@ pub fn Errno.from_io_error(error: std.sys.IoError) -> Errno {
         .UnexpectedEof => Errno.EIO,
         .WouldBlock => Errno.EAGAIN,
     }
+    assert result.value > 0
+    assert result.value <= std.i32.MAX
+    result
 }

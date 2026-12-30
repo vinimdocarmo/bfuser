@@ -5,6 +5,13 @@ pub const FUSERMOUNT3_BIN: str = "fusermount3"
 pub const MOUNT_FUSEFS_BIN: str = "mount_fusefs"
 pub const FUSERMOUNT_PATH_ENV: str = "FUSERMOUNT_PATH"
 
+priv const VERSION_MARKER: str = "version:"
+priv const AUTO_UNMOUNT_MAJOR_MIN: u32 = 3
+priv const AUTO_UNMOUNT_MINOR_MIN: u32 = 15
+priv const HELPER_CANDIDATES_MAX: u64 = 8
+priv const HELPER_CAPTURE_BYTES_MAX: u64 = 65536
+priv const EXIT_STATUS_UNKNOWN: i32 = 129
+
 /// The helper's advertised major and minor version.
 @derive(Copy, Eq, Show)
 pub struct HelperVersion {
@@ -28,13 +35,14 @@ pub struct HelperRun {
 pub service MountHelperHost {
     fn var(name: str) -> Option<str>;
     fn resolve(path: str) -> str fails { bfuser.errno.Errno };
-    fn run(program: str, args: [str]) -> HelperRun;
+    fn run(program: str, arguments: [str]) -> HelperRun;
     fn start(
         helper: str,
         options: str,
         mountpoint: str,
     ) -> bfuser.mount_helper.CapturedHelper fails { bfuser.errno.Errno };
     fn receive_fd(sock: i32) -> i32 fails { bfuser.errno.Errno };
+    /// Takes ownership of the started helper and its output pipes, even if capture fails.
     fn wait_captured(
         pid: i32,
         stdout_fd: i32,
@@ -45,20 +53,21 @@ pub service MountHelperHost {
     fn close(fd: i32) -> ();
 }
 
-fn helper_cstr(value: str) -> std.ffi.CStr needs { std.mem.Arena } fails { bfuser.errno.Errno } {
-    let out = try {
+priv fn helper_cstr(
+    value: str,
+) -> std.ffi.CStr needs { std.mem.Arena } fails { bfuser.errno.Errno } {
+    try {
         std.ffi.CStr.from_str(value)?
     } catch {
         std.Malformed { .. } => fail bfuser.errno.Errno.EINVAL,
-    };
-    out
+    }
 }
 
 pub fn exit_status(status: std.sys.Exit) -> i32 {
     match status {
         .Code { code } => code.to_i32(),
         .Signal { number } => 128 + number.to_i32(),
-        .Unknown => 129,
+        .Unknown => EXIT_STATUS_UNKNOWN,
     }
 }
 
@@ -68,52 +77,51 @@ pub layer MountHelperHost.Live: MountHelperHost needs {
     std.sys.Env,
     std.sys.Fs,
     std.sys.Process,
+    std.sys.Stdio,
 } {
     fn var(name: str) -> Option<str> {
         std.sys.Env.var(name)
     }
 
     fn resolve(path: str) -> str fails { bfuser.errno.Errno } {
-        let resolved: str = try {
+        try {
             std.sys.Fs.resolve(path)?
         } catch {
             error => fail bfuser.errno.Errno.from_io_error(error),
-        };
-        resolved
+        }
     }
 
-    fn run(program: str, args: [str]) -> HelperRun {
-        let cmd = std.sys.command(program)
-        for argument in args {
-            std.sys.arg(mut cmd, argument)
+    fn run(program: str, arguments: [str]) -> HelperRun {
+        let command = std.sys.command(program)
+        for argument in arguments {
+            std.sys.arg(mut command, argument)
         }
-        let outcome: Option<std.sys.Output> = try {
-            .Some(std.sys.Process.run_status(cmd)?)
-        } catch {
-            error => {
-                return HelperRun {
+        let outcome: Result<std.sys.Output, std.sys.IoError> = try {
+            std.sys.Process.run_status(command)?
+        };
+        match outcome {
+            .Ok(output) => {
+                let status = exit_status(output.status)
+                assert status >= 0
+                assert status <= 255
+                HelperRun {
+                    started: true,
+                    errno: 0,
+                    status,
+                    stdout: output.stdout.clone(),
+                    stderr: output.stderr.clone(),
+                }
+            },
+            .Err(error) => {
+                let code = bfuser.errno.Errno.from_io_error(error).code()
+                assert code > 0
+                HelperRun {
                     started: false,
-                    errno: bfuser.errno.Errno.from_io_error(error).code(),
+                    errno: code,
                     status: -1,
                     stdout: "",
                     stderr: "",
                 }
-            },
-        };
-        match outcome {
-            .Some(output) => HelperRun {
-                started: true,
-                errno: 0,
-                status: exit_status(output.status),
-                stdout: output.stdout.clone(),
-                stderr: output.stderr.clone(),
-            },
-            .None => HelperRun {
-                started: false,
-                errno: bfuser.errno.Errno.EIO.code(),
-                status: -1,
-                stdout: "",
-                stderr: "",
             },
         }
     }
@@ -128,10 +136,18 @@ pub layer MountHelperHost.Live: MountHelperHost needs {
             let options_c = helper_cstr(options)?
             let mountpoint_c = helper_cstr(mountpoint)?
             let started: bfuser.mount_helper.CapturedHelper = try {
-                bfuser.mount_helper.start_captured_helper(helper_c, options_c, mountpoint_c)?
+                bfuser.mount_helper.start_captured_helper(
+                    helper_c,
+                    options_c,
+                    mountpoint_c,
+                )?
             } catch {
                 std.os.Errno { code } => fail bfuser.errno.Errno.from_i32(code),
             };
+            assert started.receive_sock >= 0
+            assert started.helper_pid > 0
+            assert started.stdout_fd >= 0
+            assert started.stderr_fd >= 0
             started
         }
     }
@@ -142,6 +158,7 @@ pub layer MountHelperHost.Live: MountHelperHost needs {
         } catch {
             std.os.Errno { code } => fail bfuser.errno.Errno.from_i32(code),
         };
+        assert received >= 0
         received
     }
 
@@ -153,22 +170,33 @@ pub layer MountHelperHost.Live: MountHelperHost needs {
         let output: bfuser.mount_helper.HelperOutput = try {
             bfuser.mount_helper.finish_captured(pid, stdout_fd, stderr_fd)?
         } catch {
-            std.os.Errno { code } => fail bfuser.errno.Errno.from_i32(code),
+            std.os.Errno { code } => {
+                std.sys.Stdio.eprintln("bfuser: mount helper $pid capture failed (errno $code)")
+                fail bfuser.errno.Errno.from_i32(code)
+            },
         };
+        assert output.status >= 0
+        assert output.stdout.len() <= HELPER_CAPTURE_BYTES_MAX
+        assert output.stderr.len() <= HELPER_CAPTURE_BYTES_MAX
         output
     }
 
     fn drain(fd: i32) -> Vec<u8> {
-        bfuser.mount_helper.drain_nonblocking(fd)
+        let drained = bfuser.mount_helper.drain_nonblocking(fd)
+        assert drained.len() <= HELPER_CAPTURE_BYTES_MAX
+        drained
     }
 
     fn reap_async(pid: i32) -> () {
-        let _ = bfuser.mount_helper.reap_async(pid) catch {
+        bfuser.mount_helper.reap_async(pid) catch {
             std.os.Errno { code } => {
-                let _ = code
+                // The socket has already been closed. A reaper setup failure does
+                // not change the mount state, but it does need to be visible.
+                std.sys.Stdio.eprintln(
+                    "bfuser: could not start a detached reaper for mount helper $pid (errno $code)",
+                )
             },
         };
-        ()
     }
 
     fn close(fd: i32) -> () {
@@ -178,7 +206,7 @@ pub layer MountHelperHost.Live: MountHelperHost needs {
 
 /// The upstream helper search order after `FUSERMOUNT_PATH`.
 pub fn helper_candidates() -> Vec<str> {
-    let candidates: Vec<str> = []
+    let candidates: Vec<str> = Vec.with_capacity(HELPER_CANDIDATES_MAX)
     candidates.push(FUSERMOUNT3_BIN.clone())
     candidates.push(FUSERMOUNT_BIN.clone())
     candidates.push(MOUNT_FUSEFS_BIN.clone())
@@ -187,64 +215,91 @@ pub fn helper_candidates() -> Vec<str> {
     candidates.push("/sbin/$MOUNT_FUSEFS_BIN")
     candidates.push("/bin/$FUSERMOUNT3_BIN")
     candidates.push("/bin/$FUSERMOUNT_BIN")
+    assert candidates.len() == HELPER_CANDIDATES_MAX
     candidates
+}
+
+priv fn first_dot(text: str) -> Option<u64> {
+    let dot = try {
+        text.find(".")?
+    } catch {
+        std.NotFound { .. } => return .None,
+    };
+    assert dot < text.len()
+    .Some(dot)
 }
 
 /// Parses the major and minor version out of `fusermount -V` output such as
 /// "fusermount3 version: 3.14.0".
 pub fn parse_helper_version(output: str) -> Option<HelperVersion> {
     let marker = try {
-        output.find("version:")?
+        output.find(VERSION_MARKER)?
     } catch {
         std.NotFound { .. } => return .None,
     };
-    let version = output[marker + 8..].trim()
-    let parts = version.split(".")
-    if parts.len() < 2 {
+    let version_start = marker + VERSION_MARKER.len()
+    assert version_start <= output.len()
+    let version = output[version_start..].trim()
+    let .Some(dot) = first_dot(version) else {
         return .None
     };
-    let major = parse_version_component(parts[0].trim())
-    let minor = parse_version_component(parts[1].trim_end())
+    let major = parse_version_component(version[0..dot].trim())
+    let remainder = version[dot + 1..]
+    let minor_text = match first_dot(remainder) {
+        .Some(second_dot) => {
+            assert second_dot < remainder.len()
+            remainder[0..second_dot].trim_end()
+        },
+        .None => remainder.trim_end(),
+    };
+    let minor = parse_version_component(minor_text)
     match (major, minor) {
         (.Some(major), .Some(minor)) => .Some(HelperVersion { major, minor }),
         _ => .None,
     }
 }
 
-fn parse_version_component(text: str) -> Option<u32> {
+priv fn parse_version_component(text: str) -> Option<u32> {
     let parsed: u64 = try {
         std.num.parse_u64(text)?
     } catch {
         std.Malformed { .. } | std.Overflow { .. } => return .None,
     };
-    if parsed > 4294967295 {
+    if parsed > std.u32.MAX.to_u64() {
         return .None
-    };
-    .Some(parsed.to_u32())
+    }
+    let value = parsed.to_u32()
+    assert value.to_u64() == parsed
+    .Some(value)
 }
 
 /// `AutoUnmount` with the default `Owner` ACL needs `fusermount3` 3.15 or later
 /// when the mounter is not root; older helpers run the watcher as root and
 /// cannot verify the unmounted connection.
 pub fn auto_unmount_owner_version_ok(version: Option<HelperVersion>) -> bool {
-    match version {
-        .Some(found) => {
-            found.major > 3 || (found.major == 3 && found.minor >= 15)
-        },
-        .None => false,
+    let .Some(found) = version else { return false };
+    if found.major == AUTO_UNMOUNT_MAJOR_MIN {
+        return found.minor >= AUTO_UNMOUNT_MINOR_MIN
     }
+    found.major > AUTO_UNMOUNT_MAJOR_MIN
 }
 
 /// Honours `FUSERMOUNT_PATH`, otherwise probes candidate helpers in order with
 /// `-h` and returns the first one that could be run.
 pub fn detect_helper() -> str needs { MountHelperHost } fails { bfuser.errno.Errno } {
     if MountHelperHost.var(FUSERMOUNT_PATH_ENV) is .Some(configured) {
+        if configured.is_empty() {
+            fail bfuser.errno.Errno.EINVAL
+        }
+        if configured.contains("\0") {
+            fail bfuser.errno.Errno.EINVAL
+        }
         return configured
     }
-    let probe: Vec<str> = []
-    probe.push("-h")
-    for candidate in helper_candidates() {
-        let outcome = MountHelperHost.run(candidate, probe.view_of())
+    let probe: [str; 1] = ["-h"]
+    let candidates = helper_candidates()
+    for candidate in candidates {
+        let outcome = MountHelperHost.run(candidate, probe)
         if outcome.started {
             return candidate.clone()
         }
@@ -254,17 +309,15 @@ pub fn detect_helper() -> str needs { MountHelperHost } fails { bfuser.errno.Err
 
 /// Runs `helper -V` and parses its version.
 pub fn query_helper_version(helper: str) -> Option<HelperVersion> needs { MountHelperHost } {
-    let args: Vec<str> = []
-    args.push("-V")
-    let outcome = MountHelperHost.run(helper, args.view_of())
+    let arguments: [str; 1] = ["-V"]
+    let outcome = MountHelperHost.run(helper, arguments)
     if outcome.started {
-        parse_helper_version(outcome.stdout)
-    } else {
-        .None
+        return parse_helper_version(outcome.stdout)
     }
+    .None
 }
 
-fn contains_option(options: [MountOption], wanted: MountOption) -> bool {
+priv fn contains_option(options: [MountOption], wanted: MountOption) -> bool {
     for option in options {
         if option == wanted {
             return true
@@ -279,55 +332,60 @@ pub fn check_auto_unmount(
     options: [MountOption],
     acl: SessionAcl,
 ) -> () needs { Kernel, MountHelperHost } fails { bfuser.errno.Errno } {
-    if !contains_option(options, .AutoUnmount)
-        || acl != .Owner
-        || Kernel.getuid() == 0 {
-        return ()
+    if !contains_option(options, .AutoUnmount) {
+        return
     }
-    let detected: Result<str, bfuser.errno.Errno> = try {
-        detect_helper()?
+    if acl != .Owner {
+        return
+    }
+    if Kernel.getuid() == 0 {
+        return
+    }
+    let helper = detect_helper() catch {
+        error => {
+            if error == bfuser.errno.Errno.ENOENT {
+                return
+            }
+            fail error
+        },
     };
-    let helper: str = match detected {
-        .Ok(found) => found,
-        .Err(_) => return (),
-    };
-    let version = query_helper_version(helper)
-    if !auto_unmount_owner_version_ok(version) {
+    if !auto_unmount_owner_version_ok(query_helper_version(helper)) {
         fail bfuser.errno.Errno.EINVAL
     }
-    ()
 }
 
 /// Formats the comma-separated option list passed to a fusermount helper,
 /// escaping `fsname` values and appending the ACL's `allow_other` option.
 pub fn helper_options(config: view Config) -> str {
-    let parts: Vec<str> = []
+    let count = config.mount_options.len()
+    assert count < std.u64.MAX
+    let parts: Vec<str> = Vec.with_capacity(count + 1)
     for option in config.mount_options {
         parts.push(option_to_escaped_string(option))
     }
+    assert parts.len() == count
     if acl_mount_option(config.acl) is .Some(acl) {
+        assert acl.len() > 0
         parts.push(acl)
     }
+    assert parts.len() <= count + 1
     std.text.join(parts, ",")
 }
 
 /// Lazily unmounts through `fusermount -u -q -z -- mountpoint`. A helper that
 /// cannot be run keeps its spawn errno; a nonzero helper exit is reported as an
 /// unmount failure so teardown does not mistake a mounted filesystem for gone.
-pub fn unmount_with_helper(mountpoint: str) -> () needs { MountHelperHost } fails { bfuser.errno.Errno } {
+pub fn unmount_with_helper(
+    mountpoint: str,
+) -> () needs { MountHelperHost } fails { bfuser.errno.Errno } {
+    validate_mountpoint(mountpoint)?
     let helper = detect_helper()?
-    let args: Vec<str> = []
-    args.push("-u")
-    args.push("-q")
-    args.push("-z")
-    args.push("--")
-    args.push(mountpoint.clone())
-    let outcome = MountHelperHost.run(helper, args.view_of())
+    let arguments: [str; 5] = ["-u", "-q", "-z", "--", mountpoint.clone()]
+    let outcome = MountHelperHost.run(helper, arguments)
     if !outcome.started {
         fail bfuser.errno.Errno.from_i32(outcome.errno)
     }
     if outcome.status != 0 {
         fail bfuser.errno.Errno.EIO
     }
-    ()
 }
