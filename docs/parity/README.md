@@ -15,8 +15,8 @@ It holds one row for each in-scope public capability from the
 | Targets | GNU/Linux x86-64 (`linux-x64`) and GNU/Linux arm64 (`linux-arm64`) |
 | Planned FUSE ABI ceiling | 7.47 |
 | Backends in scope | Linux `/dev/fuse` through direct mount, `fusermount3`, and legacy `fusermount` |
-| Harness and CI | Latest hosted mount-free run [52157641756](https://github.com/vinimdocarmo/bfuser/actions/runs/52157641756) passed on native x86-64 and arm64 at `775654b`: `blood check` ok, `blood lint` completed with two advice messages (`bool_param_flag` on `configure_mount_features` and `unmarked_copy` on `Notifier`, advice only), and 377 mount-free tests passed per target (`skipped=0`). Latest hosted Live Linux CI run [52157641694](https://github.com/vinimdocarmo/bfuser/actions/runs/52157641694) passed on both targets at `775654b` with 46 root-lane rows (14/14 root-live aggregate + 45 smoke commands), the separate unprivileged helper pass (47 total rows), host-suite config-absent 4/4 and config-active 3/3 rows, and the separate required pinned pjdfstest sync and async variants passing 205 files and 2,732 assertions each, all `pass`/0, `not-applicable` count 0, and passthrough probe `result=supported`; notifier-test ABI diagnostics are scoped to those tests and hosted kernels. Historical failed arm64 run [52109430119](https://github.com/vinimdocarmo/bfuser/actions/runs/52109430119) remains a resolved backing release-race result. The [standalone fetched-consumer fixture](../../fixtures/fetched-consumer/README.md) includes lock and smoke scripts; canonical anonymous `F-x64`/`F-arm64` evidence remains pending because the canonical repository is private and has no release tag and no hosted run exercised it. |
-| Matrix state | All row outcomes remain pending. Local host smoke and backing records, hosted x86-64 and arm64 records, the pjdfstest baseline and local/hosted pass records, the bounded fuse-xfstests baseline failures, the bounded arm64 extended-simple subset record, and the final arm64 three-phase xfstests evidence at `bd0eb9f`/`775654b` are listed in [Environments and evidence](environments.md). They record only their scoped results; remaining required cells stay pending. |
+| Harness and CI | Latest hosted mount-free aggregate run [52728324197](https://github.com/vinimdocarmo/bfuser/actions/runs/52728324197) passed on native x86-64 and arm64 at `75a4401` with Blood 0.0.27: `blood check` ok, `blood lint` ran on both targets, and 466 mount-free tests passed per target (`skipped=0`). The mount-free workflow now maps all 150 rows through `scripts/parity/mount-free-map.tsv` and uploads the `mount-free-parity-<target>` artifact; its first hosted row-level dispatch [52850504680](https://github.com/vinimdocarmo/bfuser/actions/runs/52850504680) is pending GitHub Actions runner availability after the 2026-12-30 run-start incident. Committed records [D-x64-20261230-a](evidence/D-x64-20261230-a.md) (hosted aggregate at `75a4401` plus local emulated x86-64 check at `937d9df`) and [D-arm64-20261230-a](evidence/D-arm64-20261230-a.md) (local native linux-arm64 container at `937d9df`, 466/466) record row-level evidence for all 150 rows. Hosted Live Linux CI run [52157641694](https://github.com/vinimdocarmo/bfuser/actions/runs/52157641694) remains the latest recorded live evidence at `775654b` with 46 root-lane rows (14/14 root-live aggregate + 45 smoke commands), the separate unprivileged helper pass (47 total rows), host-suite config-absent 4/4 and config-active 3/3 rows, and the separate required pinned pjdfstest sync and async variants passing 205 files and 2,732 assertions each, all `pass`/0, `not-applicable` count 0, and passthrough probe `result=supported`; notifier-test ABI diagnostics are scoped to those tests and hosted kernels. Historical failed arm64 run [52109430119](https://github.com/vinimdocarmo/bfuser/actions/runs/52109430119) remains a resolved backing release-race result. The [standalone fetched-consumer fixture](../../fixtures/fetched-consumer/README.md) includes lock and smoke scripts; canonical anonymous `F-x64`/`F-arm64` evidence remains pending because the canonical repository is private and has no release tag and no hosted run exercised it. |
+| Matrix state | Build and API cells pass on both targets for all 150 rows from [D-x64-20261230-a](evidence/D-x64-20261230-a.md) and [D-arm64-20261230-a](evidence/D-arm64-20261230-a.md); deterministic protocol cells pass for all 150 rows from the same mount-free records. Row outcomes are recomputed from the matrix rules: 32 rows pass (every applicable cell has complete evidence), and 118 remain pending because at least one required live or qualified cell still names unfinished scope from [#14][issue-14], [#7][issue-7], or another open blocker. Scoped live records are listed in [Environments and evidence](environments.md). |
 | Blood API reference | Foundation public names follow [PR #16][pr-16] at the time of writing; the foundation is not merged on this branch. Names for later session, mount, notifier, async, and backing entry points are planned names owned by their issues. |
 
 Environment metadata for the recorded and future runs is defined in [Environments and evidence](environments.md).
@@ -112,28 +112,38 @@ The following rows stay visible as excluded so no capability disappears silently
 - [Evidence storage](evidence/README.md) defines run record names and the template
   for future evidence files.
 
-## Coverage at baseline
+## Coverage
 
 | Document | Rows | Pending | Passing |
 | --- | --- | --- | --- |
-| [Callbacks](callbacks.md) | 46 | 46 | 0 |
-| [Session and mount](session-mount.md) | 31 | 31 | 0 |
-| [Protocol](protocol.md) | 73 | 73 | 0 |
-| Total | 150 | 150 | 0 |
+| [Callbacks](callbacks.md) | 46 | 44 | 2 |
+| [Session and mount](session-mount.md) | 31 | 25 | 6 |
+| [Protocol](protocol.md) | 73 | 49 | 24 |
+| Total | 150 | 118 | 32 |
 
-D-arm64-20261227-a marks deterministic protocol cells `pass` in 51 protocol-document
-rows, 40 callback rows, and 5 session-and-mount rows. P-arm64-20261227-a marks live
-sync cells `pass` in protocol rows PR-53 and PR-54 and qualifies PR-51 live sync to the open-reply path on linux-arm64; P-arm64-20261227-b extends the live sync evidence to the create-reply path and create registration reuse. E-arm64-20261227-a marks qualified live
-sync and session-thread async cells `pass` for the supported hello/null/simple smoke paths, including PR-40, SM-04, SM-22, SM-26 (root helper mount), and the basic
-callback paths listed in that record. L-sync-arm64-20261227-a records the
-cached-entry refresh scenario only. L-sync-arm64-20261227-d marks PR-45, PR-47,
-PR-48, and PR-49 live sync `pass` for the observed delete, epoch, prune, and
-single-request resend scenarios. The latest hosted records confirm 46 root-lane
-rows on both targets plus the separate unprivileged helper row, host-suite
-config-absent 4/4 and config-active 3/3 rows, with 0 not-applicable cases and
-`passthrough` probe supported; named ABI diagnostics are scoped to their source
-tests and kernels. Row outcomes remain pending until every required cell is
-evaluated. The pinned pjdfstest baseline failures at revision `1658f60` were
+Records D-x64-20261230-a and D-arm64-20261230-a cover all 150 rows:
+D-arm64 is a full local native linux-arm64 container run at `937d9df` (466/466
+tests, `skipped=0`); D-x64 combines hosted run 52728324197 at `75a4401` (same
+unchanged 466-test suite, 466/466 passed) with a local QEMU x86-64 `blood check`
+at `937d9df`. Every Build and API and deterministic protocol cell is `pass`. The
+local D-arm64-20261227-a mapping remains in the ledger as historical evidence.
+P-arm64-20261227-a marks live sync cells `pass`
+in protocol rows PR-53 and PR-54 and qualifies PR-51 live sync to the open-reply
+path on linux-arm64; P-arm64-20261227-b extends the live sync evidence to the
+create-reply path and create registration reuse. E-arm64-20261227-a marks
+qualified live sync and session-thread async cells `pass` for the supported
+hello/null/simple smoke paths, including PR-40, SM-04, SM-22, SM-26 (root helper
+mount), and the basic callback paths listed in that record. L-sync-arm64-20261227-a
+records the cached-entry refresh scenario only. L-sync-arm64-20261227-d marks
+PR-45, PR-47, PR-48, and PR-49 live sync `pass` for the observed delete, epoch,
+prune, and single-request resend scenarios. The latest hosted records confirm 46
+root-lane rows on both targets plus the separate unprivileged helper row,
+host-suite config-absent 4/4 and config-active 3/3 rows, with 0 not-applicable
+cases and `passthrough` probe supported; named ABI diagnostics are scoped to
+their source tests and kernels. Row outcomes are `pass` only where every
+applicable cell has complete evidence; qualified live evidence leaves the row
+`pending` until its remaining scope is recorded. The pinned pjdfstest baseline
+failures at revision `1658f60` were
 resolved by the hard-link and permission fixes: local arm64 sync and
 session-thread async pass all 2,732 assertions across 205 files with no
 exclusions, and the hosted required step passes both variants on both x86-64
@@ -218,7 +228,7 @@ See [Environments and evidence](environments.md).
 evidence for restricted ioctl, poll wakeup, inode invalidation/store, and entry
 invalidation/expiry. [E-arm64-20261227-c](evidence/E-arm64-20261227-c.md)
 records live poll and notification effects through the owned
-`Connection.Linux` handle and background session. The latest hosted records also preserve historical failed arm64 run
+`Connection.Linux` handle and background session. Hosted records also preserve historical failed arm64 run
 `52109430119` as a resolved backing release-race test result. The local arm64 and
 hosted x86-64/arm64 pjdfstest pass records mark live sync and session-thread
 async cells for the simple-supported metadata and namespace operations exercised
