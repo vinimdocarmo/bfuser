@@ -174,11 +174,48 @@ never counts as a pass. The summary publishes the pjdfstest metadata/results,
 a separate pjdfstest artifact is uploaded, and the final enforcement step fails
 unless the prerequisite, prepare, and pjdfstest run steps also succeeded.
 
+The workflow separately ensures fuse-xfstests build/runtime prerequisites
+(including `fsgqa`/`fsgqa2` users and `libfuse2t64` for legacy fusermount),
+prepares only the exact pinned `fuse-xfstests` checkout with
+`prepare-suites.sh --suite xfstests`, prepares a writable `/code/logs`, and
+runs `scripts/live/run-live-xfstests.sh` as root. It runs both required
+variants (`sync` and `async-session-thread`) through the three upstream phases
+(main with the pinned 58-entry exclusions, idmapped `-g idmapped -e
+generic/645`, ACL `-g acl`), preserves phase result trees, mount logs,
+exclusion snapshots, and per-case `Not run` reasons, and records separate
+`xfstests-metadata.txt`, `xfstests-results.tsv`, and `xfstests-not-run.tsv`.
+Known outcomes are kept distinct: `environment-limited`,
+`upstream-unsupported`, `expected-difference`, `unavailable`/`Not run`,
+`skipped`/excluded, `port-failure`, and `not-verified`. A phase is `pass` only
+when xfstests reports no failures; `Not run` and excluded cases never count as
+passes. Missing prerequisites, timeouts/signals, and missing phase summaries
+record `not-verified` and fail the step; unexpected fixture/toolchain failures
+record `port-failure` and fail the step; recognized limitation-only runs record
+non-pass outcomes and exit zero so the lane stays reproducible without claiming
+unavailable coverage as passing. The summary publishes xfstests metadata,
+results, and Not run outcome counts, a separate xfstests artifact is uploaded,
+and enforcement fails unless the user setup, prerequisite, prepare, and run
+steps succeeded.
+
+Because Ubuntu 24.04's `fuse` package conflicts with installed `fuse3`, the
+workflow downloads the Ubuntu `fuse` `.deb` and extracts only its legacy
+`fusermount` binary into a root-owned setuid helper at
+`/usr/local/libexec/bfuser-legacy-fuse/fusermount` instead of replacing
+`fusermount3`. A separate `host-legacy` step then runs
+`scripts/live/run-host-suite.sh --helper
+/usr/local/libexec/bfuser-legacy-fuse/fusermount --case legacy-helper-sync
+--case legacy-helper-async` as root. It records `host-metadata.txt` and
+`host-results.tsv` under `host-legacy/` and publishes a separate artifact; a
+helper that is not legacy `fusermount` is recorded `not-verified` rather than
+silently passing. The legacy step runs after prerequisite installation and
+before xfstests preparation.
+
 `scripts/live/run-live-ci-unprivileged.sh` and `scripts/live/run-live-ci.sh`
 write their separate metadata, results, per-command logs, and the shared
 `posix-suites.txt` under the runner temp directory. The workflow publishes all
 of them to the step summary and uploads them as a run artifact, then fails the
-job if the unprivileged, root, host-suite, or pjdfstest steps did not succeed.
+job if the unprivileged, root, host-suite, legacy-helper, pjdfstest, or
+xfstests steps did not succeed.
 Prerequisite detection is fail-closed: a missing `/dev/fuse`, mount permission,
 capability, helper, or native machine records the affected cases as
 `not-verified` and exits non-zero; it never counts a missing prerequisite as a
@@ -186,9 +223,8 @@ pass. The test summaries are parsed so `failed`, `refused`, or `skipped` cases
 and an empty or missing native selection fail or report `not-verified` instead
 of passing.
 
-The pinned `pjdfstest` suite is bound to this lane in its separate required
-step; `fuse-xfstests` remains intentionally unbound pending x86-64 matrix
-validation and binding. The runnable `examples/simple` persists a Blood-native snapshot
+The pinned `pjdfstest` and `fuse-xfstests` suites are bound to this lane in
+separate required steps. The runnable `examples/simple` persists a Blood-native snapshot
 across mounts for `--data-dir`, maps `--suid` and `--dev` to mount options,
 supports session-thread `--async` plus shared/cloned workers, and now handles
 the `--idmap`/`--posix-acl` fixture flags plus extended callbacks mknod,
@@ -197,7 +233,7 @@ xattrs, and POSIX ACLs; locks, bmap, ioctl, poll, and full backing/sparse
 semantics remain gaps; see
 [`examples/simple/README.md`](../examples/simple/README.md). `posix-suites.txt`
 records pjdfstest as `separate-pjdfstest-step` and fuse-xfstests as
-`not-run` / `pending-separate-binding`, not `pass`. Local arm64 pjdfstest sync
+`separate-xfstests-step`, not `pass`. Local arm64 pjdfstest sync
 and session-thread async runs through `examples/simple` pass all 2,732 assertions
 each with no exclusions
 ([PJDFS-sync-arm64-20261227-b](parity/evidence/PJDFS-sync-arm64-20261227-b.md),
@@ -207,7 +243,7 @@ and the bound hosted step now passes both variants on both targets
 [async x64](parity/evidence/PJDFS-async-x64-20261227-a.md),
 [sync arm64](parity/evidence/PJDFS-sync-arm64-20261227-c.md),
 [async arm64](parity/evidence/PJDFS-async-arm64-20261227-c.md)).
-`fuse-xfstests` remains unbound; the bounded arm64 extended-simple subset at
+The bounded arm64 extended-simple subset at
 `9478429` is recorded in
 [XFSTESTS-subset-arm64-20261227-a](parity/evidence/XFSTESTS-subset-arm64-20261227-a.md).
 Final arm64 sync and async full three-phase runs at code `bd0eb9f`/integration
@@ -219,8 +255,9 @@ main reports only environment-limited `generic/633` (`563` not run, `58`
 expunged, `generic/696`/`697` pass), ACL reports `Passed all 15 tests`, and
 idmapped passes `generic/656`/`698` with `633`/`644`/`689` environment-limited
 and `696`/`697` failing only on upstream linuxkit kernel O_TMPFILE EOVERFLOW
-(`539dce114465`); `generic/699` not run. The full matrix on x86-64 remains
-pending.
+(`539dce114465`); `generic/699` not run. Hosted x86-64 and arm64 xfstests
+results are recorded separately in the evidence ledger and never promote
+`Not run` cases to passes.
 
 ## Runners and prerequisites
 

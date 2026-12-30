@@ -359,7 +359,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          packages="autoconf automake bc build-essential libtool libtool-bin pkg-config acl attr e2fsprogs fio gawk gettext indent libacl1-dev libaio-dev libattr1-dev libcap-dev libgdbm-compat-dev libgdbm-dev liburing-dev libuuid1 lvm2 psmisc python3 quota sed sqlite3 uuid-dev uuid-runtime xfslibs-dev xfsprogs libtirpc-dev dbench keyutils libbtrfsutil-dev libbtrfs-dev fuse"
+          packages="ca-certificates autoconf automake bc build-essential libtool libtool-bin pkg-config acl attr e2fsprogs fio gawk gettext indent libacl1-dev libaio-dev libattr1-dev libcap-dev libgdbm-compat-dev libgdbm-dev liburing-dev libuuid1 lvm2 psmisc python3 quota sed sqlite3 uuid-dev uuid-runtime xfslibs-dev xfsprogs libtirpc-dev dbench keyutils libbtrfsutil-dev libbtrfs-dev libfuse2t64"
           missing=""
           for package in $packages; do
             if ! dpkg -s "$package" >/dev/null 2>&1; then
@@ -380,9 +380,37 @@ jobs:
           done
           id -u fsgqa2 >/dev/null 2>&1 || { echo "missing xfstests user: fsgqa2" >&2; exit 1; }
           test -x "$(command -v fusermount3)"
-          test -x "$(command -v fusermount)"
           sudo -n install -d -m 0777 /code/logs
           test -d /code/logs
+
+      - name: Install legacy fusermount helper
+        id: legacy_fusermount
+        if: ${{ !cancelled() }}
+        continue-on-error: true
+        shell: bash
+        run: |
+          set -euo pipefail
+          cache="${RUNNER_TEMP}/legacy-fuse-deb"
+          rm -rf "$cache"
+          mkdir -p "$cache/extract"
+          (
+            cd "$cache"
+            apt-get download fuse
+            dpkg-deb -x fuse_*.deb extract
+          )
+          src=""
+          for candidate in "$cache/extract/bin/fusermount" "$cache/extract/usr/bin/fusermount"; do
+            if [ -x "$candidate" ]; then
+              src=$candidate
+              break
+            fi
+          done
+          test -n "$src"
+          sudo -n install -d -m 0755 /usr/local/libexec/bfuser-legacy-fuse
+          sudo -n install -o root -g root -m 4755 "$src" /usr/local/libexec/bfuser-legacy-fuse/fusermount
+          test -x /usr/local/libexec/bfuser-legacy-fuse/fusermount
+          ls -l /usr/local/libexec/bfuser-legacy-fuse/fusermount
+          /usr/local/libexec/bfuser-legacy-fuse/fusermount -V | head -n 1
 
       - name: Run legacy fusermount host-suite cases
         id: host_legacy
@@ -409,10 +437,7 @@ jobs:
             ImageVersion="${ImageVersion:-unknown}" \
             bash -euo pipefail -c '
               log_dir=$1
-              helper=$(command -v fusermount) || {
-                echo "legacy fusermount helper is missing" >&2
-                exit 1
-              }
+              helper=/usr/local/libexec/bfuser-legacy-fuse/fusermount
               test -x "$helper"
               bash scripts/live/run-host-suite.sh --log-dir "$log_dir" \
                 --helper "$helper" \
@@ -584,6 +609,7 @@ jobs:
           XFSTESTS_USERS_OUTCOME: ${{ steps.xfstests_users.outcome }}
           HOST_ABSENT_OUTCOME: ${{ steps.host_absent.outcome }}
           HOST_ACTIVE_OUTCOME: ${{ steps.host_active.outcome }}
+          LEGACY_FUSERMOUNT_OUTCOME: ${{ steps.legacy_fusermount.outcome }}
           HOST_LEGACY_OUTCOME: ${{ steps.host_legacy.outcome }}
           PJDFSTEST_PREREQS_OUTCOME: ${{ steps.pjdfstest_prereqs.outcome }}
           PREPARE_PJDFSTEST_OUTCOME: ${{ steps.prepare_pjdfstest.outcome }}
@@ -593,15 +619,16 @@ jobs:
           XFSTESTS_OUTCOME: ${{ steps.xfstests.outcome }}
         run: |
           set -euo pipefail
-          printf 'unprivileged=%s root=%s host_users=%s xfstests_users=%s host_absent=%s host_active=%s host_legacy=%s pjdfs_prereqs=%s pjdfs_prepare=%s pjdfs_run=%s xfstests_prereqs=%s xfstests_prepare=%s xfstests_run=%s\n' \
+          printf 'unprivileged=%s root=%s host_users=%s xfstests_users=%s host_absent=%s host_active=%s legacy_fusermount=%s host_legacy=%s pjdfs_prereqs=%s pjdfs_prepare=%s pjdfs_run=%s xfstests_prereqs=%s xfstests_prepare=%s xfstests_run=%s\n' \
             "$UNPRIVILEGED_OUTCOME" "$ROOT_OUTCOME" "$HOST_USERS_OUTCOME" "$XFSTESTS_USERS_OUTCOME" \
-            "$HOST_ABSENT_OUTCOME" "$HOST_ACTIVE_OUTCOME" "$HOST_LEGACY_OUTCOME" \
+            "$HOST_ABSENT_OUTCOME" "$HOST_ACTIVE_OUTCOME" "$LEGACY_FUSERMOUNT_OUTCOME" "$HOST_LEGACY_OUTCOME" \
             "$PJDFSTEST_PREREQS_OUTCOME" "$PREPARE_PJDFSTEST_OUTCOME" "$PJDFSTEST_OUTCOME" \
             "$XFSTESTS_PREREQS_OUTCOME" "$PREPARE_XFSTESTS_OUTCOME" "$XFSTESTS_OUTCOME"
           if [ "$UNPRIVILEGED_OUTCOME" != "success" ] || [ "$ROOT_OUTCOME" != "success" ] || \
              [ "$HOST_USERS_OUTCOME" != "success" ] || [ "$XFSTESTS_USERS_OUTCOME" != "success" ] || \
              [ "$HOST_ABSENT_OUTCOME" != "success" ] || \
-             [ "$HOST_ACTIVE_OUTCOME" != "success" ] || [ "$HOST_LEGACY_OUTCOME" != "success" ] || \
+             [ "$HOST_ACTIVE_OUTCOME" != "success" ] || [ "$LEGACY_FUSERMOUNT_OUTCOME" != "success" ] || \
+             [ "$HOST_LEGACY_OUTCOME" != "success" ] || \
              [ "$PJDFSTEST_PREREQS_OUTCOME" != "success" ] || \
              [ "$PREPARE_PJDFSTEST_OUTCOME" != "success" ] || \
              [ "$PJDFSTEST_OUTCOME" != "success" ] || \

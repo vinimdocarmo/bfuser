@@ -2267,6 +2267,10 @@ assert_contains "$(cat "$WORKFLOW")" "XFSTESTS_OUTCOME" "live workflow enforces 
 assert_contains "$(cat "$WORKFLOW")" "PREPARE_XFSTESTS_OUTCOME" "live workflow enforces xfstests prepare outcome"
 assert_contains "$(cat "$WORKFLOW")" "XFSTESTS_PREREQS_OUTCOME" "live workflow enforces xfstests prerequisite outcome"
 assert_contains "$(cat "$WORKFLOW")" "/code/logs" "live workflow prepares upstream xfstests mount log directory"
+assert_contains "$(cat "$WORKFLOW")" "Install legacy fusermount helper" "live workflow installs legacy fusermount helper"
+assert_contains "$(cat "$WORKFLOW")" "libfuse2t64" "live workflow installs legacy helper runtime library"
+assert_contains "$(cat "$WORKFLOW")" "/usr/local/libexec/bfuser-legacy-fuse/fusermount" "live workflow uses extracted legacy helper path"
+assert_contains "$(cat "$WORKFLOW")" "LEGACY_FUSERMOUNT_OUTCOME" "live workflow enforces legacy helper install outcome"
 assert_contains "$(cat "$WORKFLOW")" "Run legacy fusermount host-suite cases" "live workflow runs legacy fusermount cases"
 assert_contains "$(cat "$WORKFLOW")" "--case legacy-helper-sync" "live workflow selects legacy helper sync"
 assert_contains "$(cat "$WORKFLOW")" "--case legacy-helper-async" "live workflow selects legacy helper async"
@@ -2284,13 +2288,14 @@ if grep -q 'prepare-suites.sh.*--suite pjdfstest.*xfstests' "$WORKFLOW"; then
     fail "pjdfstest prepare step must not build xfstests"
 fi
 xfstests_prereqs_line=$(grep -n 'Ensure xfstests prerequisites' "$WORKFLOW" | head -n 1 | cut -d: -f1)
+legacy_fuse_line=$(grep -n 'Install legacy fusermount helper' "$WORKFLOW" | head -n 1 | cut -d: -f1)
 host_legacy_line=$(grep -n 'Run legacy fusermount host-suite cases' "$WORKFLOW" | head -n 1 | cut -d: -f1)
 prepare_xfs_line=$(grep -n 'Prepare pinned fuse-xfstests suite' "$WORKFLOW" | head -n 1 | cut -d: -f1)
 xfs_line=$(grep -n 'Run pinned xfstests sync and async variants' "$WORKFLOW" | head -n 1 | cut -d: -f1)
-if [ -z "$xfstests_prereqs_line" ] || [ -z "$host_legacy_line" ] || [ -z "$prepare_xfs_line" ] || [ -z "$xfs_line" ] || \
-   [ "$xfstests_prereqs_line" -ge "$host_legacy_line" ] || [ "$host_legacy_line" -ge "$prepare_xfs_line" ] || \
-   [ "$prepare_xfs_line" -ge "$xfs_line" ]; then
-    fail "xfstests prerequisites, legacy helper, xfstests prepare, and xfstests run must run in order"
+if [ -z "$xfstests_prereqs_line" ] || [ -z "$legacy_fuse_line" ] || [ -z "$host_legacy_line" ] || [ -z "$prepare_xfs_line" ] || [ -z "$xfs_line" ] || \
+   [ "$xfstests_prereqs_line" -ge "$legacy_fuse_line" ] || [ "$legacy_fuse_line" -ge "$host_legacy_line" ] || \
+   [ "$host_legacy_line" -ge "$prepare_xfs_line" ] || [ "$prepare_xfs_line" -ge "$xfs_line" ]; then
+    fail "xfstests prerequisites, legacy helper install/run, xfstests prepare, and xfstests run must run in order"
 fi
 ok "live workflow is dispatch/integration-branch scoped, pinned, secret-free, and preserves both lanes, host-suite phases, legacy helper, pjdfstest, and xfstests"
 
