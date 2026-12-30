@@ -17,4 +17,5 @@ mounts and helper handoffs on GNU/Linux with `/dev/fuse`; select them explicitly
 
 - [API inventory map](docs/api.md) covers callback defaults, backend availability, and the native encoding contract.
 - [Parity matrix](docs/parity/README.md) records the evidence required for full GNU/Linux parity.
+- [Blood toolchain decision](docs/adr/0001-blood-toolchain-version.md) records the accepted drift from Blood v0.0.23 to v0.0.27.
 - [Glossary](GLOSSARY.md) defines the project terms.
