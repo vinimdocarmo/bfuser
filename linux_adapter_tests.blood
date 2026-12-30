@@ -438,6 +438,40 @@ test "connection accumulates a header split across reads" {
     assert fake_calls(state).len() == 4
 }
 
+test "connection preserves caller capacity and buffered bytes across EMSGSIZE" {
+    let state = Shared.new_mutex(FakeState {})
+    defer Shared.release_mutex(move state)
+    let first = fake_request_frame([1])
+    let second = fake_request_frame([2, 3])
+    let chunk = first.clone()
+    chunk.push_bytes(second.view_range(0, 8))
+    push_read(state, .Chunk(chunk))
+    push_read(state, .Chunk(copied_bytes(second.view_range(8, second.len()))))
+    provide { Kernel.Fake(Shared.share(state)) } {
+        let connection = LinuxConnection.from_external_fd_with_limit(6, 128)
+        defer LinuxConnection.close(move connection)
+        let small: Vec<u8> = []
+        let oversized = try connection.read_request_into(mut small)
+        assert oversized.err() == .Some(bfuser.errno.Errno.EMSGSIZE)
+        assert small.is_empty()
+
+        let destination: Vec<u8> = Vec.with_capacity(1024)
+        assert connection.read_request_timeout_into(0, mut destination)?
+            == .Some(.Request(first.len()))
+        assert destination == first
+        assert destination.cap() >= 1024
+        assert connection.read_request_into(mut destination)? == .Request(second.len())
+        assert destination == second
+        assert destination.cap() >= 1024
+    }
+    let calls = fake_calls(state)
+    assert calls == [
+        FakeCall.Read { fd: 6, max: 128 },
+        FakeCall.Read { fd: 6, max: 120 },
+        FakeCall.Close { fd: 6 },
+    ]
+}
+
 test "connection retries transient read errors and reports EOF and disconnect" {
     let state = Shared.new_mutex(FakeState {})
     defer Shared.release_mutex(move state)
@@ -474,6 +508,28 @@ test "connection retries transient read errors and reports EOF and disconnect" {
         }
     }
     assert fake_calls(state).len() == 8
+}
+
+test "connection bounds repeated EINTR and retains partial frames for the next receive" {
+    let state = Shared.new_mutex(FakeState {})
+    defer Shared.release_mutex(move state)
+    let frame = fake_request_frame([7])
+    push_read(state, .Chunk(copied_bytes(frame.view_range(0, 8))))
+    for _attempt in 0..IO_RETRIES_MAX {
+        push_read(state, .Err(std.os.EINTR))
+    }
+    push_read(state, .Chunk(copied_bytes(frame.view_range(8, frame.len()))))
+    provide { Kernel.Fake(Shared.share(state)) } {
+        let connection = LinuxConnection.from_external_fd_with_limit(7, 128)
+        defer LinuxConnection.close(move connection)
+        let exhausted = try connection.read_request()
+        assert exhausted.err() == .Some(bfuser.errno.Errno.EAGAIN)
+        match connection.read_request()? {
+            .Request(bytes) => assert bytes == frame,
+            _ => assert false,
+        }
+    }
+    assert fake_calls(state).len() == IO_RETRIES_MAX + 3u64
 }
 
 test "connection maps fatal read errors and rejects malformed or oversized frames" {
@@ -544,6 +600,7 @@ test "connection liveness retries EINTR and distinguishes POLLERR from a live de
     push_poll(state, .Err(std.os.EINTR))
     push_poll(state, .Events(0))
     push_poll(state, .Err(std.os.EBADF))
+    push_poll(state, .Events(POLLNVAL))
     provide { Kernel.Fake(Shared.share(state)) } {
         let connection = LinuxConnection.from_external_fd_with_limit(11, 128)
         defer LinuxConnection.close(move connection)
@@ -554,9 +611,11 @@ test "connection liveness retries EINTR and distinguishes POLLERR from a live de
         assert connection.is_alive()?
         let failed = try connection.is_alive()
         assert failed.err() == .Some(bfuser.errno.Errno.EBADF)
+        let invalid = try connection.is_alive()
+        assert invalid.err() == .Some(bfuser.errno.Errno.EBADF)
     }
     let calls = fake_calls(state)
-    assert calls.len() == 8
+    assert calls.len() == 9
     match calls[0] {
         .Poll { fd, timeout_ms } => {
             assert fd == 11

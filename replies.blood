@@ -825,6 +825,25 @@ pub fn DirectoryScratch.view(scratch: DirectoryScratch) -> [u8] {
     bytes
 }
 
+/// Transfer the encoded directory bytes without copying after validating the reply.
+pub fn DirectoryScratch.into_data_reply(
+    move scratch: DirectoryScratch,
+    requested_bytes: u32,
+    plus: bool,
+) -> Result<DataReply, bfuser.errno.Errno> {
+    let mode_matches = match scratch.mode {
+        .Empty => true,
+        .Plain => !plus,
+        .Plus => plus,
+    }
+    if !mode_matches { return .Err(bfuser.errno.Errno.EINVAL) }
+    let used = scratch.len()
+    if used > requested_bytes.to_u64() { return .Err(bfuser.errno.Errno.E2BIG) }
+    let bytes = std.bytes.Bytes.into_vec(move scratch.bytes)
+    assert bytes.len() == used
+    .Ok(DataReply.Bytes(move bytes))
+}
+
 /// Lookups accepted by plus entries; plain entries never report lookups.
 pub fn DirectoryScratch.lookup_count(scratch: DirectoryScratch) -> u64 {
     assert scratch.used <= scratch.capacity
@@ -905,6 +924,15 @@ pub fn DirectoryScratch.add_plus(
     next_cookie: DirectoryCookie,
     move entry: EntryReply,
 ) -> Result<(), ListFull> {
+    scratch.append_plus(name, next_cookie, entry)
+}
+
+priv fn DirectoryScratch.append_plus(
+    mut scratch: DirectoryScratch,
+    name: [u8],
+    next_cookie: DirectoryCookie,
+    entry: EntryReply,
+) -> Result<(), ListFull> {
     let name_len = name.len()
     let entry_len = scratch.plus_entry_bytes(name_len)?
     let counts_lookup = directory_name_counts_lookup(name)
@@ -951,6 +979,64 @@ pub fn DirectoryScratch.add_plus_without_attr(
     assert scratch.bytes.len() - before == entry_len
     assert scratch.lookups <= scratch.used / DIRECTORY_PLUS_ENTRY_MIN_BYTES
     .Ok(())
+}
+
+priv fn DirectoryScratch.fits_reply(
+    scratch: DirectoryScratch,
+    entry_bytes: u64,
+    requested: u64,
+) -> bool fails { bfuser.protocol.EncodeError } {
+    let used = scratch.len()
+    assert used <= requested
+    if entry_bytes > requested - used { return false }
+    if entry_bytes <= scratch.remaining_capacity() { return true }
+    // An empty success says EOF. Report a configuration error if we cannot send the
+    // first actual entry even though it fits the kernel's requested size.
+    if used == 0 { fail bfuser.protocol.EncodeError.MessageTooLarge }
+    false
+}
+
+/// Encode a vector-backed directory callback response into reusable wire scratch.
+pub fn DirectoryScratch.write_reply(
+    mut scratch: DirectoryScratch,
+    reply: DirectoryReply,
+    size: u32,
+) -> () fails { bfuser.protocol.EncodeError } {
+    scratch.reset()
+    for entry in reply.entries {
+        let name = entry.name.view_of()
+        if name.len() > std.u32.MAX.to_u64() { fail bfuser.protocol.EncodeError.NameTooLong }
+        if !scratch.fits_reply(entry.serialized_len(), size.to_u64())? { break }
+        if scratch.add(entry.ino, entry.kind, name, entry.next_cookie).is_err() {
+            fail bfuser.protocol.EncodeError.MessageTooLarge
+        }
+    }
+}
+
+/// Encode a vector-backed directory-plus callback response into reusable wire scratch.
+pub fn DirectoryScratch.write_plus_reply(
+    mut scratch: DirectoryScratch,
+    reply: DirectoryPlusReply,
+    size: u32,
+) -> () fails { bfuser.protocol.EncodeError } {
+    scratch.reset()
+    for item in reply.entries {
+        let name_len = match item {
+            .WithAttr { name, .. } => name.len(),
+            .WithoutAttr(entry) => entry.name.len(),
+        }
+        if name_len > std.u32.MAX.to_u64() { fail bfuser.protocol.EncodeError.NameTooLong }
+        if !scratch.fits_reply(item.serialized_len(), size.to_u64())? { break }
+        let added = match item {
+            .WithAttr { name, next_cookie, entry } =>
+                scratch.append_plus(name.view_of(), next_cookie, entry),
+            .WithoutAttr(entry) =>
+                scratch.add_plus_without_attr(
+                    entry.ino, entry.kind, entry.name.view_of(), entry.next_cookie,
+                ),
+        }
+        if added.is_err() { fail bfuser.protocol.EncodeError.MessageTooLarge }
+    }
 }
 
 priv fn push_zero_bytes(mut out: std.bytes.Bytes, count: u64) {

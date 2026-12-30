@@ -142,15 +142,19 @@ pub fn check_option_values(options: [MountOption]) -> () fails { bfuser.errno.Er
     ()
 }
 
-/// Validate all mount options at the mount boundary.
+/// Check the session's capacities and the Linux device's minimum read size.
+priv fn validate_session_limits(config: view Config) -> () fails { bfuser.errno.Errno } {
+    if config.session_limits.validate().is_err()
+        || config.session_limits.request_bytes_max < bfuser.protocol.MIN_READ_BUFFER {
+        fail bfuser.errno.Errno.EINVAL
+    }
+}
+
+/// Validate options and capacity bounds before opening or mounting the Linux device.
 pub fn validate_config(config: view Config) -> () fails { bfuser.errno.Errno } {
-    let count = config.mount_options.len()
-    assert count == config.mount_options.len()
+    validate_session_limits(config)?
     check_option_conflicts(config)?
-    assert config.mount_options.len() == count
     check_option_values(config.mount_options)?
-    assert config.mount_options.len() == count
-    ()
 }
 
 /// Format an option for the verbatim kernel option list.

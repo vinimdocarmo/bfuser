@@ -50,18 +50,16 @@ pub struct Config {
     /// Give each worker a separate device fd using `FUSE_DEV_IOC_CLONE`
     /// on Linux 4.5 or later.
     pub clone_fd: bool,
+    /// Bounds for INIT negotiation, request buffers, and worker state.
+    /// Linux requires a framed request capacity of at least 8192 bytes.
+    pub session_limits: bfuser.filesystem.SessionLimits = bfuser.filesystem.SessionLimits {},
 }
 
 pub fn Config.default() -> Config {
-    let config = Config {
+    Config {
         mount_options: [],
         acl: .Owner,
         n_threads: .None,
         clone_fd: false,
     }
-    assert config.mount_options.is_empty()
-    assert config.acl is .Owner
-    assert config.n_threads is .None
-    assert !config.clone_fd
-    config
 }

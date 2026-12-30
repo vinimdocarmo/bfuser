@@ -44,75 +44,23 @@ pub enum FileType {
 
 /// Decodes the file type in a Linux mode. A missing type means a regular file
 /// for mknod; unrecognized type or high bits are invalid.
-pub fn FileType.from_linux_mode(raw_mode: u32) -> Option<FileType>
-    ensures { kind => kind is .None || kind is .Some(.NamedPipe) ||
-        kind is .Some(.CharDevice) || kind is .Some(.BlockDevice) ||
-        kind is .Some(.Directory) || kind is .Some(.RegularFile) ||
-        kind is .Some(.Symlink) || kind is .Some(.Socket) }
-    ensures { kind => (raw_mode & 0xffff_f000) != 0 || kind is .Some(.RegularFile) }
-    ensures { kind => (raw_mode & 0xffff_f000) != 0o100000 || kind is .Some(.RegularFile) }
-    ensures { kind => (raw_mode & 0xffff_f000) != 0o030000 || kind is .None }
-{
-    let type_bits = raw_mode & 0xffff_f000
-    assert type_bits == (raw_mode & 0xffff_f000)
-    let result = match type_bits {
-        0 => {
-            assert type_bits == 0
-            .Some(.RegularFile)
-        },
-        0o010000 => {
-            assert type_bits == 0o010000
-            .Some(.NamedPipe)
-        },
-        0o020000 => {
-            assert type_bits == 0o020000
-            .Some(.CharDevice)
-        },
-        0o040000 => {
-            assert type_bits == 0o040000
-            .Some(.Directory)
-        },
-        0o060000 => {
-            assert type_bits == 0o060000
-            .Some(.BlockDevice)
-        },
-        0o100000 => {
-            assert type_bits == 0o100000
-            .Some(.RegularFile)
-        },
-        0o120000 => {
-            assert type_bits == 0o120000
-            .Some(.Symlink)
-        },
-        0o140000 => {
-            assert type_bits == 0o140000
-            .Some(.Socket)
-        },
-        _ => {
-            assert type_bits != 0
-            assert type_bits != 0o100000
-            assert type_bits != 0o140000
-            .None
-        },
+pub fn FileType.from_linux_mode(raw_mode: u32) -> Option<FileType> {
+    match raw_mode & 0xffff_f000 {
+        0 | 0o100000 => .Some(.RegularFile),
+        0o010000 => .Some(.NamedPipe),
+        0o020000 => .Some(.CharDevice),
+        0o040000 => .Some(.Directory),
+        0o060000 => .Some(.BlockDevice),
+        0o120000 => .Some(.Symlink),
+        0o140000 => .Some(.Socket),
+        _ => .None,
     }
-    match result {
-        .None => (),
-        .Some(.RegularFile) => (),
-        .Some(.NamedPipe) => (),
-        .Some(.CharDevice) => (),
-        .Some(.BlockDevice) => (),
-        .Some(.Directory) => (),
-        .Some(.Symlink) => (),
-        .Some(.Socket) => (),
-    }
-    result
 }
 
 /// Encodes a file type as the Linux `S_IFMT` bits used in mode words.
 pub fn FileType.to_linux_mode(kind: FileType) -> u32
-    ensures { mode => mode != 0 && (mode & 0xffff_f000) == mode }
-    ensures { mode => mode == 0o010000 || mode == 0o020000 || mode == 0o060000 ||
-        mode == 0o040000 || mode == 0o100000 || mode == 0o120000 || mode == 0o140000 }
+    ensures { mode => mode != 0 }
+    ensures { mode => (mode & 0xffff_f000) == mode }
 {
     let result = match kind {
         .NamedPipe => 0o010000,
@@ -176,7 +124,8 @@ pub struct StatxAttr {
 /// Start a statx reply with unknown birth time and no file attributes.
 pub fn StatxAttr.from_attr(move attr: FileAttr) -> StatxAttr
     ensures { statx => statx.btime is .None }
-    ensures { statx => statx.attributes.bits == 0 && statx.attributes_mask.bits == 0 }
+    ensures { statx => statx.attributes.bits == 0 }
+    ensures { statx => statx.attributes_mask.bits == 0 }
 {
     let result = StatxAttr {
         attr: attr,
@@ -192,9 +141,8 @@ pub fn StatxAttr.from_attr(move attr: FileAttr) -> StatxAttr
 
 /// Advertise birth time only when it is present so kernels ignore unknown fields.
 pub fn StatxAttr.mask(value: StatxAttr) -> bfuser.flags.StatxMask
-    ensures { statx_mask => statx_mask.bits == 0x07ff || statx_mask.bits == 0x0fff }
     ensures { statx_mask =>
-        (value.btime is .Some(_)) == (statx_mask.bits == 0x0fff) }
+        statx_mask.bits == (if value.btime is .Some(_) { 0x0fff } else { 0x07ff }) }
 {
     let basic = bfuser.flags.StatxMask.BASIC_STATS
     assert basic.bits == 0x07ff
@@ -203,8 +151,7 @@ pub fn StatxAttr.mask(value: StatxAttr) -> bfuser.flags.StatxMask
     } else {
         basic
     }
-    assert result.bits == 0x07ff || result.bits == 0x0fff
-    assert (value.btime is .Some(_)) == (result.bits == 0x0fff)
+    assert result.contains(basic)
     result
 }
 

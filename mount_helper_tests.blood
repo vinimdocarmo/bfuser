@@ -340,6 +340,20 @@ test "handshake fails cleanly when the helper exits without sending a descriptor
     }
 }
 
+test "handshake closes its socket and returns timeout for a silent running helper" {
+    provide { Native, std.sys.SystemFs, std.sys.SystemEnv, std.mem.Arena } {
+        let dir = std.r#test.TempDir.with_prefix("bfuser-mount-helper")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let script = write_script(std.r#test.TempDir.path(dir), "slow.sh", "exec sleep 30\n")?
+        let before = open_fd_count()
+
+        let result = try handshake(c"/bin/sh", c"errexit", script)
+        let .Err(error) = result else { assert false; return };
+        assert error.code == std.os.ETIMEDOUT
+        assert open_fd_count() == before
+    }
+}
+
 test "captured helper spawn waits drains both pipes and returns output and status" {
     provide { Native, std.sys.SystemFs, std.sys.SystemEnv, std.mem.Arena } {
         let dir = std.r#test.TempDir.with_prefix("bfuser-mount-helper")?
@@ -470,6 +484,85 @@ test "captured helper closes both output descriptors when the child is already r
             }
             assert err == std.os.EBADF
         }
+    }
+}
+
+test "capture rejects duplicate or negative pipe descriptors before taking ownership" {
+    provide { Native } {
+        let pair = create_socket_pair()?
+        defer close_fd(pair.child)
+        defer close_fd(pair.receive)
+        for stderr_fd in [pair.child, -1i32] {
+            let result = try finish_captured(1, pair.child, stderr_fd)
+            let .Err(error) = move result else { assert false; return };
+            assert error.code == std.os.EINVAL
+            assert Native.fcntl(pair.child, F_GETFD, 0)? >= 0
+        }
+    }
+}
+
+test "capture returns the setup errno and reaps a helper that is still running" {
+    provide { Native, std.sys.SystemFs, std.sys.SystemEnv, std.mem.Arena } {
+        let dir = std.r#test.TempDir.with_prefix("bfuser-mount-helper")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let script = write_script(std.r#test.TempDir.path(dir), "slow.sh", "exec sleep 30\n")?
+        let started = start_captured_helper(c"/bin/sh", c"errexit", script)?
+        defer cleanup_child(started.helper_pid)
+        close_fd(started.receive_sock)
+        close_fd(started.stderr_fd)
+
+        // A definitely invalid descriptor keeps a reused fd out of the setup failure.
+        let result = try finish_captured(started.helper_pid, started.stdout_fd, std.i32.MAX)
+        let .Err(error) = move result else { assert false; return };
+        assert error.code == std.os.EBADF
+        let stdout_flags = try Native.fcntl(started.stdout_fd, F_GETFD, 0)
+        let .Err(close_error) = stdout_flags else { assert false; return };
+        assert close_error.code == std.os.EBADF
+        let child_status = try wait_helper(started.helper_pid)
+        let .Err(wait_error) = child_status else { assert false; return };
+        assert wait_error.code == std.os.ECHILD
+    }
+}
+
+test "capture drain preserves a read errno" {
+    provide { Native } {
+        // A pipe write end supports fcntl but read fails with EBADF.
+        let pair = make_pipe()?
+        defer close_fd(pair.read)
+        defer close_fd(pair.write)
+        let pipe = std.os.PollFd { fd: pair.write, events: std.os.POLLIN, revents: std.os.POLLIN }
+        let scratch: [u8; 4096] = [0; 4096]
+        let capture = PipeCapture { bytes: [], truncated: false }
+        let result = try drain_ready(mut pipe, mut scratch, mut capture)
+        let .Err(error) = result else { assert false; return };
+        assert error.code == std.os.EBADF
+    }
+}
+
+test "capture timeout reaps a helper even after both output pipes reach EOF" {
+    provide { Native, std.sys.SystemFs, std.sys.SystemEnv, std.mem.Arena } {
+        let dir = std.r#test.TempDir.with_prefix("bfuser-mount-helper")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let script = write_script(
+            std.r#test.TempDir.path(dir),
+            "timeout.sh",
+            "exec 1>&- 2>&-\nexec sleep 30\n",
+        )?
+        let started = start_captured_helper(c"/bin/sh", c"errexit", script)?
+        defer cleanup_child(started.helper_pid)
+        close_fd(started.receive_sock)
+
+        let result = try finish_captured(started.helper_pid, started.stdout_fd, started.stderr_fd)
+        let .Err(error) = move result else { assert false; return };
+        assert error.code == std.os.ETIMEDOUT
+        for fd in [started.stdout_fd, started.stderr_fd] {
+            let flags = try Native.fcntl(fd, F_GETFD, 0)
+            let .Err(close_error) = flags else { assert false; return };
+            assert close_error.code == std.os.EBADF
+        }
+        let child_status = try wait_helper(started.helper_pid)
+        let .Err(wait_error) = child_status else { assert false; return };
+        assert wait_error.code == std.os.ECHILD
     }
 }
 

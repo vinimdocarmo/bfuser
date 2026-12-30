@@ -25,10 +25,13 @@ pub const FUSE_NOTIFY_PRUNE_VERSION: bfuser.values.Version =
     bfuser.values.Version { major: 7, minor: 45 }
 pub const ABI_VERSION: bfuser.values.Version = bfuser.values.Version { major: 7, minor: 47 }
 pub const MINIMUM_ABI_VERSION: bfuser.values.Version = bfuser.values.Version { major: 7, minor: 6 }
-/// Default bounded decode table capacities, allocated once at initialization.
-pub const DECODE_GROUPS_MAX: u64 = 256
+/// Largest group array addressable by the request header's extension length.
+pub const DECODE_GROUPS_MAX: u64 = (std.u16.MAX.to_u64() * 8 - 12) / 4
 pub const DECODE_SECURITY_CONTEXTS_MAX: u64 = 31
-pub const DECODE_BATCH_FORGET_MAX: u64 = 4096
+priv const BATCH_FORGET_HEADER_SIZE: u64 = 8
+priv const FORGET_ENTRY_SIZE: u64 = 16
+pub const DECODE_BATCH_FORGET_MAX: u64 =
+    (READ_BUFFER_SIZE - REQUEST_HEADER_SIZE - BATCH_FORGET_HEADER_SIZE) / FORGET_ENTRY_SIZE
 /// Smallest fixed-payload scratch covers the largest fixed FUSE reply (`statx_out`).
 pub const ENCODE_FIXED_PAYLOAD_BYTES_MIN: u64 = 288
 /// Default bounded payload and directory scratch capacities, allocated at initialization.
@@ -178,23 +181,25 @@ pub fn RequestHeader.decode(data: [u8]) -> RequestHeader fails { RequestError } 
     header
 }
 
-/// Pre-allocated bounded tables reused by borrowed request decoding.
-/// Names and values remain borrowed slices of the request frame.
-pub struct DecodeScratch {
+/// Owned decode storage that can be allocated before INIT and handed to a worker.
+/// The security context table is kept separately because it borrows request bytes.
+pub struct DecodeWorkspace {
     priv groups: Vec<u32>,
-    priv security_contexts: [bfuser.filesystem.SecurityContext; 31],
-    priv security_context_count: u64,
     priv batch_forget: Vec<bfuser.filesystem.Forget>,
     priv groups_max: u64,
     priv security_contexts_max: u64,
     priv batch_forget_max: u64,
 }
 
+/// Names and values remain borrowed slices of the request frame.
+pub struct DecodeScratch {
+    priv workspace: DecodeWorkspace,
+    priv security_contexts: [bfuser.filesystem.SecurityContext; 31],
+    priv security_context_count: u64,
+}
+
 priv fn empty_security_context() -> bfuser.filesystem.SecurityContext {
-    let context = bfuser.filesystem.SecurityContext { name: [], value: [] }
-    assert context.name.len() == 0u64
-    assert context.value.len() == 0u64
-    context
+    bfuser.filesystem.SecurityContext { name: [], value: [] }
 }
 
 @derive(Copy, Eq)
@@ -204,6 +209,35 @@ pub struct DecodeScratchCapacities {
     pub batch_forget_max: u64,
 }
 
+pub fn DecodeWorkspace.with_capacities(
+    capacities: DecodeScratchCapacities,
+) -> DecodeWorkspace
+    requires capacities.groups_max > 0
+    requires capacities.security_contexts_max > 0
+    requires capacities.batch_forget_max > 0
+{
+    let workspace = DecodeWorkspace {
+        groups: Vec.with_capacity(capacities.groups_max),
+        batch_forget: Vec.with_capacity(capacities.batch_forget_max),
+        groups_max: capacities.groups_max,
+        security_contexts_max:
+            std.num.min(capacities.security_contexts_max, FUSE_MAX_NR_SECCTX.to_u64()),
+        batch_forget_max: capacities.batch_forget_max,
+    }
+    assert workspace.groups.cap() >= workspace.groups_max
+    assert workspace.batch_forget.cap() >= workspace.batch_forget_max
+    workspace
+}
+
+/// Attach worker-local security context slots without allocating new vectors.
+pub fn DecodeScratch.from_workspace(move workspace: DecodeWorkspace) -> DecodeScratch {
+    DecodeScratch {
+        workspace,
+        security_contexts: [empty_security_context(); 31],
+        security_context_count: 0u64,
+    }
+}
+
 pub fn DecodeScratch.with_capacities(
     capacities: DecodeScratchCapacities,
 ) -> DecodeScratch
@@ -211,58 +245,49 @@ pub fn DecodeScratch.with_capacities(
     requires capacities.security_contexts_max > 0
     requires capacities.batch_forget_max > 0
 {
-    let groups_max = capacities.groups_max
-    let security_contexts_max = capacities.security_contexts_max
-    let batch_forget_max = capacities.batch_forget_max
-    assert groups_max > 0
-    assert security_contexts_max > 0
-    assert batch_forget_max > 0
-    let groups: Vec<u32> = Vec.with_capacity(groups_max)
-    let contexts: [bfuser.filesystem.SecurityContext; 31] =
-        [empty_security_context(); 31]
-    let batch: Vec<bfuser.filesystem.Forget> = Vec.with_capacity(batch_forget_max)
-    let scratch = DecodeScratch {
-        groups,
-        security_contexts: contexts,
-        security_context_count: 0u64,
-        batch_forget: batch,
-        groups_max,
-        security_contexts_max,
-        batch_forget_max,
-    }
-    assert scratch.groups.len() == 0
-    assert scratch.security_context_count == 0u64
-    assert scratch.security_contexts.len() == 31u64
-    assert scratch.batch_forget.len() == 0
-    assert scratch.groups.cap() >= groups_max
-    scratch
+    DecodeScratch.from_workspace(DecodeWorkspace.with_capacities(capacities))
 }
 
 pub fn DecodeScratch.new() -> DecodeScratch {
-    assert DECODE_GROUPS_MAX > 0
-    assert DECODE_SECURITY_CONTEXTS_MAX == FUSE_MAX_NR_SECCTX.to_u64()
-    assert DECODE_BATCH_FORGET_MAX > 0
-    let scratch = DecodeScratch.with_capacities(DecodeScratchCapacities {
-        groups_max: DECODE_GROUPS_MAX,
+    DecodeScratch.for_request_bytes(READ_BUFFER_SIZE)
+}
+
+/// Allocate workspace for every complete request within the session's frame bound.
+/// The byte bound is capped at the largest frame supported by a session.
+pub fn DecodeScratch.for_request_bytes(request_bytes_max: u64) -> DecodeScratch {
+    DecodeScratch.from_workspace(DecodeWorkspace.for_request_bytes(request_bytes_max))
+}
+
+/// Preallocate the portable workspace for complete requests within the session's byte bound.
+pub fn DecodeWorkspace.for_request_bytes(request_bytes_max: u64) -> DecodeWorkspace {
+    decode_workspace_for_frame(std.num.min(request_bytes_max, READ_BUFFER_SIZE))
+}
+
+priv fn decode_workspace_for_frame(frame_bytes: u64) -> DecodeWorkspace {
+    let header_bytes = REQUEST_HEADER_SIZE + BATCH_FORGET_HEADER_SIZE
+    let batch_bytes = frame_bytes - std.num.min(frame_bytes, header_bytes)
+    // `total_extlen` is a u16 count of eight-byte units. A groups extension needs
+    // an eight-byte extension header and a four-byte count before its gid array.
+    let ext_bytes = std.num.min(frame_bytes, std.u16.MAX.to_u64() * 8)
+    let group_bytes = ext_bytes - std.num.min(ext_bytes, 12u64)
+    DecodeWorkspace.with_capacities(DecodeScratchCapacities {
+        groups_max: std.num.max(1u64, group_bytes / 4),
         security_contexts_max: DECODE_SECURITY_CONTEXTS_MAX,
-        batch_forget_max: DECODE_BATCH_FORGET_MAX,
+        batch_forget_max: std.num.max(1u64, batch_bytes / FORGET_ENTRY_SIZE),
     })
-    assert scratch.groups.len() == 0
-    assert scratch.security_contexts_max == DECODE_SECURITY_CONTEXTS_MAX
-    scratch
 }
 
 pub fn DecodeScratch.reset(mut scratch: DecodeScratch) {
-    assert scratch.groups.len() <= scratch.groups_max
-    assert scratch.security_context_count <= scratch.security_contexts_max
-    assert scratch.batch_forget.len() <= scratch.batch_forget_max
-    scratch.groups.clear()
+    assert scratch.workspace.groups.len() <= scratch.workspace.groups_max
+    assert scratch.security_context_count <= scratch.workspace.security_contexts_max
+    assert scratch.workspace.batch_forget.len() <= scratch.workspace.batch_forget_max
+    scratch.workspace.groups.clear()
     scratch.security_contexts = [empty_security_context(); 31]
     scratch.security_context_count = 0u64
-    scratch.batch_forget.clear()
-    assert scratch.groups.len() == 0
+    scratch.workspace.batch_forget.clear()
+    assert scratch.workspace.groups.len() == 0
     assert scratch.security_context_count == 0u64
-    assert scratch.batch_forget.len() == 0
+    assert scratch.workspace.batch_forget.len() == 0
 }
 
 /// Byte cursor over one request frame for fixed-width fields.
@@ -351,10 +376,7 @@ priv fn take_at(
 }
 
 priv fn signed_bits(value: u32) -> i32 {
-    let signed = value.to_i32()
-    assert signed.to_u32() == value
-    assert signed.to_u64() == value.to_u64()
-    signed
+    value.to_i32()
 }
 
 priv fn timestamp(seconds: i64, nanoseconds: u32) -> bfuser.values.Timestamp {
@@ -431,10 +453,10 @@ priv fn parse_security_contexts(
     store: bool,
 ) -> () fails { RequestError } {
     let before = scratch.security_context_count
-    assert before <= scratch.security_contexts_max
+    assert before <= scratch.workspace.security_contexts_max
     let required = count.to_u64()
     if store {
-        let remaining_capacity = scratch.security_contexts_max - before
+        let remaining_capacity = scratch.workspace.security_contexts_max - before
         if required > remaining_capacity { fail RequestError.TooManySecurityContexts }
         assert required <= remaining_capacity
     }
@@ -464,7 +486,7 @@ priv fn parse_security_contexts(
         }
         assert reader.offset <= body.len()
         if store {
-            assert scratch.security_context_count < scratch.security_contexts_max
+            assert scratch.security_context_count < scratch.workspace.security_contexts_max
             assert scratch.security_context_count < 31u64
             let context_index = scratch.security_context_count
             scratch.security_contexts[context_index] = bfuser.filesystem.SecurityContext {
@@ -479,35 +501,30 @@ priv fn parse_security_contexts(
     if store { assert scratch.security_context_count == before + required }
 }
 
-priv fn parse_groups(body: [u8], mut scratch: DecodeScratch) -> () fails { RequestError } {
-    assert scratch.groups.len() <= scratch.groups_max
+priv fn parse_groups(body: [u8], mut workspace: DecodeWorkspace) -> () fails { RequestError } {
+    assert workspace.groups.len() == 0
     if body.len() < 4 { return }
     let count = std.bytes.load_u32_le(body, 0).to_u64()
     let available = body.len() - 4
     if count > available / 4 { return }
-    let before = scratch.groups.len()
-    if count > scratch.groups_max - before { fail RequestError.TooManyGroups }
-    assert count <= scratch.groups_max - before
+    if count > workspace.groups_max { fail RequestError.TooManyGroups }
     let index: u64 = 0
     while index < count {
         assert index < count
         let offset = 4 + index * 4
         assert offset + 4 <= body.len()
-        scratch.groups.push(std.bytes.load_u32_le(body, offset))
+        workspace.groups.push(std.bytes.load_u32_le(body, offset))
         index += 1
     }
-    assert scratch.groups.len() == before + count
-    assert scratch.groups.len() <= scratch.groups_max
+    assert workspace.groups.len() == count
+    assert workspace.groups.len() <= workspace.groups_max
 }
 
 priv fn parse_extensions(
     extensions: [u8],
     mut scratch: DecodeScratch,
 ) -> () fails { RequestError } {
-    scratch.groups.clear()
-    scratch.security_contexts = [empty_security_context(); 31]
-    scratch.security_context_count = 0u64
-    assert scratch.groups.len() == 0
+    assert scratch.workspace.groups.len() == 0
     assert scratch.security_context_count == 0u64
     let seen_security = false
     let seen_groups = false
@@ -530,7 +547,7 @@ priv fn parse_extensions(
         } else if type_ == FUSE_EXT_GROUPS {
             if !seen_groups {
                 seen_groups = true
-                parse_groups(body, mut scratch)?
+                parse_groups(body, mut scratch.workspace)?
             }
         }
         assert next >= 8
@@ -539,7 +556,7 @@ priv fn parse_extensions(
         offset = next_at
     }
     assert offset == extensions.len()
-    assert scratch.security_context_count <= scratch.security_contexts_max
+    assert scratch.security_context_count <= scratch.workspace.security_contexts_max
 }
 
 @derive(Copy, Eq)
@@ -820,7 +837,7 @@ priv fn parse_symlink(
     assert next_name <= next_target
     assert next_target <= arguments.len()
     let context_count = scratch.security_context_count
-    assert context_count <= scratch.security_contexts_max
+    assert context_count <= scratch.workspace.security_contexts_max
     assert context_count <= 31u64
     let contexts = scratch.security_contexts[0..context_count]
     assert contexts.len() == context_count
@@ -848,7 +865,7 @@ priv fn parse_mknod(
     let type_bits = mode & 0xffff_f000
     if type_bits != 0 { assert kind.to_linux_mode() == type_bits }
     let context_count = scratch.security_context_count
-    assert context_count <= scratch.security_contexts_max
+    assert context_count <= scratch.workspace.security_contexts_max
     assert context_count <= 31u64
     let contexts = scratch.security_contexts[0..context_count]
     assert contexts.len() == context_count
@@ -870,7 +887,7 @@ priv fn parse_mkdir(
     let (name, next) = cstr_at(arguments, reader.offset)?
     assert next <= arguments.len()
     let context_count = scratch.security_context_count
-    assert context_count <= scratch.security_contexts_max
+    assert context_count <= scratch.workspace.security_contexts_max
     assert context_count <= 31u64
     let contexts = scratch.security_contexts[0..context_count]
     assert contexts.len() == context_count
@@ -1284,7 +1301,7 @@ priv fn parse_create(
     let (name, next) = cstr_at(arguments, reader.offset)?
     assert next <= arguments.len()
     let context_count = scratch.security_context_count
-    assert context_count <= scratch.security_contexts_max
+    assert context_count <= scratch.workspace.security_contexts_max
     assert context_count <= 31u64
     let contexts = scratch.security_contexts[0..context_count]
     assert contexts.len() == context_count
@@ -1369,21 +1386,20 @@ priv fn parse_batch_forget(
     let count = reader.u32_le()?
     let _dummy = reader.u32_le()?
     let required = count.to_u64()
-    if required > scratch.batch_forget_max { fail RequestError.TooManyBatchForget }
-    assert required <= scratch.batch_forget_max
-    scratch.batch_forget.clear()
-    assert scratch.batch_forget.len() == 0
+    if required > reader.remaining() / FORGET_ENTRY_SIZE { fail RequestError.InsufficientData }
+    if required > scratch.workspace.batch_forget_max { fail RequestError.TooManyBatchForget }
+    assert scratch.workspace.batch_forget.len() == 0
     let index: u64 = 0
     while index < required {
         assert index < required
         let ino = bfuser.values.INodeNo { value: reader.u64_le()? }
         let lookups = reader.u64_le()?
-        assert scratch.batch_forget.len() < scratch.batch_forget_max
-        scratch.batch_forget.push(bfuser.filesystem.Forget { ino, lookups })
+        assert scratch.workspace.batch_forget.len() < scratch.workspace.batch_forget_max
+        scratch.workspace.batch_forget.push(bfuser.filesystem.Forget { ino, lookups })
         index += 1
     }
-    assert scratch.batch_forget.len() == required
-    let nodes = scratch.batch_forget.view_of()
+    assert scratch.workspace.batch_forget.len() == required
+    let nodes = scratch.workspace.batch_forget.view_of()
     assert nodes.len() == required
     OperationView.BatchForget { nodes }
 }
@@ -1536,7 +1552,7 @@ priv fn parse_tmpfile(
     assert next <= arguments.len()
     assert placeholder.len() <= std.u64.MAX
     let context_count = scratch.security_context_count
-    assert context_count <= scratch.security_contexts_max
+    assert context_count <= scratch.workspace.security_contexts_max
     assert context_count <= 31u64
     let contexts = scratch.security_contexts[0..context_count]
     assert contexts.len() == context_count
@@ -1650,11 +1666,25 @@ pub fn parse_request_view(
     negotiated: bfuser.flags.InitFlags,
     mut scratch: DecodeScratch,
 ) -> RequestView from { data, scratch } fails { RequestError } {
+    let header = decode_request_header(data)?
+    parse_request_body(data, header, negotiated, mut scratch)?
+}
+
+priv fn decode_request_header(data: [u8]) -> RequestHeader fails { RequestError } {
     let header = RequestHeader.decode(data)?
     if header.len < REQUEST_HEADER_SIZE.to_u32() { fail RequestError.InvalidHeaderLength }
+    if header.len.to_u64() > data.len() { fail RequestError.ShortRead }
+    header
+}
+
+priv fn parse_request_body(
+    data: [u8],
+    header: RequestHeader,
+    negotiated: bfuser.flags.InitFlags,
+    mut scratch: DecodeScratch,
+) -> RequestView from { data, scratch } fails { RequestError } {
     let frame_len = header.len.to_u64()
     assert frame_len >= REQUEST_HEADER_SIZE
-    if data.len() < frame_len { fail RequestError.ShortRead }
     assert frame_len <= data.len()
     let payload = data[REQUEST_HEADER_SIZE..frame_len]
     let extension_len = header.total_extlen.to_u64() * 8
@@ -1665,7 +1695,7 @@ pub fn parse_request_view(
     let extensions = payload[argument_len..]
     scratch.reset()
     parse_extensions(extensions, mut scratch)?
-    let owner = owner_for(header, scratch.groups.view_of())
+    let owner = owner_for(header, scratch.workspace.groups.view_of())
     let hidden = negotiated.contains(bfuser.flags.InitFlags.FUSE_ALLOW_IDMAP)
     let uid: Option<u32> = if hidden {
         .None
@@ -2077,7 +2107,6 @@ priv fn own_misc_operation(view: OperationView) -> Option<Operation> {
 }
 
 priv fn own_operation(view: OperationView) -> Operation {
-    assert DECODE_GROUPS_MAX >= FUSE_EXT_GROUPS.to_u64()
     assert ENCODE_FIXED_PAYLOAD_BYTES_MIN >= INIT_OUT_SIZE
     match own_namespace_operation(view) {
         .Some(operation) => return operation,
@@ -2105,34 +2134,29 @@ priv fn own_request(view: RequestView) -> Request {
     request
 }
 
-priv fn legacy_decode_scratch(data: [u8]) -> DecodeScratch {
-    let length = data.len()
-    let group_bound = length / 4 + 1
-    let batch_bound = length / 16 + 1
-    let groups_max = if group_bound > DECODE_GROUPS_MAX { group_bound } else { DECODE_GROUPS_MAX }
-    let batch_max = if batch_bound > DECODE_BATCH_FORGET_MAX {
-        batch_bound
-    } else {
-        DECODE_BATCH_FORGET_MAX
-    }
-    let scratch = DecodeScratch.with_capacities(DecodeScratchCapacities {
-        groups_max,
-        security_contexts_max: DECODE_SECURITY_CONTEXTS_MAX,
-        batch_forget_max: batch_max,
-    })
-    assert scratch.groups_max >= DECODE_GROUPS_MAX
-    assert scratch.batch_forget_max >= DECODE_BATCH_FORGET_MAX
-    scratch
-}
-
 /// Legacy owned decode retained for downstream modules until they switch to
 /// `parse_request_view` with an init-time `DecodeScratch`.
 pub fn parse_request(
     data: [u8],
     negotiated: bfuser.flags.InitFlags,
 ) -> Request fails { RequestError } {
-    let scratch = legacy_decode_scratch(data)
-    let view = parse_request_view(data, negotiated, mut scratch)?
+    let header = decode_request_header(data)?
+    let extension_bytes = header.total_extlen.to_u64() * 8
+    let payload_bytes = header.len.to_u64() - REQUEST_HEADER_SIZE
+    if extension_bytes > payload_bytes { fail RequestError.MalformedExtensions }
+    let batch_bytes = if header.opcode == Opcode.BATCH_FORGET {
+        let argument_bytes = payload_bytes - extension_bytes
+        argument_bytes - std.num.min(argument_bytes, BATCH_FORGET_HEADER_SIZE)
+    } else {
+        0u64
+    }
+    let group_bytes = extension_bytes - std.num.min(extension_bytes, 12u64)
+    let scratch = DecodeScratch.with_capacities(DecodeScratchCapacities {
+        groups_max: std.num.max(1u64, group_bytes / 4),
+        security_contexts_max: DECODE_SECURITY_CONTEXTS_MAX,
+        batch_forget_max: std.num.max(1u64, batch_bytes / FORGET_ENTRY_SIZE),
+    })
+    let view = parse_request_body(data, header, negotiated, mut scratch)?
     let request = own_request(view)
     assert request.header.len <= std.u32.MAX
     assert request.header.unique == request.context.id
@@ -2231,14 +2255,17 @@ pub struct EncodeScratch {
     priv header: [u8; 16],
     priv payload: std.bytes.Bytes,
     priv payload_capacity: u64,
-    priv directory: std.bytes.Bytes,
-    priv directory_capacity: u64,
+    priv directory: bfuser.filesystem.DirectoryScratch,
+    priv coalesced_read: std.bytes.Bytes,
+    priv coalesced_read_bytes_max: u64,
 }
 
 @derive(Copy, Eq)
 pub struct EncodeScratchCapacities {
     pub payload_bytes_max: u64,
     pub directory_bytes_max: u64,
+    /// Bytes reserved to merge excess read iovecs; zero disables that fallback.
+    pub coalesced_read_bytes_max: u64 = READ_BUFFER_SIZE,
 }
 
 pub fn EncodeScratch.with_capacities(
@@ -2248,6 +2275,7 @@ pub fn EncodeScratch.with_capacities(
     requires capacities.payload_bytes_max <= std.u32.MAX.to_u64()
     requires capacities.directory_bytes_max > 0
     requires capacities.directory_bytes_max <= std.u32.MAX.to_u64()
+    requires capacities.coalesced_read_bytes_max <= std.u32.MAX.to_u64() - REPLY_HEADER_SIZE
 {
     let payload_bytes_max = capacities.payload_bytes_max
     let directory_bytes_max = capacities.directory_bytes_max
@@ -2259,18 +2287,20 @@ pub fn EncodeScratch.with_capacities(
     assert MAX_IOVECS == 1024
     let header: [u8; 16] = [0; 16]
     let payload = std.bytes.Bytes.with_capacity(payload_bytes_max)
-    let directory = std.bytes.Bytes.with_capacity(directory_bytes_max)
+    let directory = bfuser.filesystem.DirectoryScratch.with_capacity(directory_bytes_max)
     let scratch = EncodeScratch {
         header,
         payload,
         payload_capacity: payload_bytes_max,
         directory,
-        directory_capacity: directory_bytes_max,
+        coalesced_read: std.bytes.Bytes.with_capacity(capacities.coalesced_read_bytes_max),
+        coalesced_read_bytes_max: capacities.coalesced_read_bytes_max,
     }
     assert scratch.header.len() == REPLY_HEADER_SIZE
     assert scratch.payload.len() == 0
     assert scratch.directory.len() == 0
     assert scratch.payload.cap() >= payload_bytes_max
+    assert scratch.coalesced_read.cap() >= scratch.coalesced_read_bytes_max
     scratch
 }
 
@@ -2280,7 +2310,6 @@ pub fn EncodeScratch.new() -> EncodeScratch {
         directory_bytes_max: ENCODE_DIRECTORY_BYTES_MAX,
     })
     assert scratch.payload_capacity == ENCODE_PAYLOAD_BYTES_MAX
-    assert scratch.directory_capacity == ENCODE_DIRECTORY_BYTES_MAX
     scratch
 }
 
@@ -2289,21 +2318,22 @@ pub fn EncodeScratch.from_limits(limits: bfuser.filesystem.SessionLimits) -> Enc
     requires limits.notification_bytes_max <= std.u32.MAX.to_u64()
     requires limits.directory_scratch_bytes_max > 0
     requires limits.directory_scratch_bytes_max <= std.u32.MAX.to_u64()
+    requires limits.request_bytes_max <= std.u32.MAX.to_u64() - REPLY_HEADER_SIZE
 {
     let scratch = EncodeScratch.with_capacities(EncodeScratchCapacities {
         payload_bytes_max: limits.notification_bytes_max,
         directory_bytes_max: limits.directory_scratch_bytes_max,
+        coalesced_read_bytes_max: limits.request_bytes_max,
     })
     assert scratch.payload_capacity == limits.notification_bytes_max
-    assert scratch.directory_capacity == limits.directory_scratch_bytes_max
     scratch
 }
 
 pub fn EncodeScratch.reset(mut scratch: EncodeScratch) {
     assert scratch.payload.len() <= scratch.payload_capacity
-    assert scratch.directory.len() <= scratch.directory_capacity
     scratch.payload.clear()
-    scratch.directory.clear()
+    scratch.directory.reset()
+    scratch.coalesced_read.clear()
     assert scratch.payload.len() == 0
     assert scratch.directory.len() == 0
 }
@@ -2327,17 +2357,6 @@ priv fn write_reply_header(
 priv fn clear_payload_fixed(mut scratch: EncodeScratch, need: u64) {
     assert need <= ENCODE_FIXED_PAYLOAD_BYTES_MIN
     assert scratch.payload_capacity >= need
-    assert scratch.payload.cap() >= need
-    scratch.payload.clear()
-    assert scratch.payload.len() == 0
-}
-
-priv fn prepare_payload_variable(
-    mut scratch: EncodeScratch,
-    need: u64,
-) -> () fails { EncodeError } {
-    if need > scratch.payload_capacity { fail EncodeError.MessageTooLarge }
-    assert need <= scratch.payload_capacity
     assert scratch.payload.cap() >= need
     scratch.payload.clear()
     assert scratch.payload.len() == 0
@@ -2492,25 +2511,6 @@ priv fn write_lock_payload(mut out: std.bytes.Bytes, lock: bfuser.filesystem.Loc
     assert out.len() == before + 24
 }
 
-priv fn write_dirent(
-    mut out: std.bytes.Bytes,
-    ino: bfuser.values.INodeNo,
-    cookie: bfuser.filesystem.DirectoryCookie,
-    kind: bfuser.values.FileType,
-    name: [u8],
-) {
-    let before = out.len()
-    assert out.cap() >= before + 24
-    assert name.len() <= std.u32.MAX.to_u64()
-    let name_len = name.len().to_u32()
-    assert name_len.to_u64() == name.len()
-    out.push_u64_le(ino.value)
-    out.push_u64_le(cookie.value)
-    out.push_u32_le(name_len)
-    out.push_u32_le(kind.to_linux_mode() >> 12)
-    assert out.len() == before + 24
-}
-
 priv fn write_init_out_payload(mut out: std.bytes.Bytes, config: bfuser.filesystem.KernelConfig) {
     let before = out.len()
     assert out.cap() >= before + INIT_OUT_SIZE
@@ -2593,31 +2593,6 @@ priv fn finish_fixed_payload_frame(
     frame
 }
 
-priv fn finish_payload_frame(
-    mut scratch: EncodeScratch,
-    unique: bfuser.values.RequestId,
-    error: i32,
-    payload_len: u64,
-) -> EncodedFrame from { scratch } fails { EncodeError } {
-    assert payload_len <= scratch.payload.len()
-    if payload_len > std.u32.MAX.to_u64() - REPLY_HEADER_SIZE {
-        fail EncodeError.MessageTooLarge
-    }
-    assert payload_len <= std.u32.MAX.to_u64() - REPLY_HEADER_SIZE
-    let total_u64 = REPLY_HEADER_SIZE + payload_len
-    let total = total_u64.to_u32()
-    assert total.to_u64() == total_u64
-    write_reply_header(mut scratch, total, error, unique)
-    let blank: [u8] = scratch.header[0..0]
-    let parts: [[u8]; 1024] = [blank; 1024]
-    parts[0] = scratch.header[0..16]
-    parts[1] = scratch.payload.view_range(0, payload_len)
-    let frame = EncodedFrame { unique, error, total_len: total, parts, part_count: 2 }
-    assert frame.part_count == 2
-    assert parts[0].len() == REPLY_HEADER_SIZE
-    frame
-}
-
 priv fn finish_directory_frame(
     mut scratch: EncodeScratch,
     unique: bfuser.values.RequestId,
@@ -2636,10 +2611,12 @@ priv fn finish_directory_frame(
     let blank: [u8] = scratch.header[0..0]
     let parts: [[u8]; 1024] = [blank; 1024]
     parts[0] = scratch.header[0..16]
-    parts[1] = scratch.directory.view_range(0, payload_len)
+    parts[1] = scratch.directory.view()[0..payload_len]
+    assert parts[0].len() == REPLY_HEADER_SIZE
+    assert parts[1].len() == payload_len
     let frame = EncodedFrame { unique, error, total_len: total, parts, part_count: 2 }
     assert frame.part_count == 2
-    assert parts[1].len() == payload_len
+    assert frame.total_len.to_u64() == total_u64
     frame
 }
 
@@ -2659,15 +2636,10 @@ priv fn finish_data_frame(
     let blank: [u8] = scratch.header[0..0]
     let parts: [[u8]; 1024] = [blank; 1024]
     parts[0] = scratch.header[0..16]
-    let count: u64 = 1
-    if data.len() > 0 {
-        parts[1] = data
-        count = 2
-    }
-    assert count >= 1
-    assert count <= 2
-    let frame = EncodedFrame { unique, error, total_len: total, parts, part_count: count }
-    assert frame.part_count == count
+    parts[1] = data
+    let part_count = if data.len() == 0 { 1u64 } else { 2u64 }
+    let frame = EncodedFrame { unique, error, total_len: total, parts, part_count }
+    assert frame.part_count >= 1
     frame
 }
 
@@ -2690,8 +2662,44 @@ priv fn finish_ioctl_frame(
     parts[2] = data
     let frame = EncodedFrame { unique, error: 0, total_len: total, parts, part_count: 3 }
     assert frame.part_count == 3
-    assert parts[1].len() == 16
     frame
+}
+
+@derive(Copy)
+priv struct VectoredReplyLayout {
+    payload_bytes: u64,
+    tail_bytes: u64,
+    kept_segments: u64,
+}
+
+priv fn vectored_reply_layout(
+    segments: [Vec<u8>],
+) -> VectoredReplyLayout fails { EncodeError } {
+    let limit = std.u32.MAX.to_u64() - REPLY_HEADER_SIZE
+    let total: u64 = 0
+    let tail_bytes: u64 = 0
+    let nonempty: u64 = 0
+    for segment in segments {
+        let segment_len = segment.len()
+        if segment_len == 0 { continue }
+        if segment_len > limit - total { fail EncodeError.MessageTooLarge }
+        if nonempty >= MAX_IOVECS - 2 { tail_bytes += segment_len }
+        total += segment_len
+        nonempty += 1
+    }
+
+    // The FUSE header takes one iovec. If the segments do not fit, keep the prefix
+    // borrowed and reserve the last iovec for the combined tail.
+    if nonempty >= MAX_IOVECS {
+        assert tail_bytes > 0
+        assert tail_bytes <= total
+        return VectoredReplyLayout {
+            payload_bytes: total,
+            tail_bytes,
+            kept_segments: MAX_IOVECS - 2,
+        }
+    }
+    VectoredReplyLayout { payload_bytes: total, tail_bytes: 0, kept_segments: nonempty }
 }
 
 priv fn finish_vectored_frame(
@@ -2699,61 +2707,54 @@ priv fn finish_vectored_frame(
     unique: bfuser.values.RequestId,
     segments: [Vec<u8>],
 ) -> EncodedFrame from { scratch, segments } fails { EncodeError } {
-    let count = segments.len()
-    if count < MAX_IOVECS {
-        let limit = std.u32.MAX.to_u64() - REPLY_HEADER_SIZE
-        let total: u64 = 0
-        let index: u64 = 0
-        while index < count {
-            assert index < count
-            let segment_len = segments[index].len()
-            if segment_len > limit - total { fail EncodeError.MessageTooLarge }
-            total += segment_len
-            index += 1
+    let layout = vectored_reply_layout(segments)?
+    if layout.tail_bytes > scratch.coalesced_read_bytes_max { fail EncodeError.MessageTooLarge }
+    if layout.tail_bytes > 0 {
+        assert layout.tail_bytes <= scratch.coalesced_read.cap()
+        scratch.coalesced_read.clear()
+        let remaining = layout.kept_segments
+        for segment in segments {
+            if segment.len() == 0 { continue }
+            if remaining == 0 {
+                scratch.coalesced_read.push_bytes(segment.view_of())
+            } else {
+                remaining -= 1
+            }
         }
-        assert total <= limit
-        let total_u64 = REPLY_HEADER_SIZE + total
-        let total_u32 = total_u64.to_u32()
-        assert total_u32.to_u64() == total_u64
-        write_reply_header(mut scratch, total_u32, 0, unique)
-        let blank: [u8] = scratch.header[0..0]
-        let parts: [[u8]; 1024] = [blank; 1024]
-        parts[0] = scratch.header[0..16]
-        let fill: u64 = 0
-        while fill < count {
-            assert fill < count
-            parts[fill + 1] = segments[fill].view_of()
-            fill += 1
-        }
-        let part_count = count + 1
-        assert part_count <= MAX_IOVECS
-        assert parts[0].len() == REPLY_HEADER_SIZE
-        let frame = EncodedFrame { unique, error: 0, total_len: total_u32, parts, part_count }
-        assert frame.part_count == part_count
-        return frame
+        assert scratch.coalesced_read.len() == layout.tail_bytes
     }
-    let limit = std.u32.MAX.to_u64() - REPLY_HEADER_SIZE
-    let total: u64 = 0
-    let index: u64 = 0
-    while index < count {
-        assert index < count
+    let total_len = (REPLY_HEADER_SIZE + layout.payload_bytes).to_u32()
+    write_reply_header(mut scratch, total_len, 0, unique)
+    let tail = scratch.coalesced_read.view_of()[0..layout.tail_bytes]
+    let blank: [u8] = scratch.header[0..0]
+    let parts: [[u8]; 1024] = [blank; 1024]
+    parts[0] = scratch.header[0..16]
+    let part_count = 1u64
+    let index = 0u64
+    let segment_count = segments.len()
+    while index < segment_count {
+        assert index < segment_count
+        if part_count > layout.kept_segments { break }
         let segment_len = segments[index].len()
-        if segment_len > limit - total { fail EncodeError.MessageTooLarge }
-        total += segment_len
-        index += 1
+        if segment_len > 0 {
+            parts[part_count] = segments[index].view_of()
+            part_count += 1u64
+        }
+        index += 1u64
     }
-    assert total <= limit
-    prepare_payload_variable(mut scratch, total)?
-    let fill: u64 = 0
-    while fill < count {
-        assert fill < count
-        assert scratch.payload.len() + segments[fill].len() <= scratch.payload_capacity
-        scratch.payload.push_bytes(segments[fill].view_of())
-        fill += 1
+    assert index <= segment_count
+    if tail.len() > 0 {
+        parts[part_count] = tail
+        part_count += 1u64
     }
-    assert scratch.payload.len() == total
-    if total == 0 { return finish_header_only_frame(mut scratch, unique, 0) }
-    finish_payload_frame(mut scratch, unique, 0, total)?
+    assert part_count <= MAX_IOVECS
+    EncodedFrame {
+        unique,
+        error: 0,
+        total_len,
+        parts,
+        part_count,
+    }
 }
 
 priv fn encode_entry_scratch(
@@ -2936,110 +2937,13 @@ priv fn encode_seek_scratch(
     frame
 }
 
-priv fn write_plain_directory_payload(
-    mut scratch: EncodeScratch,
-    reply: bfuser.filesystem.DirectoryReply,
-    size: u32,
-) -> () fails { EncodeError } {
-    scratch.directory.clear()
-    assert scratch.directory.len() == 0
-    let requested = size.to_u64()
-    let limit = if requested < scratch.directory_capacity {
-        requested
-    } else {
-        scratch.directory_capacity
-    }
-    assert limit <= scratch.directory_capacity
-    for entry in reply.entries {
-        let name_len = entry.name.len()
-        if name_len > std.u32.MAX.to_u64() { fail EncodeError.NameTooLong }
-        let entry_len = entry.serialized_len()
-        assert entry_len >= bfuser.filesystem.DIRECTORY_ENTRY_MIN_BYTES
-        assert scratch.directory.len() <= limit
-        if entry_len > limit - scratch.directory.len() { break }
-        write_dirent(
-            mut scratch.directory,
-            entry.ino,
-            entry.next_cookie,
-            entry.kind,
-            entry.name.view_of(),
-        )
-        scratch.directory.push_bytes(entry.name.view_of())
-        let padding = entry_len - bfuser.filesystem.DIRECTORY_ENTRY_HEADER_SIZE - name_len
-        push_zero_bytes(mut scratch.directory, padding)
-        assert scratch.directory.len() <= limit
-    }
-    assert scratch.directory.len() <= limit
-    assert scratch.directory.cap() >= limit
-}
-
-priv fn write_plus_directory_payload(
-    mut scratch: EncodeScratch,
-    reply: bfuser.filesystem.DirectoryPlusReply,
-    size: u32,
-) -> () fails { EncodeError } {
-    scratch.directory.clear()
-    assert scratch.directory.len() == 0
-    let requested = size.to_u64()
-    let limit = if requested < scratch.directory_capacity {
-        requested
-    } else {
-        scratch.directory_capacity
-    }
-    assert limit <= scratch.directory_capacity
-    for item in reply.entries {
-        let name_len = match item {
-            .WithoutAttr(entry) => entry.name.len(),
-            .WithAttr { name, .. } => name.len(),
-        }
-        if name_len > std.u32.MAX.to_u64() { fail EncodeError.NameTooLong }
-        let entry_len = item.serialized_len()
-        assert entry_len >= bfuser.filesystem.DIRECTORY_PLUS_ENTRY_MIN_BYTES
-        assert scratch.directory.len() <= limit
-        if entry_len > limit - scratch.directory.len() { break }
-        match item {
-            .WithoutAttr(entry) => {
-                push_zero_bytes(mut scratch.directory, 128)
-                write_dirent(
-                    mut scratch.directory,
-                    entry.ino,
-                    entry.next_cookie,
-                    entry.kind,
-                    entry.name.view_of(),
-                )
-                scratch.directory.push_bytes(entry.name.view_of())
-                let header = bfuser.filesystem.DIRECTORY_PLUS_ENTRY_HEADER_SIZE
-                let padding = entry_len - header - name_len
-                push_zero_bytes(mut scratch.directory, padding)
-            },
-            .WithAttr { name, next_cookie, entry } => {
-                push_entry_out(mut scratch.directory, entry)
-                write_dirent(
-                    mut scratch.directory,
-                    entry.attr.ino,
-                    next_cookie,
-                    entry.attr.kind,
-                    name.view_of(),
-                )
-                scratch.directory.push_bytes(name.view_of())
-                let header = bfuser.filesystem.DIRECTORY_PLUS_ENTRY_HEADER_SIZE
-                let padding = entry_len - header - name_len
-                push_zero_bytes(mut scratch.directory, padding)
-            },
-        }
-        assert scratch.directory.len() <= limit
-    }
-    assert scratch.directory.len() <= limit
-    assert scratch.directory.cap() >= limit
-}
-
 priv fn encode_directory_scratch(
     mut scratch: EncodeScratch,
     unique: bfuser.values.RequestId,
     reply: bfuser.filesystem.DirectoryReply,
     size: u32,
 ) -> EncodedFrame from { scratch } fails { EncodeError } {
-    write_plain_directory_payload(mut scratch, reply, size)?
+    scratch.directory.write_reply(reply, size)?
     let payload_len = scratch.directory.len()
     let frame = finish_directory_frame(mut scratch, unique, 0, payload_len)?
     assert frame.part_count == 2
@@ -3053,7 +2957,7 @@ priv fn encode_directory_plus_scratch(
     reply: bfuser.filesystem.DirectoryPlusReply,
     size: u32,
 ) -> EncodedFrame from { scratch } fails { EncodeError } {
-    write_plus_directory_payload(mut scratch, reply, size)?
+    scratch.directory.write_plus_reply(reply, size)?
     let payload_len = scratch.directory.len()
     let frame = finish_directory_frame(mut scratch, unique, 0, payload_len)?
     assert frame.part_count == 2
@@ -3149,7 +3053,7 @@ pub fn encode_response_scratch(
     frame
 }
 
-/// Borrowed notification record encoded by the single flat notification wire path.
+/// Notification record borrowing its variable-size fields from the caller.
 @derive(Copy)
 pub enum NotificationView {
     Poll(bfuser.filesystem.PollHandle),
@@ -3175,215 +3079,121 @@ pub enum NotificationView {
     Resend,
 }
 
-/// Maximum flattened notification frame bytes: payload plus the 16-byte FUSE header.
+/// Default notification limits used by the flat callback and legacy owned encoders.
 pub const NOTIFICATION_PAYLOAD_BYTES_MAX: u64 = ENCODE_PAYLOAD_BYTES_MAX
 pub const NOTIFICATION_FRAME_BYTES_MAX: u64 =
     NOTIFICATION_PAYLOAD_BYTES_MAX + REPLY_HEADER_SIZE
 
-priv fn write_notification_header(
-    mut out: [u8],
-    total_bytes: u64,
+@derive(Copy)
+priv struct NotificationLayout {
     code: NotifyCode,
+    prefix_len: u64,
+    total_len: u64,
+    name_terminator: bool,
+}
+
+priv fn notification_name_bytes(name: [u8]) -> u64 fails { EncodeError } {
+    if name.len() > std.u32.MAX.to_u64() { fail EncodeError.NameTooLong }
+    name.len() + 1
+}
+
+priv fn notification_layout(view: NotificationView) -> NotificationLayout fails { EncodeError } {
+    let (code, prefix_len, tail_len, name_terminator) = match view {
+        .Poll(_) => (NotifyCode.POLL, 24u64, 0u64, false),
+        .InvalidateEntry { name, .. } | .ExpireEntry { name, .. } =>
+            (NotifyCode.INVAL_ENTRY, 32u64, notification_name_bytes(name)?, true),
+        .InvalidateInode { .. } => (NotifyCode.INVAL_INODE, 40u64, 0u64, false),
+        .Store { data, .. } => (NotifyCode.STORE, 40u64, data.len(), false),
+        .Delete { name, .. } => (NotifyCode.DELETE, 40u64, notification_name_bytes(name)?, true),
+        .IncEpoch => (NotifyCode.INC_EPOCH, 16u64, 0u64, false),
+        .Resend => (NotifyCode.RESEND, 16u64, 0u64, false),
+        .Prune(inos) => {
+            if inos.len() > std.u32.MAX.to_u64() { fail EncodeError.TooManyEntries }
+            (NotifyCode.PRUNE, 32u64, inos.len() * 8, false)
+        },
+    }
+    if tail_len > std.u32.MAX.to_u64() - prefix_len { fail EncodeError.MessageTooLarge }
+    assert prefix_len >= REPLY_HEADER_SIZE
+    NotificationLayout { code, prefix_len, total_len: prefix_len + tail_len, name_terminator }
+}
+
+/// Check a notification against a payload-byte budget and return its full wire size.
+pub fn notification_view_bytes(
+    view: NotificationView,
+    payload_max: u64,
+) -> u64 fails { EncodeError } {
+    let layout = notification_layout(view)?
+    if layout.total_len - REPLY_HEADER_SIZE > payload_max { fail EncodeError.MessageTooLarge }
+    layout.total_len
+}
+
+priv fn write_notification_prefix(
+    mut out: [u8],
+    view: NotificationView,
+    layout: NotificationLayout,
 ) {
-    assert REPLY_HEADER_SIZE == 16
-    assert out.len() >= REPLY_HEADER_SIZE
-    assert total_bytes >= REPLY_HEADER_SIZE
-    assert total_bytes <= out.len()
-    assert total_bytes <= std.u32.MAX.to_u64()
-    std.bytes.store_u32_le_slice(mut out, 0, total_bytes.to_u32())
-    std.bytes.store_u32_le_slice(mut out, 4, code.bits)
+    std.bytes.store_u32_le_slice(mut out, 0, layout.total_len.to_u32())
+    std.bytes.store_u32_le_slice(mut out, 4, layout.code.bits)
     std.bytes.store_u64_le_slice(mut out, 8, 0)
-    assert std.bytes.load_u32_le(out, 0) == total_bytes.to_u32()
-    assert std.bytes.load_u32_le(out, 4) == code.bits
-    assert std.bytes.load_u64_le(out, 8) == 0
+    match view {
+        .Poll(handle) => std.bytes.store_u64_le_slice(mut out, 16, handle.value),
+        .InvalidateEntry { parent, name } | .ExpireEntry { parent, name } => {
+            let flags = if view is .ExpireEntry { .. } { FUSE_EXPIRE_ONLY } else { 0u32 }
+            std.bytes.store_u64_le_slice(mut out, 16, parent.value)
+            std.bytes.store_u32_le_slice(mut out, 24, name.len().to_u32())
+            std.bytes.store_u32_le_slice(mut out, 28, flags)
+        },
+        .InvalidateInode { ino, offset, length } => {
+            std.bytes.store_u64_le_slice(mut out, 16, ino.value)
+            std.bytes.store_u64_le_slice(mut out, 24, offset.to_u64())
+            std.bytes.store_u64_le_slice(mut out, 32, length.to_u64())
+        },
+        .Store { ino, offset, data } => {
+            std.bytes.store_u64_le_slice(mut out, 16, ino.value)
+            std.bytes.store_u64_le_slice(mut out, 24, offset)
+            std.bytes.store_u32_le_slice(mut out, 32, data.len().to_u32())
+            std.bytes.store_u32_le_slice(mut out, 36, 0)
+        },
+        .Delete { parent, child, name } => {
+            std.bytes.store_u64_le_slice(mut out, 16, parent.value)
+            std.bytes.store_u64_le_slice(mut out, 24, child.value)
+            std.bytes.store_u32_le_slice(mut out, 32, name.len().to_u32())
+            std.bytes.store_u32_le_slice(mut out, 36, 0)
+        },
+        .Prune(inos) => {
+            std.bytes.store_u32_le_slice(mut out, 16, inos.len().to_u32())
+            std.bytes.store_u32_le_slice(mut out, 20, 0)
+            std.bytes.store_u64_le_slice(mut out, 24, 0)
+        },
+        .IncEpoch | .Resend => (),
+    }
 }
 
-priv fn write_notification_bytes(
-    mut out: [u8],
-    offset: u64,
-    source: [u8],
-) {
-    assert offset <= out.len()
-    assert source.len() <= out.len() - offset
-    let index: u64 = 0
-    while index < source.len() {
-        assert index < source.len()
-        assert offset + index < out.len()
-        out[offset + index] = source[index]
-        index += 1u64
-    }
-    assert index == source.len()
-    assert offset <= out.len()
-}
-
-priv fn encode_notification_entry_flat(
-    mut out: [u8],
-    code: NotifyCode,
-    parent: bfuser.values.INodeNo,
-    name: [u8],
-    flags: u32,
-) -> u64 fails { EncodeError } {
-    if name.len() > std.u32.MAX.to_u64() {
-        fail EncodeError.NameTooLong
-    }
-    assert name.len() <= std.u32.MAX.to_u64()
-    let total = 16 + 16 + name.len() + 1
-    assert total >= 33
-    if total > out.len() {
-        fail EncodeError.MessageTooLarge
-    }
-    assert total <= out.len()
-    std.bytes.store_u64_le_slice(mut out, 16, parent.value)
-    std.bytes.store_u32_le_slice(mut out, 24, name.len().to_u32())
-    std.bytes.store_u32_le_slice(mut out, 28, flags)
-    write_notification_bytes(mut out, 32, name)
-    std.bytes.store_u32_le_slice(mut out, 32 + name.len(), 0)
-    write_notification_header(mut out, total, code)
-    assert std.bytes.load_u64_le(out, 16) == parent.value
-    assert std.bytes.load_u32_le(out, 0) == total.to_u32()
-    total
-}
-
-priv fn encode_notification_delete_flat(
-    mut out: [u8],
-    parent: bfuser.values.INodeNo,
-    child: bfuser.values.INodeNo,
-    name: [u8],
-) -> u64 fails { EncodeError } {
-    if name.len() > std.u32.MAX.to_u64() {
-        fail EncodeError.NameTooLong
-    }
-    assert name.len() <= std.u32.MAX.to_u64()
-    let total = 16 + 24 + name.len() + 1
-    assert total >= 41
-    if total > out.len() {
-        fail EncodeError.MessageTooLarge
-    }
-    assert total <= out.len()
-    std.bytes.store_u64_le_slice(mut out, 16, parent.value)
-    std.bytes.store_u64_le_slice(mut out, 24, child.value)
-    std.bytes.store_u32_le_slice(mut out, 32, name.len().to_u32())
-    std.bytes.store_u32_le_slice(mut out, 36, 0)
-    write_notification_bytes(mut out, 40, name)
-    std.bytes.store_u32_le_slice(mut out, 40 + name.len(), 0)
-    write_notification_header(mut out, total, NotifyCode.DELETE)
-    assert std.bytes.load_u64_le(out, 16) == parent.value
-    assert std.bytes.load_u32_le(out, 0) == total.to_u32()
-    total
-}
-
-priv fn encode_notification_store_flat(
-    mut out: [u8],
-    ino: bfuser.values.INodeNo,
-    offset: u64,
-    data: [u8],
-) -> u64 fails { EncodeError } {
-    if data.len() > std.u32.MAX.to_u64() {
-        fail EncodeError.MessageTooLarge
-    }
-    assert data.len() <= std.u32.MAX.to_u64()
-    let total = 16 + 24 + data.len()
-    assert total >= 40
-    if total > out.len() {
-        fail EncodeError.MessageTooLarge
-    }
-    assert total <= out.len()
-    std.bytes.store_u64_le_slice(mut out, 16, ino.value)
-    std.bytes.store_u64_le_slice(mut out, 24, offset)
-    std.bytes.store_u32_le_slice(mut out, 32, data.len().to_u32())
-    std.bytes.store_u32_le_slice(mut out, 36, 0)
-    write_notification_bytes(mut out, 40, data)
-    write_notification_header(mut out, total, NotifyCode.STORE)
-    assert std.bytes.load_u64_le(out, 16) == ino.value
-    assert std.bytes.load_u32_le(out, 0) == total.to_u32()
-    total
-}
-
-priv fn encode_notification_prune_flat(
-    mut out: [u8],
-    inos: [bfuser.values.INodeNo],
-) -> u64 fails { EncodeError } {
-    if inos.len() > std.u32.MAX.to_u64() {
-        fail EncodeError.TooManyEntries
-    }
-    assert inos.len() <= std.u32.MAX.to_u64()
-    let total = 16 + 16 + inos.len() * 8
-    assert total >= 32
-    if total > out.len() {
-        fail EncodeError.MessageTooLarge
-    }
-    assert total <= out.len()
-    std.bytes.store_u32_le_slice(mut out, 16, inos.len().to_u32())
-    std.bytes.store_u32_le_slice(mut out, 20, 0)
-    std.bytes.store_u64_le_slice(mut out, 24, 0)
-    let index: u64 = 0
-    while index < inos.len() {
-        assert index < inos.len()
-        std.bytes.store_u64_le_slice(mut out, 32 + index * 8, inos[index].value)
-        index += 1u64
-    }
-    write_notification_header(mut out, total, NotifyCode.PRUNE)
-    assert index == inos.len()
-    assert std.bytes.load_u32_le(out, 16) == inos.len().to_u32()
-    total
-}
-
-/// Canonical flat notification encoder. The caller supplies the output buffer; the lone
-/// notification wire layout lives here and every notifier path delegates to it.
+/// Encode a notification into an output slice, returning a typed error for short output.
 pub fn encode_notification_view_flat(
     view: NotificationView,
     mut out: [u8],
 ) -> u64 fails { EncodeError } {
-    assert REPLY_HEADER_SIZE == 16
-    assert out.len() >= REPLY_HEADER_SIZE
-    assert out.len() <= NOTIFICATION_FRAME_BYTES_MAX
+    let layout = notification_layout(view)?
+    if layout.total_len > out.len() { fail EncodeError.MessageTooLarge }
+    write_notification_prefix(mut out, view, layout)
+    let tail = layout.prefix_len
     match view {
-        .Poll(handle) => {
-            assert out.len() >= 24
-            std.bytes.store_u64_le_slice(mut out, 16, handle.value)
-            write_notification_header(mut out, 24, NotifyCode.POLL)
-            assert std.bytes.load_u64_le(out, 16) == handle.value
-            24
+        .InvalidateEntry { name, .. } | .ExpireEntry { name, .. } | .Delete { name, .. } => {
+            for index in 0..name.len() { out[tail + index] = name[index] }
+            out[tail + name.len()] = 0
         },
-        .InvalidateEntry { parent, name } => encode_notification_entry_flat(
-            mut out,
-            NotifyCode.INVAL_ENTRY,
-            parent,
-            name,
-            0,
-        )?,
-        .InvalidateInode { ino, offset, length } => {
-            assert out.len() >= 40
-            std.bytes.store_u64_le_slice(mut out, 16, ino.value)
-            std.bytes.store_u64_le_slice(mut out, 24, offset.to_u64())
-            std.bytes.store_u64_le_slice(mut out, 32, length.to_u64())
-            write_notification_header(mut out, 40, NotifyCode.INVAL_INODE)
-            assert std.bytes.load_u64_le(out, 16) == ino.value
-            40
+        .Store { data, .. } => {
+            for index in 0..data.len() { out[tail + index] = data[index] }
         },
-        .Store { ino, offset, data } => {
-            encode_notification_store_flat(mut out, ino, offset, data)?
+        .Prune(inos) => {
+            for index in 0..inos.len() {
+                std.bytes.store_u64_le_slice(mut out, tail + index * 8, inos[index].value)
+            }
         },
-        .Delete { parent, child, name } => {
-            encode_notification_delete_flat(mut out, parent, child, name)?
-        },
-        .ExpireEntry { parent, name } => encode_notification_entry_flat(
-            mut out,
-            NotifyCode.INVAL_ENTRY,
-            parent,
-            name,
-            FUSE_EXPIRE_ONLY,
-        )?,
-        .IncEpoch => {
-            write_notification_header(mut out, 16, NotifyCode.INC_EPOCH)
-            16
-        },
-        .Prune(inos) => encode_notification_prune_flat(mut out, inos)?,
-        .Resend => {
-            write_notification_header(mut out, 16, NotifyCode.RESEND)
-            16
-        },
+        _ => (),
     }
+    layout.total_len
 }
 
 /// Wrap a flat encoded notification into borrowed header/payload parts for `send_encoded`.
@@ -3398,28 +3208,78 @@ pub fn notification_frame_from_flat(
     let blank: [u8] = out[0..0]
     let parts: [[u8]; 1024] = [blank; 1024]
     parts[0] = out[0..REPLY_HEADER_SIZE]
-    let payload_bytes = total_bytes - REPLY_HEADER_SIZE
-    let part_count = if payload_bytes == 0u64 { 1u64 } else { 2u64 }
-    if payload_bytes != 0u64 {
-        assert REPLY_HEADER_SIZE + payload_bytes == total_bytes
-        parts[1] = out[REPLY_HEADER_SIZE..total_bytes]
-    }
-    let error_bits = std.bytes.load_u32_le(out, 4)
-    assert error_bits <= std.i32.MAX.to_u32()
-    let error = error_bits.to_i32()
-    let total_u32 = total_bytes.to_u32()
-    assert total_u32.to_u64() == total_bytes
-    let frame = EncodedFrame {
+    parts[1] = out[REPLY_HEADER_SIZE..total_bytes]
+    EncodedFrame {
         unique: bfuser.values.RequestId { value: 0 },
-        error,
-        total_len: total_u32,
+        error: signed_bits(std.bytes.load_u32_le(out, 4)),
+        total_len: total_bytes.to_u32(),
         parts,
-        part_count,
+        part_count: if total_bytes == REPLY_HEADER_SIZE { 1 } else { 2 },
     }
-    assert frame.part_count == part_count
-    assert frame.unique.value == 0
-    assert parts[0].len() == REPLY_HEADER_SIZE
-    frame
+}
+
+/// Encode fixed notification fields into `out`, borrowing names and STORE data.
+/// PRUNE serializes its inode list into `out` along with the fixed fields.
+pub fn encode_notification_view_parts(
+    view: NotificationView,
+    payload_max: u64,
+    mut out: [u8],
+) -> EncodedFrame from { view, out } fails { EncodeError } {
+    let layout = notification_layout(view)?
+    if layout.total_len - REPLY_HEADER_SIZE > payload_max { fail EncodeError.MessageTooLarge }
+    if view is .Prune(_) {
+        let total = encode_notification_view_flat(view, mut out)?
+        return notification_frame_from_flat(out, total)
+    }
+    // Only named records need a byte in scratch beyond their prefix.
+    let scratch_len = if layout.name_terminator { layout.prefix_len + 1 } else { layout.prefix_len }
+    if out.len() < scratch_len { fail EncodeError.MessageTooLarge }
+    write_notification_prefix(mut out, view, layout)
+    if layout.name_terminator { out[layout.prefix_len] = 0 }
+    notification_parts_after_prefix(view, layout, out)
+}
+
+priv fn notification_parts_after_prefix(
+    view: NotificationView,
+    layout: NotificationLayout,
+    out: [u8],
+) -> EncodedFrame from { view, out } {
+    let blank: [u8] = out[0..0]
+    let frames: [[u8]; 1024] = [blank; 1024]
+    frames[0] = out[0..REPLY_HEADER_SIZE]
+    let count = 2u64
+    match view {
+        .InvalidateEntry { name, .. } | .ExpireEntry { name, .. } | .Delete { name, .. } => {
+            frames[1] = out[REPLY_HEADER_SIZE..layout.prefix_len]
+            let terminator = out[layout.prefix_len..layout.prefix_len + 1]
+            if name.len() == 0 {
+                frames[2] = terminator
+                count = 3u64
+            } else {
+                frames[2] = name
+                frames[3] = terminator
+                count = 4u64
+            }
+        },
+        .Store { data, .. } => {
+            frames[1] = out[REPLY_HEADER_SIZE..layout.prefix_len]
+            frames[2] = data
+            count = if data.len() == 0 { 2u64 } else { 3u64 }
+        },
+        .IncEpoch | .Resend => {
+            count = 1u64
+        },
+        _ => {
+            frames[1] = out[REPLY_HEADER_SIZE..layout.prefix_len]
+        },
+    }
+    EncodedFrame {
+        unique: bfuser.values.RequestId { value: 0 },
+        error: layout.code.bits.to_i32(),
+        total_len: layout.total_len.to_u32(),
+        parts: frames,
+        part_count: count,
+    }
 }
 
 pub fn init_out_size(peer_minor: u32, our_minor: u32) -> u32 {
@@ -3613,32 +3473,6 @@ priv fn directory_plus_capacity(
     if total == 0 { 1 } else { total }
 }
 
-priv fn response_payload_capacity(response: Response) -> u64 {
-    assert ENCODE_FIXED_PAYLOAD_BYTES_MIN > 0
-    match response {
-        .Data(.Vectored(segments)) => {
-            if segments.len() < MAX_IOVECS { return ENCODE_FIXED_PAYLOAD_BYTES_MIN }
-            let limit = std.u32.MAX.to_u64() - REPLY_HEADER_SIZE
-            let total: u64 = 0
-            let index: u64 = 0
-            while index < segments.len() {
-                assert index < segments.len()
-                assert total <= limit
-                let segment_len = segments[index].len()
-                if segment_len > limit - total { return ENCODE_FIXED_PAYLOAD_BYTES_MIN }
-                total += segment_len
-                index += 1
-            }
-            if total < ENCODE_FIXED_PAYLOAD_BYTES_MIN {
-                ENCODE_FIXED_PAYLOAD_BYTES_MIN
-            } else {
-                total
-            }
-        },
-        _ => ENCODE_FIXED_PAYLOAD_BYTES_MIN,
-    }
-}
-
 priv fn response_directory_capacity(response: Response) -> u64 {
     let capacity = match response {
         .Directory { reply, size } => directory_plain_capacity(reply, size),
@@ -3654,13 +3488,16 @@ pub fn encode_response(
     unique: bfuser.values.RequestId,
     move response: Response,
 ) -> ReplyFrame fails { EncodeError } {
-    let payload_capacity = response_payload_capacity(response)
     let directory_capacity = response_directory_capacity(response)
-    assert payload_capacity >= ENCODE_FIXED_PAYLOAD_BYTES_MIN
     assert directory_capacity > 0
+    let coalesced_read_bytes_max = match response {
+        .Data(.Vectored(segments)) => vectored_reply_layout(segments.view_of())?.tail_bytes,
+        _ => 0u64,
+    }
     let scratch = EncodeScratch.with_capacities(EncodeScratchCapacities {
-        payload_bytes_max: payload_capacity,
+        payload_bytes_max: ENCODE_FIXED_PAYLOAD_BYTES_MIN,
         directory_bytes_max: directory_capacity,
+        coalesced_read_bytes_max,
     })
     let frame = encode_response_scratch(mut scratch, unique, response)?
     let owned = own_encoded_frame(frame)
@@ -3710,17 +3547,17 @@ pub fn encode_notification(
     notification: bfuser.session.Notification,
 ) -> ReplyFrame fails { EncodeError } {
     let view = owned_notification_view(notification)
-    let out: [u8; 65_552] = [0; 65_552]
-    assert out.len() == NOTIFICATION_FRAME_BYTES_MAX
-    let total_bytes = encode_notification_view_flat(view, mut out)?
+    let frame_bytes = notification_view_bytes(view, NOTIFICATION_PAYLOAD_BYTES_MAX)?
+    let out = std.bytes.Bytes.zeroed(frame_bytes)
+    let total_bytes = encode_notification_view_flat(view, mut out.slice_mut(0, frame_bytes))?
     assert total_bytes >= REPLY_HEADER_SIZE
-    assert total_bytes <= out.len()
+    assert total_bytes == out.len()
     let parts: Vec<Vec<u8>> = []
-    parts.push(out[0..REPLY_HEADER_SIZE].to_vec())
+    parts.push(out.view_range(0, REPLY_HEADER_SIZE).to_vec())
     if total_bytes > REPLY_HEADER_SIZE {
-        parts.push(out[REPLY_HEADER_SIZE..total_bytes].to_vec())
+        parts.push(out.view_range(REPLY_HEADER_SIZE, total_bytes).to_vec())
     }
-    let error_bits = std.bytes.load_u32_le(out, 4)
+    let error_bits = std.bytes.load_u32_le(out.view_of(), 4)
     assert error_bits <= std.i32.MAX.to_u32()
     let owned = ReplyFrame {
         unique: bfuser.values.RequestId { value: 0 },
@@ -3745,6 +3582,7 @@ pub fn encode_init_version_only(unique: bfuser.values.RequestId) -> ReplyFrame {
     let scratch = EncodeScratch.with_capacities(EncodeScratchCapacities {
         payload_bytes_max: ENCODE_FIXED_PAYLOAD_BYTES_MIN,
         directory_bytes_max: 1,
+        coalesced_read_bytes_max: 0,
     })
     let frame = encode_init_version_only_scratch(mut scratch, unique)
     let owned = own_encoded_frame(frame)
@@ -3760,6 +3598,7 @@ pub fn encode_init_reply(
     let scratch = EncodeScratch.with_capacities(EncodeScratchCapacities {
         payload_bytes_max: ENCODE_FIXED_PAYLOAD_BYTES_MIN,
         directory_bytes_max: 1,
+        coalesced_read_bytes_max: 0,
     })
     let frame = encode_init_reply_scratch(mut scratch, unique, config)
     let owned = own_encoded_frame(frame)
@@ -3770,36 +3609,15 @@ pub fn encode_init_reply(
 }
 
 
-/// Recycle decoder scratch between frames. The security-context view table is dropped so
-/// its borrowed frame origins end with the frame; group and batch tables stay preallocated.
-pub fn DecodeScratch.recycle_after_dispatch(
-    move scratch: DecodeScratch,
-) -> DecodeScratch from {} {
-    let DecodeScratch {
-        groups,
-        security_contexts,
-        security_context_count,
-        batch_forget,
-        groups_max,
-        security_contexts_max,
-        batch_forget_max,
-    } = move scratch
-    let _ = security_contexts
-    assert security_context_count <= security_contexts_max
-    let contexts: [bfuser.filesystem.SecurityContext; 31] =
-        [empty_security_context(); 31]
-    let recycled = DecodeScratch {
-        groups,
-        security_contexts: contexts,
-        security_context_count: 0u64,
-        batch_forget,
-        groups_max,
-        security_contexts_max,
-        batch_forget_max,
-    }
-    assert recycled.groups_max == groups_max
-    assert recycled.security_contexts_max == security_contexts_max
-    assert recycled.batch_forget_max == batch_forget_max
-    assert recycled.security_context_count == 0u64
-    recycled
+/// End the frame borrows before returning the portable storage to the owner.
+pub fn DecodeScratch.into_workspace(move scratch: DecodeScratch) -> DecodeWorkspace {
+    let DecodeScratch { workspace, security_contexts: _, security_context_count: _ } = move scratch
+    assert workspace.groups.len() <= workspace.groups_max
+    assert workspace.batch_forget.len() <= workspace.batch_forget_max
+    workspace
+}
+
+/// Drop the request's borrowed security contexts before reusing the owned storage.
+pub fn DecodeScratch.recycle_after_dispatch(move scratch: DecodeScratch) -> DecodeScratch from {} {
+    DecodeScratch.from_workspace(scratch.into_workspace())
 }

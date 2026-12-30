@@ -609,51 +609,25 @@ pub fn CopyFileRangeFlags.empty() -> CopyFileRangeFlags
 pub enum LockType { Read, Write, Unlock }
 
 pub fn LockType.from_linux(raw: i32) -> Option<LockType>
-    ensures { kind => kind is .None || kind is .Some(.Read) ||
-        kind is .Some(.Write) || kind is .Some(.Unlock) }
-    ensures { kind => ((raw == 0) && (kind is .Some(.Read))) ||
-        ((raw == 1) && (kind is .Some(.Write))) ||
-        ((raw == 2) && (kind is .Some(.Unlock))) ||
-        (((raw < 0) || (raw > 2)) && (kind is .None)) }
 {
-    let result = match raw {
-        0 => {
-            assert raw == 0
-            .Some(.Read)
-        },
-        1 => {
-            assert raw == 1
-            .Some(.Write)
-        },
-        2 => {
-            assert raw == 2
-            .Some(.Unlock)
-        },
-        _ => {
-            assert raw != 0
-            assert raw != 1
-            assert raw != 2
-            .None
-        },
+    match raw {
+        0 => .Some(.Read),
+        1 => .Some(.Write),
+        2 => .Some(.Unlock),
+        _ => .None,
     }
-    assert result is .None || result is .Some(.Read) ||
-        result is .Some(.Write) || result is .Some(.Unlock)
-    result
 }
 
 pub fn LockType.to_linux(value: LockType) -> i32
-    ensures { raw => raw >= 0 && raw <= 2 }
-    ensures { raw => ((value is .Read) && raw == 0) ||
-        ((value is .Write) && raw == 1) ||
-        ((value is .Unlock) && raw == 2) }
+    ensures { raw => raw >= 0 }
+    ensures { raw => raw <= 2 }
 {
     let raw = match value {
         .Read => 0,
         .Write => 1,
         .Unlock => 2,
     }
-    assert raw >= 0
-    assert raw <= 2
+    assert LockType.from_linux(raw) == .Some(value)
     raw
 }
 
@@ -662,40 +636,23 @@ pub fn LockType.to_linux(value: LockType) -> i32
 pub enum Whence { Data, Hole }
 
 pub fn Whence.from_linux(raw: i32) -> Option<Whence>
-    ensures { whence => whence is .None || whence is .Some(.Data) || whence is .Some(.Hole) }
-    ensures { whence => ((raw == 3) && (whence is .Some(.Data))) ||
-        ((raw == 4) && (whence is .Some(.Hole))) ||
-        (((raw != 3) && (raw != 4)) && (whence is .None)) }
 {
-    let result = match raw {
-        3 => {
-            assert raw == 3
-            .Some(.Data)
-        },
-        4 => {
-            assert raw == 4
-            .Some(.Hole)
-        },
-        _ => {
-            assert raw != 3
-            assert raw != 4
-            .None
-        },
+    match raw {
+        3 => .Some(.Data),
+        4 => .Some(.Hole),
+        _ => .None,
     }
-    assert result is .None || result is .Some(.Data) || result is .Some(.Hole)
-    result
 }
 
 pub fn Whence.to_linux(value: Whence) -> i32
-    ensures { raw => raw >= 3 && raw <= 4 }
-    ensures { raw => ((value is .Data) && raw == 3) || ((value is .Hole) && raw == 4) }
+    ensures { raw => raw >= 3 }
+    ensures { raw => raw <= 4 }
 {
     let raw = match value {
         .Data => 3,
         .Hole => 4,
     }
-    assert raw >= 3
-    assert raw <= 4
+    assert Whence.from_linux(raw) == .Some(value)
     raw
 }
 

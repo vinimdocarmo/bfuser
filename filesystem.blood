@@ -93,9 +93,22 @@ pub struct KernelConfig {
     priv page_size: u32,
 }
 
+/// Session-wide worker bound; also limits the Linux cloned descriptor pool.
+pub const SESSION_WORKER_COUNT_MAX: u64 = 64
+/// Tracked requests are scanned by the interrupt handlers, including per-worker tracking.
+pub const SESSION_IN_FLIGHT_REQUESTS_MAX: u64 = 1024
+/// Bound the size and scan cost of the deferred reply table.
+pub const SESSION_DEFERRED_REPLIES_MAX: u64 = 4096
+/// Bound the number of early interrupts retained before their requests arrive.
+pub const SESSION_PARKED_INTERRUPTS_MAX: u64 = 1024
+/// Match the directory encoder's supported scratch capacity.
+pub const SESSION_DIRECTORY_SCRATCH_BYTES_MAX: u64 = bfuser.protocol.ENCODE_DIRECTORY_BYTES_MAX
+/// Match the notification encoder's supported payload capacity.
+pub const SESSION_NOTIFICATION_BYTES_MAX: u64 = bfuser.protocol.ENCODE_PAYLOAD_BYTES_MAX
+
 /// Explicit init-time capacity bounds for preallocated session and connection state.
 /// Every bound is positive and chosen before serving begins; hot paths never grow past it.
-@derive(Copy, Eq)
+@derive(Copy, Eq, Show)
 pub struct SessionLimits {
     /// Maximum framed request size, including the FUSE request header.
     pub request_bytes_max: u64 = bfuser.protocol.READ_BUFFER_SIZE,
@@ -106,11 +119,11 @@ pub struct SessionLimits {
     /// Maximum parked early interrupts retained by one session.
     pub parked_interrupts_max: u64 = 256,
     /// Maximum worker interrupt states preallocated per session.
-    pub worker_count_max: u64 = 64,
+    pub worker_count_max: u64 = SESSION_WORKER_COUNT_MAX,
     /// Bytes preallocated for scratch-backed directory encoding.
-    pub directory_scratch_bytes_max: u64 = 262_144,
+    pub directory_scratch_bytes_max: u64 = SESSION_DIRECTORY_SCRATCH_BYTES_MAX,
     /// Bytes preallocated for encoded kernel notifications.
-    pub notification_bytes_max: u64 = 65_536,
+    pub notification_bytes_max: u64 = SESSION_NOTIFICATION_BYTES_MAX,
 }
 
 /// Which session limit is outside its supported range.
@@ -127,79 +140,38 @@ pub enum SessionLimitsError {
 
 /// Construct the default bounded capacity profile.
 pub fn SessionLimits.default() -> SessionLimits {
-    let limits = SessionLimits {
-        request_bytes_max: bfuser.protocol.READ_BUFFER_SIZE,
-        in_flight_requests_max: 16,
-        deferred_replies_max: 256,
-        parked_interrupts_max: 256,
-        worker_count_max: 64,
-        directory_scratch_bytes_max: 262_144,
-        notification_bytes_max: 65_536,
-    }
-    assert limits.request_bytes_max == bfuser.protocol.READ_BUFFER_SIZE
-    assert limits.in_flight_requests_max > 0
-    assert limits.in_flight_requests_max <= std.u16.MAX.to_u64()
-    assert limits.deferred_replies_max > 0
-    assert limits.parked_interrupts_max > 0
-    assert limits.parked_interrupts_max <= std.u32.MAX.to_u64()
-    assert limits.worker_count_max > 0
-    assert limits.directory_scratch_bytes_max > 0
-    assert limits.directory_scratch_bytes_max <= std.u32.MAX.to_u64()
-    assert limits.notification_bytes_max >= bfuser.protocol.ENCODE_FIXED_PAYLOAD_BYTES_MIN
-    assert limits.notification_bytes_max <= std.u32.MAX.to_u64()
-    limits
+    SessionLimits {}
 }
 
 /// Validate every bound before allocation so invalid configuration fails with a typed error.
 pub fn SessionLimits.validate(limits: SessionLimits) -> Result<(), SessionLimitsError> {
-    if limits.request_bytes_max < bfuser.protocol.REQUEST_HEADER_SIZE {
+    if limits.request_bytes_max < bfuser.protocol.REQUEST_HEADER_SIZE
+        || limits.request_bytes_max > bfuser.protocol.READ_BUFFER_SIZE {
         return .Err(.RequestBytesMax)
     }
-    if limits.request_bytes_max > bfuser.protocol.READ_BUFFER_SIZE {
-        return .Err(.RequestBytesMax)
-    }
-    if limits.in_flight_requests_max == 0 {
+    if limits.in_flight_requests_max == 0
+        || limits.in_flight_requests_max > SESSION_IN_FLIGHT_REQUESTS_MAX {
         return .Err(.InFlightRequestsMax)
     }
-    if limits.in_flight_requests_max > std.u16.MAX.to_u64() {
-        return .Err(.InFlightRequestsMax)
-    }
-    if limits.deferred_replies_max == 0 {
+    if limits.deferred_replies_max == 0
+        || limits.deferred_replies_max > SESSION_DEFERRED_REPLIES_MAX {
         return .Err(.DeferredRepliesMax)
     }
-    if limits.parked_interrupts_max == 0 {
+    if limits.parked_interrupts_max == 0
+        || limits.parked_interrupts_max > SESSION_PARKED_INTERRUPTS_MAX {
         return .Err(.ParkedInterruptsMax)
     }
-    if limits.parked_interrupts_max > std.u32.MAX.to_u64() {
-        return .Err(.ParkedInterruptsMax)
-    }
-    if limits.worker_count_max == 0 {
+    if limits.worker_count_max == 0 || limits.worker_count_max > SESSION_WORKER_COUNT_MAX {
         return .Err(.WorkerCountMax)
     }
-    if limits.directory_scratch_bytes_max == 0 {
+    if limits.directory_scratch_bytes_max == 0
+        || limits.directory_scratch_bytes_max > SESSION_DIRECTORY_SCRATCH_BYTES_MAX {
         return .Err(.DirectoryScratchBytesMax)
     }
-    if limits.directory_scratch_bytes_max > std.u32.MAX.to_u64() {
-        return .Err(.DirectoryScratchBytesMax)
-    }
-    if limits.notification_bytes_max < bfuser.protocol.ENCODE_FIXED_PAYLOAD_BYTES_MIN {
+    if limits.notification_bytes_max < bfuser.protocol.ENCODE_FIXED_PAYLOAD_BYTES_MIN
+        || limits.notification_bytes_max > SESSION_NOTIFICATION_BYTES_MAX {
         return .Err(.NotificationBytesMax)
     }
-    if limits.notification_bytes_max > std.u32.MAX.to_u64() {
-        return .Err(.NotificationBytesMax)
-    }
-    assert limits.request_bytes_max >= bfuser.protocol.REQUEST_HEADER_SIZE
-    assert limits.request_bytes_max <= bfuser.protocol.READ_BUFFER_SIZE
-    assert limits.in_flight_requests_max > 0
-    assert limits.in_flight_requests_max <= std.u16.MAX.to_u64()
-    assert limits.deferred_replies_max > 0
-    assert limits.parked_interrupts_max > 0
-    assert limits.parked_interrupts_max <= std.u32.MAX.to_u64()
-    assert limits.worker_count_max > 0
-    assert limits.directory_scratch_bytes_max > 0
-    assert limits.directory_scratch_bytes_max <= std.u32.MAX.to_u64()
-    assert limits.notification_bytes_max >= bfuser.protocol.ENCODE_FIXED_PAYLOAD_BYTES_MIN
-    assert limits.notification_bytes_max <= std.u32.MAX.to_u64()
     .Ok(())
 }
 
@@ -776,9 +748,11 @@ pub fn KernelConfig.effective_congestion_threshold(config: KernelConfig) -> u16 
     }
 }
 
-/// Clamp kernel concurrency to the session's in-flight request capacity. The kernel starts
-/// throttling at `congestion_threshold` and stops issuing background requests at
-/// `max_background`, so both fields must remain bounded by `in_flight_requests_max`.
+/// The current `fuse_write_in` is 40 bytes. Linux requires room for it and
+/// `fuse_in_header` in addition to the advertised WRITE payload in each read.
+priv const WRITE_FRAME_OVERHEAD: u64 = bfuser.protocol.REQUEST_HEADER_SIZE + 40
+
+/// Keep INIT's write payload and background concurrency within the session's capacities.
 pub fn KernelConfig.tie_session_limits(
     mut config: KernelConfig,
     limits: SessionLimits,
@@ -787,28 +761,17 @@ pub fn KernelConfig.tie_session_limits(
     requires limits.in_flight_requests_max <= std.u16.MAX.to_u64()
     requires config.max_background > 0
 {
-    assert limits.in_flight_requests_max > 0
-    assert limits.in_flight_requests_max <= std.u16.MAX.to_u64()
-    assert config.max_background > 0
-    let in_flight_max = limits.in_flight_requests_max.to_u16()
-    assert in_flight_max.to_u64() == limits.in_flight_requests_max
-    let previous = config.max_background
-    let bounded = std.num.min(previous, in_flight_max)
-    assert bounded > 0
-    assert bounded <= previous
-    assert bounded <= in_flight_max
-    config.max_background = bounded
+    // Generic transports may use synthetic frame limits too small for a WRITE.
+    let payload_max = limits.request_bytes_max - std.num.min(
+        limits.request_bytes_max,
+        WRITE_FRAME_OVERHEAD,
+    )
+    config.max_write = std.num.min(config.max_write.to_u64(), payload_max).to_u32()
+    let max_background = limits.in_flight_requests_max.to_u16()
+    config.max_background = std.num.min(config.max_background, max_background)
     if config.congestion_threshold is .Some(value) {
-        if value > bounded {
-            config.congestion_threshold = .Some(bounded)
-        }
+        config.congestion_threshold = .Some(std.num.min(value, config.max_background))
     }
-    let threshold = config.effective_congestion_threshold()
-    assert threshold >= 1u16
-    assert threshold <= config.max_background
-    assert config.max_background <= limits.in_flight_requests_max
-    assert threshold <= limits.in_flight_requests_max
-    assert config.max_background == bounded
     config
 }
 
@@ -1043,7 +1006,6 @@ pub fn KernelConfig.set_max_write(
     assert value >= bfuser.protocol.MIN_WRITE_SIZE
     assert value <= bfuser.protocol.MAX_WRITE_SIZE
     let previous = config.max_write
-    assert previous >= bfuser.protocol.MIN_WRITE_SIZE
     assert previous <= bfuser.protocol.MAX_WRITE_SIZE
     config.max_write = value
     assert config.max_write == value

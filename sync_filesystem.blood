@@ -463,25 +463,22 @@ pub layer SyncFilesystem.Adapter: SyncFilesystem needs { bfuser.filesystem.Files
         bfuser.filesystem.Filesystem.destroy()
     }
     fn interrupt(
-        req: bfuser.filesystem.RequestContext,
+        request: bfuser.filesystem.RequestContext,
         target: bfuser.values.RequestId,
     ) -> () fails { bfuser.errno.Errno } {
-        assert target.value <= std.u64.MAX
-        bfuser.filesystem.Filesystem.interrupt(req, target)?
+        bfuser.filesystem.Filesystem.interrupt(request, target)?
     }
     fn forget(
-        req: bfuser.filesystem.RequestContext,
+        request: bfuser.filesystem.RequestContext,
         node: bfuser.filesystem.Forget,
     ) -> () {
-        assert node.lookups <= std.u64.MAX
-        bfuser.filesystem.Filesystem.forget(req, node)
+        bfuser.filesystem.Filesystem.forget(request, node)
     }
     fn batch_forget(
-        req: bfuser.filesystem.RequestContext,
+        request: bfuser.filesystem.RequestContext,
         nodes: [bfuser.filesystem.Forget],
     ) -> () {
-        assert nodes.len() <= std.u64.MAX
-        bfuser.filesystem.Filesystem.batch_forget(req, nodes)
+        bfuser.filesystem.Filesystem.batch_forget(request, nodes)
     }
     fn lookup(
         req: bfuser.filesystem.RequestContext,
@@ -516,13 +513,15 @@ pub layer SyncFilesystem.Adapter: SyncFilesystem needs { bfuser.filesystem.Files
         kill_suid_gid: bool,
         move reply: Reply<bfuser.filesystem.AttrReply>,
     ) -> () {
-        reply.settle(try { bfuser.filesystem.Filesystem.setattr(
+        reply.settle(try {
+            bfuser.filesystem.Filesystem.setattr(
                 req,
                 ino,
                 handle,
                 changes,
                 kill_suid_gid,
-            )? })
+            )?
+        })
     }
     fn readlink(
         req: bfuser.filesystem.RequestContext,
@@ -574,14 +573,16 @@ pub layer SyncFilesystem.Adapter: SyncFilesystem needs { bfuser.filesystem.Files
         security_contexts: [bfuser.filesystem.SecurityContext],
         move reply: Reply<bfuser.filesystem.EntryReply>,
     ) -> () {
-        reply.settle(try { bfuser.filesystem.Filesystem.symlink(
+        reply.settle(try {
+            bfuser.filesystem.Filesystem.symlink(
                 req,
                 parent,
                 name,
                 target,
                 owner,
                 security_contexts,
-            )? })
+            )?
+        })
     }
     fn rename(
         req: bfuser.filesystem.RequestContext,

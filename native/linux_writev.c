@@ -21,6 +21,13 @@ struct bfuser_slice_ref {
     size_t len;
 };
 
+/* Matches Blood's repr(C) NativeSlice and the i64 result on both Linux targets. */
+_Static_assert(sizeof(void *) == sizeof(uint64_t), "NativeSlice pointer width");
+_Static_assert(sizeof(size_t) == sizeof(uint64_t), "NativeSlice length width");
+_Static_assert(offsetof(struct bfuser_slice_ref, len) == sizeof(uint64_t), "NativeSlice layout");
+_Static_assert(sizeof(struct bfuser_slice_ref) == 2 * sizeof(uint64_t), "NativeSlice size");
+_Static_assert(sizeof(ssize_t) == sizeof(int64_t), "writev result width");
+
 /* ABI bound: must match bfuser.protocol.MAX_IOVECS (1024). */
 #define BFUSER_MAX_IOVECS 1024
 

@@ -30,17 +30,21 @@ pub enum ReceiveIntoResult {
 priv fn receive_into_result_from_incoming(
     mut buffer: Vec<u8>,
     move incoming: Incoming,
-) -> ReceiveIntoResult {
-    assert buffer.len() <= buffer.cap()
+) -> ReceiveIntoResult fails { bfuser.errno.Errno } {
     match move incoming {
-        .Request(frame) => {
-            buffer.clear()
-            buffer.push_bytes(frame.view_of())
-            .Request(buffer.len())
-        },
+        .Request(frame) => .Request(copy_request_into(mut buffer, frame.view_of())?),
         .EndOfStream => .EndOfStream,
         .Disconnected => .Disconnected,
     }
+}
+
+priv fn copy_request_into(mut buffer: Vec<u8>, frame: [u8]) -> u64 fails { bfuser.errno.Errno } {
+    if frame.len() > buffer.cap() {
+        fail bfuser.errno.Errno.EMSGSIZE
+    }
+    buffer.clear()
+    buffer.push_bytes(frame)
+    frame.len()
 }
 
 /// Convert a borrowed zero-allocation encoded frame into an owned `ReplyFrame` for legacy
@@ -89,24 +93,16 @@ pub shareable service Connection {
     fn receive_timeout(
         timeout_ns: u64,
     ) -> ReceiveResult fails { bfuser.errno.Errno } {
-        assert timeout_ns <= std.u64.MAX
-        let incoming = Connection.receive()?
-        match incoming {
-            .Request(_) => (),
-            .EndOfStream => (),
-            .Disconnected => (),
-        }
-        .Incoming(incoming)
+        .Incoming(Connection.receive()?)
     }
 
     fn send(move frame: bfuser.protocol.ReplyFrame) fails { bfuser.errno.Errno };
 
-    /// Receive one complete request into `buffer` without allocating when the transport
-    /// can frame into a caller-owned destination. The default adapts `receive`.
+    /// Receive a request using the existing capacity of `buffer`. A frame too large for
+    /// the buffer fails with `EMSGSIZE`. The default adapts `receive`.
     fn receive_into(mut buffer: Vec<u8>) -> ReceiveIntoResult fails { bfuser.errno.Errno } {
-        assert buffer.len() <= buffer.cap()
         let incoming = Connection.receive()?
-        receive_into_result_from_incoming(mut buffer, move incoming)
+        receive_into_result_from_incoming(mut buffer, move incoming)?
     }
 
     /// Timed variant of `receive_into`. The default adapts `receive_timeout`.
@@ -114,11 +110,10 @@ pub shareable service Connection {
         timeout_ns: u64,
         mut buffer: Vec<u8>,
     ) -> ReceiveIntoResult fails { bfuser.errno.Errno } {
-        assert buffer.len() <= buffer.cap()
         let result = Connection.receive_timeout(timeout_ns)?
         match move result {
             .Timeout => .Timeout,
-            .Incoming(incoming) => receive_into_result_from_incoming(mut buffer, move incoming),
+            .Incoming(incoming) => receive_into_result_from_incoming(mut buffer, move incoming)?,
         }
     }
 
@@ -329,28 +324,20 @@ priv fn memory_take_frame(
 priv fn memory_take_frame_into(
     state: std.sync.Shared<std.sync.Mutex<MemoryState>>,
     mut destination: Vec<u8>,
-) -> Option<u64> {
-    let taken = std.sync.Shared.with_mutex(state, { mut s =>
-        if s.next < s.inbound.len() {
-            let index = s.next
-            assert index < s.inbound.len()
-            s.next += 1u64
-            assert s.next <= s.inbound.len()
-            let frame = s.inbound[index].view_of()
-            destination.clear()
-            destination.push_bytes(frame)
-            .Some(frame.len())
-        } else {
-            assert s.next >= s.inbound.len()
-            .None
-        }
-    })
-    if taken is .Some(_) {
-        assert taken is .Some(_)
-    } else {
-        assert taken is .None
-    }
-    taken
+) -> Option<u64> fails { bfuser.errno.Errno } {
+    let taken: Result<Option<u64>, bfuser.errno.Errno> =
+        std.sync.Shared.with_mutex(state, { mut s =>
+            try {
+                if s.next == s.inbound.len() {
+                    Option.None
+                } else {
+                    let index = s.next
+                    s.next += 1u64
+                    .Some(copy_request_into(mut destination, s.inbound[index].view_of())?)
+                }
+            }
+        })
+    taken?
 }
 
 priv fn memory_empty_receive_result(
@@ -518,7 +505,7 @@ pub layer Connection.Memory(
 
     fn receive_into(mut buffer: Vec<u8>) -> ReceiveIntoResult fails { bfuser.errno.Errno } {
         assert buffer.len() <= buffer.cap()
-        let next = memory_take_frame_into(state, mut buffer)
+        let next = memory_take_frame_into(state, mut buffer)?
         match next {
             .Some(length) => .Request(length),
             .None => memory_empty_receive_result(state)?,
@@ -529,7 +516,7 @@ pub layer Connection.Memory(
         timeout_ns: u64,
         mut buffer: Vec<u8>,
     ) -> ReceiveIntoResult fails { bfuser.errno.Errno } {
-        let next = memory_take_frame_into(state, mut buffer)
+        let next = memory_take_frame_into(state, mut buffer)?
         match next {
             .Some(length) => return .Request(length),
             .None => (),
@@ -558,7 +545,7 @@ pub layer Connection.Memory(
         if timeout_ns > 0u64 {
             memory_wait_timeout(timeout_ns)
         }
-        let next_after = memory_take_frame_into(state, mut buffer)
+        let next_after = memory_take_frame_into(state, mut buffer)?
         match next_after {
             .Some(length) => return .Request(length),
             .None => (),

@@ -955,7 +955,7 @@ test "fixed worker interrupt tables handle hot-path tracking without heap alloca
         in_flight_requests_max: 2,
         ..bfuser.filesystem.SessionLimits.default()
     }
-    let control = SessionInterrupt.new_state_with_limits(limits)
+    let control = SessionInterrupt.new_state_with_limits(limits)?
     defer SessionInterrupt.release_state(move control)
     provide { SessionInterrupt.Live(control.share()) } {
         assert async_interrupt_hot_path_no_alloc(9000)
@@ -969,7 +969,7 @@ test "worker interrupt registration saturation returns false instead of assertin
         in_flight_requests_max: 1,
         ..bfuser.filesystem.SessionLimits.default()
     }
-    let control = SessionInterrupt.new_state_with_limits(limits)
+    let control = SessionInterrupt.new_state_with_limits(limits)?
     defer SessionInterrupt.release_state(move control)
     provide { SessionInterrupt.Live(control.share()) } {
         assert SessionInterrupt.begin(as_id(930))
@@ -978,5 +978,53 @@ test "worker interrupt registration saturation returns false instead of assertin
         SessionInterrupt.finish(as_id(930))
         assert SessionInterrupt.begin(as_id(931))
         SessionInterrupt.finish(as_id(931))
+    }
+}
+
+test "worker interrupt table rejects an out-of-range request limit" {
+    let result = try SessionInterrupt.new_state_with_capacities(2, std.u64.MAX)
+    match move result {
+        .Ok(control) => {
+            SessionInterrupt.release_state(move control)
+            assert false
+        },
+        .Err(error) => {
+            assert error == bfuser.filesystem.SessionLimitsError.InFlightRequestsMax
+        },
+    }
+}
+
+test "worker interrupt registrations share the session's in-flight capacity" {
+    let limits = bfuser.filesystem.SessionLimits {
+        worker_count_max: 2,
+        in_flight_requests_max: 1,
+        ..bfuser.filesystem.SessionLimits.default()
+    }
+    let control = SessionInterrupt.new_state_with_limits(limits)?
+    defer SessionInterrupt.release_state(move control)
+    provide { SessionInterrupt.Live(control.share()), std.tasks.PoolTasks } {
+        scope {
+            let first = as_id(940)
+            assert SessionInterrupt.begin(first)
+            let competing = fork {
+                let request = as_id(941)
+                let registered = SessionInterrupt.begin(request)
+                if registered {
+                    SessionInterrupt.finish(request)
+                }
+                registered
+            }
+            assert !std.tasks.Task.join_ok(move competing)
+            SessionInterrupt.finish(first)
+            let retry = fork {
+                let request = as_id(941)
+                let registered = SessionInterrupt.begin(request)
+                if registered {
+                    SessionInterrupt.finish(request)
+                }
+                registered
+            }
+            assert std.tasks.Task.join_ok(move retry)
+        }
     }
 }

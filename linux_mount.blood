@@ -1,6 +1,5 @@
 namespace bfuser.linux
 
-priv const MOUNT_NUL_BYTE: u8 = 0
 priv const MOUNT_OCTAL_DIGITS_MAX: u64 = 11
 priv const MOUNT_OCTAL_RADIX: u32 = 8
 priv const MOUNT_ASCII_ZERO: u8 = 48
@@ -8,7 +7,7 @@ priv const MOUNT_DIRECT_FLAGS_MASK: u64 = MS_RDONLY | MS_NOSUID | MS_NODEV | MS_
     | MS_SYNCHRONOUS | MS_DIRSYNC | MS_NOATIME
 priv const USER_ALLOW_OTHER_MESSAGE: str = "only allowed if 'user_allow_other' is set"
 
-/// Why the direct mount owner handed the mount to the helper path owned by issue #6.
+/// Why direct mount deferred to the helper.
 @derive(Copy, Eq, Show)
 pub enum DirectMountFallback {
     /// `MountOption.AutoUnmount` requires a helper.
@@ -76,47 +75,13 @@ pub struct MountOwner {
     priv auto_unmount: Option<AutoUnmountWatcher>,
 }
 
-priv fn has_nul(value: str) -> bool {
-    let count = value.len()
-    assert count == value.len()
-    for index in 0..count {
-        assert index < count
-        if value.byte(index) == MOUNT_NUL_BYTE {
-            assert index < count
-            return true
-        }
-    }
-    assert count == value.len()
-    false
-}
-
 priv fn validate_mountpoint(mountpoint: str) -> () fails { bfuser.errno.Errno } {
-    if mountpoint.len() == 0 {
-        assert mountpoint.len() == 0
+    if mountpoint.is_empty() {
         fail bfuser.errno.Errno.EINVAL
     }
-    assert mountpoint.len() > 0
-    let contains_nul = has_nul(mountpoint)
-    if contains_nul {
-        assert contains_nul
+    if mountpoint.contains("\0") {
         fail bfuser.errno.Errno.EINVAL
     }
-    assert !contains_nul
-    ()
-}
-
-priv fn option_present(options: [MountOption], wanted: MountOption) -> bool {
-    let count = options.len()
-    assert count == options.len()
-    for index in 0..count {
-        assert index < count
-        if options[index] == wanted {
-            assert index < count
-            return true
-        }
-    }
-    assert count == options.len()
-    false
 }
 
 /// Build protocol INIT options with the kernel's real page size for `max_pages`.
@@ -131,63 +96,42 @@ pub fn init_options(
         std.os.Errno { code } => fail bfuser.errno.Errno.from_i32(code),
     };
     if page_size == 0 {
-        assert page_size == 0
         fail bfuser.errno.Errno.EINVAL
     }
-    assert page_size > 0
-    let options = bfuser.protocol.InitOptions {
-        default_permissions: option_present(config.mount_options, .DefaultPermissions),
+    bfuser.protocol.InitOptions {
+        default_permissions: contains_option(config.mount_options, .DefaultPermissions),
         acl: config.acl,
         page_size,
     };
-    assert options.page_size == page_size
-    assert options.acl == config.acl
-    options
 }
 
 priv fn first_subtype(options: [MountOption]) -> Option<str> {
-    let count = options.len()
-    assert count == options.len()
-    for index in 0..count {
-        assert index < count
-        if options[index] is .Subtype(value) {
-            let found = value.clone()
-            assert found.len() == value.len()
-            return .Some(found)
+    for option in options {
+        if option is .Subtype(value) {
+            return .Some(value.clone())
         }
     }
-    assert count == options.len()
     .None
 }
 
 priv fn first_fsname(options: [MountOption]) -> Option<str> {
-    let count = options.len()
-    assert count == options.len()
-    for index in 0..count {
-        assert index < count
-        if options[index] is .FsName(value) {
-            let found = value.clone()
-            assert found.len() == value.len()
-            return .Some(found)
+    for option in options {
+        if option is .FsName(value) {
+            return .Some(value.clone())
         }
     }
-    assert count == options.len()
     .None
 }
 
 priv fn octal(value: u32) -> str {
     if value == 0 {
-        assert value == 0
         return "0"
     }
-    assert value > 0
-    assert MOUNT_OCTAL_RADIX == 8
     assert MOUNT_OCTAL_RADIX <= std.u8.MAX.to_u32()
     let digits: [u8; 11] = [0; 11]
     let remaining = value
     let count: u64 = 0
     for index in 0..MOUNT_OCTAL_DIGITS_MAX {
-        assert index < MOUNT_OCTAL_DIGITS_MAX
         assert count == index
         if remaining == 0 {
             break
@@ -196,7 +140,6 @@ priv fn octal(value: u32) -> str {
         assert digit_value < MOUNT_OCTAL_RADIX
         assert digit_value <= std.u8.MAX.to_u32()
         let digit = digit_value.to_u8()
-        assert digit.to_u32() == digit_value
         digits[index] = MOUNT_ASCII_ZERO + digit
         remaining = remaining / MOUNT_OCTAL_RADIX
         count += 1
@@ -207,11 +150,9 @@ priv fn octal(value: u32) -> str {
     assert count <= MOUNT_OCTAL_DIGITS_MAX
     let out = std.bytes.Bytes.with_capacity(count)
     for index in 0..count {
-        assert index < count
         let source_index = (count - 1) - index
         assert source_index < count
         out.push_byte(digits[source_index])
-        assert out.len() == index + 1
     }
     assert out.len() == count
     let converted: Result<str, std.Malformed> = try {
@@ -230,31 +171,17 @@ priv fn octal(value: u32) -> str {
 }
 
 priv fn mapped(error: std.os.Errno) -> bfuser.errno.Errno {
-    let converted = bfuser.errno.Errno.from_i32(error.code)
-    assert converted.code() > 0
-    assert converted.code() <= std.i32.MAX
-    converted
+    bfuser.errno.Errno.from_i32(error.code)
 }
 
 priv fn close_quiet(fd: i32) needs { Kernel } {
     if fd < 0 {
-        assert fd < 0
-        return ()
+        return
     }
-    assert fd >= 0
-    let closed: bool = try {
-        Kernel.close(fd)?
-        true
-    } catch {
-        std.os.Errno { code } => {
-            // Close during cleanup is best effort; the caller already has the first error.
-            let _ = code
-            false
-        },
-    };
-    let _ = closed
-    assert fd >= 0
-    ()
+    Kernel.close(fd) catch {
+        // The fd cannot be used again; retrying close can close a reused descriptor.
+        std.os.Errno { code } => assert code > 0,
+    }
 }
 
 priv fn open_mountpoint(
@@ -266,7 +193,6 @@ priv fn open_mountpoint(
         error => fail mapped(error),
     };
     assert fd >= 0
-    assert mountpoint.len() <= std.u64.MAX
     fd
 }
 
@@ -274,43 +200,30 @@ priv fn mountpoint_mode(
     mountpoint: str,
 ) -> u32 needs { Kernel } fails { bfuser.errno.Errno } {
     let fd = open_mountpoint(mountpoint)?
-    assert fd >= 0
-    let mode: u32 = try {
+    defer close_quiet(fd)
+    try {
         Kernel.fstat_mode(fd)?
     } catch {
-        error => {
-            close_quiet(fd)
-            fail mapped(error)
-        },
-    };
-    close_quiet(fd)
-    assert mode <= std.u32.MAX
-    mode
+        error => fail mapped(error),
+    }
 }
 
 priv fn direct_mount_flags(config: view Config) -> u64 fails { bfuser.errno.Errno } {
     let flags: u64 = 0
     // Linux defaults to nodev and nosuid. Explicit Dev or Suid clears the default.
-    if !option_present(config.mount_options, .Dev) {
+    if !contains_option(config.mount_options, .Dev) {
         flags |= MS_NODEV
-        assert (flags & MS_NODEV) != 0
     }
-    if !option_present(config.mount_options, .Suid) {
+    if !contains_option(config.mount_options, .Suid) {
         flags |= MS_NOSUID
-        assert (flags & MS_NOSUID) != 0
     }
-    let count = config.mount_options.len()
-    assert count == config.mount_options.len()
-    for index in 0..count {
-        assert index < count
-        let option = config.mount_options[index]
+    for option in config.mount_options {
         if option_group(option) == .KernelFlag {
             let flag = option_to_flag(option)?
             flags |= flag
             assert (flags & MOUNT_DIRECT_FLAGS_MASK) == flags
         }
     }
-    assert count == config.mount_options.len()
     assert (flags & MOUNT_DIRECT_FLAGS_MASK) == flags
     flags
 }
@@ -322,69 +235,42 @@ priv fn direct_mount_data(
     uid: u32,
     gid: u32,
 ) -> str {
-    let count = config.mount_options.len()
-    assert count == config.mount_options.len()
     assert device_fd > 2
     let options = "fd=${device_fd},rootmode=${octal(rootmode)},user_id=${uid},group_id=${gid}"
-    assert options.len() > 0
-    for index in 0..count {
-        assert index < count
-        let option = config.mount_options[index]
+    for option in config.mount_options {
         if option_group(option) == .KernelOption {
-            let before = options.len()
             options = "$options,${option_to_string(option)}"
-            assert options.len() > before
         }
     }
     if acl_mount_option(config.acl) is .Some(acl) {
-        let before = options.len()
         options = "$options,$acl"
-        assert options.len() > before
     }
-    assert count == config.mount_options.len()
     options
 }
 
 priv fn direct_mount_source(options: [MountOption]) -> str {
     if first_fsname(options) is .Some(name) {
-        let source = name.clone()
-        assert source.len() == name.len()
-        assert source.len() <= std.u64.MAX
-        return source
+        return name
     }
     if first_subtype(options) is .Some(value) {
-        let source = value.clone()
-        assert source.len() == value.len()
-        assert source.len() <= std.u64.MAX
-        return source
+        return value
     }
-    let source = FUSE_DEVICE_PATH.clone()
-    assert source.len() > 0
-    assert source == FUSE_DEVICE_PATH
-    source
+    FUSE_DEVICE_PATH.clone()
 }
 
 priv fn direct_mount_fstype(options: [MountOption]) -> str {
     if first_subtype(options) is .Some(subtype) {
-        assert subtype.len() <= std.u64.MAX
-        let fstype = "fuse.$subtype"
-        assert fstype.len() > subtype.len()
-        return fstype
+        return "fuse.$subtype"
     }
-    let fstype = "fuse"
-    assert fstype.len() > 0
-    fstype
+    "fuse"
 }
 
 priv fn open_direct_device_fd() -> i32 needs { Kernel } fails { bfuser.errno.Errno } {
     let device_fd = open_fuse_device()?
     if device_fd <= 2 {
-        assert device_fd <= 2
         close_quiet(device_fd)
         fail bfuser.errno.Errno.EIO
     }
-    assert device_fd > 2
-    assert device_fd >= 0
     device_fd
 }
 
@@ -396,12 +282,12 @@ pub fn mount_direct(
 ) -> DirectMountResult needs { Kernel } fails { bfuser.errno.Errno } {
     validate_config(config)?
     validate_mountpoint(mountpoint)?
-    if option_present(config.mount_options, .AutoUnmount) {
-        assert option_present(config.mount_options, .AutoUnmount)
+    if contains_option(config.mount_options, .AutoUnmount) {
         return .Fallback(.AutoUnmount)
     }
     let rootmode = mountpoint_mode(mountpoint)?
     let device_fd = open_direct_device_fd()?
+    errdefer close_quiet(device_fd)
     let uid = Kernel.getuid()
     let gid = Kernel.getgid()
     let data = direct_mount_data(config, device_fd, rootmode, uid, gid)
@@ -417,19 +303,18 @@ pub fn mount_direct(
             if code == bfuser.errno.Errno.EPERM.code() {
                 .Some(.PermissionDenied)
             } else {
-                close_quiet(device_fd)
                 fail bfuser.errno.Errno.from_i32(code)
             }
         },
     };
     if fallback is .Some(reason) {
-        assert reason == .PermissionDenied
         close_quiet(device_fd)
         return .Fallback(reason)
     }
-    assert fallback is .None
-    assert device_fd > 2
-    let connection = LinuxConnection.from_external_fd(device_fd)
+    let connection = LinuxConnection.from_external_fd_with_limit(
+        device_fd,
+        config.session_limits.request_bytes_max,
+    )
     let owner = MountOwner {
         mountpoint: mountpoint.clone(),
         state: .Attached,
@@ -442,36 +327,15 @@ pub fn mount_direct(
 }
 
 pub fn MountOwner.mountpoint(owner: view MountOwner) -> str {
-    let copy = owner.mountpoint.clone()
-    assert copy.len() == owner.mountpoint.len()
-    assert copy.len() <= std.u64.MAX
-    copy
+    owner.mountpoint.clone()
 }
 
 pub fn MountOwner.is_attached(owner: MountOwner) -> bool {
-    match owner.state {
-        .Attached => {
-            assert owner.state is .Attached
-            true
-        },
-        .Detached => {
-            assert owner.state is .Detached
-            false
-        },
-    }
+    owner.state is .Attached
 }
 
 pub fn MountOwner.kind(owner: MountOwner) -> MountKind {
-    match owner.kind {
-        .Direct => {
-            assert owner.kind is .Direct
-            .Direct
-        },
-        .Helper => {
-            assert owner.kind is .Helper
-            .Helper
-        },
-    }
+    owner.kind
 }
 
 /// The live AutoUnmount helper process id while the watcher is still owned.
@@ -482,19 +346,13 @@ pub fn MountOwner.auto_unmount_pid(owner: MountOwner) -> Option<i32> {
             assert watcher.receive_sock >= 0
             .Some(watcher.helper_pid)
         },
-        .None => {
-            assert owner.auto_unmount is .None
-            .None
-        },
+        .None => .None,
     }
 }
 
 /// Marks the mount detached after a helper completed the unmount.
 pub fn MountOwner.record_detached(mut owner: MountOwner) -> () {
     owner.state = .Detached
-    assert owner.state is .Detached
-    assert !(owner.state is .Attached)
-    ()
 }
 
 priv fn assert_unmount_state(state: MountState, outcome: UnmountOutcome) -> () {
@@ -526,12 +384,9 @@ pub fn MountOwner.try_unmount(
     connection: view LinuxConnection,
 ) -> UnmountOutcome needs { Kernel } fails { bfuser.errno.Errno } {
     if !owner.is_attached() {
-        assert !owner.is_attached()
         return .AlreadyDetached
     }
-    assert owner.is_attached()
     let alive: bool = connection.is_alive()?
-    assert owner.is_attached()
     let outcome = owner.try_unmount_alive(alive)?
     assert_unmount_state(owner.state, outcome)
     outcome
@@ -545,18 +400,13 @@ pub fn MountOwner.try_unmount_alive(
     alive: bool,
 ) -> UnmountOutcome needs { Kernel } fails { bfuser.errno.Errno } {
     if !owner.is_attached() {
-        assert !owner.is_attached()
         return .AlreadyDetached
     }
-    assert owner.is_attached()
     if !alive {
-        assert !alive
         owner.state = .Detached
-        assert !owner.is_attached()
         assert_unmount_state(owner.state, .ConnectionGone)
         return .ConnectionGone
     }
-    assert alive
     let umount: Option<bfuser.errno.Errno> = try {
         Kernel.umount2(owner.mountpoint, MNT_DETACH)?
         .None
@@ -564,16 +414,13 @@ pub fn MountOwner.try_unmount_alive(
         std.os.Errno { code } => .Some(bfuser.errno.Errno.from_i32(code)),
     };
     if umount is .Some(error) {
-        assert owner.is_attached()
         if error == bfuser.errno.Errno.EPERM {
             assert_unmount_state(owner.state, .HelperRequired)
             return .HelperRequired
         }
         fail error
     }
-    assert umount is .None
     owner.state = .Detached
-    assert !owner.is_attached()
     assert_unmount_state(owner.state, .Detached)
     .Detached
 }
@@ -584,76 +431,56 @@ priv fn bytes_match_at(haystack: [u8], needle: str, offset: u64) -> bool {
     assert haystack.len() >= needle_count
     assert offset <= haystack.len() - needle_count
     for index in 0..needle_count {
-        assert index < needle_count
         let position = offset + index
         assert position < haystack.len()
         if haystack[position] != needle.byte(index) {
             return false
         }
     }
-    assert offset <= haystack.len() - needle_count
     true
 }
 
 priv fn bytes_contains(haystack: [u8], needle: str) -> bool {
     let needle_count = needle.len()
     if needle_count == 0 {
-        assert needle_count == 0
         return true
     }
-    assert needle_count > 0
     let haystack_count = haystack.len()
     if haystack_count < needle_count {
-        assert haystack_count < needle_count
         return false
     }
-    assert haystack_count >= needle_count
     let starts = haystack_count - needle_count + 1
     assert starts > 0
     assert starts <= haystack_count
     for offset in 0..starts {
-        assert offset < starts
         if bytes_match_at(haystack, needle, offset) {
             return true
         }
     }
-    assert starts > 0
     false
 }
 
-priv fn release_auto_unmount(mut owner: MountOwner) -> bool needs { MountHelperHost } {
-    match owner.auto_unmount {
-        .Some(watcher) => {
-            assert watcher.receive_sock >= 0
-            assert watcher.helper_pid > 0
-            owner.auto_unmount = .None
-            assert owner.auto_unmount is .None
-            MountHelperHost.close(watcher.receive_sock)
-            MountHelperHost.reap_async(watcher.helper_pid)
-            true
-        },
-        .None => {
-            assert owner.auto_unmount is .None
-            false
-        },
-    }
+priv fn release_auto_unmount(mut owner: MountOwner) -> () needs { MountHelperHost } {
+    let .Some(watcher) = std.mem.replace(mut owner.auto_unmount, .None) else { return };
+    assert watcher.receive_sock >= 0
+    assert watcher.helper_pid > 0
+    MountHelperHost.close(watcher.receive_sock)
+    MountHelperHost.reap_async(watcher.helper_pid)
 }
 
 /// Establish one owned mount using the upstream order: direct `mount(2)` where
 /// permitted, otherwise the preferred mount helper. `AutoUnmount` always uses a
-/// helper. The mountpoint is canonicalized so mount-table names match.
+/// helper. Helper handoff follows [[mount_through_helper]]. The mountpoint is
+/// canonicalized so mount-table names match.
 pub fn mount(
     mountpoint: str,
     config: view Config,
 ) -> Mounted needs { Kernel, MountHelperHost } fails { bfuser.errno.Errno } {
-    let option_count = config.mount_options.len()
-    assert option_count == config.mount_options.len()
     validate_config(config)?
     validate_mountpoint(mountpoint)?
     check_auto_unmount(config.mount_options, config.acl)?
-    let canonical: str = MountHelperHost.resolve(mountpoint)?
-    assert canonical.len() <= std.u64.MAX
-    if !option_present(config.mount_options, .AutoUnmount) {
+    let canonical = MountHelperHost.resolve(mountpoint)?
+    if !contains_option(config.mount_options, .AutoUnmount) {
         let direct = mount_direct(canonical, config)?
         match direct {
             .Mounted { connection, owner } => {
@@ -666,63 +493,38 @@ pub fn mount(
             },
         }
     }
-    assert config.mount_options.len() == option_count
     mount_helper_unchecked(canonical, config)?
 }
 
 /// Establish a mount through the selected helper and receive its `/dev/fuse`
-/// descriptor. Helper stdout and stderr are drained so a diagnostic never blocks
-/// the helper; with `AutoUnmount` the handoff socket and helper stay owned until
-/// unmount. Enforces the same AutoUnmount version rule and mountpoint
-/// canonicalization as `mount`.
+/// descriptor. Once the handoff succeeds, the mount is returned to its owner even
+/// if the one-shot helper exits nonzero or diagnostics cannot be captured.
+/// With `AutoUnmount` the handoff socket and helper stay owned until unmount.
+/// Enforces the same AutoUnmount version rule and mountpoint canonicalization as `mount`.
 pub fn mount_through_helper(
     mountpoint: str,
     config: view Config,
 ) -> Mounted needs { Kernel, MountHelperHost } fails { bfuser.errno.Errno } {
-    let option_count = config.mount_options.len()
-    assert option_count == config.mount_options.len()
     validate_config(config)?
     validate_mountpoint(mountpoint)?
     check_auto_unmount(config.mount_options, config.acl)?
-    let canonical: str = MountHelperHost.resolve(mountpoint)?
-    assert canonical.len() <= std.u64.MAX
-    assert config.mount_options.len() == option_count
-    let mounted = mount_helper_unchecked(canonical, config)?
-    assert config.mount_options.len() == option_count
-    mounted
+    let canonical = MountHelperHost.resolve(mountpoint)?
+    mount_helper_unchecked(canonical, config)?
 }
 
 priv fn helper_receive_failure_errno(
-    started: bfuser.mount_helper.CapturedHelper,
-) -> bfuser.errno.Errno needs { MountHelperHost } {
-    assert started.receive_sock >= 0
-    assert started.helper_pid > 0
-    MountHelperHost.close(started.receive_sock)
-    let waited: Result<bfuser.mount_helper.HelperOutput, bfuser.errno.Errno> = try {
-        MountHelperHost.wait_captured(
-            started.helper_pid,
-            started.stdout_fd,
-            started.stderr_fd,
-        )?
-    };
-    match waited {
-        .Ok(output) => {
-            let denied = bytes_contains(
-                output.stderr.view_of(),
-                USER_ALLOW_OTHER_MESSAGE,
-            )
-            if denied {
-                assert denied
-                return bfuser.errno.Errno.EACCES
-            }
-            assert !denied
-            bfuser.errno.Errno.EIO
-        },
-        .Err(_) => {
-            assert started.helper_pid > 0
-            bfuser.errno.Errno.EIO
-        },
+    move capture: Result<bfuser.mount_helper.HelperOutput, bfuser.errno.Errno>,
+    receive_error: bfuser.errno.Errno,
+) -> bfuser.errno.Errno {
+    // Cleanup was attempted by wait_captured; preserve the first failing operation.
+    let .Ok(output) = move capture else { return receive_error }
+    // On EOF, use the helper's explicit denial in place of a generic connection reset.
+    if receive_error.code() == std.os.ECONNRESET {
+        if bytes_contains(output.stderr.view_of(), USER_ALLOW_OTHER_MESSAGE) {
+            return bfuser.errno.Errno.EACCES
+        }
     }
+    receive_error
 }
 
 priv fn retain_auto_unmount_watcher(
@@ -737,39 +539,34 @@ priv fn retain_auto_unmount_watcher(
     let _ = MountHelperHost.drain(started.stderr_fd)
     MountHelperHost.close(started.stdout_fd)
     MountHelperHost.close(started.stderr_fd)
-    let watcher = AutoUnmountWatcher {
+    .Some(AutoUnmountWatcher {
         receive_sock: started.receive_sock,
         helper_pid: started.helper_pid,
-    }
-    assert watcher.receive_sock == started.receive_sock
-    assert watcher.helper_pid == started.helper_pid
-    .Some(watcher)
+    })
 }
 
-priv fn finish_one_shot_mount(
+priv fn complete_helper_handoff(
     started: bfuser.mount_helper.CapturedHelper,
-    fuse_fd: i32,
-) -> () needs { MountHelperHost } fails { bfuser.errno.Errno } {
-    assert started.receive_sock >= 0
-    assert started.helper_pid > 0
-    assert fuse_fd >= 0
+    received: Result<i32, bfuser.errno.Errno>,
+    auto_unmount: bool,
+) -> (i32, Option<AutoUnmountWatcher>) needs { MountHelperHost } fails { bfuser.errno.Errno } {
+    if auto_unmount {
+        if received is .Ok(fd) {
+            return (fd, retain_auto_unmount_watcher(started))
+        }
+    }
+
     MountHelperHost.close(started.receive_sock)
-    let waited: Result<bfuser.mount_helper.HelperOutput, bfuser.errno.Errno> = try {
-        MountHelperHost.wait_captured(
-            started.helper_pid,
-            started.stdout_fd,
-            started.stderr_fd,
-        )?
-    };
-    match waited {
-        .Ok(_) => {
-            assert fuse_fd >= 0
-            ()
-        },
-        .Err(error) => {
-            MountHelperHost.close(fuse_fd)
-            fail error
-        },
+    let capture = try MountHelperHost.wait_captured(
+        started.helper_pid,
+        started.stdout_fd,
+        started.stderr_fd,
+    )
+    match received {
+        // The fd handoff establishes the mount. Waiting cleans up the helper and its pipes;
+        // the live host reports any capture error without changing ownership.
+        .Ok(fd) => (fd, .None),
+        .Err(error) => fail helper_receive_failure_errno(move capture, error),
     }
 }
 
@@ -777,35 +574,20 @@ priv fn mount_helper_unchecked(
     mountpoint: str,
     config: view Config,
 ) -> Mounted needs { MountHelperHost } fails { bfuser.errno.Errno } {
-    validate_config(config)?
     validate_mountpoint(mountpoint)?
     let helper = detect_helper()?
-    assert helper.len() <= std.u64.MAX
     let options = helper_options(config)
     let started = MountHelperHost.start(helper, options, mountpoint)?
     assert started.receive_sock >= 0
     assert started.helper_pid > 0
-    let auto_unmount = option_present(config.mount_options, .AutoUnmount)
-    let received: Result<i32, bfuser.errno.Errno> = try {
-        MountHelperHost.receive_fd(started.receive_sock)?
-    };
-    let fuse_fd: i32 = match received {
-        .Ok(fd) => {
-            assert fd >= 0
-            fd
-        },
-        .Err(_) => fail helper_receive_failure_errno(started),
-    };
+    let received = try MountHelperHost.receive_fd(started.receive_sock)
+    let auto_unmount = contains_option(config.mount_options, .AutoUnmount)
+    let (fuse_fd, watcher) = complete_helper_handoff(started, received, auto_unmount)?
     assert fuse_fd >= 0
-    let watcher: Option<AutoUnmountWatcher> = .None
-    if auto_unmount {
-        assert auto_unmount
-        watcher = retain_auto_unmount_watcher(started)
-    } else {
-        assert !auto_unmount
-        finish_one_shot_mount(started, fuse_fd)?
-    }
-    let connection = LinuxConnection.from_external_fd(fuse_fd)
+    let connection = LinuxConnection.from_external_fd_with_limit(
+        fuse_fd,
+        config.session_limits.request_bytes_max,
+    )
     let owner = MountOwner {
         mountpoint: mountpoint.clone(),
         state: .Attached,
@@ -826,10 +608,9 @@ pub fn MountOwner.unmount(
     connection: view LinuxConnection,
 ) -> UnmountOutcome needs { Kernel, MountHelperHost } fails { bfuser.errno.Errno } {
     if !owner.is_attached() {
-        assert !owner.is_attached()
+        release_auto_unmount(mut owner)
         return .AlreadyDetached
     }
-    assert owner.is_attached()
     let alive: Result<bool, bfuser.errno.Errno> = try {
         connection.is_alive()?
     };
@@ -840,8 +621,7 @@ pub fn MountOwner.unmount(
             outcome
         },
         .Err(error) => {
-            let _ = release_auto_unmount(mut owner)
-            assert owner.auto_unmount is .None
+            release_auto_unmount(mut owner)
             fail error
         },
     }
@@ -854,49 +634,12 @@ pub fn MountOwner.unmount_alive(
     mut owner: MountOwner,
     alive: bool,
 ) -> UnmountOutcome needs { Kernel, MountHelperHost } fails { bfuser.errno.Errno } {
-    let attempt: Result<UnmountOutcome, bfuser.errno.Errno> = try {
-        owner.try_unmount_alive(alive)?
-    };
-    let outcome: UnmountOutcome = match attempt {
-        .Ok(value) => value,
-        .Err(error) => {
-            let _ = release_auto_unmount(mut owner)
-            assert owner.auto_unmount is .None
-            fail error
-        },
-    };
-    match outcome {
-        .HelperRequired => {
-            assert owner.is_attached()
-            let helper_attempt: Result<(), bfuser.errno.Errno> = try {
-                unmount_with_helper(owner.mountpoint)?
-            };
-            let _ = release_auto_unmount(mut owner)
-            match helper_attempt {
-                .Ok(()) => {
-                    owner.state = .Detached
-                    assert !owner.is_attached()
-                    .Detached
-                },
-                .Err(error) => {
-                    assert owner.is_attached()
-                    fail error
-                },
-            }
-        },
-        .Detached => {
-            let _ = release_auto_unmount(mut owner)
-            assert !owner.is_attached()
-            .Detached
-        },
-        .ConnectionGone => {
-            let _ = release_auto_unmount(mut owner)
-            assert !owner.is_attached()
-            .ConnectionGone
-        },
-        .AlreadyDetached => {
-            assert !owner.is_attached()
-            .AlreadyDetached
-        },
+    defer release_auto_unmount(mut owner)
+    let outcome = owner.try_unmount_alive(alive)?
+    if outcome is .HelperRequired {
+        unmount_with_helper(owner.mountpoint)?
+        owner.record_detached()
+        return .Detached
     }
+    outcome
 }

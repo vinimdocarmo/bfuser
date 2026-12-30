@@ -24,10 +24,7 @@ pub shareable service Kernel {
         mut scratch: WritevScratch,
     ) -> u64 fails { std.os.Errno } {
         scratch.clear()
-        assert scratch.count() == 0u64
-        let written = Kernel.writev(fd, parts)?
-        assert written <= scratch.total_bytes() || written >= 0u64
-        written
+        Kernel.writev(fd, parts)?
     }
 
     /// Returns the full `st_mode` of an open descriptor, including file-type bits.

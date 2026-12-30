@@ -94,13 +94,11 @@ priv struct BackingChannelState {
     priv owner_count: u64,
 }
 
-/// Assert the locked descriptor/owner invariant on both the closed and open paths.
+/// A channel can own an invalid input descriptor; I/O on it returns `EBADF`.
 priv fn assert_channel_state_locked(state: BackingChannelState) -> () {
     if state.owner_count == 0 {
         assert state.fd == -1
-        return
     }
-    assert state.owner_count > 0
 }
 
 /// A connection's backing liveness handle. `LinuxConnection` owns one strong handle and
@@ -126,13 +124,13 @@ pub fn BackingChannel.new(device_fd: i32) -> BackingChannel {
 /// Add a strong handle over the same connection lifetime. The descriptor stays open until
 /// every strong handle closes.
 pub fn BackingChannel.share(channel: BackingChannel) -> BackingChannel {
-    Shared.with_mutex(channel.state, { mut s => {
-        assert_channel_state_locked(s)
-        assert s.owner_count > 0
-        assert s.owner_count < std.u64.MAX
-        s.owner_count += 1
-        assert s.owner_count > 1
-        assert_channel_state_locked(s)
+    Shared.with_mutex(channel.state, { mut current => {
+        assert_channel_state_locked(current)
+        assert current.owner_count > 0
+        assert current.owner_count < std.u64.MAX
+        current.owner_count += 1
+        assert current.owner_count > 1
+        assert_channel_state_locked(current)
     } })
     let shared = BackingChannel { state: channel.state.share() }
     assert shared.is_alive()
@@ -141,32 +139,18 @@ pub fn BackingChannel.share(channel: BackingChannel) -> BackingChannel {
 }
 
 pub fn BackingChannel.is_alive(channel: BackingChannel) -> bool {
-    let alive = Shared.with_mutex(channel.state, { s => {
-        assert_channel_state_locked(s)
-        if s.owner_count == 0 {
-            assert s.fd == -1
-            false
-        } else {
-            assert s.owner_count > 0
-            true
-        }
+    Shared.with_mutex(channel.state, { current => {
+        assert_channel_state_locked(current)
+        current.owner_count > 0
     } })
-    alive
 }
 
 /// The owned descriptor, or `-1` after the last strong handle closed it.
 pub fn BackingChannel.raw_fd(channel: BackingChannel) -> i32 {
-    let fd = Shared.with_mutex(channel.state, { s => {
-        assert_channel_state_locked(s)
-        if s.owner_count == 0 {
-            assert s.fd == -1
-            s.fd
-        } else {
-            assert s.owner_count > 0
-            s.fd
-        }
+    Shared.with_mutex(channel.state, { current => {
+        assert_channel_state_locked(current)
+        current.fd
     } })
-    fd
 }
 
 /// Close errors are ignored during teardown, matching upstream `Drop`.
@@ -190,18 +174,18 @@ priv fn close_descriptor_quiet(fd: i32) needs { Kernel } {
 /// observe or use a stale descriptor number.
 pub fn BackingChannel.close(move channel: BackingChannel) -> () needs { Kernel } {
     let BackingChannel { state } = move channel
-    Shared.with_mutex(state, { mut s => {
-        assert_channel_state_locked(s)
-        assert s.owner_count > 0
-        s.owner_count -= 1
-        if s.owner_count == 0 {
-            let fd = s.fd
-            s.fd = -1
-            assert s.fd == -1
-            assert s.owner_count == 0
-            close_descriptor_quiet(fd)
+    Shared.with_mutex(state, { mut current => {
+        assert_channel_state_locked(current)
+        assert current.owner_count > 0
+        current.owner_count -= 1
+        if current.owner_count == 0 {
+            let fd = current.fd
+            current.fd = -1
+            if fd >= 0 {
+                close_descriptor_quiet(fd)
+            }
         }
-        assert_channel_state_locked(s)
+        assert_channel_state_locked(current)
     } })
     Shared.release_mutex(move state)
 }
@@ -311,6 +295,8 @@ pub fn BackingId.create(
             if s.owner_count == 0 {
                 assert s.fd == -1
                 .Err(bfuser.errno.Errno.ENODEV)
+            } else if s.fd < 0 {
+                .Err(bfuser.errno.Errno.EBADF)
             } else {
                 assert s.owner_count > 0
                 try BackingId.create_raw(s.fd, backing_fd)
@@ -390,7 +376,7 @@ pub fn BackingId.close(move backing: BackingId) -> () needs { Kernel } {
         if s.owner_count == 0 {
             assert s.fd == -1
             assert s.owner_count == 0
-        } else {
+        } else if s.fd >= 0 {
             assert s.owner_count > 0
             backing_close_quiet(s.fd, raw)
         }

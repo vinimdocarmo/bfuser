@@ -8,34 +8,29 @@ pub const O_CLOEXEC: i32 = 0o2000000
 pub const O_WRONLY: i32 = 1
 pub const O_CREAT: i32 = 64
 pub const O_TRUNC: i32 = 512
-/// Linux `FUSE_DEV_IOC_CLONE = _IOR(229, 0, u32)`: `0x8004e500`.
+/// Linux `FUSE_DEV_IOC_CLONE = _IOR(229, 0, u32)`.
 pub const FUSE_DEV_IOC_CLONE: u64 = 0x8004e500
 
-/// A `fuse_in_header` is 40 bytes: length, opcode, request id, node id, uid, gid, pid,
-/// extension length, and padding.
 pub const FUSE_IN_HEADER_BYTES: u64 = bfuser.protocol.REQUEST_HEADER_SIZE
-/// Upstream's maximum write size plus header and extension allowance.
+/// Upstream's maximum write size plus header allowance.
 pub const MAX_REQUEST_BYTES: u64 = bfuser.protocol.READ_BUFFER_SIZE
 
-/// Upper bound on retries spent making progress on one request frame. Each successful
-/// read advances by at least one byte, so `request_bytes_max` plus this retry allowance
-/// bounds the read loop even under hostile `EINTR`/`EAGAIN` sequences.
-priv const READ_RETRY_STEPS_MAX: u64 = 1024
-/// Upper bound on retries while waiting for liveness poll completion.
-priv const POLL_RETRY_STEPS_MAX: u64 = 1024
+/// Bound the number of no-progress syscalls per receive or liveness check,
+/// independently of the size of the read buffer.
+priv const IO_RETRIES_MAX: u64 = 32
+
+/// Linux `POLLNVAL` from `<poll.h>`, the descriptor was not open when polled.
+priv const POLLNVAL: i16 = 0x020
 
 /// Outcome of one complete request read from the FUSE device.
 pub enum ReadEvent {
-    /// One complete frame, starting at its 40-byte `fuse_in_header`.
     Request(Vec<u8>),
-    /// The stream ended cleanly before a new frame started.
     EndOfStream,
-    /// The kernel reported `ENODEV` or `ECONNABORTED`: the connection has ended.
     Disconnected,
 }
 
-/// Zero-allocation outcome of one request read into a caller-owned buffer. The request
-/// length is the number of bytes written to the front of the destination buffer.
+/// Outcome of one request read into a caller-owned buffer. The `Request`
+/// payload is the length of the frame in that buffer.
 @derive(Copy, Eq)
 pub enum ReadIntoEvent {
     Request(u64),
@@ -43,65 +38,20 @@ pub enum ReadIntoEvent {
     Disconnected,
 }
 
-/// Read-side buffering for one connection. The read lock is independent from the write
-/// lock so a blocked receive never stalls a concurrent reply or notification. `buffer`
-/// is a fixed-capacity cursor buffer allocated once at init; `start..end` is the live
-/// frame window and is always compacted back to zero before a new kernel read.
+/// The read lock is independent of the write lock so a blocked receive
+/// never stalls a concurrent reply. `start..end` is the live window in the read buffer.
 priv struct LinuxConnectionReadState {
-    priv buffer: std.bytes.Bytes,
+    priv buffer: Vec<u8>,
     priv start: u64,
     priv end: u64,
 }
 
-/// Write-side serialization for one connection. Writes stay ordered with each other while
-/// remaining independent of any blocked read. The vectored-write scratch is allocated
-/// once at init so the hot write path never allocates a `Vec` or iovec buffer.
 priv struct LinuxConnectionWriteState {
     priv scratch: WritevScratch,
 }
 
-/// Outcome of one non-blocking read syscall.
-@derive(Copy, Eq)
-priv enum ReadCallKind {
-    Data(u64),
-    RetryInterrupted,
-    RetryTransient,
-    EndOfStream,
-    Disconnected,
-}
-
-/// Outcome of one timed poll syscall.
-@derive(Copy, Eq)
-priv enum PollCallOutcome {
-    Events(i16),
-    Interrupted,
-}
-
-/// Phase result after poll readiness inspection.
-@derive(Copy, Eq)
-priv enum PollPhase {
-    ReadReady,
-    Retry,
-    Timeout,
-}
-
-/// Action selected for one timed read iteration.
-@derive(Copy, Eq)
-priv enum TimedReadAction {
-    Continue,
-    RetryPoll,
-    Timeout,
-    EndOfStream,
-    Disconnected,
-}
-
-/// Linux `POLLNVAL` from `<poll.h>`, the descriptor was not open when polled.
-priv const POLLNVAL: i16 = 0x020
-
-/// An owned Linux FUSE device connection. External callers construct it from their own
-/// descriptor; the direct mount owner supplies one from a mount it owns. A connection
-/// never unmounts anything by itself. Its `BackingChannel` is the single owner of the
-/// descriptor's lifetime; strong channel shares keep the descriptor open after close.
+/// An owned Linux FUSE device connection; it never unmounts anything by
+/// itself. Strong `BackingChannel` handles keep the descriptor alive.
 pub linear struct LinuxConnection {
     priv request_bytes_max: u64,
     priv reads: std.sync.Shared<std.sync.Mutex<LinuxConnectionReadState>>,
@@ -109,959 +59,470 @@ pub linear struct LinuxConnection {
     priv backing: BackingChannel,
 }
 
-/// Bound an external request limit to the supported 40-byte header minimum and the
-/// upstream maximum request size.
-priv fn request_limit(request_bytes_max: u64) -> u64 {
-    assert FUSE_IN_HEADER_BYTES <= MAX_REQUEST_BYTES
-    let bounded = if request_bytes_max > MAX_REQUEST_BYTES {
-        MAX_REQUEST_BYTES
-    } else {
-        request_bytes_max
-    }
-    let limit = if bounded < FUSE_IN_HEADER_BYTES {
-        FUSE_IN_HEADER_BYTES
-    } else {
-        bounded
-    }
-    assert limit >= FUSE_IN_HEADER_BYTES
-    assert limit <= MAX_REQUEST_BYTES
-    limit
-}
-
-/// Bound one request read loop by frame bytes plus retry allowance.
-priv fn read_steps_max(request_bytes_max: u64) -> u64 {
-    assert request_bytes_max <= MAX_REQUEST_BYTES
-    assert READ_RETRY_STEPS_MAX > 0
-    assert request_bytes_max <= std.u64.MAX - READ_RETRY_STEPS_MAX
-    let steps = request_bytes_max + READ_RETRY_STEPS_MAX
-    assert steps > request_bytes_max
-    assert steps <= MAX_REQUEST_BYTES + READ_RETRY_STEPS_MAX
-    steps
-}
-
-/// Assert the cursor buffer invariants at producer/consumer boundaries.
-priv fn assert_read_state(state: view LinuxConnectionReadState) -> () {
-    assert state.buffer.len() >= FUSE_IN_HEADER_BYTES
-    assert state.buffer.len() <= MAX_REQUEST_BYTES
-    assert state.start <= state.end
-    assert state.end <= state.buffer.len()
-}
-
-/// Assert the write scratch invariants before and after one vectored write.
-priv fn assert_write_state(state: view LinuxConnectionWriteState) -> () {
-    assert WRITEV_PARTS_MAX == 1024
-    assert state.scratch.count() == 0
-    assert state.scratch.total_bytes() == 0
-}
-
-/// Number of live buffered bytes in the cursor buffer.
-priv fn available_bytes(state: view LinuxConnectionReadState) -> u64 {
-    assert_read_state(state)
-    let available = state.end - state.start
-    assert available <= state.buffer.len()
-    assert available <= MAX_REQUEST_BYTES
-    available
-}
-
-/// Reset the cursor when all buffered bytes were consumed.
-priv fn normalize_read_state(mut state: LinuxConnectionReadState) -> () {
-    assert_read_state(state)
-    if state.start == state.end {
-        state.start = 0
-        state.end = 0
-    }
-    assert_read_state(state)
-    assert state.start <= state.end
-}
-
-/// Move the live frame window to the front of the cursor buffer so the whole trailing
-/// capacity is available to the next read without allocating.
-priv fn compact_read_state(mut state: LinuxConnectionReadState) -> () {
-    assert_read_state(state)
-    if state.start > 0u64 {
-        let available = state.end - state.start
-        assert available <= state.buffer.len()
-        assert state.start + available == state.end
-        state.buffer.copy_within(0, state.start, available)
-        state.start = 0
-        state.end = available
-    }
-    assert_read_state(state)
-    assert state.start == 0
-}
-
-/// Peek the validated length of the complete frame at the cursor head, or `None` when
-/// fewer than 4 header bytes or fewer than the declared frame bytes are buffered.
+/// Inspect the declared length as soon as its four bytes arrive.
 priv fn peek_frame_length(
     state: view LinuxConnectionReadState,
     request_bytes_max: u64,
 ) -> Option<u64> fails { bfuser.errno.Errno } {
-    assert_read_state(state)
-    assert state.buffer.len() == request_bytes_max
-    let available = available_bytes(state)
-    if available < 4u64 {
+    assert state.start <= state.end
+    assert state.end <= state.buffer.len()
+    if state.end - state.start < 4u64 {
         return .None
     }
-    let view = state.buffer.view_of()
-    assert state.start + 4u64 <= view.len()
-    let length = std.bytes.load_u32_le(view, state.start).to_u64()
-    assert length <= std.u32.MAX.to_u64()
-    if length < FUSE_IN_HEADER_BYTES {
+    let length = std.bytes.load_u32_le(state.buffer.view_of(), state.start).to_u64()
+    if length < FUSE_IN_HEADER_BYTES || length > request_bytes_max {
         fail bfuser.errno.Errno.EIO
     }
-    if length > request_bytes_max {
-        fail bfuser.errno.Errno.EIO
-    }
-    assert length >= FUSE_IN_HEADER_BYTES
-    assert length <= request_bytes_max
-    if available < length {
-        return .None
-    }
-    assert available >= length
     .Some(length)
 }
 
-/// Copy one complete frame out of the cursor buffer and advance the cursor. The caller
-/// provides a reusable destination; it must already have enough capacity to avoid growth.
-priv fn consume_frame_into(
+priv fn consume_frame(
     mut state: LinuxConnectionReadState,
     length: u64,
     mut destination: Vec<u8>,
-) -> () {
-    assert_read_state(state)
-    let available = available_bytes(state)
+) {
+    let end = state.start + length
     assert length >= FUSE_IN_HEADER_BYTES
-    assert length <= available
+    assert end <= state.end
     destination.clear()
-    assert destination.len() == 0
-    destination.push_bytes(state.buffer.view_range(state.start, state.start + length))
-    assert destination.len() == length
-    state.start += length
-    assert state.start <= state.end
-    normalize_read_state(mut state)
-    assert_read_state(state)
+    destination.push_bytes(state.buffer[state.start..end])
+    state.start = end
+    if state.start == state.end {
+        state.start = 0
+        state.end = 0
+    }
 }
 
-/// Map a read errno into retry, disconnect, or a typed operational failure. Retry codes
-/// come from `std.os` so the native platform's errno values match the kernel boundary.
-priv fn read_errno_kind(code: i32) -> ReadCallKind fails { bfuser.errno.Errno } {
-    assert code > 0
-    if code == std.os.EINTR {
-        return .RetryInterrupted
-    }
-    if code == std.os.ENOENT {
-        return .RetryTransient
-    }
-    if code == std.os.EAGAIN {
-        return .RetryTransient
-    }
-    if code == bfuser.errno.Errno.ENODEV.code() {
-        return .Disconnected
-    }
-    if code == bfuser.errno.Errno.ECONNABORTED.code() {
-        return .Disconnected
-    }
-    let errno = bfuser.errno.Errno.from_i32(code)
-    assert errno.code() > 0
-    fail errno
-}
-
-/// Perform one non-blocking device read into the cursor buffer's trailing space.
-priv fn read_from_device(
+/// Keep the scratch buffer initialized so each syscall can write into its unused tail.
+/// Blood 0.0.26's `Vec.read_from_fd_upto` retries `EINTR` internally without a limit.
+/// A raw read returns each interruption to the connection's deadline and retry checks.
+priv fn append_from_device(
     fd: i32,
-    request_bytes_max: u64,
     mut state: LinuxConnectionReadState,
-) -> ReadCallKind needs { Kernel } fails { bfuser.errno.Errno } {
-    assert_read_state(state)
-    assert state.buffer.len() == request_bytes_max
-    compact_read_state(mut state)
+) -> u64 needs { Kernel } fails { std.os.Errno } {
+    if state.start > 0 {
+        let remaining = state.end - state.start
+        state.buffer.copy_within(0, state.start, remaining)
+        state.start = 0
+        state.end = remaining
+    }
     let free = state.buffer.len() - state.end
-    assert free > 0u64
-    assert state.end + free == state.buffer.len()
-    let start = state.end
-    let end = state.end + free
-    let destination = state.buffer.slice_mut(start, end)
-    assert destination.len() == free
-    let attempt: Result<u64, std.os.Errno> = try Kernel.read(fd, mut destination)
-    match attempt {
-        .Ok(count) => {
-            if count == 0u64 {
-                if state.start == state.end {
-                    return .EndOfStream
-                }
-                fail bfuser.errno.Errno.EIO
-            }
-            assert count <= free
-            state.end += count
-            assert_read_state(state)
-            assert state.end <= state.buffer.len()
-            .Data(count)
-        },
-        .Err(error) => {
-            let code = error.code
-            assert code > 0
-            read_errno_kind(code)?
-        },
+    assert free > 0
+    let tail = state.buffer.items.slice_mut(state.end, state.buffer.len())
+    let received = Kernel.read(fd, mut tail)?
+    if received > free {
+        fail std.os.Errno { code: std.os.EIO }
     }
+    state.end += received
+    received
 }
 
-/// Read one complete request into a caller-owned buffer under the read lock.
-priv fn read_request_into_locked(
-    fd: i32,
-    request_bytes_max: u64,
-    mut state: LinuxConnectionReadState,
-    mut destination: Vec<u8>,
-) -> ReadIntoEvent needs { Kernel } fails { bfuser.errno.Errno } {
-    assert state.buffer.len() == request_bytes_max
-    let steps_max = read_steps_max(request_bytes_max)
-    let steps = 0u64
-    while steps < steps_max {
-        assert steps < steps_max
-        assert_read_state(state)
-        let buffered = peek_frame_length(state, request_bytes_max)?
-        if buffered is .Some(length) {
-            consume_frame_into(mut state, length, mut destination)
-            return .Request(length)
-        }
-        let outcome = read_from_device(fd, request_bytes_max, mut state)?
-        if outcome is .EndOfStream {
-            return .EndOfStream
-        }
-        if outcome is .Disconnected {
-            return .Disconnected
-        }
-        assert state.end <= state.buffer.len()
-        steps += 1u64
-    }
-    fail bfuser.errno.Errno.EIO
-}
-
-/// Read one complete request into `destination`, reusing its capacity for zero allocation
-/// after init. Partial reads stay in the connection's pre-allocated cursor buffer.
-pub fn LinuxConnection.read_request_into(
-    mut connection: LinuxConnection,
-    mut destination: Vec<u8>,
-) -> ReadIntoEvent needs { Kernel } fails { bfuser.errno.Errno } {
-    assert connection.request_bytes_max >= FUSE_IN_HEADER_BYTES
-    assert connection.request_bytes_max <= MAX_REQUEST_BYTES
-    let fd = connection.raw_fd()
-    let request_bytes_max = connection.request_bytes_max
-    let outcome: Result<ReadIntoEvent, bfuser.errno.Errno> =
-        std.sync.Shared.with_mutex(connection.reads, { mut state =>
-            try read_request_into_locked(fd, request_bytes_max, mut state, mut destination)
-        })
-    match outcome {
-        .Ok(event) => event,
-        .Err(error) => fail error,
-    }
-}
-
-/// Legacy owned read retained for the compatibility `ReadEvent` seam.
-pub fn LinuxConnection.read_request(
-    mut connection: LinuxConnection,
-) -> ReadEvent needs { Kernel } fails { bfuser.errno.Errno } {
-    assert connection.request_bytes_max >= FUSE_IN_HEADER_BYTES
-    let fd = connection.raw_fd()
-    let request_bytes_max = connection.request_bytes_max
-    let destination: Vec<u8> = []
-    let outcome: Result<ReadIntoEvent, bfuser.errno.Errno> =
-        std.sync.Shared.with_mutex(connection.reads, { mut state =>
-            try read_request_into_locked(fd, request_bytes_max, mut state, mut destination)
-        })
-    match outcome {
-        .Ok(.Request(_)) => {
-            assert destination.len() >= FUSE_IN_HEADER_BYTES
-            .Request(move destination)
-        },
-        .Ok(.EndOfStream) => .EndOfStream,
-        .Ok(.Disconnected) => .Disconnected,
-        .Err(error) => fail error,
-    }
-}
-
-/// Round a nanosecond wait up to a poll millisecond timeout without overflowing the
-/// signed millisecond argument.
 priv fn poll_timeout_ms(remaining_ns: u64) -> i32 {
-    assert std.i32.MAX.to_u64() > 0
-    if remaining_ns == 0u64 {
-        return 0
-    }
-    let whole_ms = remaining_ns / 1_000_000u64
-    let rounded = if remaining_ns % 1_000_000u64 == 0u64 {
-        whole_ms
-    } else {
-        whole_ms + 1u64
-    }
-    let max_ms = std.i32.MAX.to_u64()
-    if rounded > max_ms {
-        assert rounded > max_ms
-        return std.i32.MAX
-    }
-    assert rounded <= max_ms
-    let timeout_ms = rounded.to_i32()
-    assert timeout_ms >= 0
-    assert timeout_ms.to_u64() == rounded
-    timeout_ms
-}
-
-/// Saturating nanosecond deadline addition for timed receives.
-priv fn deadline_after(started_ns: u64, timeout_ns: u64) -> u64 {
-    assert started_ns <= std.u64.MAX
-    if timeout_ns > std.u64.MAX - started_ns {
-        return std.u64.MAX
-    }
-    let deadline_ns = started_ns + timeout_ns
-    assert deadline_ns >= started_ns
-    deadline_ns
+    let milliseconds = remaining_ns / 1_000_000u64
+    let rounded = if remaining_ns % 1_000_000u64 == 0 { milliseconds } else { milliseconds + 1 }
+    std.num.min(rounded, std.i32.MAX.to_u64()).to_i32()
 }
 
 @derive(Copy)
-priv struct TimedReadOptions {
-    timeout_ns: u64,
-    deadline_ns: u64,
-    poll_started_ns: u64,
-    poll_ms: i32,
-    now_ns: u64,
+priv enum RequestPoll {
+    Ready,
+    Retry,
+    Timeout,
 }
 
-@derive(Copy)
-priv struct TimedPollProgress {
-    first_poll: bool,
-    made_progress: bool,
-    retry_poll: bool,
-}
-
-/// Pick the next poll timeout, or `None` when the timed receive is already expired.
-priv fn timed_poll_timeout_ms(
-    progress: TimedPollProgress,
-    options: TimedReadOptions,
-) -> Option<i32> {
-    let timeout_ns = options.timeout_ns
-    let deadline_ns = options.deadline_ns
-    let now_ns = options.now_ns
-    if timeout_ns == 0u64 {
-        assert timeout_ns == 0u64
-    } else {
-        assert deadline_ns > 0u64
-    }
-    if progress.first_poll {
-        return .Some(poll_timeout_ms(timeout_ns))
-    }
-    if timeout_ns == 0u64 {
-        if !progress.made_progress {
-            if !progress.retry_poll {
-                return .None
-            }
-        }
-        return .Some(0)
-    }
-    if now_ns >= deadline_ns {
-        return .None
-    }
-    assert now_ns < deadline_ns
-    .Some(poll_timeout_ms(deadline_ns - now_ns))
-}
-
-/// Perform one read-readiness poll, mapping `EINTR` to an explicit retry outcome.
-priv fn poll_for_read(
-    fd: i32,
-    timeout_ms: i32,
-) -> PollCallOutcome needs { Kernel } fails { bfuser.errno.Errno } {
-    assert timeout_ms >= 0
-    let attempt: Result<i16, std.os.Errno> = try Kernel.poll_read(fd, timeout_ms)
-    match attempt {
-        .Ok(revents) => .Events(revents),
-        .Err(error) => {
-            let code = error.code
-            assert code > 0
-            if code == std.os.EINTR {
-                return .Interrupted
-            }
-            let errno = bfuser.errno.Errno.from_i32(code)
-            assert errno.code() > 0
-            fail errno
-        },
-    }
-}
-
-/// Classify returned poll events after a zero/early timeout wakeup.
-priv fn timed_poll_events_phase(
-    revents: i16,
-    options: TimedReadOptions,
-) -> PollPhase fails { bfuser.errno.Errno } {
-    let timeout_ns = options.timeout_ns
-    let poll_ms = options.poll_ms
-    let poll_started_ns = options.poll_started_ns
-    let deadline_ns = options.deadline_ns
+priv fn poll_request(fd: i32, remaining_ns: u64)
+    -> RequestPoll needs { Kernel } fails { bfuser.errno.Errno }
+{
+    let poll_ms = poll_timeout_ms(remaining_ns)
     assert poll_ms >= 0
-    if revents == 0 {
-        if timeout_ns > 0u64 {
-            let after_ns = std.perf.now_ns()
-            assert after_ns >= poll_started_ns
-            if after_ns < deadline_ns {
-                assert poll_ms <= std.i32.MAX
-                let requested_ns = poll_ms.to_u64() * 1_000_000u64
-                assert requested_ns <= std.i32.MAX.to_u64() * 1_000_000u64
-                if timeout_ns > requested_ns {
-                    let elapsed_ns = after_ns - poll_started_ns
-                    if elapsed_ns >= requested_ns / 2u64 {
-                        return .Retry
-                    }
-                }
+    let started = std.perf.now_ns()
+    let events = match try Kernel.poll_read(fd, poll_ms) {
+        .Ok(events) => events,
+        .Err(error) if error.code == std.os.EINTR => return .Retry,
+        .Err(error) => fail bfuser.errno.Errno.from_i32(error.code),
+    }
+    if events == 0 {
+        // poll(2)'s signed millisecond timeout may cover only part of the wait.
+        let requested_ns = poll_ms.to_u64() * 1_000_000u64
+        if remaining_ns > requested_ns {
+            if std.perf.now_ns() - started >= requested_ns {
+                return .Retry
             }
         }
         return .Timeout
     }
-    if (revents & POLLNVAL) != 0 {
+    if (events & POLLNVAL) != 0 {
         fail bfuser.errno.Errno.EBADF
     }
-    let ready_mask = std.os.POLLIN | std.os.POLLERR | std.os.POLLHUP
-    if (revents & ready_mask) == 0 {
+    if (events & (std.os.POLLIN | std.os.POLLERR | std.os.POLLHUP)) == 0 {
         fail bfuser.errno.Errno.EIO
     }
-    assert (revents & POLLNVAL) == 0
-    .ReadReady
+    .Ready
 }
 
-/// Run the poll phase for one timed receive iteration.
-priv fn timed_poll_phase(
+/// Read under the connection's read lock, preserving fragmented and batched reads even
+/// when a timed poll expires between fragments.
+priv fn read_request_locked(
     fd: i32,
-    options: TimedReadOptions,
-) -> PollPhase needs { Kernel } fails { bfuser.errno.Errno } {
-    assert options.poll_ms >= 0
-    assert options.poll_started_ns <= std.u64.MAX
-    let outcome = poll_for_read(fd, options.poll_ms)?
-    match outcome {
-        .Interrupted => {
-            if options.timeout_ns == 0u64 {
-                return .Retry
+    timeout: Option<u64>,
+    request_bytes_max: u64,
+    allow_growth: bool,
+    mut state: LinuxConnectionReadState,
+    mut destination: Vec<u8>,
+) -> Option<ReadIntoEvent> needs { Kernel } fails { bfuser.errno.Errno } {
+    assert state.buffer.len() == request_bytes_max
+    let started = if timeout.is_some() { std.perf.now_ns() } else { 0u64 }
+    let retries = 0u64
+    // Every iteration either adds at least one frame byte, spends a retry, or returns.
+    // Allow one final examination of the bytes appended by the preceding read.
+    for step in 0..(request_bytes_max + IO_RETRIES_MAX + 1u64) {
+        if peek_frame_length(state, request_bytes_max)? is .Some(length) {
+            if !allow_growth && length > destination.cap() {
+                fail bfuser.errno.Errno.EMSGSIZE
             }
-            let now_ns = std.perf.now_ns()
-            assert now_ns >= options.poll_started_ns
-            if now_ns >= options.deadline_ns {
-                return .Timeout
+            if state.end - state.start >= length {
+                consume_frame(mut state, length, mut destination)
+                assert destination.len() == length
+                return .Some(.Request(length))
             }
-            .Retry
-        },
-        .Events(revents) => timed_poll_events_phase(revents, options)?,
+        }
+
+        if timeout is .Some(timeout_ns) {
+            let elapsed = if step == 0 { 0u64 } else { std.perf.now_ns() - started }
+            if elapsed > 0 && timeout_ns > 0 && elapsed >= timeout_ns {
+                return .None
+            }
+            let remaining = timeout_ns - std.num.min(timeout_ns, elapsed)
+            match poll_request(fd, remaining)? {
+                .Ready => (),
+                .Timeout => return .None,
+                .Retry => {
+                    retries += 1
+                    if retries == IO_RETRIES_MAX {
+                        fail bfuser.errno.Errno.EAGAIN
+                    }
+                    continue
+                },
+            }
+        }
+
+        match read_request_step(fd, timeout == .Some(0u64), mut state)? {
+            .Progress => (),
+            .Timeout => return .None,
+            .EndOfStream => return .Some(.EndOfStream),
+            .Disconnected => return .Some(.Disconnected),
+            .Retry => {
+                retries += 1
+                if retries == IO_RETRIES_MAX {
+                    fail bfuser.errno.Errno.EAGAIN
+                }
+            },
+        }
     }
+    fail bfuser.errno.Errno.EIO
 }
 
-/// Convert one read outcome into the timed-receive action with the same retry, deadline,
-/// and zero-timeout rules as upstream.
-priv fn timed_read_action(
-    outcome: ReadCallKind,
-    options: TimedReadOptions,
-) -> TimedReadAction {
-    let timeout_ns = options.timeout_ns
-    let deadline_ns = options.deadline_ns
-    if timeout_ns == 0u64 {
-        assert deadline_ns >= timeout_ns
-    } else {
-        assert deadline_ns > 0u64
-    }
-    assert outcome is .Data(_) || outcome is .EndOfStream || outcome is .Disconnected ||
-        outcome is .RetryInterrupted || outcome is .RetryTransient
-    match outcome {
-        .Data(_) => .Continue,
-        .EndOfStream => .EndOfStream,
-        .Disconnected => .Disconnected,
-        .RetryInterrupted => {
-            if timeout_ns == 0u64 {
-                return .RetryPoll
-            }
-            if std.perf.now_ns() >= deadline_ns {
-                return .Timeout
-            }
-            .Continue
-        },
-        .RetryTransient => {
-            if timeout_ns == 0u64 {
-                return .Timeout
-            }
-            if std.perf.now_ns() >= deadline_ns {
-                return .Timeout
-            }
-            .Continue
-        },
-    }
-}
-
-/// Result of one timed poll-and-read iteration.
-@derive(Copy, Eq)
-priv enum TimedIteration {
-    Continue,
-    Data,
-    RetryPoll,
+@derive(Copy)
+priv enum RequestReadStep {
+    Progress,
+    Retry,
     Timeout,
     EndOfStream,
     Disconnected,
 }
 
-/// Run one timed poll-and-read iteration and report what the next loop step should do.
-priv fn timed_iteration(
+priv fn read_request_step(
     fd: i32,
-    request_bytes_max: u64,
-    options: TimedReadOptions,
+    zero_timeout: bool,
     mut state: LinuxConnectionReadState,
-) -> TimedIteration needs { Kernel } fails { bfuser.errno.Errno } {
-    assert options.poll_ms >= 0
-    assert_read_state(state)
-    let phase = timed_poll_phase(fd, options)?
-    if phase is .Timeout {
-        return .Timeout
-    }
-    if phase is .Retry {
-        if options.timeout_ns == 0u64 {
-            return .RetryPoll
-        }
-        return .Continue
-    }
-    assert phase is .ReadReady
-    let outcome = read_from_device(fd, request_bytes_max, mut state)?
-    let action = timed_read_action(outcome, options)
-    match action {
-        .Timeout => .Timeout,
-        .EndOfStream => .EndOfStream,
-        .Disconnected => .Disconnected,
-        .RetryPoll => .RetryPoll,
-        .Continue => {
-            if outcome is .Data(_) {
-                .Data
-            } else {
-                .Continue
+) -> RequestReadStep needs { Kernel } fails { bfuser.errno.Errno } {
+    match try append_from_device(fd, mut state) {
+        .Ok(0) => {
+            if state.start != state.end {
+                fail bfuser.errno.Errno.EIO
             }
+            .EndOfStream
         },
+        .Ok(_) => .Progress,
+        .Err(error) if error.code == bfuser.errno.Errno.ENODEV.code() => .Disconnected,
+        .Err(error) if error.code == bfuser.errno.Errno.ECONNABORTED.code() =>
+            .Disconnected,
+        .Err(error) if error.code == std.os.EINTR => .Retry,
+        .Err(error) if error.code == std.os.EAGAIN || error.code == std.os.ENOENT => {
+            if zero_timeout { .Timeout } else { .Retry }
+        },
+        .Err(error) => fail bfuser.errno.Errno.from_i32(error.code),
     }
 }
 
-/// Read one complete request during a timed receive under the read lock.
-priv fn read_request_timeout_into_locked(
-    fd: i32,
-    timeout_ns: u64,
-    request_bytes_max: u64,
-    mut state: LinuxConnectionReadState,
+priv fn receive_request(
+    connection: LinuxConnection,
+    timeout: Option<u64>,
+    allow_growth: bool,
     mut destination: Vec<u8>,
 ) -> Option<ReadIntoEvent> needs { Kernel } fails { bfuser.errno.Errno } {
-    assert state.buffer.len() == request_bytes_max
-    let started_ns = std.perf.now_ns()
-    let deadline_ns = deadline_after(started_ns, timeout_ns)
-    let first_poll = true
-    let made_progress = false
-    let retry_poll = false
-    let steps_max = read_steps_max(request_bytes_max)
-    let steps = 0u64
-    while steps < steps_max {
-        assert steps < steps_max
-        assert_read_state(state)
-        let buffered = peek_frame_length(state, request_bytes_max)?
-        if buffered is .Some(length) {
-            consume_frame_into(mut state, length, mut destination)
-            return .Some(.Request(length))
-        }
-        let poll_option = timed_poll_timeout_ms(
-            TimedPollProgress { first_poll, made_progress, retry_poll },
-            TimedReadOptions {
-                timeout_ns,
-                deadline_ns,
-                poll_started_ns: 0u64,
-                poll_ms: 0,
-                now_ns: std.perf.now_ns(),
-            },
-        )
-        let .Some(poll_ms) = poll_option else {
-            return .None
-        }
-        assert poll_ms >= 0
-        first_poll = false
-        made_progress = false
-        retry_poll = false
-        let poll_started_ns = std.perf.now_ns()
-        let options = TimedReadOptions {
-            timeout_ns,
-            deadline_ns,
-            poll_started_ns,
-            poll_ms,
-            now_ns: poll_started_ns,
-        }
-        let iteration = timed_iteration(fd, request_bytes_max, options, mut state)?
-        match iteration {
-            .Continue => (),
-            .Data => made_progress = true,
-            .RetryPoll => retry_poll = true,
-            .Timeout => return .None,
-            .EndOfStream => return .Some(.EndOfStream),
-            .Disconnected => return .Some(.Disconnected),
-        }
-        steps += 1u64
+    let fd = connection.raw_fd()
+    if fd < 0 {
+        fail bfuser.errno.Errno.EBADF
     }
-    fail bfuser.errno.Errno.EIO
+    let request_bytes_max = connection.request_bytes_max
+    let outcome: Result<Option<ReadIntoEvent>, bfuser.errno.Errno> =
+        std.sync.Shared.with_mutex(connection.reads, { mut state =>
+            try read_request_locked(
+                fd, timeout, request_bytes_max, allow_growth, mut state, mut destination,
+            )
+        })
+    outcome?
 }
 
-/// Read one complete request into `destination`, polling for readiness for at most
-/// `timeout_ns`, with zero heap allocation after init.
+/// Read a request without growing `destination`; return `EMSGSIZE` if it is too small.
+pub fn LinuxConnection.read_request_into(
+    mut connection: LinuxConnection,
+    mut destination: Vec<u8>,
+) -> ReadIntoEvent needs { Kernel } fails { bfuser.errno.Errno } {
+    let .Some(event) = receive_request(connection, .None, false, mut destination)? else {
+        fail bfuser.errno.Errno.EIO
+    }
+    event
+}
+
 pub fn LinuxConnection.read_request_timeout_into(
     mut connection: LinuxConnection,
     timeout_ns: u64,
     mut destination: Vec<u8>,
 ) -> Option<ReadIntoEvent> needs { Kernel } fails { bfuser.errno.Errno } {
-    assert connection.request_bytes_max >= FUSE_IN_HEADER_BYTES
-    assert connection.request_bytes_max <= MAX_REQUEST_BYTES
-    let fd = connection.raw_fd()
-    let request_bytes_max = connection.request_bytes_max
-    let outcome: Result<Option<ReadIntoEvent>, bfuser.errno.Errno> =
-        std.sync.Shared.with_mutex(connection.reads, { mut state =>
-            try read_request_timeout_into_locked(
-                fd,
-                timeout_ns,
-                request_bytes_max,
-                mut state,
-                mut destination,
-            )
-        })
-    match outcome {
-        .Ok(event) => event,
-        .Err(error) => fail error,
-    }
+    receive_request(connection, .Some(timeout_ns), false, mut destination)?
 }
 
-/// Legacy owned timed read retained for the compatibility `Option<ReadEvent>` seam.
+pub fn LinuxConnection.read_request(
+    mut connection: LinuxConnection,
+) -> ReadEvent needs { Kernel } fails { bfuser.errno.Errno } {
+    let .Some(event) = read_owned(connection, .None)? else {
+        fail bfuser.errno.Errno.EIO
+    }
+    event
+}
+
 pub fn LinuxConnection.read_request_timeout(
     mut connection: LinuxConnection,
     timeout_ns: u64,
 ) -> Option<ReadEvent> needs { Kernel } fails { bfuser.errno.Errno } {
-    assert connection.request_bytes_max >= FUSE_IN_HEADER_BYTES
-    let fd = connection.raw_fd()
-    let request_bytes_max = connection.request_bytes_max
+    read_owned(connection, .Some(timeout_ns))?
+}
+
+priv fn read_owned(
+    connection: LinuxConnection,
+    timeout: Option<u64>,
+) -> Option<ReadEvent> needs { Kernel } fails { bfuser.errno.Errno } {
     let destination: Vec<u8> = []
-    let outcome: Result<Option<ReadIntoEvent>, bfuser.errno.Errno> =
-        std.sync.Shared.with_mutex(connection.reads, { mut state =>
-            try read_request_timeout_into_locked(
-                fd,
-                timeout_ns,
-                request_bytes_max,
-                mut state,
-                mut destination,
-            )
-        })
-    match outcome {
-        .Ok(.Some(.Request(_))) => {
-            assert destination.len() >= FUSE_IN_HEADER_BYTES
-            .Some(.Request(move destination))
-        },
-        .Ok(.Some(.EndOfStream)) => .Some(.EndOfStream),
-        .Ok(.Some(.Disconnected)) => .Some(.Disconnected),
-        .Ok(.None) => .None,
-        .Err(error) => fail error,
+    match receive_request(connection, timeout, true, mut destination)? {
+        .Some(.Request(_)) => .Some(.Request(move destination)),
+        .Some(.EndOfStream) => .Some(.EndOfStream),
+        .Some(.Disconnected) => .Some(.Disconnected),
+        .None => .None,
     }
 }
 
-/// Sum the borrowed part lengths with checked arithmetic.
-priv fn parts_total_bytes(parts: [[u8]]) -> u64 {
-    let part_count = parts.len()
-    assert part_count <= WRITEV_PARTS_MAX
-    let total: u64 = 0
-    let index = 0u64
-    while index < part_count {
-        assert index < part_count
-        let part_len = parts[index].len()
-        assert part_len <= std.u64.MAX - total
-        total += part_len
-        index += 1u64
-    }
-    assert total <= std.u64.MAX
-    total
-}
-
-/// Write borrowed part views with one vectored `writev` call and keep the scratch clean
-/// on both success and failure.
-priv fn write_parts_locked(
-    fd: i32,
-    parts: [[u8]],
-    mut state: LinuxConnectionWriteState,
-) -> u64 needs { Kernel } fails { bfuser.errno.Errno } {
-    assert_write_state(state)
-    let part_count = parts.len()
-    if part_count > WRITEV_PARTS_MAX {
-        fail bfuser.errno.Errno.EINVAL
-    }
-    assert part_count <= WRITEV_PARTS_MAX
-    let total = parts_total_bytes(parts)
-    state.scratch.clear()
-    let attempt: Result<u64, std.os.Errno> =
-        try Kernel.writev_with_scratch(fd, parts, mut state.scratch)
-    state.scratch.clear()
-    assert_write_state(state)
-    match attempt {
-        .Ok(written) => {
-            assert written <= total
-            written
-        },
-        .Err(error) => {
-            let code = error.code
-            assert code > 0
-            let errno = bfuser.errno.Errno.from_i32(code)
-            assert errno.code() > 0
-            fail errno
-        },
-    }
-}
-
-/// Send one reply with a single vectored kernel write. The reply header and payload
-/// encoding belong to the protocol layer; the adapter only keeps the segments vectored.
+/// Send borrowed segments with one vectored kernel call. A short write is returned
+/// to the caller so the transport can fail the frame without writing it twice.
 pub fn LinuxConnection.write_reply(
     connection: LinuxConnection,
     parts: [[u8]],
 ) -> u64 needs { Kernel } fails { bfuser.errno.Errno } {
-    assert connection.request_bytes_max >= FUSE_IN_HEADER_BYTES
-    assert parts.len() <= WRITEV_PARTS_MAX
     let fd = connection.raw_fd()
-    let outcome: Result<u64, bfuser.errno.Errno> =
+    if fd < 0 {
+        fail bfuser.errno.Errno.EBADF
+    }
+    if parts.len() > WRITEV_PARTS_MAX {
+        fail bfuser.errno.Errno.EINVAL
+    }
+    let total = 0u64
+    for part in parts {
+        if part.len() > std.i64.MAX.to_u64() - total {
+            fail bfuser.errno.Errno.EINVAL
+        }
+        total += part.len()
+    }
+    let outcome: Result<u64, std.os.Errno> =
         std.sync.Shared.with_mutex(connection.writes, { mut state =>
-            try write_parts_locked(fd, parts, mut state)
+            let result = try Kernel.writev_with_scratch(fd, parts, mut state.scratch)
+            state.scratch.clear()
+            result
         })
     match outcome {
-        .Ok(written) => written,
-        .Err(error) => fail error,
+        .Ok(written) => {
+            if written > total {
+                fail bfuser.errno.Errno.EIO
+            }
+            written
+        },
+        .Err(error) => fail bfuser.errno.Errno.from_i32(error.code),
     }
 }
 
-/// Send a legacy protocol `ReplyFrame` through one vectored write without allocating a
-/// temporary view vector: a bounded stack view table holds each borrowed part.
+/// Send a legacy protocol `ReplyFrame` with a bounded stack table of borrowed views.
 pub fn LinuxConnection.write_frame(
     connection: LinuxConnection,
     frame: bfuser.protocol.ReplyFrame,
 ) -> u64 needs { Kernel } fails { bfuser.errno.Errno } {
-    assert frame.parts.len() >= 1
-    assert frame.total_len >= bfuser.protocol.REPLY_HEADER_SIZE.to_u32()
-    assert frame.parts.len() <= WRITEV_PARTS_MAX
     let part_count = frame.parts.len()
+    if part_count == 0 || part_count > WRITEV_PARTS_MAX
+        || frame.total_len.to_u64() < bfuser.protocol.REPLY_HEADER_SIZE {
+        fail bfuser.errno.Errno.EINVAL
+    }
     let views: [[u8]; 1024] = [[]; 1024]
-    let index = 0u64
-    while index < part_count {
-        assert index < part_count
-        views[index] = frame.parts[index].view_of()
-        index += 1u64
+    let total = 0u64
+    for index in 0..part_count {
+        let bytes = frame.parts[index].view_of()
+        if bytes.len() > frame.total_len.to_u64() - total {
+            fail bfuser.errno.Errno.EINVAL
+        }
+        views[index] = bytes
+        total += bytes.len()
     }
-    let parts = views[0..part_count]
-    assert parts.len() == part_count
-    let fd = connection.raw_fd()
-    let outcome: Result<u64, bfuser.errno.Errno> =
-        std.sync.Shared.with_mutex(connection.writes, { mut state =>
-            try write_parts_locked(fd, parts, mut state)
-        })
-    match outcome {
-        .Ok(written) => written,
-        .Err(error) => fail error,
+    if total != frame.total_len.to_u64() {
+        fail bfuser.errno.Errno.EINVAL
     }
+    connection.write_reply(views[0..part_count])?
 }
 
-/// Assert the encoded frame's part view and total-length invariants before writing.
-priv fn assert_encoded_frame(frame: view bfuser.protocol.EncodedFrame) -> () {
-    let count = frame.part_count()
-    let parts = frame.parts()
-    assert count == parts.len()
-    assert count >= 1
-    assert count <= bfuser.protocol.MAX_IOVECS
-    let total: u64 = 0
-    let index = 0u64
-    while index < count {
-        assert index < count
-        let part_len = parts[index].len()
-        assert part_len <= std.u64.MAX - total
-        total += part_len
-        index += 1u64
-    }
-    assert total == frame.total_len.to_u64()
-    assert total >= bfuser.protocol.REPLY_HEADER_SIZE
-}
-
-/// Send a zero-allocation `EncodedFrame` through the connection's vectored write path.
 pub fn LinuxConnection.write_encoded_frame(
     connection: LinuxConnection,
     frame: bfuser.protocol.EncodedFrame,
 ) -> u64 needs { Kernel } fails { bfuser.errno.Errno } {
-    assert_encoded_frame(frame)
-    let expected = frame.total_len.to_u64()
-    let fd = connection.raw_fd()
-    let outcome: Result<u64, bfuser.errno.Errno> =
-        std.sync.Shared.with_mutex(connection.writes, { mut state =>
-            try write_parts_locked(fd, frame.parts(), mut state)
-        })
-    match outcome {
-        .Ok(written) => {
-            assert written <= expected
-            written
-        },
-        .Err(error) => fail error,
-    }
+    connection.write_reply(frame.parts())?
 }
 
-/// Opens a fresh `/dev/fuse` descriptor and clones this connection into it with
-/// `FUSE_DEV_IOC_CLONE`, for a worker that needs its own descriptor.
+/// Open a fresh `/dev/fuse` descriptor and clone this connection into it after INIT.
 pub fn LinuxConnection.clone_fd(
     connection: LinuxConnection,
 ) -> LinuxConnection needs { Kernel } fails { bfuser.errno.Errno } {
-    assert connection.request_bytes_max >= FUSE_IN_HEADER_BYTES
     let source_fd = connection.raw_fd()
-    let cloned_fd = open_fuse_device()?
-    assert cloned_fd >= 0
-    let attempt: Result<(), std.os.Errno> = try Kernel.ioctl_clone(cloned_fd, source_fd)
-    match attempt {
-        .Ok(()) => {
-            let cloned = LinuxConnection.from_external_fd_with_limit(
-                cloned_fd,
-                connection.request_bytes_max,
-            )
-            assert cloned.raw_fd() == cloned_fd
-            cloned
-        },
-        .Err(error) => {
-            let code = error.code
-            assert code > 0
-            let clone_error = bfuser.errno.Errno.from_i32(code)
-            assert clone_error.code() > 0
-            let close_attempt: Result<(), std.os.Errno> = try Kernel.close(cloned_fd)
-            match close_attempt {
-                .Ok(()) => (),
-                .Err(close_error) => {
-                    let _ = close_error
-                },
-            }
-            fail clone_error
-        },
+    if source_fd < 0 {
+        fail bfuser.errno.Errno.EBADF
     }
+    let cloned_fd = open_fuse_device()?
+    let attempt = try Kernel.ioctl_clone(cloned_fd, source_fd)
+    if attempt is .Err(error) {
+        // Preserve the clone failure; closing a Linux descriptor cannot be retried.
+        close_quiet(cloned_fd)
+        fail bfuser.errno.Errno.from_i32(error.code)
+    }
+    LinuxConnection.from_external_fd_with_limit(cloned_fd, connection.request_bytes_max)
 }
 
-/// Opens `/dev/fuse` for an owned direct mount or a worker clone.
+/// Open `/dev/fuse` for an owned direct mount or a worker clone.
 pub fn open_fuse_device() -> i32 needs { Kernel } fails { bfuser.errno.Errno } {
-    assert FUSE_DEVICE_PATH.starts_with("/")
-    assert O_RDWR > 0
-    assert O_CLOEXEC > 0
-    let attempt: Result<i32, std.os.Errno> =
-        try Kernel.open(FUSE_DEVICE_PATH, O_RDWR | O_CLOEXEC, 0)
-    match attempt {
-        .Ok(opened) => {
-            assert opened >= 0
-            opened
-        },
-        .Err(error) => {
-            let code = error.code
-            assert code > 0
-            let errno = bfuser.errno.Errno.from_i32(code)
-            assert errno.code() > 0
-            fail errno
-        },
+    match try Kernel.open(FUSE_DEVICE_PATH, O_RDWR | O_CLOEXEC, 0) {
+        .Ok(fd) if fd >= 0 => fd,
+        .Ok(_) => fail bfuser.errno.Errno.EBADF,
+        .Err(error) => fail bfuser.errno.Errno.from_i32(error.code),
     }
 }
 
 pub fn LinuxConnection.from_external_fd(fd: i32) -> LinuxConnection {
-    assert FUSE_IN_HEADER_BYTES <= MAX_REQUEST_BYTES
     LinuxConnection.from_external_fd_with_limit(fd, MAX_REQUEST_BYTES)
 }
 
-/// Construct an external connection with an explicit request-size bound. The bound is
-/// exposed for deterministic framing tests; production connections use
-/// `MAX_REQUEST_BYTES`.
+/// Take ownership of a descriptor. An invalid descriptor reports `EBADF` on I/O.
+/// The explicit limit is clamped to the supported frame range.
 pub fn LinuxConnection.from_external_fd_with_limit(
     fd: i32,
     request_bytes_max: u64,
 ) -> LinuxConnection {
-    let limit = request_limit(request_bytes_max)
-    let buffer = std.bytes.Bytes.zeroed(limit)
-    assert buffer.len() == limit
-    assert buffer.cap() >= limit
-    let write_state = LinuxConnectionWriteState { scratch: WritevScratch.new() }
-    assert_write_state(write_state)
-    let connection = LinuxConnection {
+    let limit = std.num.clamp(request_bytes_max, FUSE_IN_HEADER_BYTES, MAX_REQUEST_BYTES)
+    LinuxConnection {
         request_bytes_max: limit,
         reads: std.sync.Shared.new_mutex(LinuxConnectionReadState {
-            buffer,
-            start: 0u64,
-            end: 0u64,
+            buffer: Vec.zeroed_u8(limit),
+            start: 0,
+            end: 0,
         }),
-        writes: std.sync.Shared.new_mutex(write_state),
+        writes: std.sync.Shared.new_mutex(LinuxConnectionWriteState {
+            scratch: WritevScratch.new(),
+        }),
         backing: BackingChannel.new(fd),
     }
-    assert connection.request_bytes_max == limit
-    assert connection.request_bytes_max >= FUSE_IN_HEADER_BYTES
-    connection
+}
+
+/// Resize the read buffer before serving when the mount and serve limits differ.
+priv fn limit_connection_requests(
+    mut connection: LinuxConnection,
+    request_bytes_max: u64,
+) -> () fails { bfuser.errno.Errno } {
+    assert request_bytes_max >= bfuser.protocol.MIN_READ_BUFFER
+    assert request_bytes_max <= MAX_REQUEST_BYTES
+    if connection.request_bytes_max == request_bytes_max {
+        return
+    }
+    // A share has its own copy of the old limit, so only change an exclusive connection.
+    if std.sync.Shared.strong_count(connection.reads) != 1 {
+        fail bfuser.errno.Errno.EBUSY
+    }
+    let updated = std.sync.Shared.with_mutex(connection.reads, { mut state =>
+        if state.end > 0 {
+            return false
+        }
+        assert state.start == 0
+        state.buffer = Vec.zeroed_u8(request_bytes_max)
+        true
+    })
+    if !updated {
+        fail bfuser.errno.Errno.EBUSY
+    }
+    connection.request_bytes_max = request_bytes_max
 }
 
 /// The raw descriptor, for poll or diagnostic checks while this connection is alive.
 pub fn LinuxConnection.raw_fd(connection: LinuxConnection) -> i32 {
-    assert connection.request_bytes_max >= FUSE_IN_HEADER_BYTES
-    let fd = BackingChannel.raw_fd(connection.backing)
-    assert fd >= -1
-    assert connection.request_bytes_max >= FUSE_IN_HEADER_BYTES
-    fd
+    BackingChannel.raw_fd(connection.backing)
 }
 
-/// A strong share of this connection's backing lifetime. The shared state keeps the
-/// descriptor open after `LinuxConnection.close` until every strong channel handle closes.
+/// A strong share of this connection's backing lifetime.
 pub fn LinuxConnection.backing_channel(connection: LinuxConnection) -> BackingChannel {
-    assert connection.request_bytes_max >= FUSE_IN_HEADER_BYTES
-    let channel = BackingChannel.share(connection.backing)
-    assert channel.is_alive()
-    channel
+    BackingChannel.share(connection.backing)
 }
 
-/// A strong handle over the same connection. It shares the connection's read-buffer lane
-/// and write-order lane and adds one `BackingChannel` lifetime reference, so a concurrent
-/// transport operation never runs on a descriptor that another handle closed.
+/// A strong handle that shares the read lane, write lane, and descriptor lifetime.
 pub fn LinuxConnection.share(connection: LinuxConnection) -> LinuxConnection {
-    assert connection.request_bytes_max >= FUSE_IN_HEADER_BYTES
-    let shared = LinuxConnection {
+    LinuxConnection {
         request_bytes_max: connection.request_bytes_max,
         reads: connection.reads.share(),
         writes: connection.writes.share(),
         backing: BackingChannel.share(connection.backing),
     }
-    assert shared.request_bytes_max == connection.request_bytes_max
-    assert shared.raw_fd() == connection.raw_fd()
-    shared
 }
 
-/// Releases this connection's strong lifetime handle. The descriptor closes only when the
-/// last strong channel handle closes, under the lifetime lock; close errors are ignored
-/// during cleanup, matching the upstream device handle drop.
 pub fn LinuxConnection.close(move connection: LinuxConnection) -> () needs { Kernel } {
-    assert connection.request_bytes_max >= FUSE_IN_HEADER_BYTES
-    let LinuxConnection { request_bytes_max, reads, writes, backing } = move connection
-    assert request_bytes_max >= FUSE_IN_HEADER_BYTES
-    assert request_bytes_max <= MAX_REQUEST_BYTES
+    let LinuxConnection { reads, writes, backing, .. } = move connection
     std.sync.Shared.release_mutex(move reads)
     std.sync.Shared.release_mutex(move writes)
     BackingChannel.close(move backing)
 }
 
-/// True while the kernel connection is alive. A lazily detached mount can still have a
-/// live connection; only `POLLERR` means the connection is dead.
+/// A lazily detached mount can still have a live connection. `POLLERR` indicates
+/// disconnection; polling an invalid descriptor returns `EBADF`.
 pub fn LinuxConnection.is_alive(
     connection: LinuxConnection,
 ) -> bool needs { Kernel } fails { bfuser.errno.Errno } {
-    assert connection.request_bytes_max >= FUSE_IN_HEADER_BYTES
-    let fd = connection.raw_fd()
-    let attempts = 0u64
-    while attempts < POLL_RETRY_STEPS_MAX {
-        assert attempts < POLL_RETRY_STEPS_MAX
-        let attempt: Result<i16, std.os.Errno> = try Kernel.poll_events(fd, 0)
-        match attempt {
-            .Ok(ready) => {
-                assert ready >= 0
-                return (ready & std.os.POLLERR) == 0
-            },
-            .Err(error) => {
-                let code = error.code
-                assert code > 0
-                if code != std.os.EINTR {
-                    let errno = bfuser.errno.Errno.from_i32(code)
-                    assert errno.code() > 0
-                    fail errno
-                }
-            },
-        }
-        attempts += 1u64
+    connection_fd_alive(connection.raw_fd())?
+}
+
+priv fn connection_fd_alive(fd: i32) -> bool needs { Kernel } fails { bfuser.errno.Errno } {
+    if fd < 0 {
+        fail bfuser.errno.Errno.EBADF
     }
-    fail bfuser.errno.Errno.EIO
+    for _attempt in 0..IO_RETRIES_MAX {
+        match try Kernel.poll_events(fd, 0) {
+            .Ok(events) => {
+                if (events & POLLNVAL) != 0 {
+                    fail bfuser.errno.Errno.EBADF
+                }
+                return (events & std.os.POLLERR) == 0
+            },
+            .Err(error) if error.code == std.os.EINTR => (),
+            .Err(error) => fail bfuser.errno.Errno.from_i32(error.code),
+        }
+    }
+    fail bfuser.errno.Errno.EINTR
 }

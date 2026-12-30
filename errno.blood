@@ -119,10 +119,9 @@ pub fn Errno.from_i32(code: i32) -> Errno ensures { error => error.value > 0 } {
 /// Read the positive wire code for an `Errno`.
 pub fn Errno.code(error: Errno) -> i32
     requires error.value > 0
-    ensures { code => code > 0 && code <= std.i32.MAX }
+    ensures { code => code > 0 }
 {
     assert error.value > 0
-    assert error.value <= std.i32.MAX
     error.value
 }
 
@@ -171,7 +170,6 @@ pub enum IoKind {
 /// the filesystem does not implement the operation.
 pub fn Errno.from_io_kind(kind: IoKind) -> Errno
     ensures { error => error.value > 0 }
-    ensures { error => error.value <= std.i32.MAX }
 {
     let result = match kind {
         .NotFound => Errno.ENOENT,
@@ -212,7 +210,6 @@ pub fn Errno.from_io_kind(kind: IoKind) -> Errno
         .Other => Errno.EIO,
     }
     assert result.value > 0
-    assert result.value <= std.i32.MAX
     result
 }
 

@@ -57,30 +57,41 @@ In Blood:
 
 Everything in reality has a limit. Every loop and every queue must have a fixed upper bound
 to prevent infinite loops and tail latency spikes. This is fail-fast: violations are detected
-sooner rather than later. Where a loop cannot terminate, such as an event loop, its bound
-must be asserted.
+sooner rather than later. For a service loop, make the shutdown condition explicit and
+bound work per turn. Keep a lifetime counter or use bounded serving epochs with an explicit
+handoff.
 
 In Blood:
 
 - Declare explicit `*_max` configuration bounds and preallocate from them at initialization.
-- Use bounded forms: `for index in 0..limit`, `while index < limit`, and
-  `loop (index: u64 = 0) { ... continue(index + 1) }`.
-- A bare `loop {` or `while true` is acceptable only with an explicit counter increment and
-  an explicit bound comparison guarded by `assert` or `break`:
+- Put the bound in the loop structure where practical: `for index in 0..limit` or
+  `while index < limit`. A stateful `loop` header only carries values across iterations;
+  the body still needs a bound:
 
   ```blood
-  let iterations: u64 = 0
+  loop (index: u64 = 0u64) {
+      if index >= limit { break }
+      continue(index + 1u64)
+  }
+  ```
+
+- When the header does not express a bound, make progress and its ceiling explicit in the
+  body. Keep the counter outside the loop and assert its bound or exit when it hits the
+  limit:
+
+  ```blood
+  let iterations = 0u64
   loop {
       assert iterations < ITERATIONS_MAX
-      iterations += 1
+      iterations += 1u64
       if done {
           break
       }
   }
   ```
 
-- In C, use a bounded `for`/`while` condition. Do not use `for (;;)`,
-  `while (1)`, or `while (true)` without the same explicit counter and bound evidence.
+- In C, prefer a `for`/`while` condition that expresses the bound. A condition such as
+  `while (1)` or an omitted condition in `for (;;)` leaves the bound to the body.
 - Check all external capacity saturation (oversized frames, excess parked interrupts,
   exhausted deferred-reply slots) and return typed errors or backpressure instead of
   growing without bound.
@@ -92,15 +103,20 @@ Use explicitly sized types such as `u32` for everything; avoid architecture-spec
 appropriate for the domain and wire format. Blood slice and collection lengths are `u64`;
 do not derive protocol field widths from host architecture types.
 
-Blood keeps overflow checks active in release builds (`@overflow(trap)` by default), while
-narrowing and widening conversions wrap rather than trap. Therefore every conversion must be
-explicitly range-checked before narrowing:
+Blood keeps arithmetic overflow checks active in release builds (`@overflow(trap)` by
+default). Integer conversions using `.to_*()` do not trap: a representable value is
+preserved, and an out-of-range value wraps. Check the destination range before converting
+if it is not already guaranteed by the source type or an earlier check. For an internal
+`u64` count expected to fit in `u32`, assert against the `u32` maximum in the source type:
 
 ```blood
-assert count <= std.u64.MAX
+assert count <= std.u32.MAX.to_u64()
 let count_u32 = count.to_u32()
 assert count_u32.to_u64() == count
 ```
+
+Check the lower limit as well when the input is signed. Return a typed error for
+out-of-range external inputs when the operation cannot accept them.
 
 ### Assertions detect programmer errors
 
@@ -391,10 +407,8 @@ event callback.
   zero-based, counts are one-based); going from a `count` to a `size` requires multiplying by
   the unit. This is another reason units and qualifiers belong in variable names.
 - **Show your intent with respect to division.** Zig's `@divExact`, `@divFloor`, and
-  `div_ceil` make rounding intent explicit; Blood has no direct equivalents, so make the
-  same intent explicit with checked arithmetic, an assertion of the remainder or bound, and
-  an explicit rounding helper or comment. Assert all bounds before narrowing conversions,
-  since Blood casts wrap.
+  `div_ceil` make rounding intent explicit. In Blood, make the rounding direction explicit
+  in the calculation or helper; assert a zero remainder when the division must be exact.
 
 ### Style By The Numbers
 
@@ -465,17 +479,35 @@ violations are found, and `2` for usage or I/O errors.
 | --- | --- | --- |
 | `function-length` | Safety: hard limit of 70 lines per function | Blood spans `fn` through closing `}`; C spans the declaration line through closing `}`; both inclusive. |
 | `line-length` | Style By The Numbers: at most 100 columns | Checks all lines in `.blood` and C targets using Python `str.expandtabs(4)` (tab stops at four-column intervals). |
-| `recursion` | Safety: do not use recursion | Flags a direct call from a function to itself, including free calls, qualified `Type.method(...)` calls, receiver calls on a method's first parameter, and same-name C calls. |
-| `loop-bound` | Safety: put a limit on everything | `for` loops and non-constant `while` conditions pass. Bare `loop {` in Blood and `while true` in Blood, `while (1)`/`while (true)` in C, or `for (;;)` in C are flagged unless the body increments or decrements a counter (`+=`, `++`, `--`, `-=`) that also appears in a comparison guarded by `assert` or an `if` branch that executes `break`. Blood `loop (index: ...)` headers are explicit counters and pass. |
+| `recursion` | Safety: do not use recursion | Flags syntactically named self-calls and same-file call cycles (see below). |
+| `loop-bound` | Safety: put a limit on everything | Checks bare Blood `loop`, Blood and C `while`, C `for`, and braced C `do` loops for visible bound evidence (see below). |
 | `block-comment` | Blood v0.0.26 syntax + comments are prose | Flags `/* */` in `.blood`; only `//` and `///` are valid Blood comments. C block comments remain valid C and are not flagged. |
 
-The checker is deliberately lightweight. Other TigerStyle rules—assertion density and
-positive/negative-space assertions, paired assertions, static allocation and
-`@budget(max_heap_allocs: 0)` proofs, naming, 4-space indentation, bracing, splitting
-compound conditions, error handling, documentation, and performance sketches—remain the
-responsibility of review, `blood check`, `blood lint`, `blood test`, and live verification.
-The checker does not replace human understanding; when it flags a loop that genuinely runs
-as an event loop, add the explicit bounded counter and assertion rather than bypassing it.
+For Blood, the recursion check recognizes ordinary `name(...)`, `Type.method(...)`,
+fully namespace-qualified calls, and method calls on a first parameter typed as the method's
+owner. For C, it recognizes bare `name(...)` calls and excludes member access. Call cycles
+are checked among uniquely named top-level definitions within each file, taking each Blood
+definition's namespace into account. Review must check
+other routes to recursion, including cross-file calls, callbacks, aliases, generic calls
+with explicit type arguments, and service or trait dispatch. The checker has no compiler
+name resolution.
+
+The loop check accepts a header with a visible ordered comparison or `!=` (`||` requires
+evidence on both sides; `&&` needs it on one side), or a literal-false condition. A test
+against a boolean literal does not count as a comparison bound. Otherwise, the checker
+looks in the outer body for progress on a plain counter: `+=`/`-=` by a positive decimal
+integer literal, or C `++`/`--`. It requires an ordered comparison of that counter in an
+`assert` or an `if` that exits with an unconditional `break`, with the comparison facing
+the direction of progress. A body-local binding, direct assignment, conflicting update, or
+explicit Blood `mut` use disqualifies that counter. A bound expression using a name written
+in the loop body also fails the check. Blood's iterator `for` and stateful `loop (index: ...)`
+forms are left to review.
+
+This is a syntax check. Review the bound's origin, counter lifetime, and progress on every
+path, including early `continue`, iterator behavior, and changes through calls or aliases.
+Review, `blood check`, `blood lint`, `blood test`, and live verification also cover the other
+rules, including assertions, static allocation and `@budget(max_heap_allocs: 0)` proofs,
+naming, formatting, error handling, documentation, and performance sketches.
 
 ## The Last Stage
 

@@ -1209,6 +1209,7 @@ priv fn sim_run_seed(seed: u64, operations: u64) -> bool fails {
     let init_bytes = sim_init_frame(1000, offered.bits)
     let rng = sim_rng_new(seed)
     let valid_dispatched = 0u64
+    let interrupts = 0u64
     let resent_seen = false
     provide {
         Connection.Memory(link.state()),
@@ -1259,6 +1260,7 @@ priv fn sim_run_seed(seed: u64, operations: u64) -> bool fails {
                 }
                 scratch = bfuser.protocol.DecodeScratch.recycle_after_dispatch(move scratch)
             } else if roll < 15u64 {
+                interrupts += 1u64
                 let target = sim_rng_below(mut rng, unique + 10u64)
                 let frame = sim_interrupt_frame(unique, target)
                 let _ = Session.dispatch_frame_zero_alloc(
@@ -1356,7 +1358,8 @@ priv fn sim_run_seed(seed: u64, operations: u64) -> bool fails {
     assert snapshot.batch_forget_nodes >= snapshot.batch_forget_calls
     assert sim_fs_callback_total(snapshot) == valid_dispatched
     assert sent.len() > 1u64
-    assert sent.len() <= 1u64 + valid_dispatched
+    // INIT and DESTROY each have one reply; rejected interrupts may have an error reply.
+    assert sent.len() <= 2u64 + valid_dispatched + interrupts
     let resent_reply = false
     for frame in sent {
         if (frame.unique.value & (1u64 << 63)) != 0u64 {
@@ -1911,8 +1914,9 @@ test "capacity saturation returns explicit backpressure instead of crashing" {
             mut scratch,
             early_two.view_of(),
             3u64,
-        )? == .InterruptHeld
+        )? == .InterruptAgain
         scratch = bfuser.protocol.DecodeScratch.recycle_after_dispatch(move scratch)
+        assert Session.flush_replies(session).sent == 1u64
 
         let oversized = sim_oversized_lookup_frame(4806, 120u64)
         let rejected: Result<DispatchResult, SessionFrameError> =
@@ -2005,7 +2009,50 @@ test "capacity saturation returns explicit backpressure instead of crashing" {
         context: bfuser.filesystem.RequestContext { id: sim_id(4905), pid: 1 },
         target: sim_id(4911),
     }
-    assert tracker.on_interrupt(dropped_notice, 1u64) == .Dropped
+    assert tracker.on_interrupt(dropped_notice, 1u64) ==
+        .AnswerAgain(dropped_notice.context.id, std.tasks.job_id())
+}
+
+test "serve replies with EAGAIN at capacity and still acknowledges DESTROY" {
+    let limits = bfuser.filesystem.SessionLimits {
+        request_bytes_max: 128,
+        in_flight_requests_max: 1,
+        deferred_replies_max: 1,
+        worker_count_max: 1,
+    }
+    let state = sim_new_fs()
+    defer sim_release_fs(move state)
+    let held = sim_held_new()
+    defer sim_held_release(move held)
+    let link = MemoryConnection.new()
+    defer link.release()
+    let session = Session.new_with_owner_limits(4810, 1000, limits)?
+    defer session.release()
+    std.sync.Shared.with_mutex(state, { mut current => current.defer_lookup = true })
+    link.push(sim_init_frame(4810, sim_init_offered(false).bits))
+    link.push(sim_lookup_frame(4811, 1, [97]))
+    link.push(sim_lookup_frame(4812, 1, [98]))
+    link.push(sim_destroy_frame(4813))
+    link.close()
+    let outcome = provide {
+        Connection.Memory(link.state()),
+        SimFs(state.share(), held),
+        std.sys.Stdio.Null,
+    } {
+        Session.run(session, sim_options())?
+    }
+    assert outcome.destroyed
+    let deferred = sim_take_held(held)
+    let .Some(reply) = deferred else { assert false; return }
+    assert reply.error(bfuser.errno.Errno.EIO)
+    let sent = link.sent_frames()
+    assert sent.len() == 3
+    assert sent[0].unique == sim_id(4810) && sent[0].error == 0
+    assert sent[1].unique == sim_id(4812) && sent[1].error == -bfuser.errno.Errno.EAGAIN.code()
+    assert sent[2].unique == sim_id(4813) && sent[2].error == 0
+    let snapshot = sim_fs_snapshot(state)
+    assert snapshot.lookup_calls == 1
+    assert snapshot.destroy_calls == 1
 }
 
 test "resend notification and high-bit resent requests preserve identity" {

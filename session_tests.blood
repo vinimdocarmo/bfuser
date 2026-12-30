@@ -172,18 +172,6 @@ priv fn entry_reply(ino_value: u64) -> bfuser.filesystem.EntryReply {
     }
 }
 
-priv fn directory_reply() -> bfuser.filesystem.DirectoryReply {
-    let entries: Vec<bfuser.filesystem.DirectoryEntry> = [
-        bfuser.filesystem.DirectoryEntry {
-            ino: ino(2),
-            kind: .RegularFile,
-            name: [97, 98, 99],
-            next_cookie: bfuser.filesystem.DirectoryCookie { value: 1 },
-        },
-    ]
-    bfuser.filesystem.DirectoryReply { entries }
-}
-
 priv struct FsState {
     events: Vec<u8>,
     init_requested: u64,
@@ -337,7 +325,25 @@ priv layer RecordingFs(move state: std.sync.Shared<std.sync.Mutex<FsState>>): Sy
         move reply: Reply<bfuser.filesystem.DirectoryReply>,
     ) -> () {
         let _ = (req, dir, size)
-        let _ = reply.complete(directory_reply())
+        let scratch = bfuser.filesystem.DirectoryScratch.with_capacity(32)
+        assert scratch.add(
+            ino(2), .RegularFile, [97, 98, 99], bfuser.filesystem.DirectoryCookie { value: 1 },
+        ).is_ok()
+        assert reply.complete_directory_scratch(move scratch)
+    }
+
+    fn readdirplus(
+        req: bfuser.filesystem.RequestContext,
+        dir: bfuser.filesystem.DirectoryPosition,
+        size: u32,
+        move reply: Reply<bfuser.filesystem.DirectoryPlusReply>,
+    ) -> () {
+        let _ = (req, dir, size)
+        let scratch = bfuser.filesystem.DirectoryScratch.with_capacity(160)
+        assert scratch.add_plus(
+            [97, 98, 99], bfuser.filesystem.DirectoryCookie { value: 1 }, entry_reply(2),
+        ).is_ok()
+        assert reply.complete_directory_plus_scratch(move scratch)
     }
 }
 
@@ -440,6 +446,10 @@ test "INIT runs filesystem init before serving and negotiates offered flags" {
         assert !Session.is_ready(session)
         let step = Session.handshake_frame(session, init_frame(100, 7, 47, offered_flags().bits), options())?
         assert step == .Ready
+        assert Session.phase(session) == .Handshaking
+        assert !Session.is_ready(session)
+        assert Session.negotiated(session) is .None
+        assert Session.flush_replies(session).sent == 1
         assert Session.phase(session) == .Serving
         assert Session.is_ready(session)
         let negotiated = Session.negotiated(session)
@@ -448,7 +458,6 @@ test "INIT runs filesystem init before serving and negotiates offered flags" {
         assert neg.negotiated.contains(bfuser.flags.InitFlags.FUSE_ASYNC_READ)
         assert neg.negotiated.contains(bfuser.flags.InitFlags.FUSE_EXPORT_SUPPORT)
         assert neg.kernel_capabilities.contains(bfuser.flags.InitFlags.FUSE_EXPORT_SUPPORT)
-        assert Session.flush_replies(session).sent == 1
     }
     let sent = link.sent_frames()
     assert sent.len() == 1
@@ -734,7 +743,7 @@ test "non-wide copy_file_range lengths clamp to the page-aligned 32-bit maximum"
     assert std.bytes.load_u64_le(wide_bytes, 16) == 5_000_000_000u64
 }
 
-test "readdir replies encode against the request size carried in the reply token" {
+test "directory scratch replies send their wire bytes and honor the reply token's size" {
     let state = new_fs_state()
     defer release_defer_state(move state)
     let link = MemoryConnection.new()
@@ -746,12 +755,25 @@ test "readdir replies encode against the request size carried in the reply token
         let _ = Session.flush_replies(session)
         let readdir = bfuser.protocol.parse_request(readdir_frame(251, 1, 4096), negotiated_flags(session))?
         assert Session.dispatch(session, move readdir, 0) == .Dispatched
+        let short = bfuser.protocol.parse_request(readdir_frame(252, 1, 31), negotiated_flags(session))?
+        assert Session.dispatch(session, move short, 0) == .Dispatched
+        let plus_frame = readdir_frame(253, 1, 160)
+        std.bytes.store_u32_le_slice(mut plus_frame[0..8], 4, bfuser.protocol.Opcode.READDIRPLUS.bits)
+        let plus = bfuser.protocol.parse_request(plus_frame, negotiated_flags(session))?
+        assert Session.dispatch(session, move plus, 0) == .Dispatched
         let _ = Session.flush_replies(session)
     }
     let sent = link.sent_frames()
-    assert sent.len() == 2
+    assert sent.len() == 4
     assert frame_unique(sent[1]) == 251 && frame_error(sent[1]) == 0
     assert frame_len(sent[1]) == 48u64
+    assert sent[1].to_bytes()[40..48] == [97, 98, 99, 0, 0, 0, 0, 0]
+    assert frame_unique(sent[2]) == 252 && frame_error(sent[2]) == -bfuser.errno.Errno.E2BIG.code()
+    assert frame_unique(sent[3]) == 253 && frame_error(sent[3]) == 0
+    assert frame_len(sent[3]) == 176
+    let plus_bytes = sent[3].to_bytes()
+    assert std.bytes.load_u64_le(plus_bytes, 16) == 2
+    assert plus_bytes[168..176] == [97, 98, 99, 0, 0, 0, 0, 0]
 }
 
 test "a deferred sync reply can answer EINTR after an EAGAIN interrupt retry" {
@@ -1039,20 +1061,71 @@ test "reply send errors are logged and later replies still flush" {
     defer session.release()
     provide { Connection.Memory(link.state()), RecordingFs(state.share()), std.sys.Stdio.Capture } {
         let _ = Session.handshake_frame(session, init_frame(520, 7, 47, offered_flags().bits), options())?
+        assert Session.flush_replies(session).sent == 1
+        let failed_lookup = bfuser.protocol.parse_request(
+            lookup_frame(521, 1, [102]), negotiated_flags(session),
+        )?
+        assert Session.dispatch(session, move failed_lookup, 0) == .Dispatched
         link.fail_next_send(true)
         let failed = Session.flush_replies(session)
         assert failed.sent == 0 && failed.failed == 1
+        assert failed.send_error == .Some(bfuser.errno.Errno.EIO)
         let text = std.sys.Stdio.Capture.stderr_text()?
-        assert text.contains("failed to send reply for request 520")
+        assert text.contains("failed to send reply for request 521")
         link.fail_next_send(false)
-        let lookup = bfuser.protocol.parse_request(lookup_frame(521, 1, [102]), negotiated_flags(session))?
+        let lookup = bfuser.protocol.parse_request(lookup_frame(522, 1, [102]), negotiated_flags(session))?
         assert Session.dispatch(session, move lookup, 0) == .Dispatched
         let ok = Session.flush_replies(session)
         assert ok.sent == 1 && ok.failed == 0
     }
     let sent = link.sent_frames()
-    assert sent.len() == 1
-    assert frame_unique(sent[0]) == 521 && frame_error(sent[0]) == 0
+    assert sent.len() == 2
+    assert frame_unique(sent[0]) == 520 && frame_error(sent[0]) == 0
+    assert frame_unique(sent[1]) == 522 && frame_error(sent[1]) == 0
+}
+
+test "failed INIT reply returns the send errno and destroys the initialized filesystem" {
+    let state = new_fs_state()
+    defer release_defer_state(move state)
+    let link = MemoryConnection.new()
+    defer link.release()
+    link.push(init_frame(523, 7, 47, offered_flags().bits))
+    link.push(lookup_frame(524, 1, [102]))
+    link.fail_next_send(true)
+    let session = Session.new_with_owner(36, 1000)
+    defer session.release()
+    provide { Connection.Memory(link.state()), RecordingFs(state.share()), std.sys.Stdio.Null } {
+        let result = try Session.run(session, options())
+        let .Err(.Connection(error)) = result else { assert false; return }
+        assert error == bfuser.errno.Errno.EIO
+        assert !Session.is_ready(session)
+        assert Session.negotiated(session) is .None
+    }
+    assert link.sent_count() == 0
+    assert fs_snapshot(state).events == [1, 9]
+}
+
+test "invalid worker counts fail before INIT, leaving the session available" {
+    let link = MemoryConnection.new()
+    defer link.release()
+    let session = Session.new_with_limits(
+        37, bfuser.filesystem.SessionLimits { worker_count_max: 1 },
+    )?
+    defer session.release()
+    link.push(init_frame(525, 7, 47, offered_flags().bits))
+    provide { Connection.Memory(link.state()), SyncFilesystem.Default, std.sys.Stdio.Null } {
+        let missing = try Session.prepare_workers(session, options(), 0)
+        assert missing is .Err(.InvalidWorkerCount)
+        let excess = try Session.prepare_workers(session, options(), 2)
+        assert excess is .Err(.InvalidWorkerCount)
+        assert Session.phase(session) == .Handshaking
+        assert link.sent_count() == 0
+        Session.prepare_workers(session, options(), 1)?
+        assert Session.is_ready(session)
+        assert link.sent_count() == 1
+        Session.stop_delivery(session)
+        assert Session.run_destroy(session)
+    }
 }
 
 test "background outcomes distinguish waiting, unmounting, self-join, and detach" {

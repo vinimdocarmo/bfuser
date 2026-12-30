@@ -1,12 +1,13 @@
 namespace bfuser.session
 
 /// Per-request cooperative interruption state shared by the session-thread adapter and
-/// author callbacks. Each worker task's active requests live in fixed tables allocated at
-/// session initialization; cancellation only takes effect where the handler checks it or
+/// author callbacks. Workers share an active-request table allocated at session initialization;
+/// cancellation only takes effect where the handler checks it or
 /// calls `interruptible`, and `cancel`/`cancel_all` reach every worker task.
 @derive(Copy)
 priv struct ActiveRequest {
     occupied: bool,
+    worker_index: u64,
     id: bfuser.values.RequestId,
     cancellable: bool,
     cancelled: bool = false,
@@ -15,6 +16,7 @@ priv struct ActiveRequest {
 priv fn active_request_empty() -> ActiveRequest {
     let request = ActiveRequest {
         occupied: false,
+        worker_index: 0,
         id: bfuser.values.RequestId { value: 0 },
         cancellable: false,
         cancelled: false,
@@ -24,82 +26,74 @@ priv fn active_request_empty() -> ActiveRequest {
     request
 }
 
+@derive(Copy)
 priv struct WorkerInterruptState {
     occupied: bool,
     worker: u64,
-    active: Vec<ActiveRequest>,
-    current: Option<bfuser.values.RequestId>,
+    active_count: u64,
+    current: Option<u64>,
 }
 
 pub struct SessionThreadState {
     priv workers: Vec<WorkerInterruptState>,
-    priv worker_count_max: u64,
-    priv in_flight_requests_max: u64,
+    priv active: Vec<ActiveRequest>,
 }
 
-priv fn worker_state_empty(in_flight_requests_max: u64) -> WorkerInterruptState {
-    assert in_flight_requests_max > 0u64
-    let active = Vec.filled(in_flight_requests_max, active_request_empty())
-    assert active.len() == in_flight_requests_max
+priv fn worker_state_empty() -> WorkerInterruptState {
     let worker = WorkerInterruptState {
         occupied: false,
         worker: 0u64,
-        active,
+        active_count: 0u64,
         current: .None,
     }
     assert !worker.occupied
     assert worker.current is .None
-    assert worker.active.len() == in_flight_requests_max
     worker
 }
 
-/// Construct a fixed worker interrupt table with explicit init-time capacities.
-pub fn SessionInterrupt.new_state_with_capacities(
-    worker_count_max: u64,
-    in_flight_requests_max: u64,
+priv fn interrupt_state_allocate(
+    limits: bfuser.filesystem.SessionLimits,
 ) -> std.sync.Shared<std.sync.Mutex<SessionThreadState>> {
-    assert worker_count_max > 0u64
-    assert in_flight_requests_max > 0u64
-    let workers = Vec.with_capacity(worker_count_max)
-    let index = 0u64
-    while index < worker_count_max {
-        assert index < worker_count_max
-        workers.push(worker_state_empty(in_flight_requests_max))
-        index += 1u64
-    }
-    assert workers.len() == worker_count_max
-    assert workers.cap() >= worker_count_max
-    let state = SessionThreadState {
-        workers,
-        worker_count_max,
-        in_flight_requests_max,
-    }
-    assert state.workers.len() == worker_count_max
-    assert state.in_flight_requests_max == in_flight_requests_max
+    let workers = Vec.filled(limits.worker_count_max, worker_state_empty())
+    let active = Vec.filled(limits.in_flight_requests_max, active_request_empty())
+    assert workers.len() == limits.worker_count_max
+    assert active.len() == limits.in_flight_requests_max
+    let state = SessionThreadState { workers, active }
     let shared = std.sync.Shared.new_mutex(state)
     assert std.sync.Shared.strong_count(shared) == 1
     shared
 }
 
+/// Construct fixed interrupt tables from explicit init-time worker and request limits.
+pub fn SessionInterrupt.new_state_with_capacities(
+    worker_count_max: u64,
+    in_flight_requests_max: u64,
+) -> std.sync.Shared<std.sync.Mutex<SessionThreadState>>
+    fails { bfuser.filesystem.SessionLimitsError }
+{
+    let limits = bfuser.filesystem.SessionLimits {
+        worker_count_max,
+        in_flight_requests_max,
+        ..bfuser.filesystem.SessionLimits.default()
+    }
+    SessionInterrupt.new_state_with_limits(limits)?
+}
+
 pub fn SessionInterrupt.new_state_with_limits(
     limits: bfuser.filesystem.SessionLimits,
-) -> std.sync.Shared<std.sync.Mutex<SessionThreadState>> {
-    let workers = limits.worker_count_max
-    let in_flight = limits.in_flight_requests_max
-    assert workers > 0u64
-    assert in_flight > 0u64
-    let state = SessionInterrupt.new_state_with_capacities(workers, in_flight)
-    assert std.sync.Shared.strong_count(state) >= 1
-    state
+) -> std.sync.Shared<std.sync.Mutex<SessionThreadState>>
+    fails { bfuser.filesystem.SessionLimitsError }
+{
+    match limits.validate() {
+        .Ok(()) => interrupt_state_allocate(limits),
+        .Err(error) => fail error,
+    }
 }
 
 pub fn SessionInterrupt.new_state() -> std.sync.Shared<std.sync.Mutex<SessionThreadState>> {
     let limits = bfuser.filesystem.SessionLimits.default()
-    assert limits.worker_count_max > 0u64
-    assert limits.in_flight_requests_max > 0u64
-    let state = SessionInterrupt.new_state_with_limits(limits)
-    assert std.sync.Shared.strong_count(state) >= 1
-    state
+    assert limits.validate().is_ok()
+    interrupt_state_allocate(limits)
 }
 
 pub fn SessionInterrupt.release_state(
@@ -136,22 +130,14 @@ priv fn find_worker_index(
     state: view SessionThreadState,
     worker: u64,
 ) -> Option<u64> {
-    assert state.workers.len() == state.worker_count_max
-    assert state.workers.len() <= std.u64.MAX
-    let index = 0u64
-    while index < state.workers.len() {
-        assert index < state.workers.len()
+    for index in 0..state.workers.len() {
         let slot = state.workers[index]
         if slot.occupied {
             if slot.worker == worker {
-                assert index < state.worker_count_max
-                assert state.workers[index].occupied
                 return .Some(index)
             }
         }
-        index += 1u64
     }
-    assert state.workers.len() == state.worker_count_max
     .None
 }
 
@@ -159,70 +145,43 @@ priv fn allocate_worker_index(
     mut state: SessionThreadState,
     worker: u64,
 ) -> Option<u64> {
-    assert state.workers.len() == state.worker_count_max
-    let index = 0u64
-    while index < state.workers.len() {
-        assert index < state.workers.len()
+    for index in 0..state.workers.len() {
         if !state.workers[index].occupied {
-            assert state.workers[index].active.len() == state.in_flight_requests_max
+            assert state.workers[index].active_count == 0
+            assert state.workers[index].current is .None
             state.workers[index].occupied = true
             state.workers[index].worker = worker
-            state.workers[index].current = .None
-            assert state.workers[index].occupied
-            assert state.workers[index].worker == worker
             return .Some(index)
         }
-        index += 1u64
     }
-    assert state.workers.len() == state.worker_count_max
     .None
 }
 
 priv fn find_active_index(
     active: Vec<ActiveRequest>,
+    worker_index: u64,
     id: bfuser.values.RequestId,
 ) -> Option<u64> {
-    let index = 0u64
-    while index < active.len() {
-        assert index < active.len()
+    for index in 0..active.len() {
         let slot = active[index]
         if slot.occupied {
-            if slot.id == id {
-                assert index < active.len()
-                assert active[index].occupied
-                return .Some(index)
+            if slot.worker_index == worker_index {
+                if slot.id == id {
+                    return .Some(index)
+                }
             }
         }
-        index += 1u64
     }
     .None
 }
 
 priv fn find_free_active_index(active: Vec<ActiveRequest>) -> Option<u64> {
-    let index = 0u64
-    while index < active.len() {
-        assert index < active.len()
+    for index in 0..active.len() {
         if !active[index].occupied {
-            assert index < active.len()
-            assert !active[index].occupied
             return .Some(index)
         }
-        index += 1u64
     }
     .None
-}
-
-priv fn worker_has_active(worker: view WorkerInterruptState) -> bool {
-    let index = 0u64
-    while index < worker.active.len() {
-        assert index < worker.active.len()
-        if worker.active[index].occupied {
-            assert worker.active[index].occupied
-            return true
-        }
-        index += 1u64
-    }
-    false
 }
 
 priv fn session_register_request(
@@ -231,36 +190,30 @@ priv fn session_register_request(
     id: bfuser.values.RequestId,
     cancellable: bool,
 ) -> bool {
-    let found = find_worker_index(state, worker)
-    let index = match found {
+    let .Some(active_index) = find_free_active_index(state.active) else {
+        return false
+    }
+    let worker_index = match find_worker_index(state, worker) {
         .Some(index) => index,
         .None => {
-            let allocated = allocate_worker_index(mut state, worker)
-            let .Some(index) = allocated else {
-                assert allocated is .None
+            let .Some(index) = allocate_worker_index(mut state, worker) else {
                 return false
             }
             index
         },
     }
-    assert index < state.workers.len()
-    assert state.workers[index].occupied
-    let active_slot = find_free_active_index(state.workers[index].active)
-    let .Some(slot) = active_slot else {
-        assert active_slot is .None
-        return false
-    }
-    assert slot < state.workers[index].active.len()
-    state.workers[index].active[slot] = ActiveRequest {
+    assert !state.active[active_index].occupied
+    assert state.workers[worker_index].worker == worker
+    assert state.workers[worker_index].active_count < state.active.len()
+    state.active[active_index] = ActiveRequest {
         occupied: true,
+        worker_index,
         id,
         cancellable,
         cancelled: false,
     }
-    state.workers[index].current = .Some(id)
-    assert state.workers[index].active[slot].occupied
-    assert state.workers[index].active[slot].id == id
-    assert state.workers[index].current == .Some(id)
+    state.workers[worker_index].active_count += 1u64
+    state.workers[worker_index].current = .Some(active_index)
     true
 }
 
@@ -269,60 +222,45 @@ priv fn session_unregister_request(
     worker: u64,
     id: bfuser.values.RequestId,
 ) {
-    let found = find_worker_index(state, worker)
-    let .Some(index) = found else {
-        assert found is .None
+    let .Some(worker_index) = find_worker_index(state, worker) else {
         return
     }
-    assert index < state.workers.len()
-    assert state.workers[index].occupied
-    let active_slot = find_active_index(state.workers[index].active, id)
-    if active_slot is .Some(slot) {
-        assert slot < state.workers[index].active.len()
-        state.workers[index].active[slot] = active_request_empty()
-        assert !state.workers[index].active[slot].occupied
-    } else {
-        assert active_slot is .None
+    let .Some(active_index) = find_active_index(state.active, worker_index, id) else {
+        return
     }
-    if state.workers[index].current is .Some(current) {
-        if current == id {
-            state.workers[index].current = .None
-            assert state.workers[index].current is .None
-        }
+    assert state.active[active_index].worker_index == worker_index
+    assert state.workers[worker_index].active_count > 0
+    state.active[active_index] = active_request_empty()
+    state.workers[worker_index].active_count -= 1u64
+    if state.workers[worker_index].current == .Some(active_index) {
+        state.workers[worker_index].current = .None
     }
-    if !worker_has_active(state.workers[index]) {
-        state.workers[index].occupied = false
-        state.workers[index].current = .None
-        state.workers[index].worker = 0u64
-        assert !state.workers[index].occupied
+    if state.workers[worker_index].active_count == 0 {
+        assert state.workers[worker_index].current is .None
+        state.workers[worker_index] = worker_state_empty()
     }
 }
 
-priv fn worker_slot_is_cancelled(worker: view WorkerInterruptState) -> bool {
-    let current = match worker.current {
-        .Some(current) => current,
-        .None => return false,
-    }
-    let found = find_active_index(worker.active, current)
-    let .Some(index) = found else {
-        assert found is .None
+priv fn worker_is_cancelled(state: view SessionThreadState, worker: u64) -> bool {
+    let .Some(worker_index) = find_worker_index(state, worker) else {
         return false
     }
-    assert index < worker.active.len()
-    assert worker.active[index].occupied
-    assert worker.active[index].id == current
-    worker.active[index].cancelled
+    let .Some(active_index) = state.workers[worker_index].current else {
+        return false
+    }
+    let request = state.active[active_index]
+    assert request.occupied
+    assert request.worker_index == worker_index
+    request.cancelled
 }
 
-priv fn mark_active_cancelled(
-    mut state: SessionThreadState,
-    worker_index: u64,
-    active_index: u64,
-) {
-    assert worker_index < state.workers.len()
-    assert active_index < state.workers[worker_index].active.len()
-    state.workers[worker_index].active[active_index].cancelled = true
-    assert state.workers[worker_index].active[active_index].cancelled
+priv fn interrupt_state_cancelled(
+    state: std.sync.Shared<std.sync.Mutex<SessionThreadState>>,
+) -> bool {
+    let worker = std.tasks.job_id()
+    std.sync.Shared.with_mutex(state, { current =>
+        worker_is_cancelled(current, worker)
+    })
 }
 
 pub layer SessionInterrupt.Live(
@@ -330,123 +268,63 @@ pub layer SessionInterrupt.Live(
 ): SessionInterrupt {
     fn begin(id: bfuser.values.RequestId) -> bool {
         let worker = std.tasks.job_id()
-        let registered = std.sync.Shared.with_mutex(state, { mut current =>
+        std.sync.Shared.with_mutex(state, { mut current =>
             session_register_request(mut current, worker, id, true)
         })
-        assert registered || !registered
-        registered
     }
 
     fn begin_uninterruptible(id: bfuser.values.RequestId) -> bool {
         let worker = std.tasks.job_id()
-        let registered = std.sync.Shared.with_mutex(state, { mut current =>
+        std.sync.Shared.with_mutex(state, { mut current =>
             session_register_request(mut current, worker, id, false)
         })
-        assert registered || !registered
-        registered
     }
 
     fn finish(id: bfuser.values.RequestId) -> () {
         let worker = std.tasks.job_id()
         std.sync.Shared.with_mutex(state, { mut current =>
-            assert current.workers.len() == current.worker_count_max
             session_unregister_request(mut current, worker, id)
         })
     }
 
     fn cancel(id: bfuser.values.RequestId) -> bool {
-        let found = std.sync.Shared.with_mutex(state, { mut current =>
-            assert current.workers.len() == current.worker_count_max
+        std.sync.Shared.with_mutex(state, { mut current =>
             let matched = false
-            let worker_index = 0u64
-            while worker_index < current.workers.len() {
-                assert worker_index < current.workers.len()
-                if current.workers[worker_index].occupied {
-                    let active_index = 0u64
-                    while active_index < current.workers[worker_index].active.len() {
-                        assert active_index < current.workers[worker_index].active.len()
-                        let slot = current.workers[worker_index].active[active_index]
-                        if slot.occupied {
-                            if slot.id == id {
-                                matched = true
-                                if slot.cancellable {
-                                    mark_active_cancelled(
-                                        mut current,
-                                        worker_index,
-                                        active_index,
-                                    )
-                                }
-                            }
+            for index in 0..current.active.len() {
+                let slot = current.active[index]
+                if slot.occupied {
+                    if slot.id == id {
+                        matched = true
+                        if slot.cancellable {
+                            current.active[index].cancelled = true
                         }
-                        active_index += 1u64
                     }
                 }
-                worker_index += 1u64
             }
             matched
         })
-        found
     }
 
     fn cancel_all() -> () {
         std.sync.Shared.with_mutex(state, { mut current =>
-            assert current.workers.len() == current.worker_count_max
-            let worker_index = 0u64
-            while worker_index < current.workers.len() {
-                assert worker_index < current.workers.len()
-                if current.workers[worker_index].occupied {
-                    let active_index = 0u64
-                    while active_index < current.workers[worker_index].active.len() {
-                        assert active_index < current.workers[worker_index].active.len()
-                        if current.workers[worker_index].active[active_index].occupied {
-                            if current.workers[worker_index].active[active_index].cancellable {
-                                mark_active_cancelled(
-                                    mut current,
-                                    worker_index,
-                                    active_index,
-                                )
-                            }
-                        }
-                        active_index += 1u64
+            for index in 0..current.active.len() {
+                if current.active[index].occupied {
+                    if current.active[index].cancellable {
+                        current.active[index].cancelled = true
                     }
                 }
-                worker_index += 1u64
             }
         })
     }
 
     fn is_cancelled() -> bool {
-        let worker = std.tasks.job_id()
-        let cancelled = std.sync.Shared.with_mutex(state, { current =>
-            assert current.workers.len() == current.worker_count_max
-            let found = find_worker_index(current, worker)
-            match found {
-                .Some(index) => worker_slot_is_cancelled(current.workers[index]),
-                .None => false,
-            }
-        })
-        if cancelled {
-            assert cancelled
-        } else {
-            assert !cancelled
-        }
-        cancelled
+        interrupt_state_cancelled(state)
     }
 
     fn check() -> () fails { bfuser.errno.Errno } {
-        let worker = std.tasks.job_id()
-        let cancelled = std.sync.Shared.with_mutex(state, { current =>
-            let found = find_worker_index(current, worker)
-            match found {
-                .Some(index) => worker_slot_is_cancelled(current.workers[index]),
-                .None => false,
-            }
-        })
-        if cancelled {
-            assert cancelled
+        if interrupt_state_cancelled(state) {
             fail bfuser.errno.Errno.EINTR
         }
-        assert !cancelled
     }
 }
 
@@ -485,47 +363,39 @@ pub layer SyncFilesystem.SessionThread: SyncFilesystem needs {
         bfuser.filesystem.Filesystem.destroy()
     }
     fn interrupt(
-        req: bfuser.filesystem.RequestContext,
+        _request: bfuser.filesystem.RequestContext,
         target: bfuser.values.RequestId,
     ) -> () fails { bfuser.errno.Errno } {
-        let _ = req
-        if !SessionInterrupt.cancel(target) { fail bfuser.errno.Errno.EAGAIN }
-        assert target.value <= std.u64.MAX
-        ()
+        if !SessionInterrupt.cancel(target) {
+            fail bfuser.errno.Errno.EAGAIN
+        }
     }
     fn forget(
-        req: bfuser.filesystem.RequestContext,
+        request: bfuser.filesystem.RequestContext,
         node: bfuser.filesystem.Forget,
     ) -> () {
-        assert node.lookups <= std.u64.MAX
-        bfuser.filesystem.Filesystem.forget(req, node)
+        bfuser.filesystem.Filesystem.forget(request, node)
     }
     fn batch_forget(
-        req: bfuser.filesystem.RequestContext,
+        request: bfuser.filesystem.RequestContext,
         nodes: [bfuser.filesystem.Forget],
     ) -> () {
-        assert nodes.len() <= std.u64.MAX
-        bfuser.filesystem.Filesystem.batch_forget(req, nodes)
+        bfuser.filesystem.Filesystem.batch_forget(request, nodes)
     }
     fn lookup(
-        req: bfuser.filesystem.RequestContext,
+        request: bfuser.filesystem.RequestContext,
         parent: bfuser.values.INodeNo,
         name: [u8],
         move reply: Reply<bfuser.filesystem.EntryReply>,
     ) -> () {
-        let begun = SessionInterrupt.begin(req.id)
-        if !begun {
+        if !SessionInterrupt.begin(request.id) {
             let errored = reply.error(bfuser.errno.Errno.EIO)
             assert errored
             return
         }
         let result: Result<bfuser.filesystem.EntryReply, bfuser.errno.Errno> =
-            try bfuser.filesystem.Filesystem.lookup(
-                req,
-                parent,
-                name,
-            )
-        SessionInterrupt.finish(req.id)
+            try bfuser.filesystem.Filesystem.lookup(request, parent, name)
+        SessionInterrupt.finish(request.id)
         reply.settle(move result)
     }
     fn getattr(

@@ -26,6 +26,7 @@ pub enum InterruptDecision {
     PassOn(InterruptNotice),
     Held,
     AnswerEnosys(bfuser.values.RequestId, u64),
+    AnswerAgain(bfuser.values.RequestId, u64),
     Dropped,
 }
 
@@ -70,6 +71,7 @@ priv struct ParkedSlot {
     occupied: bool,
     notice: InterruptNotice,
     at_ns: u64,
+    route: u64 = 0,
 }
 
 @derive(Copy)
@@ -82,7 +84,6 @@ priv struct InterruptState {
     tracked: Vec<TrackedSlot>,
     parked: Vec<ParkedSlot>,
     dispatching: Vec<DispatchSlot>,
-    supported: bool,
     unsupported: bool,
     off: bool,
     ended: bool,
@@ -164,7 +165,6 @@ pub fn InterruptTracker.new_with_limits(
             tracked,
             parked,
             dispatching,
-            supported: false,
             unsupported: false,
             off: false,
             ended: false,
@@ -458,12 +458,13 @@ pub fn InterruptTracker.begin_dispatch(
             assert state.off
             return InterruptDispatchDecision { tracked: false, early_retry_at: .None }
         }
-        expire_parked(mut state, now_ns)
         let existing = find_tracked_slot(state, id.value)
-        let slot: Option<u64> = match existing {
-            .Some(index) => .Some(index),
-            .None => find_free_tracked_slot(state),
+        if existing is .Some(index) {
+            // A repeated dispatch cannot replace state for the original callback.
+            let _ = index
+            return InterruptDispatchDecision { tracked: false, early_retry_at: .None }
         }
+        let slot = find_free_tracked_slot(state)
         let .Some(index) = slot else {
             assert existing is .None
             assert find_free_tracked_slot(state) is .None
@@ -488,65 +489,63 @@ pub fn InterruptTracker.begin_dispatch(
     })
 }
 
-priv fn expire_parked(mut state: InterruptState, now_ns: u64) {
-    assert state.tracked.len() == state.dispatching.len()
-    for index in 0..state.parked.len() {
-        let slot = state.parked[index]
-        if slot.occupied {
-            if now_ns >= slot.at_ns {
-                let elapsed_ns = now_ns - slot.at_ns
-                if elapsed_ns > INTERRUPT_PARKED_FOR_NS {
-                    if find_dispatching_slot(state, slot.notice.target.value) is .None {
-                        clear_parked_slot(mut state, index)
-                    }
-                }
-            }
-        }
-    }
-    assert state.tracked.len() == state.dispatching.len()
+priv fn parked_deadline(at_ns: u64) -> u64 {
+    std.num.min(at_ns, std.u64.MAX - INTERRUPT_PARKED_FOR_NS) + INTERRUPT_PARKED_FOR_NS
 }
 
-priv fn evict_parked(mut state: InterruptState) -> Option<u64> {
-    assert state.tracked.len() == state.dispatching.len()
-    for index in 0..state.parked.len() {
-        let slot = state.parked[index]
-        if slot.occupied {
-            if find_dispatching_slot(state, slot.notice.target.value) is .None {
-                assert index < state.parked.len()
+/// Remove one expired early interrupt so the session can ask the kernel to retry it.
+/// A request already awaiting dispatch still owns any parked notice for its ID.
+pub fn InterruptTracker.take_expired(
+    tracker: InterruptTracker,
+    now_ns: u64,
+) -> Option<(bfuser.values.RequestId, u64)> {
+    std.sync.Shared.with_mutex(tracker.state, { mut state =>
+        for index in 0..state.parked.len() {
+            let slot = state.parked[index]
+            if slot.occupied && parked_deadline(slot.at_ns) <= now_ns &&
+                find_dispatching_slot(state, slot.notice.target.value) is .None {
                 clear_parked_slot(mut state, index)
-                assert !state.parked[index].occupied
-                return .Some(index)
+                return .Some((slot.notice.context.id, slot.route))
             }
         }
+        .None
+    })
+}
+
+priv fn find_next_parked_at(state: view InterruptState) -> Option<u64> {
+    let earliest: Option<u64> = .None
+    for index in 0..state.parked.len() {
+        let slot = state.parked[index]
+        if slot.occupied && find_dispatching_slot(state, slot.notice.target.value) is .None {
+            let deadline = parked_deadline(slot.at_ns)
+            earliest = .Some(std.num.min(earliest ?? deadline, deadline))
+        }
     }
-    assert state.tracked.len() == state.dispatching.len()
-    .None
+    earliest
 }
 
 priv fn park_interrupt(
     mut state: InterruptState,
     notice: InterruptNotice,
     now_ns: u64,
-) -> bool {
-    let free = find_free_parked_slot(state)
-    if free is .Some(index) {
-        assert index < state.parked.len()
-        state.parked[index] = ParkedSlot { occupied: true, notice, at_ns: now_ns }
-        assert state.parked[index].occupied
-        assert state.parked[index].notice.target == notice.target
-        return true
+) -> InterruptDecision {
+    let route = std.tasks.job_id()
+    if find_parked_target(state, notice.target.value) is .Some(index) {
+        // A replay of the held request has no separate reply. A distinct request
+        // for the same target must retry rather than displace the held notice.
+        if state.parked[index].notice.context.id == notice.context.id {
+            return .Held
+        }
+        return .AnswerAgain(notice.context.id, route)
     }
-    let evicted = evict_parked(mut state)
-    if evicted is .Some(index) {
-        assert index < state.parked.len()
-        assert !state.parked[index].occupied
-        state.parked[index] = ParkedSlot { occupied: true, notice, at_ns: now_ns }
-        assert state.parked[index].occupied
-        assert state.parked[index].at_ns == now_ns
-        return true
+    // Keep ownership of every accepted notice until dispatch or expiry.
+    let .Some(index) = find_free_parked_slot(state) else {
+        return .AnswerAgain(notice.context.id, route)
     }
-    assert evicted is .None
-    false
+    state.parked[index] = ParkedSlot { occupied: true, notice, at_ns: now_ns, route }
+    assert state.parked[index].occupied
+    assert state.parked[index].notice == notice
+    .Held
 }
 
 priv fn install_tracked_interrupt(
@@ -600,8 +599,9 @@ priv fn answer_enosys_decision(
 }
 
 /// Deliver an interrupt decoded for `target`. The caller passes on a `PassOn` notice to the
-/// filesystem; `Held` waits for dispatch, `AnswerEnosys` answers the interrupt request when
-/// the filesystem has disabled interrupts, and `Dropped` has no effect.
+/// filesystem; `Held` waits for dispatch. `AnswerAgain` asks the kernel to retry a notice
+/// that could not be parked. `AnswerEnosys` answers when interrupts are disabled.
+/// `Dropped` has no effect.
 pub fn InterruptTracker.on_interrupt(
     tracker: InterruptTracker,
     notice: InterruptNotice,
@@ -626,14 +626,7 @@ pub fn InterruptTracker.on_interrupt(
             install_tracked_interrupt(mut state, index, notice)
             return InterruptDecision.PassOn(notice)
         }
-        expire_parked(mut state, now_ns)
-        let parked = park_interrupt(mut state, notice, now_ns)
-        if parked {
-            assert parked
-            return InterruptDecision.Held
-        }
-        assert !parked
-        InterruptDecision.Dropped
+        park_interrupt(mut state, notice, now_ns)
     })
 }
 
@@ -678,7 +671,7 @@ priv fn find_due_index(state: view InterruptState, now_ns: u64) -> Option<u64> {
             if interrupt is .Some(pending) {
                 if pending.retry_at is .Some(at) {
                     if at <= now_ns {
-                        if at < best_at {
+                        if best.is_none() || at < best_at {
                             best_at = at
                             best = .Some(index)
                         }
@@ -751,7 +744,7 @@ priv fn find_next_retry_at(state: view InterruptState) -> Option<u64> {
             let interrupt = state.tracked[index].interrupt
             if interrupt is .Some(pending) {
                 if pending.retry_at is .Some(at) {
-                    if at < best_at {
+                    if best.is_none() || at < best_at {
                         best_at = at
                         best = .Some(at)
                     }
@@ -768,25 +761,19 @@ priv fn find_next_retry_at(state: view InterruptState) -> Option<u64> {
     .None
 }
 
-/// Earliest scheduled retry time among tracked interrupts, if any. The serve loop uses
-/// this to choose a timed-receive deadline instead of blocking past a due retry.
-pub fn InterruptTracker.next_retry_at(
-    tracker: InterruptTracker,
-    now_ns: u64,
-) -> Option<u64> {
-    let _ = now_ns
+/// Earliest tracked retry or parked expiry, if any. The serve loop uses this to choose
+/// a timed-receive deadline.
+pub fn InterruptTracker.next_retry_at(tracker: InterruptTracker, _now_ns: u64) -> Option<u64> {
     std.sync.Shared.with_mutex(tracker.state, { state =>
+        let parked = find_next_parked_at(state)
         if interrupts_inactive(state) {
-            assert interrupts_inactive(state)
-            return .None
+            return parked
         }
-        let retry = find_next_retry_at(state)
-        if retry is .Some(at) {
-            assert at <= u64.MAX
-            return .Some(at)
+        match (parked, find_next_retry_at(state)) {
+            (.Some(expiry), .Some(retry)) => .Some(std.num.min(expiry, retry)),
+            (.None, retry) => retry,
+            (expiry, .None) => expiry,
         }
-        assert retry is .None
-        .None
     })
 }
 
@@ -813,8 +800,6 @@ priv fn complete_again(
     notice: InterruptNotice,
     now_ns: u64,
 ) -> InterruptFollowup {
-    state.supported = true
-    assert state.supported
     let found = find_tracked_slot(state, notice.target.value)
     let .Some(index) = found else {
         assert found is .None
@@ -834,7 +819,7 @@ priv fn complete_again(
         return InterruptFollowup.RetryScheduled(at)
     }
     assert pending.delay_ns <= INTERRUPT_AGAIN_MAX_NS
-    let retry_at = now_ns + pending.delay_ns
+    let retry_at = std.num.min(now_ns, std.u64.MAX - pending.delay_ns) + pending.delay_ns
     assert retry_at >= now_ns
     let next_delay = std.num.min(pending.delay_ns * 2, INTERRUPT_AGAIN_MAX_NS)
     assert next_delay <= INTERRUPT_AGAIN_MAX_NS
@@ -861,8 +846,6 @@ priv fn complete_accepted(
     mut state: InterruptState,
     notice: InterruptNotice,
 ) -> InterruptFollowup {
-    state.supported = true
-    assert state.supported
     let found = find_tracked_slot(state, notice.target.value)
     let .Some(index) = found else {
         assert found is .None

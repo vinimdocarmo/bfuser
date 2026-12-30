@@ -68,17 +68,78 @@ test "data reply sends bytes or vectored slices" {
     ]
 }
 
-test "data reply folds more than the writev limit into one payload" {
+test "data reply coalesces only the tail needed to meet the writev limit" {
     let kept: Vec<Vec<u8>> = []
     for _ in 0..1023u64 { kept.push([1]) }
     let frame = bfuser.protocol.encode_response(id(1), .Data(.Vectored(move kept)))?
     assert frame.parts.len() == 1024
     assert frame.total_len == 16 + 1023
     let segments: Vec<Vec<u8>> = []
-    for i in 0..1024u64 { segments.push([i.to_u8()]) }
+    for i in 0..1024u64 {
+        segments.push([])
+        segments.push([i.to_u8()])
+    }
     let folded = bfuser.protocol.encode_response(id(1), .Data(.Vectored(move segments)))?
-    assert folded.parts.len() == 2
+    assert folded.parts.len() == 1024
     assert folded.total_len == 16 + 1024
+    for i in 0..1022u64 { assert folded.parts[i + 1] == [i.to_u8()] }
+    assert folded.parts[1023] == [254, 255]
+}
+
+priv const LARGE_READ_TAIL_BYTES: u64 = 65_537
+
+priv fn large_read_tail_response() -> bfuser.protocol.Response {
+    let segments: Vec<Vec<u8>> = Vec.with_capacity(1024)
+    for _ in 0..1022u64 { segments.push([1]) }
+    let first = std.bytes.Bytes.zeroed(32_768).into_vec()
+    first[32_767] = 0x11
+    let second = std.bytes.Bytes.zeroed(LARGE_READ_TAIL_BYTES - 32_768).into_vec()
+    second[0] = 0x22
+    segments.push(move first)
+    segments.push(move second)
+    .Data(.Vectored(move segments))
+}
+
+@budget(max_heap_allocs: 0)
+priv fn encode_large_read_tail(
+    mut scratch: bfuser.protocol.EncodeScratch,
+    response: bfuser.protocol.Response,
+) -> bfuser.protocol.EncodedFrame from { scratch, response } fails { bfuser.protocol.EncodeError } {
+    bfuser.protocol.encode_response_scratch(mut scratch, id(1), response)?
+}
+
+test "read coalescing uses preallocated scratch for tails larger than 64 KiB" {
+    let response = large_read_tail_response()
+    let scratch = bfuser.protocol.EncodeScratch.new()
+    let frame = encode_large_read_tail(mut scratch, response)?
+    assert frame.part_count() == 1024
+    assert frame.total_len.to_u64() == 16 + 1022 + LARGE_READ_TAIL_BYTES
+    assert frame.parts()[1022] == [1]
+    let tail = frame.parts()[1023]
+    assert tail.len() == LARGE_READ_TAIL_BYTES
+    assert tail[32_767..32_769] == [0x11, 0x22]
+
+    let owned = bfuser.protocol.encode_response(id(1), move response)?
+    assert owned.parts.len() == 1024
+    assert owned.total_len.to_u64() == 16 + 1022 + LARGE_READ_TAIL_BYTES
+    assert owned.parts[1023][32_767..32_769] == [0x11, 0x22]
+}
+
+test "read coalescing rejects a tail one byte over the session limit" {
+    let response = large_read_tail_response()
+    let limits = bfuser.filesystem.SessionLimits {
+        request_bytes_max: LARGE_READ_TAIL_BYTES - 1,
+        ..bfuser.filesystem.SessionLimits.default()
+    }
+    let small = bfuser.protocol.EncodeScratch.from_limits(limits)
+    assert (try encode_large_read_tail(mut small, response)).err() ==
+        .Some(bfuser.protocol.EncodeError.MessageTooLarge)
+    let exact = bfuser.protocol.EncodeScratch.from_limits(bfuser.filesystem.SessionLimits {
+        request_bytes_max: LARGE_READ_TAIL_BYTES,
+        ..limits
+    })
+    let frame = encode_large_read_tail(mut exact, response)?
+    assert frame.parts()[1023].len() == LARGE_READ_TAIL_BYTES
 }
 
 test "entry and attr replies match the Linux wire layout" {
@@ -1934,6 +1995,55 @@ test "decode scratch capacity saturation returns typed errors" {
         .Some(bfuser.protocol.RequestError.TooManyGroups)
 }
 
+test "portable decode workspace handles large forget and group requests without allocating" {
+    let batch_count = 4097u64
+    let batch = std.bytes.Bytes.with_capacity(8 + batch_count * 16)
+    batch.push_u32_le(batch_count.to_u32())
+    batch.push_u32_le(0)
+    for index in 0..batch_count {
+        batch.push_u64_le(index + 2)
+        batch.push_u64_le(index + 1)
+    }
+    let batch_frame = frame(42, 1, 0, batch.view_of())
+
+    let gids: Vec<u32> = Vec.with_capacity(257)
+    for index in 0..257u32 { gids.push(2000 + index) }
+    let groups = groups_extension(gids.view_of())
+    let args = std.bytes.Bytes.with_capacity(10 + groups.len())
+    args.push_u32_le(0o755)
+    args.push_u32_le(0)
+    args.push_bytes([0x64, 0])
+    args.push_bytes(groups.view_of())
+    let extlen = (groups.len() / 8).to_u16()
+    let mkdir_frame = frame_full(9, 2, 5, 1000, 1001, 42, extlen, args.view_of())
+
+    let workspace = bfuser.protocol.DecodeWorkspace.for_request_bytes(batch_frame.len())
+    let available: Option<bfuser.protocol.DecodeWorkspace> = .Some(move workspace)
+    let slot = Shared.new_mutex(move available)
+    defer Shared.release_mutex(move slot)
+    let .Some(storage) = Shared.with_mutex(slot, { mut value =>
+        std.mem.take(mut value)
+    }) else { assert false; return }
+
+    let flags = bfuser.flags.InitFlags.empty()
+    let before = std.perf.heap_allocs()
+    let scratch = bfuser.protocol.DecodeScratch.from_workspace(move storage)
+    let parsed = bfuser.protocol.parse_request_view(batch_frame, flags, mut scratch)?
+    let .BatchForget { nodes } = parsed.operation else { assert false; return }
+    assert nodes.len() == batch_count
+    assert nodes[0].ino.value == 2
+    assert nodes[batch_count - 1].ino.value == batch_count + 1
+    assert nodes[batch_count - 1].lookups == batch_count
+    let scratch = bfuser.protocol.DecodeScratch.from_workspace(scratch.into_workspace())
+    let parsed = bfuser.protocol.parse_request_view(mkdir_frame, flags, mut scratch)?
+    let .MkDir { creation, .. } = parsed.operation else { assert false; return }
+    assert creation.owner.supplementary_gid == .Some(2000)
+    let storage = scratch.into_workspace()
+    let after = std.perf.heap_allocs()
+    assert before == after
+    Shared.with_mutex(slot, { mut value => value = .Some(move storage) })
+}
+
 test "bounded notification encode rejects payloads that exceed the output capacity" {
     let data: Vec<u8> = []
     for i in 0..300u64 { data.push(i.to_u8()) }
@@ -1945,4 +2055,73 @@ test "bounded notification encode rejects payloads that exceed the output capaci
     let out: [u8; 320] = [0; 320]
     assert (try bfuser.protocol.encode_notification_view_flat(view, mut out)).err() ==
         .Some(bfuser.protocol.EncodeError.MessageTooLarge)
+}
+
+priv fn assert_notification_exact_fit(
+    view: bfuser.protocol.NotificationView,
+    total: u64,
+    scratch_len: u64,
+    code: u32,
+) -> Vec<u8> fails { bfuser.protocol.EncodeError } {
+    let flat_out: [u8; 48] = [0xaa; 48]
+    let part_out: [u8; 48] = [0xbb; 48]
+    let expected_error: Option<bfuser.protocol.EncodeError> = .Some(.MessageTooLarge)
+    let payload_len = total - 16
+    let flat = try bfuser.protocol.encode_notification_view_flat(view, mut flat_out[0..total - 1])
+    assert flat.err() == expected_error
+    let short = try bfuser.protocol.encode_notification_view_parts(
+        view, payload_len, mut part_out[0..scratch_len - 1],
+    )
+    assert short.err() == expected_error
+    if payload_len > 0 {
+        let limited = try bfuser.protocol.encode_notification_view_parts(
+            view, payload_len - 1, mut part_out[0..scratch_len],
+        )
+        assert limited.err() == expected_error
+    }
+    assert bfuser.protocol.encode_notification_view_flat(view, mut flat_out[0..total])? == total
+    let parts = bfuser.protocol.encode_notification_view_parts(
+        view, payload_len, mut part_out[0..scratch_len],
+    )?
+    let bytes = parts.to_bytes()
+    assert parts.total_len.to_u64() == total
+    assert bytes == flat_out[0..total]
+    assert std.bytes.load_u32_le(bytes, 4) == code
+    assert std.bytes.load_u64_le(bytes, 8) == 0
+    bytes
+}
+
+test "flat and vectored notifications accept exact-fit scratch and append one name NUL" {
+    let parent = bfuser.values.INodeNo { value: 66 }
+    let child = bfuser.values.INodeNo { value: 67 }
+    let name: Vec<u8> = [0x61, 0x62, 0xff]
+    let entry = assert_notification_exact_fit(
+        .InvalidateEntry { parent, name: name.view_of() }, 36, 33, 3,
+    )?
+    assert std.bytes.load_u32_le(entry, 24) == 3
+    assert entry[32..36] == [0x61, 0x62, 0xff, 0]
+    let expire = assert_notification_exact_fit(
+        .ExpireEntry { parent, name: name.view_of() }, 36, 33, 3,
+    )?
+    assert std.bytes.load_u32_le(expire, 28) == 1
+    assert expire[32..36] == [0x61, 0x62, 0xff, 0]
+    let deleted = assert_notification_exact_fit(
+        .Delete { parent, child, name: name.view_of() }, 44, 41, 6,
+    )?
+    assert std.bytes.load_u32_le(deleted, 32) == 3
+    assert deleted[40..44] == [0x61, 0x62, 0xff, 0]
+    let store = assert_notification_exact_fit(
+        .Store { ino: parent, offset: 0, data: name.view_of() }, 43, 40, 4,
+    )?
+    assert store[40..43] == [0x61, 0x62, 0xff]
+    let _ = assert_notification_exact_fit(
+        .Poll(bfuser.filesystem.PollHandle { value: 1 }), 24, 24, 1,
+    )?
+    let _ = assert_notification_exact_fit(
+        .InvalidateInode { ino: parent, offset: 0, length: -1 }, 40, 40, 2,
+    )?
+    let _ = assert_notification_exact_fit(.Resend, 16, 16, 7)?
+    let _ = assert_notification_exact_fit(.IncEpoch, 16, 16, 8)?
+    let nodes: [bfuser.values.INodeNo; 2] = [parent, child]
+    let _ = assert_notification_exact_fit(.Prune(nodes[0..2]), 48, 48, 9)?
 }

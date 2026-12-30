@@ -1023,7 +1023,9 @@ priv fn mn_security_dispatch_no_alloc(
 test "borrowed dispatch of creation and symlink security contexts allocates nothing" {
     let session = Session.new_with_owner(600, 1000)
     defer session.release()
-    provide { SyncFilesystem.Default } {
+    let init_link = MemoryConnection.new()
+    defer init_link.release()
+    provide { SyncFilesystem.Default, Connection.Memory(init_link.state()), std.sys.Stdio.Null } {
         let step = Session.handshake_frame(
             session,
             mn_security_init_frame(601),
@@ -1034,6 +1036,7 @@ test "borrowed dispatch of creation and symlink security contexts allocates noth
             },
         )?
         assert step == .Ready
+        assert Session.flush_replies(session).sent == 1
     }
     let frames = mn_security_frames()
     let scratch = bfuser.protocol.DecodeScratch.new()

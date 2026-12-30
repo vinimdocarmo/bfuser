@@ -24,6 +24,7 @@ pub enum ReplyOutcome {
     Init(bfuser.filesystem.KernelConfig),
     InitVersionOnly(bfuser.values.Version),
     InitUnsupported,
+    InterruptEnosys,
 }
 
 /// A completed reply waiting for the session to encode and send it.
@@ -44,11 +45,7 @@ pub struct ReplyMeta {
 
 /// Explicit default metadata for a reply without deferred-encoding options.
 pub fn ReplyMeta.none() -> ReplyMeta {
-    let meta = ReplyMeta { directory_size: 0, copy_wide: false, route: 0 }
-    assert meta.directory_size == 0
-    assert !meta.copy_wide
-    assert meta.route == 0
-    meta
+    ReplyMeta {}
 }
 
 /// Operational backpressure returned when every deferred-reply slot is occupied.
@@ -260,13 +257,11 @@ pub linear struct ReplyOutbox {
 }
 
 pub fn ReplyOutbox.new_with_limits(limits: bfuser.filesystem.SessionLimits) -> ReplyOutbox {
-    let capacity = limits.deferred_replies_max
-    assert capacity > 0u64
-    let pool = reply_pool_new(capacity)
-    assert pool.capacity == capacity
-    let outbox = ReplyOutbox { state: std.sync.Shared.new_mutex(pool) }
-    assert std.sync.Shared.strong_count(outbox.state) == 1
-    outbox
+    ReplyOutbox.with_capacity(limits.deferred_replies_max)
+}
+
+pub fn ReplyOutbox.with_capacity(capacity: u64) -> ReplyOutbox {
+    ReplyOutbox { state: std.sync.Shared.new_mutex(reply_pool_new(capacity)) }
 }
 
 pub fn ReplyOutbox.new() -> ReplyOutbox {
@@ -355,13 +350,7 @@ pub fn ReplyOutbox.try_reply_with_meta<T>(
     }
     assert full_meta.route == route
     let acquired = std.sync.Shared.with_mutex(outbox.state, { mut pool =>
-        let attempt = reply_pool_acquire(mut pool, id, full_meta)
-        if attempt is .Some(_) {
-        assert attempt is .Some(_)
-    } else {
-        assert attempt is .None
-    }
-        attempt
+        reply_pool_acquire(mut pool, id, full_meta)
     })
     match acquired {
         .Some(values) => {
@@ -559,13 +548,35 @@ pub linear struct Reply<T> {
 }
 
 pub fn Reply.id<T>(reply: Reply<T>) -> bfuser.values.RequestId {
-    assert reply.id == reply.id
-    assert reply.generation > 0u64
     reply.id
 }
 
 pub fn Reply.complete<T: ReplyPayload>(move reply: Reply<T>, move value: T) -> bool {
     reply.finish(value.into_outcome())
+}
+
+/// Send entries already serialized into caller-owned scratch without copying their bytes.
+pub fn Reply.complete_directory_scratch(
+    move reply: Reply<bfuser.filesystem.DirectoryReply>,
+    move scratch: bfuser.filesystem.DirectoryScratch,
+) -> bool {
+    let data = scratch.into_data_reply(reply.meta.directory_size, false)
+    match move data {
+        .Ok(value) => reply.finish(ReplyOutcome.Data(move value)),
+        .Err(error) => reply.error(error),
+    }
+}
+
+/// Send attributed entries already serialized into caller-owned directory-plus scratch.
+pub fn Reply.complete_directory_plus_scratch(
+    move reply: Reply<bfuser.filesystem.DirectoryPlusReply>,
+    move scratch: bfuser.filesystem.DirectoryScratch,
+) -> bool {
+    let data = scratch.into_data_reply(reply.meta.directory_size, true)
+    match move data {
+        .Ok(value) => reply.finish(ReplyOutcome.Data(move value)),
+        .Err(error) => reply.error(error),
+    }
 }
 
 pub fn Reply.error<T>(move reply: Reply<T>, error: bfuser.errno.Errno) -> bool {

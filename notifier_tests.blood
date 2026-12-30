@@ -77,10 +77,7 @@ priv fn assert_reply_frame(
     assert actual.unique == expected.unique
     assert actual.error == expected.error
     assert actual.total_len == expected.total_len
-    assert actual.parts.len() == expected.parts.len()
-    for i in 0..actual.parts.len() {
-        assert actual.parts[i] == expected.parts[i]
-    }
+    assert actual.to_bytes() == expected.to_bytes()
 }
 
 priv fn notifier_init_frame(
@@ -425,9 +422,15 @@ test "connection notifier sends every notification frame through Connection with
     assert_reply_frame(sent[8], bfuser.protocol.encode_notification(.Resend)?)
     assert_reply_frame(sent[9], bfuser.protocol.encode_notification(.Poll(handle))?)
 
-    // Payload-bearing notifications stay header plus payload parts, not one flattened part.
+    // Name and STORE bytes each get a separate borrowed iovec.
     assert sent[0].parts.len() == 2
-    assert sent[3].parts.len() == 2
+    assert sent[1].parts.len() == 4
+    assert sent[1].parts[2] == name
+    assert sent[1].parts[3] == [0]
+    assert sent[3].parts.len() == 3
+    assert sent[3].parts[2] == data
+    assert sent[4].parts.len() == 4
+    assert sent[5].parts.len() == 4
     assert sent[7].parts.len() == 2
 }
 
@@ -521,6 +524,11 @@ test "notifier metadata from a negotiated session uses the kernel offer and offe
         assert step == .Ready
     }
 
+    assert Notifier.from_session(session) is .None
+    provide { bfuser.session.Connection.Memory(link.state()), std.sys.Stdio.Null } {
+        assert bfuser.session.Session.flush_replies(session).sent == 1
+    }
+
     let negotiated = bfuser.session.Session.negotiated(session)
     let .Some(view) = negotiated else { assert false; return }
     assert !view.negotiated.contains(bfuser.flags.InitFlags.FUSE_HAS_EXPIRE_ONLY)
@@ -542,10 +550,43 @@ test "notifier metadata from a negotiated session uses the kernel offer and offe
     }
 
     let sent = link.sent_frames()
-    assert sent.len() == 3
-    assert_reply_frame(sent[0], bfuser.protocol.encode_notification(.ExpireEntry { parent: root, name: name.clone() })?)
-    assert_reply_frame(sent[1], bfuser.protocol.encode_notification(.Resend)?)
-    assert_reply_frame(sent[2], bfuser.protocol.encode_notification(.IncEpoch)?)
+    assert sent.len() == 4
+    assert sent[0].unique.value == 700
+    assert_reply_frame(sent[1], bfuser.protocol.encode_notification(.ExpireEntry { parent: root, name: name.clone() })?)
+    assert_reply_frame(sent[2], bfuser.protocol.encode_notification(.Resend)?)
+    assert_reply_frame(sent[3], bfuser.protocol.encode_notification(.IncEpoch)?)
+}
+
+test "session notifier enforces the configured connection payload budget" {
+    let link = bfuser.session.MemoryConnection.new()
+    defer link.release()
+    let limits = bfuser.filesystem.SessionLimits {
+        notification_bytes_max: 288,
+        ..bfuser.filesystem.SessionLimits.default()
+    }
+    let session = bfuser.session.Session.new_with_owner_limits(71, 1000, limits)?
+    defer session.release()
+    provide { bfuser.session.SyncFilesystem.Default } {
+        let step = bfuser.session.Session.handshake_frame(
+            session,
+            notifier_init_frame(701, 7, 47, bfuser.flags.InitFlags.empty()),
+            notifier_init_options(),
+        )?
+        assert step == .Ready
+    }
+    provide { bfuser.session.Connection.Memory(link.state()), std.sys.Stdio.Null } {
+        assert bfuser.session.Session.flush_replies(session).sent == 1
+        let .Some(notifier) = Notifier.from_session(session) else { assert false; return }
+        let data: [u8; 265] = [0xaa; 265]
+        let ino = bfuser.values.INodeNo.ROOT
+        Notifier.store_connection(notifier, ino, 0, data[0..264])?
+        let refused = try Notifier.store_connection(notifier, ino, 0, data[0..265])
+        assert refused.err() == .Some(NotifierError.Encode(.MessageTooLarge))
+    }
+    let sent = link.sent_frames()
+    assert sent.len() == 2
+    assert sent[1].total_len == 304
+    assert sent[1].parts[2].len() == 264
 }
 
 priv fn send_frame_nonempty(bytes: [u8]) -> Result<(), std.sys.IoError> {

@@ -6,11 +6,9 @@ The authoritative guide is docs/tigerstyle.md. Mechanical checks:
 * line length <= 100 columns (all targets);
 * function length <= 70 lines, measured from the line declaring ``fn`` (or the
   C return-type/declaration line) through the closing ``}`` line inclusive;
-* no direct recursion;
-* explicit loop bounds: ``for`` loops and bounded ``while`` conditions pass;
-  bare ``loop {`` and constant-true ``while`` loops (``while true`` in Blood,
-  ``while (1)``/``while (true)``/``for (;;)`` in C) must carry both a counter
-  increment and an explicit bound comparison guarded by ``assert`` or ``break``;
+* no direct recursion or statically named same-file call cycles;
+* explicit loop bounds: bare loops and predicate-only conditions need a
+  persistent counter that advances toward an ``assert`` or ``break`` bound;
 * no ``/* */`` block comments in ``.blood`` files (Blood accepts only ``//``
   and ``///``).
 
@@ -23,12 +21,14 @@ from __future__ import annotations
 
 import argparse
 import bisect
+import re
 import subprocess
 import sys
 import tempfile
+from collections import Counter
 from dataclasses import dataclass
 from pathlib import Path
-from typing import List, Optional, Sequence, Tuple
+from typing import Dict, Iterator, List, Optional, Sequence, Set, Tuple
 
 MAX_FUNCTION_LINES = 70
 MAX_LINE_COLUMNS = 100
@@ -49,6 +49,9 @@ BLOOD_SYMBOLS = (
     "*=",
     "/=",
     "%=",
+    "&=",
+    "|=",
+    "^=",
     "&&",
     "||",
     "<<",
@@ -125,15 +128,21 @@ class Token:
 
 @dataclass
 class BloodFunction:
+    namespace: Tuple[str, ...]
     name_parts: Tuple[str, ...]
     first_param: Optional[str]
     fn_token: Token
     body_tokens: List[Token]
     end_line: int
+    top_level: bool
 
     @property
     def name(self) -> str:
         return ".".join(self.name_parts)
+
+    @property
+    def qualified_name(self) -> Tuple[str, ...]:
+        return (*self.namespace, *self.name_parts)
 
 
 @dataclass
@@ -426,102 +435,185 @@ def find_loop_body_open(tokens: Sequence[Token], start: int) -> Optional[int]:
     return None
 
 
-def is_constant_true(tokens: Sequence[Token]) -> bool:
-    stripped = strip_outer_parens(tokens)
-    if len(stripped) != 1:
+def top_level_indices(tokens: Sequence[Token]) -> Iterator[int]:
+    depth = 0
+    for index, token in enumerate(tokens):
+        if token.text in (")", "]", "}"):
+            depth -= 1
+        if depth == 0:
+            yield index
+        if token.text in ("(", "[", "{"):
+            depth += 1
+
+
+ORDERED_COMPARISONS = {"<", "<=", ">", ">="}
+WRITES = {"=", "+=", "-=", "*=", "/=", "%=", "&=", "|=", "^=", "<<=", ">>=", "++", "--"}
+POSITIVE_STEP = re.compile(r"[1-9][0-9_]*(?:[uUlL]+|[ui](?:8|16|32|64|128))?")
+BOOLEAN_LITERALS = {"true", "false", "TRUE", "FALSE"}
+
+
+def has_header_bound(tokens: Sequence[Token]) -> bool:
+    """Recognize a visible comparison on each alternative path through the condition."""
+    condition = strip_outer_parens(tokens)
+    if len(condition) == 1 and condition[0].text in ("0", "false", "FALSE"):
+        return True
+    alternatives = split_top_level(condition, "||")
+    if len(alternatives) > 1:
+        return all(has_header_bound(alternative) for alternative in alternatives)
+    terms = split_top_level(condition, "&&")
+    if len(terms) > 1:
+        return any(has_header_bound(term) for term in terms)
+    comparisons = [
+        index
+        for index in top_level_indices(condition)
+        if condition[index].text in ORDERED_COMPARISONS or condition[index].text == "!="
+    ]
+    if len(comparisons) != 1:
         return False
-    token = stripped[0]
-    if token.kind == "ident":
-        return token.text in ("true", "TRUE")
-    if token.kind == "number":
-        return token.text.rstrip("uUlL") == "1"
-    return False
+    index = comparisons[0]
+    for operand in (condition[:index], condition[index + 1 :]):
+        operand = strip_outer_parens(operand)
+        if len(operand) == 1 and operand[0].text in BOOLEAN_LITERALS:
+            return False
+    return True
 
 
-def increment_counters(tokens: Sequence[Token]) -> List[str]:
-    """Return identifiers that the loop body increments or decrements."""
-    counters: List[str] = []
+def is_plain_name(tokens: Sequence[Token], index: int) -> bool:
+    return (
+        0 <= index < len(tokens)
+        and tokens[index].kind == "ident"
+        and (index == 0 or tokens[index - 1].text not in (".", "->", "::", "*"))
+    )
+
+
+def is_c_statement_start(tokens: Sequence[Token], index: int) -> bool:
+    return index == 0 or tokens[index - 1].text in (";", "}")
+
+
+def counter_updates(tokens: Sequence[Token], c_syntax: bool) -> Tuple[Dict[str, int], Set[str]]:
+    """Find outer counter updates and disqualify redeclared or otherwise written names."""
+    top_level = set(top_level_indices(tokens))
+    progress: Dict[str, int] = {}
+    writes: Set[str] = set()
+    resets: Set[str] = set()
     for index, token in enumerate(tokens):
-        previous = tokens[index - 1] if index > 0 else None
-        following = tokens[index + 1] if index + 1 < len(tokens) else None
-        if token.text in ("+=", "-="):
-            if previous is not None and previous.kind == "ident":
-                counters.append(previous.text)
+        if not c_syntax and token.text == "let":
+            pattern = tokens[index + 1 :]
+            for end in top_level_indices(pattern):
+                if pattern[end].text in (":", "="):
+                    bindings = {binding.text for binding in pattern[:end] if binding.kind == "ident"}
+                    writes.update(bindings)
+                    resets.update(bindings)
+                    break
+        if not is_plain_name(tokens, index):
             continue
-        if token.text in ("++", "--"):
-            if previous is not None and previous.kind == "ident":
-                counters.append(previous.text)
-            elif following is not None and following.kind == "ident":
-                counters.append(following.text)
-    return counters
-
-
-def guard_condition_tokens(tokens: Sequence[Token], index: int) -> Sequence[Token]:
-    """Collect the condition expression following an assert or if token."""
-    line = tokens[index].line
-    condition: List[Token] = []
-    for cursor in range(index + 1, len(tokens)):
-        token = tokens[cursor]
-        if token.line != line:
-            break
-        if token.text in ("{", ";", "}", "break"):
-            break
-        condition.append(token)
-    return condition
-
-
-def bounded_counter_conditions(tokens: Sequence[Token]) -> List[Sequence[Token]]:
-    """Collect assert conditions and if conditions whose branch breaks."""
-    conditions: List[Sequence[Token]] = []
-    for index, token in enumerate(tokens):
-        if token.kind != "ident":
+        previous = tokens[index - 1].text if index > 0 else ""
+        following = tokens[index + 1].text if index + 1 < len(tokens) else ""
+        name = token.text
+        if not c_syntax and previous == "mut":
+            resets.add(name)
+            writes.add(name)
             continue
-        if token.text == "assert":
-            conditions.append(guard_condition_tokens(tokens, index))
-        elif token.text == "if":
-            condition = guard_condition_tokens(tokens, index)
-            if not condition:
+        if following not in WRITES and previous not in ("++", "--"):
+            continue
+        writes.add(name)
+        start = index - 1 if previous in ("++", "--") else index
+        if index not in top_level or (c_syntax and not is_c_statement_start(tokens, start)):
+            resets.add(name)
+            continue
+        if following in ("++", "--") or previous in ("++", "--"):
+            direction = 1 if "++" in (following, previous) else -1
+        elif (
+            following in ("+=", "-=")
+            and index + 2 < len(tokens)
+            and POSITIVE_STEP.fullmatch(tokens[index + 2].text)
+            and (
+                index + 3 == len(tokens)
+                or tokens[index + 3].text == ";"
+                or tokens[index + 3].line > tokens[index + 2].line
+            )
+        ):
+            direction = 1 if following == "+=" else -1
+        else:
+            resets.add(name)
+            continue
+        if name in progress and progress[name] != direction:
+            resets.add(name)
+        progress[name] = direction
+    return {name: direction for name, direction in progress.items() if name not in resets}, writes
+
+
+def loop_guards(
+    tokens: Sequence[Token], c_syntax: bool
+) -> Iterator[Tuple[Sequence[Token], bool]]:
+    """Yield outer assertions and if conditions with an unconditional break."""
+    for index in top_level_indices(tokens):
+        token = tokens[index]
+        if token.text not in ("assert", "if") or index + 1 >= len(tokens):
+            continue
+        if c_syntax and not is_c_statement_start(tokens, index):
+            continue
+        if token.text == "if" and not c_syntax:
+            open_brace = find_loop_body_open(tokens, index + 1)
+            if open_brace is None:
                 continue
-            has_break = False
-            depth = 0
-            for cursor in range(index + 1, len(tokens)):
-                text = tokens[cursor].text
-                if text == "{":
-                    depth += 1
-                    continue
-                if text == "}":
-                    if depth == 0:
-                        break
-                    depth -= 1
-                    if depth == 0:
-                        break
-                    continue
-                if depth > 0 and text == "break":
-                    has_break = True
+            end = open_brace
+        elif tokens[index + 1].text == "(":
+            close = find_matching(tokens, index + 1, "(", ")")
+            if close is None:
+                continue
+            end = close + 1
+        else:
+            end = index + 1
+            while end < len(tokens) and tokens[end].line == token.line:
+                if tokens[end].text in (";", "}"):
                     break
-                if depth == 0 and text == ";":
-                    break
-            if has_break:
-                conditions.append(condition)
-    return conditions
+                end += 1
+        condition = tokens[index + 1 : end]
+        if token.text == "assert":
+            yield condition, False
+        elif end < len(tokens) and tokens[end].text == "break":
+            yield condition, True
+        elif end < len(tokens) and tokens[end].text == "{":
+            close = find_matching(tokens, end, "{", "}")
+            branch = tokens[end + 1 : close]
+            if any(part.text == "continue" for part in branch):
+                continue
+            if any(
+                branch[cursor].text == "break"
+                and (not c_syntax or is_c_statement_start(branch, cursor))
+                for cursor in top_level_indices(branch)
+            ):
+                yield condition, True
 
 
-def has_loop_bound_evidence(tokens: Sequence[Token]) -> bool:
-    """Require an incremented counter used in an assert or if/break bound."""
-    counters = increment_counters(tokens)
-    if not counters:
+def has_loop_bound_evidence(tokens: Sequence[Token], *, c_syntax: bool = False) -> bool:
+    progress, writes = counter_updates(tokens, c_syntax)
+    if not progress:
         return False
-    for condition in bounded_counter_conditions(tokens):
-        has_comparison = any(token.text in ("<", "<=", ">", ">=") for token in condition)
-        if not has_comparison:
+    for condition, breaks in loop_guards(tokens, c_syntax):
+        condition = strip_outer_parens(condition)
+        comparisons = [
+            index for index in top_level_indices(condition)
+            if condition[index].text in ORDERED_COMPARISONS
+        ]
+        if len(comparisons) != 1 or any(token.text in ("&&", "||") for token in condition):
             continue
-        for token in condition:
-            if token.kind == "ident" and token.text in counters:
+        index = comparisons[0]
+        left = strip_outer_parens(condition[:index])
+        right = strip_outer_parens(condition[index + 1 :])
+        direction = 1 if condition[index].text.startswith("<") else -1
+        if breaks:
+            direction = -direction
+        for counter, bound, expected in ((left, right, direction), (right, left, -direction)):
+            if len(counter) != 1 or progress.get(counter[0].text) != expected:
+                continue
+            if bound and not any(token.text in writes for token in bound):
                 return True
     return False
 
 
-def extract_first_param(tokens: Sequence[Token]) -> Optional[str]:
+def extract_receiver(tokens: Sequence[Token], owner: Tuple[str, ...]) -> Optional[str]:
     depth = 0
     for index, token in enumerate(tokens):
         text = token.text
@@ -532,20 +624,32 @@ def extract_first_param(tokens: Sequence[Token]) -> Optional[str]:
             depth -= 1
             continue
         if text == ":" and depth == 0:
-            cursor = index - 1
-            while cursor >= 0 and tokens[cursor].kind != "ident":
-                cursor -= 1
-            if cursor >= 0 and tokens[cursor].text not in ("mut", "move"):
-                return tokens[cursor].text
-            return None
+            if index == 0 or index + 1 == len(tokens):
+                return None
+            receiver_type = dotted_name(tokens, index + 1)
+            if receiver_type[-len(owner):] == owner:
+                return tokens[index - 1].text
+            break
+        if text == "," and depth == 0:
+            break
     return None
 
 
 def parse_blood_functions(path: str, tokens: Sequence[Token], violations: List[Violation]) -> List[BloodFunction]:
     functions: List[BloodFunction] = []
     index = 0
+    brace_depth = 0
+    namespace: Tuple[str, ...] = ()
     while index < len(tokens):
         token = tokens[index]
+        if token.text == "{":
+            brace_depth += 1
+        elif token.text == "}":
+            brace_depth -= 1
+        elif brace_depth == 0 and token.text == "namespace" and index + 1 < len(tokens):
+            namespace = dotted_name(tokens, index + 1)
+            index += 2 * len(namespace)
+            continue
         if token.kind != "ident" or token.text != "fn":
             index += 1
             continue
@@ -576,7 +680,8 @@ def parse_blood_functions(path: str, tokens: Sequence[Token], violations: List[V
         if cursor < len(tokens) and tokens[cursor].text == "(":
             close_paren = find_matching(tokens, cursor, "(", ")")
             if close_paren is not None:
-                first_param = extract_first_param(tokens[cursor + 1 : close_paren])
+                if len(parts) > 1:
+                    first_param = extract_receiver(tokens[cursor + 1 : close_paren], tuple(parts[:-1]))
                 cursor = close_paren + 1
         body_open: Optional[int] = None
         while cursor < len(tokens):
@@ -595,7 +700,7 @@ def parse_blood_functions(path: str, tokens: Sequence[Token], violations: List[V
             if text == "{":
                 body_open = cursor
                 break
-            if text in (";", "="):
+            if text in (";", "=", "}", "fn"):
                 break
             cursor += 1
         if body_open is None:
@@ -610,11 +715,13 @@ def parse_blood_functions(path: str, tokens: Sequence[Token], violations: List[V
             body_tokens = list(tokens[body_open + 1 : body_close])
             end_line = tokens[body_close].line
         function = BloodFunction(
+            namespace=namespace,
             name_parts=tuple(parts),
             first_param=first_param,
             fn_token=token,
             body_tokens=body_tokens,
             end_line=end_line,
+            top_level=brace_depth == 0,
         )
         functions.append(function)
         length = end_line - token.line + 1
@@ -632,44 +739,98 @@ def parse_blood_functions(path: str, tokens: Sequence[Token], violations: List[V
     return functions
 
 
-def detect_recursion(function_name: str, function: BloodFunction, path: str, violations: List[Violation]) -> None:
-    simple_name = function.name_parts[-1]
-    is_method = len(function.name_parts) > 1
-    owner = function.name_parts[-2] if is_method else None
+CallEdges = Dict[str, Token]
+
+
+def dotted_name(tokens: Sequence[Token], start: int) -> Tuple[str, ...]:
+    parts = [tokens[start].text]
+    while (
+        start + 2 < len(tokens)
+        and tokens[start + 1].text == "."
+        and tokens[start + 2].kind == "ident"
+    ):
+        start += 2
+        parts.append(tokens[start].text)
+    return tuple(parts)
+
+
+def named_calls(tokens: Sequence[Token]) -> Iterator[Tuple[int, Token]]:
+    for index, token in enumerate(tokens[:-1]):
+        if token.kind == "ident" and tokens[index + 1].text == "(":
+            yield index, token
+
+
+def blood_call_edges(
+    function: BloodFunction,
+    names: Set[Tuple[str, ...]],
+) -> CallEdges:
+    edges: CallEdges = {}
+    owner = function.name_parts[:-1]
     body = function.body_tokens
-    for index, token in enumerate(body):
-        if token.kind != "ident":
+    for index, token in named_calls(body):
+        start = index
+        while start >= 2 and body[start - 1].text == "." and body[start - 2].kind == "ident":
+            start -= 2
+        if start > 0 and body[start - 1].text in (".", "?.", "::"):
             continue
-        if index + 1 >= len(body) or body[index + 1].text != "(":
-            continue
-        previous = body[index - 1] if index > 0 else None
-        before_previous = body[index - 2] if index > 1 else None
-        recursive = False
-        if not is_method:
-            if token.text == simple_name and (previous is None or previous.text != "."):
-                recursive = True
-        else:
-            if token.text == simple_name:
-                if previous is not None and previous.text == ".":
-                    if (
-                        before_previous is not None
-                        and before_previous.kind == "ident"
-                        and before_previous.text in (owner, function.first_param)
-                    ):
-                        recursive = True
-                else:
-                    recursive = True
-        if recursive:
-            violations.append(
-                Violation(
-                    path,
-                    token.line,
-                    token.column,
-                    "recursion",
-                    f"function '{function_name}' calls itself directly",
-                )
-            )
+        parts = dotted_name(body, start)
+        if owner and len(parts) == 2 and parts[0] == function.first_param:
+            parts = (*owner, parts[1])
+        target = (*function.namespace, *parts)
+        if function.top_level and (parts in names or parts == function.qualified_name):
+            target = parts
+        if target == function.qualified_name or (function.top_level and target in names):
+            edges.setdefault(".".join(target), token)
+    return edges
+
+
+def report_recursion(
+    path: str,
+    name: str,
+    edges: CallEdges,
+    graph: Dict[str, CallEdges],
+    violations: List[Violation],
+) -> None:
+    if name in edges:
+        token = edges[name]
+        message = f"function '{name}' calls itself directly"
+    else:
+        pending = list(edges)
+        visited: Set[str] = set()
+        token = None
+        while pending:
+            callee = pending.pop()
+            if callee in visited:
+                continue
+            visited.add(callee)
+            calls = graph.get(callee, {})
+            if name in calls:
+                token = calls[name]
+                message = f"call from '{callee}' to '{name}' closes a same-file call cycle"
+                break
+            pending.extend(calls)
+        if token is None:
             return
+    violations.append(Violation(path, token.line, token.column, "recursion", message))
+
+
+def check_blood_recursion(
+    path: str,
+    functions: List[BloodFunction],
+    violations: List[Violation],
+) -> None:
+    counts = Counter(function.qualified_name for function in functions if function.top_level)
+    names = {parts for parts, count in counts.items() if count == 1}
+    graph: Dict[str, CallEdges] = {}
+    for function in functions:
+        edges = blood_call_edges(function, names)
+        name = ".".join(function.qualified_name)
+        if function.top_level and function.qualified_name in names:
+            graph[name] = edges
+        elif name in edges:
+            report_recursion(path, name, edges, {}, violations)
+    for name, edges in graph.items():
+        report_recursion(path, name, edges, graph, violations)
 
 
 def check_blood_loops(path: str, tokens: Sequence[Token], violations: List[Violation]) -> None:
@@ -694,7 +855,7 @@ def check_blood_loops(path: str, tokens: Sequence[Token], violations: List[Viola
                         token.line,
                         token.column,
                         "loop-bound",
-                        "bare `loop` lacks an explicit counter and bound assertion; use `loop (index: ...)` or a bounded loop",
+                        "bare `loop` needs a persistent counter and an explicit bound",
                     )
                 )
         elif token.text == "while":
@@ -702,7 +863,7 @@ def check_blood_loops(path: str, tokens: Sequence[Token], violations: List[Viola
             if body_open is None:
                 continue
             condition = tokens[index + 1 : body_open]
-            if not is_constant_true(condition):
+            if has_header_bound(condition):
                 continue
             body_close = find_matching(tokens, body_open, "{", "}")
             body = tokens[body_open + 1 : body_close] if body_close is not None else tokens[body_open + 1 :]
@@ -713,7 +874,7 @@ def check_blood_loops(path: str, tokens: Sequence[Token], violations: List[Viola
                         token.line,
                         token.column,
                         "loop-bound",
-                        "`while true` lacks an explicit counter and bound assertion; express the bound in the condition or assert it",
+                        "`while` needs a bound in its condition or a persistent bounded counter",
                     )
                 )
 
@@ -723,8 +884,7 @@ def check_blood_text(path: str, source: str) -> List[Violation]:
     tokens, lexer_violations = tokenize_blood(path, source)
     violations.extend(lexer_violations)
     functions = parse_blood_functions(path, tokens, violations)
-    for function in functions:
-        detect_recursion(function.name, function, path, violations)
+    check_blood_recursion(path, functions, violations)
     check_blood_loops(path, tokens, violations)
     return violations
 
@@ -798,23 +958,6 @@ def parse_c_functions(path: str, tokens: Sequence[Token], violations: List[Viola
                                     f"function '{function.name}' is {length} lines (max {MAX_FUNCTION_LINES})",
                                 )
                             )
-                        for call_index, call in enumerate(body_tokens):
-                            if (
-                                call.kind == "ident"
-                                and call.text == function.name
-                                and call_index + 1 < len(body_tokens)
-                                and body_tokens[call_index + 1].text == "("
-                            ):
-                                violations.append(
-                                    Violation(
-                                        path,
-                                        call.line,
-                                        call.column,
-                                        "recursion",
-                                        f"function '{function.name}' calls itself directly",
-                                    )
-                                )
-                                break
                         index = close_brace + 1
                         statement_start = index
                         continue
@@ -830,6 +973,7 @@ def parse_c_functions(path: str, tokens: Sequence[Token], violations: List[Viola
 
 
 def check_c_loops(path: str, tokens: Sequence[Token], violations: List[Violation]) -> None:
+    do_tails: Set[int] = set()
     for index, token in enumerate(tokens):
         if token.kind != "ident":
             continue
@@ -843,7 +987,7 @@ def check_c_loops(path: str, tokens: Sequence[Token], violations: List[Violation
             if len(segments) < 3:
                 continue
             condition = segments[1]
-            if condition and not is_constant_true(condition):
+            if has_header_bound(condition):
                 continue
             body_open = close_paren + 1 if close_paren + 1 < len(tokens) and tokens[close_paren + 1].text == "{" else None
             if body_open is None:
@@ -851,26 +995,26 @@ def check_c_loops(path: str, tokens: Sequence[Token], violations: List[Violation
             else:
                 close_brace = find_matching(tokens, body_open, "{", "}")
                 body = tokens[body_open + 1 : close_brace] if close_brace is not None else tokens[body_open + 1 :]
-            if not has_loop_bound_evidence(body):
+            if not has_loop_bound_evidence(body, c_syntax=True):
                 violations.append(
                     Violation(
                         path,
                         token.line,
                         token.column,
                         "loop-bound",
-                        "unbounded `for` loop lacks an explicit condition; add a bound or assert a bounded counter",
+                        "`for` needs a bound in its condition or a persistent bounded counter",
                     )
                 )
         elif token.text == "while":
+            if index in do_tails:
+                continue
             if index + 1 >= len(tokens) or tokens[index + 1].text != "(":
                 continue
             close_paren = find_matching(tokens, index + 1, "(", ")")
             if close_paren is None:
                 continue
-            if close_paren + 1 < len(tokens) and tokens[close_paren + 1].text == ";":
-                continue
             condition = tokens[index + 2 : close_paren]
-            if not is_constant_true(condition):
+            if has_header_bound(condition):
                 continue
             body_open = close_paren + 1 if close_paren + 1 < len(tokens) and tokens[close_paren + 1].text == "{" else None
             if body_open is None:
@@ -878,14 +1022,14 @@ def check_c_loops(path: str, tokens: Sequence[Token], violations: List[Violation
             else:
                 close_brace = find_matching(tokens, body_open, "{", "}")
                 body = tokens[body_open + 1 : close_brace] if close_brace is not None else tokens[body_open + 1 :]
-            if not has_loop_bound_evidence(body):
+            if not has_loop_bound_evidence(body, c_syntax=True):
                 violations.append(
                     Violation(
                         path,
                         token.line,
                         token.column,
                         "loop-bound",
-                        "constant-true `while` loop lacks an explicit bound/counter; use a bounded condition or assert a counter",
+                        "`while` needs a bound in its condition or a persistent bounded counter",
                     )
                 )
         elif token.text == "do":
@@ -901,19 +1045,20 @@ def check_c_loops(path: str, tokens: Sequence[Token], violations: List[Violation
                 and tokens[tail].text == "while"
                 and tokens[tail + 1].text == "("
             ):
+                do_tails.add(tail)
                 tail_close = find_matching(tokens, tail + 1, "(", ")")
                 if tail_close is not None:
                     condition = tokens[tail + 2 : tail_close]
-                    if is_constant_true(condition):
+                    if not has_header_bound(condition):
                         body = tokens[body_open + 1 : close_brace]
-                        if not has_loop_bound_evidence(body):
+                        if not has_loop_bound_evidence(body, c_syntax=True):
                             violations.append(
                                 Violation(
                                     path,
                                     token.line,
                                     token.column,
                                     "loop-bound",
-                                    "constant-true `do` loop lacks an explicit bound/counter; add a bounded condition or assert a counter",
+                                    "`do` needs a bound in its condition or a persistent bounded counter",
                                 )
                             )
 
@@ -921,7 +1066,22 @@ def check_c_loops(path: str, tokens: Sequence[Token], violations: List[Violation
 def check_c_text(path: str, source: str) -> List[Violation]:
     violations = check_line_lengths(path, source)
     tokens = tokenize_c(source)
-    parse_c_functions(path, tokens, violations)
+    functions = parse_c_functions(path, tokens, violations)
+    counts = Counter(function.name for function in functions)
+    graph: Dict[str, CallEdges] = {}
+    for function in functions:
+        edges = {
+            token.text: token
+            for index, token in named_calls(function.body_tokens)
+            if is_plain_name(function.body_tokens, index)
+            and (counts[token.text] == 1 or token.text == function.name)
+        }
+        if counts[function.name] == 1:
+            graph[function.name] = edges
+        elif function.name in edges:
+            report_recursion(path, function.name, edges, {}, violations)
+    for name, edges in graph.items():
+        report_recursion(path, name, edges, graph, violations)
     check_c_loops(path, tokens, violations)
     return violations
 
@@ -994,12 +1154,40 @@ pub fn clean_helper(limit: u64) -> u64 {
     total + steps + spins
 }
 
+pub fn clean_countdown(limit: u64) -> u64 {
+    let remaining = limit
+    loop {
+        if (remaining) <= 0u64 {
+            let result = limit - remaining
+            break result
+        }
+        remaining -= 1u64
+    }
+}
+
 pub fn clean_caller() -> u64 {
     clean_helper(2)
 }
 
 pub fn init() -> () {
     Other.init()
+    other.namespace.init()
+}
+
+service Open {
+    fn init() -> ()
+}
+
+layer Open.Local: Open {
+    fn init() -> () {
+        bfuser.self_test.init()
+    }
+}
+
+namespace bfuser.other_test
+
+pub fn init() -> () {
+    bfuser.self_test.init()
 }
 """
     clean_blood += "\nfn exactly_seventy_lines() -> () {\n"
@@ -1022,6 +1210,11 @@ static size_t count_parts(const void *parts, size_t count) {
     while (cursor < kept) {
         cursor++;
     }
+    size_t spins = 0;
+    do {
+        if (spins >= kept) break;
+        ++spins;
+    } while (1);
     return kept;
 }
 """
@@ -1044,6 +1237,36 @@ static size_t count_parts(const void *parts, size_t count) {
         "    if value == 0 { return 0 }\n"
         "    recursive_free(value - 1)\n"
         "}\n",
+        "recursion",
+    )
+    expect_violation(
+        "namespace-qualified free recursion",
+        "qualified_recursion.blood",
+        "namespace bfuser.self_test\n"
+        "pub fn spin() -> () {\n"
+        "    bfuser.self_test.spin()\n"
+        "}\n",
+        "recursion",
+    )
+    expect_violation(
+        "namespace-qualified method recursion in a later namespace",
+        "qualified_method_recursion.blood",
+        "namespace bfuser.first\n"
+        "pub fn spin() -> () {}\n"
+        "namespace bfuser.second\n"
+        "struct Counter {}\n"
+        "pub fn Counter.spin(counter: Counter) -> () {\n"
+        "    bfuser.second.Counter.spin(counter)\n"
+        "}\n",
+        "recursion",
+    )
+    expect_violation(
+        "same-file call cycle",
+        "call_cycle.blood",
+        "namespace bfuser.self_test\n"
+        "pub fn first() -> () { bfuser.self_test.second() }\n"
+        "pub fn second() -> () { third() }\n"
+        "pub fn third() -> () { first() }\n",
         "recursion",
     )
     expect_violation(
@@ -1096,6 +1319,94 @@ static size_t count_parts(const void *parts, size_t count) {
         "loop-bound",
     )
     expect_violation(
+        "bare loop declares counter each iteration",
+        "loop_counter_declaration.blood",
+        "fn spin(limit: u64) -> () {\n"
+        "    loop {\n"
+        "        let count = 0u64\n"
+        "        assert count < limit\n"
+        "        count += 1u64\n"
+        "    }\n"
+        "}\n",
+        "loop-bound",
+    )
+    for assignment in ("=", "&="):
+        expect_violation(
+            f"bare loop resets counter each iteration with {assignment}",
+            "loop_counter_assignment.blood",
+            "fn spin(limit: u64) -> () {\n"
+            "    let count = 0u64\n"
+            "    loop {\n"
+            f"        count {assignment} 0u64\n"
+            "        assert count < limit\n"
+            "        count += 1u64\n"
+            "    }\n"
+            "}\n",
+            "loop-bound",
+        )
+    expect_violation(
+        "bare loop destructures a new counter each iteration",
+        "loop_counter_pattern.blood",
+        "fn spin(limit: u64) -> () {\n"
+        "    loop {\n"
+        "        let (count, _) = (0u64, 0u64)\n"
+        "        assert count < limit\n"
+        "        count += 1u64\n"
+        "    }\n"
+        "}\n",
+        "loop-bound",
+    )
+    expect_violation(
+        "bare loop resets counter through an explicit mutable argument",
+        "loop_counter_mut.blood",
+        "fn reset(mut count: u64) -> () { count = 0u64 }\n"
+        "fn spin(limit: u64) -> () {\n"
+        "    let count = 0u64\n"
+        "    loop {\n"
+        "        reset(mut count)\n"
+        "        assert count < limit\n"
+        "        count += 1u64\n"
+        "    }\n"
+        "}\n",
+        "loop-bound",
+    )
+    expect_violation(
+        "bare loop cannot use inner loop's counter",
+        "nested_loop.blood",
+        "fn spin(limit: u64) -> () {\n"
+        "    let count = 0u64\n"
+        "    loop {\n"
+        "        while count < limit {\n"
+        "            assert count < limit\n"
+        "            count += 1u64\n"
+        "        }\n"
+        "    }\n"
+        "}\n",
+        "loop-bound",
+    )
+    expect_violation(
+        "predicate-only while",
+        "while_serving.blood",
+        "fn spin() -> () {\n"
+        "    let serving = true\n"
+        "    while serving {\n"
+        "        serving = true\n"
+        "    }\n"
+        "}\n",
+        "loop-bound",
+    )
+    expect_violation(
+        "while compares a predicate to a boolean literal",
+        "while_predicate_inequality.blood",
+        "fn spin() -> () {\n"
+        "    let serving = true\n"
+        "    while (serving) != false {\n"
+        "        serving = true\n"
+        "    }\n"
+        "}\n",
+        "loop-bound",
+    )
+    expect_violation(
         "while true",
         "while_true.blood",
         "fn spin() -> u64 {\n"
@@ -1135,6 +1446,14 @@ static size_t count_parts(const void *parts, size_t count) {
         "recursion",
     )
     expect_violation(
+        "c same-file call cycle",
+        "call_cycle.c",
+        "static int second(void);\n"
+        "static int first(void) { return second(); }\n"
+        "static int second(void) { return first(); }\n",
+        "recursion",
+    )
+    expect_violation(
         "c unbounded for",
         "unbounded_for.c",
         "int spin(void) {\n"
@@ -1152,6 +1471,19 @@ static size_t count_parts(const void *parts, size_t count) {
         "        return 0;\n"
         "    }\n"
         "    return 0;\n"
+        "}\n",
+        "loop-bound",
+    )
+    expect_violation(
+        "c while with conditional counter update",
+        "while_conditional.c",
+        "int spin(int advance, int limit) {\n"
+        "    int count = 0;\n"
+        "    while (1) {\n"
+        "        if (advance) count++;\n"
+        "        if (count >= limit) break;\n"
+        "    }\n"
+        "    return count;\n"
         "}\n",
         "loop-bound",
     )
