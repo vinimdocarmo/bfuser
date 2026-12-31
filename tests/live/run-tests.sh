@@ -406,6 +406,21 @@ if [ "${MOCK_LEFTOVER_MOUNT:-0}" = "1" ]; then
     printf '1000 1 0:100 / %s/nested-bind rw - fuse.fuser fuser rw\n' "$run_root" >> "${BFUSER_LIVE_MOUNTINFO:?}"
 fi
 printf 'mock check %s\n' "$tag"
+if [ "${MOCK_CHECK_STORE_LOCK_RACE:-0}" = "1" ] && [ "$tag" = main ]; then
+    ready="$RESULT_BASE/store-lock-ready"
+    (
+        exec 9>"$SCRATCH_DEV/.simple-state.json.lock"
+        flock -x 9
+        : > "$ready"
+        sleep 3
+    ) &
+    holder=$!
+    while [ ! -f "$ready" ]; do sleep 0.01; done
+    fuser --data-dir "$SCRATCH_DEV" --mount-point "$SCRATCH_MNT"
+    mount_status=$?
+    wait "$holder"
+    [ "$mount_status" -eq 0 ] || exit "$mount_status"
+fi
 if [ "${MOCK_CHECK_PAUSE_TAG:-}" = "$tag" ]; then
     trap 'printf "terminated %s\n" "$tag" > "${MOCK_CHECK_TERMINATED_FILE:?}"; exit 143' TERM
     printf 'before-pause %s\n' "$tag"
@@ -425,6 +440,17 @@ chmod +x "$XFS_SUITE/check"
 FAKE_MOUNT="$TMP_ROOT/mock-mount-command"
 cat > "$FAKE_MOUNT" <<'EOF'
 #!/usr/bin/env bash
+if [ "${MOCK_MOUNT_REQUIRE_UNLOCKED:-0}" = "1" ]; then
+    data_dir=""
+    while [ $# -gt 0 ]; do
+        if [ "$1" = "--data-dir" ]; then
+            data_dir=$2
+            break
+        fi
+        shift
+    done
+    flock -n "$data_dir/.simple-state.json.lock" true || exit 9
+fi
 exit 0
 EOF
 chmod +x "$FAKE_MOUNT"
@@ -732,6 +758,17 @@ assert_contains "$main_block" "results-main" "main result base unique"
 assert_contains "$idmap_block" "results-idmapped" "idmapped result base unique"
 assert_contains "$acl_block" "results-acl" "acl result base unique"
 ok "xfstests orchestration runs all phases with isolated results and pinned filters"
+
+lock_results="$TMP_ROOT/xfs-lock-results"
+set +u
+env $MOCK_ENV BFUSER_LIVE_MOUNTINFO="$MOUNTINFO" MOCK_CHECK_LOG="$CHECK_LOG" \
+    MOCK_CHECK_STORE_LOCK_RACE=1 MOCK_MOUNT_REQUIRE_UNLOCKED=1 \
+    "$LIVE_DIR/run-xfstests.sh" --fixture "$FIXTURE" --suite-dir "$XFS_SUITE" \
+    --results-dir "$lock_results" --variant sync >/dev/null 2>&1
+status=$?
+set -u
+assert_eq "$status" "0" "xfstests remount waits for previous store lease to release"
+ok "xfstests remount waits for the previous store lease"
 
 # Reusing a non-empty results directory must not replace or mix old evidence.
 check_count_before=$(grep -c '^tag=' "$CHECK_LOG")

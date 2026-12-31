@@ -365,7 +365,7 @@ else
     meta code_logs_dir_check ok
 fi
 
-for cmd in findmnt mountpoint umount cp tee awk ps git timeout; do
+for cmd in findmnt mountpoint umount cp tee awk ps flock git timeout; do
     if ! command -v "$cmd" >/dev/null 2>&1; then
         prereq_fail "missing prerequisite: required command $cmd"
         meta "prerequisite_command_$cmd" missing
