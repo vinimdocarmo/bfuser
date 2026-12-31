@@ -706,9 +706,10 @@ priv fn Session.handshake_view(
     match move view.operation {
         .Init(init) => Session.handshake_init(session, unique, context, init, options)?,
         _ => {
-            if request_opcode_expects_reply(view.header.opcode) &&
-                !Session.try_queue_error(session, unique, bfuser.errno.Errno.EIO) {
-                fail SessionFailure.Backpressure
+            if request_opcode_expects_reply(view.header.opcode) {
+                if !Session.try_queue_error(session, unique, bfuser.errno.Errno.EIO) {
+                    fail SessionFailure.Backpressure
+                }
             }
             fail SessionFailure.Protocol
         },
@@ -782,7 +783,8 @@ priv fn Session.handshake_config(
             }
             assert page_size > 0u32
             std.sync.Shared.with_mutex(session.state, { mut state =>
-                assert state.phase is .Handshaking && !state.init_reply_pending
+                assert state.phase is .Handshaking
+                assert !state.init_reply_pending
                 state.init_reply_pending = true
                 state.version = .Some(limited_config.version)
                 state.negotiated = negotiated
@@ -842,7 +844,13 @@ pub fn Session.request_destroy(
     id: bfuser.values.RequestId,
 ) -> DestroyRequest {
     let result = std.sync.Shared.with_mutex(session.state, { mut state =>
-        if state.destroy_claimed || state.destroy_done || state.destroy_request.is_some() {
+        if state.destroy_claimed {
+            return .AlreadyDestroyed
+        }
+        if state.destroy_done {
+            return .AlreadyDestroyed
+        }
+        if state.destroy_request.is_some() {
             return .AlreadyDestroyed
         }
         if state.phase is .Serving {
@@ -864,8 +872,16 @@ pub fn Session.request_destroy(
 /// Run `destroy` once after dispatch has drained, then answer a pending FUSE_DESTROY.
 pub fn Session.run_destroy(session: Session) -> bool needs { SyncFilesystem } {
     let claimed = std.sync.Shared.with_mutex(session.state, { mut state =>
-        if state.destroy_claimed || state.destroy_done ||
-            !(state.phase is .Destroying) || state.dispatch_active != 0u64 {
+        if state.destroy_claimed {
+            return false
+        }
+        if state.destroy_done {
+            return false
+        }
+        if !(state.phase is .Destroying) {
+            return false
+        }
+        if state.dispatch_active != 0u64 {
             return false
         }
         state.destroy_claimed = true
@@ -1231,8 +1247,10 @@ priv fn Session.dispatch_view_fields(
     let id = header.unique
     assert id == context.id
     let phase = Session.phase(session)
-    if operation is .Destroy && phase is .Destroying {
-        return Session.dispatch_destroy(session, id)
+    if operation is .Destroy {
+        if phase is .Destroying {
+            return Session.dispatch_destroy(session, id)
+        }
     }
     if !(phase is .Serving) {
         return Session.dispatch_when_not_serving(
@@ -1410,6 +1428,17 @@ priv struct FlushDelta {
     send_error: Option<bfuser.errno.Errno> = .None,
 }
 
+priv fn flush_transport_failure(
+    id: bfuser.values.RequestId,
+    error: bfuser.errno.Errno,
+    encode_failed: u64,
+) -> FlushDelta needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln(
+        "bfuser: failed to send reply for request ${id.value} (errno ${error.code()})",
+    )
+    FlushDelta { failed: encode_failed + 1u64, send_error: .Some(error) }
+}
+
 priv fn Session.flush_one_reply(
     session: Session,
     move message: ReplyMessage,
@@ -1450,28 +1479,38 @@ priv fn Session.flush_one_reply(
         let encode_failed = if attempt is .Err(.Encode) { 1u64 } else { 0u64 }
         match sent {
             .Ok(()) => FlushDelta { sent: 1u64, failed: encode_failed },
-            // The kernel no longer has the request (for example after cancellation).
-            .Err(.Transport(error)) if !handshaking && error == bfuser.errno.Errno.ENOENT =>
-                FlushDelta { failed: encode_failed },
             .Err(.Transport(error)) => {
-                std.sys.Stdio.eprintln(
-                    "bfuser: failed to send reply for request ${id.value} (errno ${error.code()})",
-                )
-                FlushDelta { failed: encode_failed + 1u64, send_error: .Some(error) }
+                if handshaking {
+                    flush_transport_failure(id, error, encode_failed)
+                } else if error == bfuser.errno.Errno.ENOENT {
+                    // The kernel no longer has the request (for example after cancellation).
+                    FlushDelta { failed: encode_failed }
+                } else {
+                    flush_transport_failure(id, error, encode_failed)
+                }
             },
             .Err(.Encode) => FlushDelta { failed: 1u64 },
         }
     })
-    if init_final { Session.finish_init_reply(session, delta.sent == 1 && delta.failed == 0) }
-    if interrupt_enosys && delta.sent == 1u64 {
-        session.interrupts.kernel_took_enosys()
+    if init_final {
+        let acknowledged = delta.failed == 0
+        if acknowledged {
+            acknowledged = delta.sent == 1
+        }
+        Session.finish_init_reply(session, acknowledged)
+    }
+    if interrupt_enosys {
+        if delta.sent == 1u64 {
+            session.interrupts.kernel_took_enosys()
+        }
     }
     delta
 }
 
 priv fn Session.finish_init_reply(session: Session, sent: bool) {
     std.sync.Shared.with_mutex(session.state, { mut state =>
-        assert state.phase is .Handshaking && state.init_reply_pending
+        assert state.phase is .Handshaking
+        assert state.init_reply_pending
         state.init_reply_pending = false
         if !sent {
             state.version = .None
@@ -1744,9 +1783,10 @@ priv fn reply_to_rejected_frame(
     let decoded: Result<bfuser.protocol.RequestHeader, bfuser.protocol.RequestError> =
         try bfuser.protocol.RequestHeader.decode(frame)
     let .Ok(header) = decoded else { return .Failed(SessionFailure.Protocol) }
-    if request_opcode_expects_reply(header.opcode) &&
-        !Session.try_queue_error(session, header.unique, error) {
-        return .Failed(SessionFailure.Backpressure)
+    if request_opcode_expects_reply(header.opcode) {
+        if !Session.try_queue_error(session, header.unique, error) {
+            return .Failed(SessionFailure.Backpressure)
+        }
     }
     .Continue
 }
@@ -1773,7 +1813,10 @@ pub fn Session.prepare_workers(
     options: bfuser.protocol.InitOptions,
     workers: u64,
 ) -> () needs { Connection, SyncFilesystem, std.sys.Stdio } fails { SessionFailure } {
-    if workers == 0u64 || workers > session.limits.worker_count_max {
+    if workers == 0u64 {
+        fail SessionFailure.InvalidWorkerCount
+    }
+    if workers > session.limits.worker_count_max {
         fail SessionFailure.InvalidWorkerCount
     }
     if !(Session.phase(session) is .Handshaking) {
@@ -2483,17 +2526,24 @@ pub fn Session.with_background_workers_context<T: ?Discard, C: ?Discard>(
     )?
 }
 
+priv fn reject_prepared_workers(move session: Session) -> SessionFailure needs { SyncFilesystem } {
+    Session.stop_delivery(session)
+    let _ = Session.run_destroy(session)
+    Session.finish(session)
+    Session.release(move session)
+    SessionFailure.InvalidWorkerCount
+}
+
 priv fn validate_prepared_workers(
     move session: Session,
     workers: u64,
 ) -> Session needs { SyncFilesystem } fails { SessionFailure } {
     let prepared = std.sync.Shared.with_mutex(session.state, { state => state.prepared_workers })
-    if workers == 0u64 || workers > prepared {
-        Session.stop_delivery(session)
-        let _ = Session.run_destroy(session)
-        Session.finish(session)
-        Session.release(move session)
-        fail SessionFailure.InvalidWorkerCount
+    if workers == 0u64 {
+        fail reject_prepared_workers(move session)
+    }
+    if workers > prepared {
+        fail reject_prepared_workers(move session)
     }
     if !(Session.phase(session) is .Serving) {
         Session.release(move session)

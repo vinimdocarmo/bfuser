@@ -63,7 +63,10 @@ priv fn peek_frame_length(
         return .None
     }
     let length = std.bytes.load_u32_le(state.buffer.view_of(), state.start).to_u64()
-    if length < FUSE_IN_HEADER_BYTES || length > request_bytes_max {
+    if length < FUSE_IN_HEADER_BYTES {
+        fail bfuser.errno.Errno.EIO
+    }
+    if length > request_bytes_max {
         fail bfuser.errno.Errno.EIO
     }
     .Some(length)
@@ -217,8 +220,12 @@ priv fn read_request_locked(
 
         if timeout is .Some(timeout_ns) {
             let elapsed = if step == 0 { 0u64 } else { std.perf.now_ns() - started }
-            if elapsed > 0 && timeout_ns > 0 && elapsed >= timeout_ns {
-                return .None
+            if elapsed > 0 {
+                if timeout_ns > 0 {
+                    if elapsed >= timeout_ns {
+                        return .None
+                    }
+                }
             }
             let remaining = timeout_ns - std.num.min(timeout_ns, elapsed)
             match poll_request(fd, remaining)? {
@@ -276,7 +283,10 @@ priv fn read_request_step(
         .Err(error) if error.code == bfuser.errno.Errno.ECONNABORTED.code() =>
             .Disconnected,
         .Err(error) if error.code == std.os.EINTR => .Retry,
-        .Err(error) if error.code == std.os.EAGAIN || error.code == std.os.ENOENT => {
+        .Err(error) if error.code == std.os.EAGAIN => {
+            if zero_timeout { .Timeout } else { .Retry }
+        },
+        .Err(error) if error.code == std.os.ENOENT => {
             if zero_timeout { .Timeout } else { .Retry }
         },
         .Err(error) => fail bfuser.errno.Errno.from_i32(error.code),

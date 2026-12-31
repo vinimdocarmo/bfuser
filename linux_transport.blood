@@ -266,7 +266,10 @@ priv fn assert_worker_pool_state(state: view LinuxWorkerConnectionsState) -> () 
 pub fn LinuxWorkerConnections.new_with_max(
     worker_count_max: u64,
 ) -> std.sync.Shared<std.sync.Mutex<LinuxWorkerConnectionsState>> fails { bfuser.errno.Errno } {
-    if worker_count_max == 0 || worker_count_max > WORKER_CONNECTIONS_MAX {
+    if worker_count_max == 0 {
+        fail bfuser.errno.Errno.EINVAL
+    }
+    if worker_count_max > WORKER_CONNECTIONS_MAX {
         fail bfuser.errno.Errno.EINVAL
     }
     LinuxWorkerConnections.build(worker_count_max)

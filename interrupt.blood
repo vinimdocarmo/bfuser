@@ -502,11 +502,17 @@ pub fn InterruptTracker.take_expired(
     std.sync.Shared.with_mutex(tracker.state, { mut state =>
         for index in 0..state.parked.len() {
             let slot = state.parked[index]
-            if slot.occupied && parked_deadline(slot.at_ns) <= now_ns &&
-                find_dispatching_slot(state, slot.notice.target.value) is .None {
-                clear_parked_slot(mut state, index)
-                return .Some((slot.notice.context.id, slot.route))
+            if !slot.occupied {
+                continue
             }
+            if find_dispatching_slot(state, slot.notice.target.value) is .Some(_) {
+                continue
+            }
+            if parked_deadline(slot.at_ns) > now_ns {
+                continue
+            }
+            clear_parked_slot(mut state, index)
+            return .Some((slot.notice.context.id, slot.route))
         }
         .None
     })
@@ -516,10 +522,14 @@ priv fn find_next_parked_at(state: view InterruptState) -> Option<u64> {
     let earliest: Option<u64> = .None
     for index in 0..state.parked.len() {
         let slot = state.parked[index]
-        if slot.occupied && find_dispatching_slot(state, slot.notice.target.value) is .None {
-            let deadline = parked_deadline(slot.at_ns)
-            earliest = .Some(std.num.min(earliest ?? deadline, deadline))
+        if !slot.occupied {
+            continue
         }
+        if find_dispatching_slot(state, slot.notice.target.value) is .Some(_) {
+            continue
+        }
+        let deadline = parked_deadline(slot.at_ns)
+        earliest = .Some(std.num.min(earliest ?? deadline, deadline))
     }
     earliest
 }
@@ -671,7 +681,10 @@ priv fn find_due_index(state: view InterruptState, now_ns: u64) -> Option<u64> {
             if interrupt is .Some(pending) {
                 if pending.retry_at is .Some(at) {
                     if at <= now_ns {
-                        if best.is_none() || at < best_at {
+                        if best.is_none() {
+                            best_at = at
+                            best = .Some(index)
+                        } else if at < best_at {
                             best_at = at
                             best = .Some(index)
                         }
@@ -744,7 +757,10 @@ priv fn find_next_retry_at(state: view InterruptState) -> Option<u64> {
             let interrupt = state.tracked[index].interrupt
             if interrupt is .Some(pending) {
                 if pending.retry_at is .Some(at) {
-                    if best.is_none() || at < best_at {
+                    if best.is_none() {
+                        best_at = at
+                        best = .Some(at)
+                    } else if at < best_at {
                         best_at = at
                         best = .Some(at)
                     }

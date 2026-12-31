@@ -44,9 +44,11 @@ struct bfuser_slice_ref bfuser_slice_ref(const uint8_t *data, size_t len) {
  */
 static int validate_writev_args(const struct bfuser_slice_ref *parts,
                                 size_t count) {
-    if (parts == NULL && count != 0) {
-        errno = EINVAL;
-        return -1;
+    if (parts == NULL) {
+        if (count != 0) {
+            errno = EINVAL;
+            return -1;
+        }
     }
     if (count > (size_t)BFUSER_MAX_IOVECS) {
         errno = EINVAL;
@@ -62,7 +64,9 @@ static int validate_writev_args(const struct bfuser_slice_ref *parts,
 static size_t gather_iovecs(const struct bfuser_slice_ref *parts, size_t count,
                             struct iovec *iov) {
     assert(count <= (size_t)BFUSER_MAX_IOVECS);
-    assert(count == 0 || parts != NULL);
+    if (count != 0) {
+        assert(parts != NULL);
+    }
     assert(iov != NULL);
 
     size_t kept = 0;
@@ -94,7 +98,9 @@ ssize_t bfuser_writev(int fd, const struct bfuser_slice_ref *parts,
         return -1;
     }
     assert(count <= (size_t)BFUSER_MAX_IOVECS);
-    assert(count == 0 || parts != NULL);
+    if (count != 0) {
+        assert(parts != NULL);
+    }
 
     struct iovec iov[BFUSER_MAX_IOVECS];
     size_t kept = gather_iovecs(parts, count, iov);

@@ -116,7 +116,10 @@ priv fn prepare_background_session(
 
 priv fn validate_single_worker(config: view Config) -> () fails { ServeError } {
     let workers = validate_background_workers(config)?
-    if config.clone_fd || workers != 1u64 {
+    if config.clone_fd {
+        fail ServeError.UnsupportedConfig(bfuser.errno.Errno.ENOTSUP)
+    }
+    if workers != 1u64 {
         fail ServeError.UnsupportedConfig(bfuser.errno.Errno.ENOTSUP)
     }
 }
@@ -126,7 +129,10 @@ priv fn validate_background_workers(config: view Config) -> u64 fails { ServeErr
         fail ServeError.UnsupportedConfig(bfuser.errno.Errno.EINVAL)
     }
     let workers = config.n_threads ?? 1u64
-    if workers == 0u64 || workers > config.session_limits.worker_count_max {
+    if workers == 0u64 {
+        fail ServeError.UnsupportedConfig(bfuser.errno.Errno.ENOTSUP)
+    }
+    if workers > config.session_limits.worker_count_max {
         fail ServeError.UnsupportedConfig(bfuser.errno.Errno.ENOTSUP)
     }
     workers
