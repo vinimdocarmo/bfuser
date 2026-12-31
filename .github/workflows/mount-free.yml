@@ -87,6 +87,18 @@ jobs:
           python3 scripts/check-tigerstyle.py --self-test
           python3 scripts/check-tigerstyle.py
 
+      - name: TigerStyle workspace review
+        if: matrix.target == 'linux-x64'
+        shell: bash
+        run: |
+          status=0
+          python3 scripts/check-tigerstyle.py --workspace --review || status=$?
+          if [[ "$status" -eq 1 ]]; then
+            echo "::warning::TigerStyle workspace review found violations. See this step's log."
+          else
+            exit "$status"
+          fi
+
       - name: Blood check
         id: blood-check
         run: blood check
