@@ -699,7 +699,6 @@ test "unrestricted ioctl is rejected with ENOSYS before the callback" {
     provide { Connection.Memory(link.state()), RecordingFs(state.share()), std.sys.Stdio.Null } {
         let _ = Session.handshake_frame(session, init_frame(230, 7, 47, offered_flags().bits), options())?
         let _ = Session.flush_replies(session)
-        let flags = negotiated_flags(session)
         assert dispatch_test_frame(session, ioctl_frame(231, 1, 2), 0)? == .Dispatched
         let _ = Session.flush_replies(session)
         assert dispatch_test_frame(session, ioctl_frame(232, 1, 0), 0)? == .Dispatched
@@ -722,7 +721,6 @@ test "non-wide copy_file_range lengths clamp to the page-aligned 32-bit maximum"
     provide { Connection.Memory(link.state()), RecordingFs(state.share()), std.sys.Stdio.Null } {
         let _ = Session.handshake_frame(session, init_frame(240, 7, 47, offered_flags().bits), options())?
         let _ = Session.flush_replies(session)
-        let flags = negotiated_flags(session)
         assert dispatch_test_frame(session, copy_frame(241, 47, 5_000_000_000), 0)? == .Dispatched
         let narrow_len = fs_snapshot(state).copy_len
         assert narrow_len == 4_294_963_200u64
