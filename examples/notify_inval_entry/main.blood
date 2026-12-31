@@ -43,7 +43,12 @@ priv fn run_updates(
         return 1
     };
     let code = 0u64
-    while bfuser.session.SessionControl.is_ready(control) {
+    let turns = 0u64
+    while turns < std.u64.MAX {
+        turns += 1u64
+        if !bfuser.session.SessionControl.is_ready(control) {
+            break
+        }
         let updated: Result<(), bfuser.notifier.NotifierError> = try {
             bfuser.examples.notify_inval_entry.update_name_connection(
                 state,

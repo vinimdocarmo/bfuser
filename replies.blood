@@ -501,6 +501,8 @@ pub fn DirectoryBuilder.new(size: u32) -> DirectoryBuilder {
 }
 
 /// Construct a plain builder with preallocated entry slots bounded by the reply size.
+/// Entry names are still copied into owned `DirectoryEntry` values when added; use
+/// `DirectoryScratch` when a serving callback must avoid per-entry allocations.
 pub fn DirectoryBuilder.with_capacity(size: u32, entries_max: u64) -> DirectoryBuilder {
     let capacity = size.to_u64()
     let allowed = capacity / DIRECTORY_ENTRY_MIN_BYTES

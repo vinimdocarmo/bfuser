@@ -10,6 +10,9 @@ pub fn wall_seconds() -> u64 needs { std.sys.Clock } {
     }
 }
 
+priv const WAIT_SLICE_NS: u64 = 50_000_000
+priv const WAIT_TURNS_MAX: u64 = 1_000_000
+
 /// Wait up to `interval_ns` in short slices while the background session is serving.
 /// Returns `true` when a full update interval elapsed and the session is still ready.
 pub fn wait_while_serving(
@@ -17,20 +20,26 @@ pub fn wait_while_serving(
     interval_ns: u64,
 ) -> bool {
     let deadline_ns = std.perf.now_ns() + interval_ns
-    while bfuser.session.SessionControl.is_ready(control) {
+    let turns = 0u64
+    while turns < WAIT_TURNS_MAX {
+        turns += 1u64
+        if !bfuser.session.SessionControl.is_ready(control) {
+            return false
+        }
         let now_ns = std.perf.now_ns()
         if now_ns >= deadline_ns {
             return true
         }
         let remaining_ns = deadline_ns - now_ns
-        let slice_ns = if remaining_ns < 50_000_000u64 {
+        let slice_ns = if remaining_ns < WAIT_SLICE_NS {
             remaining_ns
         } else {
-            50_000_000u64
+            WAIT_SLICE_NS
         }
         let pause = std.sync.WaitFlag.new()
         let _ = pause.wait_timeout(slice_ns)
         pause.close()
     }
-    false
+    let now_ns = std.perf.now_ns()
+    now_ns >= deadline_ns
 }

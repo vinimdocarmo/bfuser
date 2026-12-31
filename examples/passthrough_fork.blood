@@ -9,6 +9,7 @@ priv const FILE_BLOCKS: u64 = 1
 priv const TTL: bfuser.filesystem.CacheTime = bfuser.filesystem.CacheTime { seconds: 1 }
 priv const EPOCH: bfuser.values.Timestamp = bfuser.values.Timestamp.EPOCH
 priv const MAX_REQUEST_PATH: u64 = 4096
+priv const SPAWN_TARGET_ATTEMPTS_MAX: u64 = 1000
 
 priv fn close_raw_quiet(raw: i32) needs { std.os.Libc } {
     if raw < 0 {
@@ -154,7 +155,9 @@ pub fn run_broker(args: [str]) -> u8 needs {
     std.sys.Stdio.eprintln(
         "[BROKER] pid=${std.sys.Process.pid()} waiting for backing registrations on ${backing_path}",
     )
-    loop {
+    let turns = 0u64
+    while turns < std.u64.MAX {
+        turns += 1u64
         let prefix = recv_exact_opt(socket_fd, 4, true)
         let bytes = match move prefix {
             .Ok(.Some(bytes)) => bytes,
@@ -227,6 +230,8 @@ pub fn run_broker(args: [str]) -> u8 needs {
             },
         }
     }
+    std.sys.Stdio.eprintln("[BROKER] broker turn budget exhausted")
+    1
 }
 
 /// Spawn the broker as a separate process with the FUSE device descriptor and one end of
@@ -276,8 +281,25 @@ pub fn spawn_broker(
         return .Err(bfuser.errno.Errno.from_i32(init_rc))
     }
     let base = 100
-    while base == broker_raw || base == device_fd || base + 1 == broker_raw || base + 1 == device_fd {
+    let selected = for _ in 0..SPAWN_TARGET_ATTEMPTS_MAX {
+        if base != broker_raw {
+            if base != device_fd {
+                if base + 1 != broker_raw {
+                    if base + 1 != device_fd {
+                        break true
+                    }
+                }
+            }
+        }
         base += 10
+    } else {
+        false
+    }
+    if !selected {
+        std.sys.ProcSys.actions_destroy(mut actions)
+        close_raw_quiet(client_raw)
+        close_raw_quiet(broker_raw)
+        return .Err(bfuser.errno.Errno.EMFILE)
     }
     let socket_target = base
     let device_target = base + 1
