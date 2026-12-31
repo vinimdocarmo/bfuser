@@ -249,6 +249,8 @@ pub struct SimpleState {
     /// Log replay has no persisted open handles, so deferred garbage collection must wait
     /// until every record has been applied.
     priv store_replaying_log: bool = false,
+    /// Backing files needed by the previous snapshot and log until the next checkpoint.
+    priv store_pending_content_removals: Vec<u64> = [],
 }
 
 /// Kernel-checked mount access features configured before serving.
@@ -1795,8 +1797,11 @@ priv fn gc_node(mut state: SimpleState, index: u64) needs { std.sys.Fs } {
     }
     let node = state.nodes[index]
     if node.live && node.nlink == 0 && node.open_handles == 0 {
-        if state.disk_backed && node_has_content(node.kind) {
-            content_remove(state, node.ino)
+        if state.disk_backed {
+            state.store_dirty = true
+            if node_has_content(node.kind) {
+                state.store_pending_content_removals.push(node.ino)
+            }
         }
         state.nodes[index].live = false
         state.nodes[index].data.clear()
