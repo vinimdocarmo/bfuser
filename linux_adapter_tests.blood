@@ -483,6 +483,39 @@ test "connection preserves caller capacity and buffered bytes across EMSGSIZE" {
     ]
 }
 
+test "connection preserves reader capacity and delivered bytes across shared receives" {
+    let state = Shared.new_mutex(FakeState {})
+    defer Shared.release_mutex(move state)
+    let first = fake_request_frame([1])
+    let second = fake_request_frame([2, 3])
+    let last = fake_request_frame(Vec.zeroed_u8(128 - FUSE_IN_HEADER_BYTES))
+    push_read(state, .Chunk(first.clone()))
+    push_read(state, .Chunk(second.clone()))
+    push_read(state, .Chunk(last.clone()))
+    provide { Kernel.Fake(Shared.share(state)) } {
+        let connection = LinuxConnection.from_external_fd_with_limit(6, 128)
+        defer LinuxConnection.close(move connection)
+        let shared = connection.share()
+        defer LinuxConnection.close(move shared)
+        let small: Vec<u8> = Vec.with_capacity(64)
+        let small_capacity = small.cap()
+        assert connection.read_request_into(mut small)? == .Request(first.len())
+        assert small == first
+        assert small.cap() == small_capacity
+
+        let destination = Vec.zeroed_u8(128)
+        let destination_capacity = destination.cap()
+        assert shared.read_request_into(mut destination)? == .Request(second.len())
+        assert destination == second
+        assert destination.cap() == destination_capacity
+
+        let next: Vec<u8> = Vec.with_capacity(128)
+        assert connection.read_request_into(mut next)? == .Request(last.len())
+        assert next == last
+        assert destination == second
+    }
+}
+
 test "connection retries transient read errors and reports EOF and disconnect" {
     let state = Shared.new_mutex(FakeState {})
     defer Shared.release_mutex(move state)
@@ -1250,6 +1283,7 @@ priv layer Kernel.AdapterBudget(
 priv fn adapter_hot_path_no_alloc(
     mut connection: LinuxConnection,
     mut destination: Vec<u8>,
+    mut storage: Vec<u8>,
     frame: bfuser.protocol.EncodedFrame,
 ) -> bool needs { Kernel } fails { bfuser.errno.Errno } {
     let first = connection.read_request_into(mut destination)?
@@ -1269,6 +1303,10 @@ priv fn adapter_hot_path_no_alloc(
     }
     if destination.len() != second_len { return false }
     if second_len < FUSE_IN_HEADER_BYTES { return false }
+    let third = receive_request(connection, .None, true, mut storage)?
+    if third != .Some(.Request(FUSE_IN_HEADER_BYTES + 8)) { return false }
+    if storage.len() != 128 { return false }
+    if storage[FUSE_IN_HEADER_BYTES] != 8 { return false }
     let written = connection.write_encoded_frame(frame)?
     if written != frame.total_len.to_u64() { return false }
     true
@@ -1277,9 +1315,11 @@ priv fn adapter_hot_path_no_alloc(
 test "Linux adapter read framing and encoded write allocate nothing after init" {
     let first = fake_request_frame([1, 2, 3])
     let second = fake_request_frame([9])
+    let third = fake_request_frame([8, 0, 0, 0, 0, 0, 0, 0])
     let input: Vec<u8> = []
     input.push_bytes(first.view_of())
     input.push_bytes(second.view_of())
+    input.push_bytes(third.view_of())
     let state = Shared.new_mutex(AdapterBudgetKernelState {
         input,
         offset: 0u64,
@@ -1292,6 +1332,7 @@ test "Linux adapter read framing and encoded write allocate nothing after init" 
         let connection = LinuxConnection.from_external_fd_with_limit(21, 128)
         defer LinuxConnection.close(move connection)
         let destination = Vec.with_capacity(128)
+        let storage = Vec.zeroed_u8(128)
         let encode_scratch = bfuser.protocol.EncodeScratch.new()
         let frame = bfuser.protocol.encode_response_scratch(
             mut encode_scratch,
@@ -1299,7 +1340,7 @@ test "Linux adapter read framing and encoded write allocate nothing after init" 
             .Empty,
         )?
         let before = std.perf.heap_allocs()
-        let ok = adapter_hot_path_no_alloc(mut connection, mut destination, frame)?
+        let ok = adapter_hot_path_no_alloc(mut connection, mut destination, mut storage, frame)?
         let after = std.perf.heap_allocs()
         assert ok
         assert after == before

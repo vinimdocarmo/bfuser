@@ -139,9 +139,15 @@ its own channel share instead.
 
 `bfuser.linux.LinuxTransport` wraps one owned `LinuxConnection` for the session's
 shareable `Connection` seam as `Connection.Linux`. `receive_into` and
-`receive_timeout_into` deliver a complete frame to the Session's reusable request buffer;
-the Linux reader retains partial frames and unread bytes from combined reads. It copies
-each complete frame into the session's preallocated buffer.
+`receive_timeout_into` set the destination length to the frame length without reducing
+its reusable capacity. If the frame exceeds that capacity, the reader returns `EMSGSIZE`
+and retains the buffered input.
+The session keeps its request buffer initialized at the read size and decodes only the
+returned frame prefix. When one complete frame occupies the buffered bytes at offset zero,
+the Linux reader swaps buffers of the same capacity if the replacement is initialized
+at the read size. The reader releases its lock before decode and dispatch. It copies
+frames that start at a nonzero offset, leave unread bytes, or lack a compatible replacement
+buffer. The reader retains partial frames and compacts unread bytes before another read if needed.
 `send_encoded` hands borrowed `EncodedFrame` parts to
 `LinuxConnection.write_encoded_frame`, which uses the connection's
 init-time pre-allocated `WritevScratch` via `Kernel.writev_with_scratch` instead of

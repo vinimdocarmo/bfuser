@@ -128,6 +128,8 @@ priv fn shared_connection(
 
 priv fn receive_event_into(
     state: view std.sync.Shared<std.sync.Mutex<LinuxTransportState>>,
+    timeout_ns: Option<u64>,
+    keep_storage: bool,
     mut destination: Vec<u8>,
 ) -> bfuser.session.ReceiveIntoResult needs { Kernel } fails { bfuser.errno.Errno } {
     assert std.sync.Shared.strong_count(state) >= 1
@@ -138,32 +140,12 @@ priv fn receive_event_into(
     assert connection.request_bytes_max >= FUSE_IN_HEADER_BYTES
     assert connection.request_bytes_max <= MAX_REQUEST_BYTES
     defer LinuxConnection.close(move connection)
-    let outcome = connection.read_request_into(mut destination)?
+    let outcome = receive_request(connection, timeout_ns, keep_storage, mut destination)?
     match outcome {
-        .Request(length) => .Request(length),
-        .EndOfStream => .EndOfStream,
-        .Disconnected => .Disconnected,
-    }
-}
-
-priv fn receive_timeout_event_into(
-    state: view std.sync.Shared<std.sync.Mutex<LinuxTransportState>>,
-    timeout_ns: u64,
-    mut destination: Vec<u8>,
-) -> bfuser.session.ReceiveIntoResult needs { Kernel } fails { bfuser.errno.Errno } {
-    assert std.sync.Shared.strong_count(state) >= 1
-    let shared = shared_connection(state)
-    let .Some(connection) = shared else {
-        return .Disconnected
-    };
-    assert connection.request_bytes_max >= FUSE_IN_HEADER_BYTES
-    assert connection.request_bytes_max <= MAX_REQUEST_BYTES
-    defer LinuxConnection.close(move connection)
-    let timed = connection.read_request_timeout_into(timeout_ns, mut destination)?
-    match timed {
         .Some(.Request(length)) => .Request(length),
         .Some(.EndOfStream) => .EndOfStream,
         .Some(.Disconnected) => .Disconnected,
+        .None if timeout_ns.is_none() => fail bfuser.errno.Errno.EIO,
         .None => .Timeout,
     }
 }
@@ -199,14 +181,21 @@ pub layer bfuser.session.Connection.Linux(
     fn receive_into(
         mut buffer: Vec<u8>,
     ) -> bfuser.session.ReceiveIntoResult fails { bfuser.errno.Errno } {
-        receive_event_into(state, mut buffer)?
+        receive_event_into(state, .None, false, mut buffer)?
     }
 
     fn receive_timeout_into(
         timeout_ns: u64,
         mut buffer: Vec<u8>,
     ) -> bfuser.session.ReceiveIntoResult fails { bfuser.errno.Errno } {
-        receive_timeout_event_into(state, timeout_ns, mut buffer)?
+        receive_event_into(state, .Some(timeout_ns), false, mut buffer)?
+    }
+
+    fn receive_storage_into(
+        timeout_ns: Option<u64>,
+        mut buffer: Vec<u8>,
+    ) -> bfuser.session.ReceiveIntoResult fails { bfuser.errno.Errno } {
+        receive_event_into(state, timeout_ns, true, mut buffer)?
     }
 
     fn send_encoded(
@@ -412,6 +401,20 @@ priv fn lookup_worker_transport(
     resolved
 }
 
+priv fn receive_worker_event_into(
+    pool: std.sync.Shared<std.sync.Mutex<LinuxWorkerConnectionsState>>,
+    timeout_ns: Option<u64>,
+    keep_storage: bool,
+    mut buffer: Vec<u8>,
+) -> bfuser.session.ReceiveIntoResult needs { Kernel } fails { bfuser.errno.Errno } {
+    let resolved = resolve_worker_transport(pool)
+    let .Some(state) = resolved else {
+        return .Disconnected
+    };
+    defer release_state(move state)
+    receive_event_into(state, timeout_ns, keep_storage, mut buffer)?
+}
+
 /// Worker-local Linux connection pool for cloned-FD background sessions. Each worker task
 /// claims one transport state on first use by `std.tasks.job_id()`; the pool releases its
 /// transport-state references when the `provide` block ends.
@@ -423,24 +426,21 @@ pub layer bfuser.session.Connection.LinuxWorkerPool(
     fn receive_into(
         mut buffer: Vec<u8>,
     ) -> bfuser.session.ReceiveIntoResult fails { bfuser.errno.Errno } {
-        let resolved = resolve_worker_transport(pool)
-        let .Some(state) = resolved else {
-            return .Disconnected
-        };
-        defer release_state(move state)
-        receive_event_into(state, mut buffer)?
+        receive_worker_event_into(pool, .None, false, mut buffer)?
     }
 
     fn receive_timeout_into(
         timeout_ns: u64,
         mut buffer: Vec<u8>,
     ) -> bfuser.session.ReceiveIntoResult fails { bfuser.errno.Errno } {
-        let resolved = resolve_worker_transport(pool)
-        let .Some(state) = resolved else {
-            return .Disconnected
-        };
-        defer release_state(move state)
-        receive_timeout_event_into(state, timeout_ns, mut buffer)?
+        receive_worker_event_into(pool, .Some(timeout_ns), false, mut buffer)?
+    }
+
+    fn receive_storage_into(
+        timeout_ns: Option<u64>,
+        mut buffer: Vec<u8>,
+    ) -> bfuser.session.ReceiveIntoResult fails { bfuser.errno.Errno } {
+        receive_worker_event_into(pool, timeout_ns, true, mut buffer)?
     }
 
     fn send_encoded(

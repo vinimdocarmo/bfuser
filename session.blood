@@ -252,9 +252,9 @@ priv fn session_new_request_buffer(
     limits: bfuser.filesystem.SessionLimits,
 ) -> std.sync.Shared<std.sync.Mutex<Vec<u8>>> {
     assert limits.request_bytes_max >= bfuser.protocol.REQUEST_HEADER_SIZE
-    let buffer: Vec<u8> = Vec.with_capacity(limits.request_bytes_max)
+    let buffer = Vec.zeroed_u8(limits.request_bytes_max)
     assert buffer.cap() >= limits.request_bytes_max
-    assert buffer.len() == 0u64
+    assert buffer.len() == limits.request_bytes_max
     let shared = std.sync.Shared.new_mutex(buffer)
     assert std.sync.Shared.strong_count(shared) == 1
     shared
@@ -305,8 +305,7 @@ priv fn Session.take_request_buffer(session: Session) -> Vec<u8> {
     let buffer = std.sync.Shared.with_mutex(session.request_buffer, { mut b =>
         std.mem.take(mut b)
     })
-    buffer.clear()
-    assert buffer.len() == 0u64
+    assert buffer.len() <= limit
     assert buffer.cap() >= limit
     buffer
 }
@@ -314,8 +313,7 @@ priv fn Session.take_request_buffer(session: Session) -> Vec<u8> {
 priv fn Session.restore_request_buffer(session: Session, move buffer: Vec<u8>) {
     let limit = session.limits.request_bytes_max
     assert buffer.cap() >= limit
-    // A legacy transport may return an oversized frame; do not retain its contents.
-    buffer.clear()
+    buffer.truncate(limit)
     std.sync.Shared.with_mutex(session.request_buffer, { mut b =>
         let previous = std.mem.replace(mut b, move buffer)
         let _ = previous
@@ -1593,27 +1591,12 @@ priv fn wait_for_frame_into(
     mut buffer: Vec<u8>,
 ) -> FrameWaitOutcome needs { Connection } {
     assert buffer.len() <= buffer.cap()
-    if timeout_ns is .Some(limit) {
-        assert limit <= std.u64.MAX
-        let received: Result<bfuser.session.ReceiveIntoResult, bfuser.errno.Errno> =
-            try Connection.receive_timeout_into(limit, mut buffer)
-        match move received {
-            .Ok(.Request(length)) => .Request(length),
-            .Ok(.EndOfStream) => .EndOfStream,
-            .Ok(.Disconnected) => .Disconnected,
-            .Ok(.Timeout) => .Timeout,
-            .Err(error) => .Failed(SessionFailure.Connection(error)),
-        }
-    } else {
-        let received: Result<bfuser.session.ReceiveIntoResult, bfuser.errno.Errno> =
-            try Connection.receive_into(mut buffer)
-        match move received {
-            .Ok(.Request(length)) => .Request(length),
-            .Ok(.EndOfStream) => .EndOfStream,
-            .Ok(.Disconnected) => .Disconnected,
-            .Ok(.Timeout) => .Timeout,
-            .Err(error) => .Failed(SessionFailure.Connection(error)),
-        }
+    match try Connection.receive_storage_into(timeout_ns, mut buffer) {
+        .Ok(.Request(length)) => .Request(length),
+        .Ok(.EndOfStream) => .EndOfStream,
+        .Ok(.Disconnected) => .Disconnected,
+        .Ok(.Timeout) => .Timeout,
+        .Err(error) => .Failed(SessionFailure.Connection(error)),
     }
 }
 
@@ -1687,10 +1670,10 @@ priv fn handshake_session(
                 break
             },
             .Request(length) => {
-                assert length == request_buffer.len()
+                assert length <= request_buffer.len()
                 let step: Result<HandshakeStep, SessionFailure> = try {
                     handshake_frame_with_scratch(
-                        session, request_buffer.view_of(), options, mut scratch,
+                        session, request_buffer[0..length], options, mut scratch,
                     )?
                 }
                 scratch = bfuser.protocol.DecodeScratch.recycle_after_dispatch(move scratch)
@@ -2054,8 +2037,8 @@ priv fn serve_turn(
             .Finished
         },
         .Request(length) => {
-            assert length == request_buffer.len()
-            let frame = request_buffer.view_of()
+            assert length <= request_buffer.len()
+            let frame = request_buffer[0..length]
             let now_ns = std.perf.now_ns()
             let dispatched = try Session.dispatch_frame_zero_alloc(
                 session, mut scratch, frame, now_ns,
