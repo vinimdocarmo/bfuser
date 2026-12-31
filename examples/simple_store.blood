@@ -369,7 +369,8 @@ priv fn replay_log(mut state: SimpleState, data_dir: str) -> () needs { std.sys.
                 fail SimpleStoreError.Corrupt("store log sequence gap at ${envelope.seq}")
             }
             if !apply_record(mut state, move envelope.record) {
-                fail SimpleStoreError.Corrupt("store log record ${envelope.seq} is invalid")
+                let record_kind = line.split("\"").get_cloned(5) ?? "unknown"
+                fail SimpleStoreError.Corrupt("store log record ${envelope.seq} is invalid (${record_kind})")
             }
             state.store_seq = envelope.seq
         }

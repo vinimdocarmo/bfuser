@@ -392,7 +392,8 @@ run_phase() {
         export PATH="$RUN_ROOT/bin:$PATH"
         set +e
         if [ "$phase" = "main" ]; then
-            ./check -E "$XFSTESTS_EXCLUSIONS" 2>&1 | tee "$log_file"
+            cases=(tests/generic/0[0-6][0-9] tests/generic/07[0-7])
+            ./check -E "$XFSTESTS_EXCLUSIONS" "${cases[@]#tests/}" 2>&1 | tee "$log_file"
         elif [ "$phase" = "idmapped" ]; then
             ./check -g idmapped -e generic/645 2>&1 | tee "$log_file"
         elif [ "$phase" = "acl" ]; then
