@@ -15,6 +15,9 @@ pub const READ_BUFFER_SIZE: u64 = 16_781_312
 pub const MIN_READ_BUFFER: u64 = 8192
 /// Linux `UIO_MAXIOV`, the most iovecs one `writev` accepts.
 pub const MAX_IOVECS: u64 = 1024
+/// Input scan limit, including empty segments. Allows two segments per 4 KiB chunk
+/// of a 16 MiB request.
+pub const ENCODE_VECTORED_SEGMENTS_MAX: u64 = 8192
 pub const FUSE_MAX_NR_SECCTX: u32 = 31
 pub const FUSE_EXT_GROUPS: u32 = 32
 pub const FUSE_LK_FLOCK: u32 = 1 << 0
@@ -147,6 +150,7 @@ pub enum EncodeError {
     MessageTooLarge,
     NameTooLong,
     TooManyEntries,
+    TooManySegments,
 }
 
 @derive(Copy, Eq)
@@ -2247,6 +2251,9 @@ priv fn finish_vectored_frame(
     unique: bfuser.values.RequestId,
     segments: [Vec<u8>],
 ) -> EncodedFrame from { scratch, segments } fails { EncodeError } {
+    let segment_count = segments.len()
+    if segment_count > ENCODE_VECTORED_SEGMENTS_MAX { fail EncodeError.TooManySegments }
+    assert segment_count <= ENCODE_VECTORED_SEGMENTS_MAX
     let layout = vectored_reply_layout(segments)?
     if layout.tail_bytes > scratch.coalesced_read_bytes_max { fail EncodeError.MessageTooLarge }
     if layout.tail_bytes > 0 {
@@ -2271,7 +2278,6 @@ priv fn finish_vectored_frame(
     parts[0] = scratch.header[0..16]
     let part_count = 1u64
     let index = 0u64
-    let segment_count = segments.len()
     while index < segment_count {
         assert index < segment_count
         if part_count > layout.kept_segments { break }

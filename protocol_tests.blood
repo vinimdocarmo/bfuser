@@ -101,6 +101,23 @@ test "data reply coalesces only the tail needed to meet the writev limit" {
     assert folded.parts()[1023] == [254, 255]
 }
 
+test "data reply counts empty segments against the encoding limit" {
+    let limit = bfuser.protocol.ENCODE_VECTORED_SEGMENTS_MAX
+    let scratch = bfuser.protocol.EncodeScratch.new()
+    let segments: Vec<Vec<u8>> = Vec.with_capacity(limit + 1)
+    for _ in 0..limit { segments.push([]) }
+
+    let exact = bfuser.protocol.Response.Data(.Vectored(segments.clone()))
+    let frame = bfuser.protocol.encode_response_scratch(mut scratch, id(1), exact)?
+    assert frame.part_count() == 1
+    assert frame.total_len == 16
+
+    segments.push([])
+    let oversized = bfuser.protocol.Response.Data(.Vectored(move segments))
+    assert (try bfuser.protocol.encode_response_scratch(mut scratch, id(1), oversized)).err() ==
+        .Some(bfuser.protocol.EncodeError.TooManySegments)
+}
+
 priv const LARGE_READ_TAIL_BYTES: u64 = 65_537
 
 priv fn large_read_tail_response() -> bfuser.protocol.Response {
