@@ -498,7 +498,8 @@ priv fn frame(opcode: u32, unique: u64, nodeid: u64, payload: [u8]) -> Vec<u8> {
 
 test "request headers and lookup names parse and malformed frames are rejected" {
     let payload: Vec<u8> = [0x66, 0x6f, 0x6f, 0x00]
-    let request = bfuser.protocol.parse_request(frame(1, 0x1234, 1, payload), bfuser.flags.InitFlags.empty())?
+    let scratch = bfuser.protocol.DecodeScratch.new()
+    let request = bfuser.protocol.parse_request_view(frame(1, 0x1234, 1, payload), bfuser.flags.InitFlags.empty(), mut scratch)?
     assert request.header.len == 44
     assert request.header.opcode.bits == 1
     assert request.header.unique.value == 0x1234
@@ -517,25 +518,27 @@ test "request headers and lookup names parse and malformed frames are rejected" 
 
     let flags = bfuser.flags.InitFlags.empty()
     let short: Vec<u8> = [1, 2, 3]
-    assert (try bfuser.protocol.parse_request(short, flags)).err() == .Some(.ShortReadHeader)
+    assert (try bfuser.protocol.parse_request_view(short, flags, mut scratch)).err() == .Some(.ShortReadHeader)
 
     let raw = std.bytes.Bytes.new()
     raw.push_u32_le(100)
     raw.push_u32_le(1)
     raw.push_u64_le(1)
     for _ in 0..24 { raw.push_byte(0) }
-    assert (try bfuser.protocol.parse_request(raw.into_vec(), flags)).err() == .Some(.ShortRead)
+    let raw_input = raw.into_vec()
+    assert (try bfuser.protocol.parse_request_view(raw_input, flags, mut scratch)).err() == .Some(.ShortRead)
     let bad_len = std.bytes.Bytes.new()
     bad_len.push_u32_le(8)
     bad_len.push_u32_le(1)
     bad_len.push_u64_le(1)
     for _ in 0..24 { bad_len.push_byte(0) }
-    assert (try bfuser.protocol.parse_request(bad_len.into_vec(), flags)).err() == .Some(.InvalidHeaderLength)
-    assert (try bfuser.protocol.parse_request(frame(7, 1, 1, []), flags)).err() == .Some(.UnknownOpcode(7))
+    let bad_len_input = bad_len.into_vec()
+    assert (try bfuser.protocol.parse_request_view(bad_len_input, flags, mut scratch)).err() == .Some(.InvalidHeaderLength)
+    assert (try bfuser.protocol.parse_request_view(frame(7, 1, 1, []), flags, mut scratch)).err() == .Some(.UnknownOpcode(7))
     let malformed = frame_full(1, 1, 1, 1000, 1001, 42, 1, [])
-    assert (try bfuser.protocol.parse_request(malformed, flags)).err() == .Some(.MalformedExtensions)
+    assert (try bfuser.protocol.parse_request_view(malformed, flags, mut scratch)).err() == .Some(.MalformedExtensions)
     let bad_ext = frame_full(1, 1, 1, 1000, 1001, 42, 1, [4, 0, 0, 0, 0, 0, 0, 0])
-    assert (try bfuser.protocol.parse_request(bad_ext, flags)).err() == .Some(.MalformedExtensions)
+    assert (try bfuser.protocol.parse_request_view(bad_ext, flags, mut scratch)).err() == .Some(.MalformedExtensions)
     assert bfuser.protocol.RequestError.ShortRead.errno() == bfuser.errno.Errno.ENOSYS
     assert bfuser.protocol.RequestError.InvalidFileType.errno() == bfuser.errno.Errno.EINVAL
     assert bfuser.protocol.RequestError.NegativeSeekOffset.errno() == bfuser.errno.Errno.ENXIO
@@ -543,11 +546,12 @@ test "request headers and lookup names parse and malformed frames are rejected" 
 
 test "getattr, statx, and setattr decode handles, masks, and selected changes" {
     let flags = bfuser.flags.InitFlags.empty()
+    let scratch = bfuser.protocol.DecodeScratch.new()
     let getattr = std.bytes.Bytes.new()
     getattr.push_u32_le(1)
     getattr.push_u32_le(0)
     getattr.push_u64_le(99)
-    let with_handle = bfuser.protocol.parse_request(frame(3, 1, 5, getattr.into_vec()), flags)?
+    let with_handle = bfuser.protocol.parse_request_view(frame(3, 1, 5, getattr.into_vec()), flags, mut scratch)?
     let .GetAttr { handle } = with_handle.operation else {
         assert false
         return
@@ -557,7 +561,7 @@ test "getattr, statx, and setattr decode handles, masks, and selected changes" {
     no_handle_payload.push_u32_le(0)
     no_handle_payload.push_u32_le(0)
     no_handle_payload.push_u64_le(99)
-    let without_handle = bfuser.protocol.parse_request(frame(3, 1, 5, no_handle_payload.into_vec()), flags)?
+    let without_handle = bfuser.protocol.parse_request_view(frame(3, 1, 5, no_handle_payload.into_vec()), flags, mut scratch)?
     let .GetAttr { handle: absent } = without_handle.operation else {
         assert false
         return
@@ -570,7 +574,7 @@ test "getattr, statx, and setattr decode handles, masks, and selected changes" {
     statx_payload.push_u64_le(7)
     statx_payload.push_u32_le(0)
     statx_payload.push_u32_le(0x7ff)
-    let statx = bfuser.protocol.parse_request(frame(52, 1, 5, statx_payload.into_vec()), flags)?
+    let statx = bfuser.protocol.parse_request_view(frame(52, 1, 5, statx_payload.into_vec()), flags, mut scratch)?
     let .Statx { handle: statx_handle, mask } = statx.operation else {
         assert false
         return
@@ -596,7 +600,7 @@ test "getattr, statx, and setattr decode handles, masks, and selected changes" {
     setattr.push_u32_le(1001)
     setattr.push_u32_le(1002)
     setattr.push_u32_le(0)
-    let parsed = bfuser.protocol.parse_request(frame(4, 1, 5, setattr.into_vec()), flags)?
+    let parsed = bfuser.protocol.parse_request_view(frame(4, 1, 5, setattr.into_vec()), flags, mut scratch)?
     let .SetAttr { handle: setattr_handle, changes, kill_suid_gid } = parsed.operation else {
         assert false
         return
@@ -616,7 +620,7 @@ test "getattr, statx, and setattr decode handles, masks, and selected changes" {
     now.push_u32_le(0)
     for _ in 0..6 { now.push_u64_le(0) }
     for _ in 0..8 { now.push_u32_le(0) }
-    let now_parsed = bfuser.protocol.parse_request(frame(4, 1, 5, now.into_vec()), flags)?
+    let now_parsed = bfuser.protocol.parse_request_view(frame(4, 1, 5, now.into_vec()), flags, mut scratch)?
     let .SetAttr { changes: now_changes, .. } = now_parsed.operation else {
         assert false
         return
@@ -640,7 +644,7 @@ test "getattr, statx, and setattr decode handles, masks, and selected changes" {
     clamped_time.push_u32_le(0)
     clamped_time.push_u32_le(0)
     clamped_time.push_u32_le(0)
-    let parsed_clamped = bfuser.protocol.parse_request(frame(4, 1, 5, clamped_time.into_vec()), flags)?
+    let parsed_clamped = bfuser.protocol.parse_request_view(frame(4, 1, 5, clamped_time.into_vec()), flags, mut scratch)?
     let .SetAttr { changes: clamped_changes, .. } = parsed_clamped.operation else {
         assert false
         return
@@ -651,6 +655,7 @@ test "getattr, statx, and setattr decode handles, masks, and selected changes" {
 }
 
 test "read, write, flush, release, fsync, and directory handles decode flags" {
+    let scratch = bfuser.protocol.DecodeScratch.new()
     let flags = bfuser.flags.InitFlags.empty()
     let read = std.bytes.Bytes.new()
     read.push_u64_le(11)
@@ -660,7 +665,7 @@ test "read, write, flush, release, fsync, and directory handles decode flags" {
     read.push_u64_le(44)
     read.push_u32_le(0x800)
     read.push_u32_le(0)
-    let parsed_read = bfuser.protocol.parse_request(frame(15, 1, 5, read.into_vec()), flags)?
+    let parsed_read = bfuser.protocol.parse_request_view(frame(15, 1, 5, read.into_vec()), flags, mut scratch)?
     let .Read { file, size, flags: read_open, lock_owner } = parsed_read.operation else {
         assert false
         return
@@ -680,7 +685,7 @@ test "read, write, flush, release, fsync, and directory handles decode flags" {
     read_no_owner.push_u64_le(44)
     read_no_owner.push_u32_le(0)
     read_no_owner.push_u32_le(0)
-    let parsed_plain_read = bfuser.protocol.parse_request(frame(15, 1, 5, read_no_owner.into_vec()), flags)?
+    let parsed_plain_read = bfuser.protocol.parse_request_view(frame(15, 1, 5, read_no_owner.into_vec()), flags, mut scratch)?
     let .Read { lock_owner: no_owner, .. } = parsed_plain_read.operation else {
         assert false
         return
@@ -695,7 +700,7 @@ test "read, write, flush, release, fsync, and directory handles decode flags" {
     bad_read.push_u64_le(0)
     bad_read.push_u32_le(0)
     bad_read.push_u32_le(0)
-    assert (try bfuser.protocol.parse_request(frame(15, 1, 5, bad_read.into_vec()), flags)).err() == .Some(.InvalidOffset)
+    assert (try bfuser.protocol.parse_request_view(frame(15, 1, 5, bad_read.into_vec()), flags, mut scratch)).err() == .Some(.InvalidOffset)
 
     let write = std.bytes.Bytes.new()
     write.push_u64_le(11)
@@ -706,7 +711,7 @@ test "read, write, flush, release, fsync, and directory handles decode flags" {
     write.push_u32_le(1)
     write.push_u32_le(0)
     write.push_bytes([0xaa, 0xbb, 0xcc])
-    let parsed_write = bfuser.protocol.parse_request(frame(16, 1, 5, write.into_vec()), flags)?
+    let parsed_write = bfuser.protocol.parse_request_view(frame(16, 1, 5, write.into_vec()), flags, mut scratch)?
     let .Write { file: write_file, data, write_flags, flags: write_open, lock_owner: write_owner } = parsed_write.operation else {
         assert false
         return
@@ -728,7 +733,7 @@ test "read, write, flush, release, fsync, and directory handles decode flags" {
     short_write.push_u32_le(0)
     short_write.push_u32_le(0)
     short_write.push_bytes([0xaa, 0xbb, 0xcc])
-    assert (try bfuser.protocol.parse_request(frame(16, 1, 5, short_write.into_vec()), flags)).err() == .Some(.InsufficientData)
+    assert (try bfuser.protocol.parse_request_view(frame(16, 1, 5, short_write.into_vec()), flags, mut scratch)).err() == .Some(.InsufficientData)
     let negative_write = std.bytes.Bytes.new()
     negative_write.push_u64_le(11)
     let minus_one: i64 = -1
@@ -738,14 +743,14 @@ test "read, write, flush, release, fsync, and directory handles decode flags" {
     negative_write.push_u64_le(0)
     negative_write.push_u32_le(0)
     negative_write.push_u32_le(0)
-    assert (try bfuser.protocol.parse_request(frame(16, 1, 5, negative_write.into_vec()), flags)).err() == .Some(.InvalidOffset)
+    assert (try bfuser.protocol.parse_request_view(frame(16, 1, 5, negative_write.into_vec()), flags, mut scratch)).err() == .Some(.InvalidOffset)
 
     let flush = std.bytes.Bytes.new()
     flush.push_u64_le(7)
     flush.push_u32_le(0)
     flush.push_u32_le(0)
     flush.push_u64_le(9)
-    let parsed_flush = bfuser.protocol.parse_request(frame(25, 1, 5, flush.into_vec()), flags)?
+    let parsed_flush = bfuser.protocol.parse_request_view(frame(25, 1, 5, flush.into_vec()), flags, mut scratch)?
     let .Flush { handle: flush_handle, lock_owner: flush_owner } = parsed_flush.operation else {
         assert false
         return
@@ -758,7 +763,7 @@ test "read, write, flush, release, fsync, and directory handles decode flags" {
     release.push_u32_le(0x801)
     release.push_u32_le(3)
     release.push_u64_le(9)
-    let parsed_release = bfuser.protocol.parse_request(frame(18, 1, 5, release.into_vec()), flags)?
+    let parsed_release = bfuser.protocol.parse_request_view(frame(18, 1, 5, release.into_vec()), flags, mut scratch)?
     let .Release { handle: release_handle, flags: release_open, lock_owner: release_owner, flush: release_flush } = parsed_release.operation else {
         assert false
         return
@@ -773,7 +778,7 @@ test "read, write, flush, release, fsync, and directory handles decode flags" {
     release_plain.push_u32_le(0)
     release_plain.push_u32_le(0)
     release_plain.push_u64_le(9)
-    let parsed_plain_release = bfuser.protocol.parse_request(frame(18, 1, 5, release_plain.into_vec()), flags)?
+    let parsed_plain_release = bfuser.protocol.parse_request_view(frame(18, 1, 5, release_plain.into_vec()), flags, mut scratch)?
     let .Release { lock_owner: plain_owner, flush: plain_flush, .. } = parsed_plain_release.operation else {
         assert false
         return
@@ -785,7 +790,7 @@ test "read, write, flush, release, fsync, and directory handles decode flags" {
     fsync.push_u64_le(7)
     fsync.push_u32_le(1)
     fsync.push_u32_le(0)
-    let parsed_fsync = bfuser.protocol.parse_request(frame(20, 1, 5, fsync.into_vec()), flags)?
+    let parsed_fsync = bfuser.protocol.parse_request_view(frame(20, 1, 5, fsync.into_vec()), flags, mut scratch)?
     let .FSync { handle: fsync_handle, datasync } = parsed_fsync.operation else {
         assert false
         return
@@ -796,7 +801,7 @@ test "read, write, flush, release, fsync, and directory handles decode flags" {
     let opendir = std.bytes.Bytes.new()
     opendir.push_u32_le(0x800)
     opendir.push_u32_le(0)
-    let parsed_opendir = bfuser.protocol.parse_request(frame(27, 1, 5, opendir.into_vec()), flags)?
+    let parsed_opendir = bfuser.protocol.parse_request_view(frame(27, 1, 5, opendir.into_vec()), flags, mut scratch)?
     let .OpenDir { flags: dir_open } = parsed_opendir.operation else {
         assert false
         return
@@ -808,7 +813,7 @@ test "read, write, flush, release, fsync, and directory handles decode flags" {
     releasedir.push_u32_le(0x801)
     releasedir.push_u32_le(0)
     releasedir.push_u64_le(0)
-    let parsed_releasedir = bfuser.protocol.parse_request(frame(29, 1, 5, releasedir.into_vec()), flags)?
+    let parsed_releasedir = bfuser.protocol.parse_request_view(frame(29, 1, 5, releasedir.into_vec()), flags, mut scratch)?
     let .ReleaseDir { handle: dir_handle, flags: dir_flags } = parsed_releasedir.operation else {
         assert false
         return
@@ -820,7 +825,7 @@ test "read, write, flush, release, fsync, and directory handles decode flags" {
     fsyncdir.push_u64_le(7)
     fsyncdir.push_u32_le(1)
     fsyncdir.push_u32_le(0)
-    let parsed_fsyncdir = bfuser.protocol.parse_request(frame(30, 1, 5, fsyncdir.into_vec()), flags)?
+    let parsed_fsyncdir = bfuser.protocol.parse_request_view(frame(30, 1, 5, fsyncdir.into_vec()), flags, mut scratch)?
     let .FSyncDir { handle: dir_sync_handle, datasync: dir_datasync } = parsed_fsyncdir.operation else {
         assert false
         return
