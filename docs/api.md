@@ -237,7 +237,8 @@ replies and notifications write on the separate write lane. The cloned-FD backgr
 uses per-worker transport lanes and routes replies back to the reading worker's
 descriptor. Blood 0.0.27 requires shareable state for scoped workers and does not provide
 detached task handles. An in-body unmount that needs helper fallback defers it to final
-cleanup. A legacy connection without timed receive cannot observe an idle stop request.
+cleanup. Every `Connection` implementation must provide `receive_timeout_into` so a
+background worker can observe a stop request while idle.
 
 `bfuser.filesystem.Filesystem` is a Blood service. A filesystem layer can override a
 subset of its methods, including methods that need host capabilities. Use
