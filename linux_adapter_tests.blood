@@ -392,17 +392,24 @@ test "connection reads complete frames across partial stream reads and buffered 
     provide { Kernel.Fake(Shared.share(state)) } {
         let connection = LinuxConnection.from_external_fd_with_limit(5, 128)
         defer LinuxConnection.close(move connection)
-        let first_event = connection.read_request()?
+        let destination: Vec<u8> = Vec.with_capacity(128)
+        let first_event = connection.read_request_into(mut destination)?
         match first_event {
-            .Request(bytes) => assert bytes == first,
+            .Request(length) => {
+                assert length == first.len()
+                assert destination == first
+            },
             _ => assert false,
         }
-        let second_event = connection.read_request()?
+        let second_event = connection.read_request_into(mut destination)?
         match second_event {
-            .Request(bytes) => assert bytes == second,
+            .Request(length) => {
+                assert length == second.len()
+                assert destination == second
+            },
             _ => assert false,
         }
-        let third_event = connection.read_request()?
+        let third_event = connection.read_request_into(mut destination)?
         match third_event {
             .EndOfStream => (),
             _ => assert false,
@@ -429,9 +436,13 @@ test "connection accumulates a header split across reads" {
     provide { Kernel.Fake(Shared.share(state)) } {
         let connection = LinuxConnection.from_external_fd_with_limit(6, 128)
         defer LinuxConnection.close(move connection)
-        let event = connection.read_request()?
+        let destination: Vec<u8> = Vec.with_capacity(128)
+        let event = connection.read_request_into(mut destination)?
         match event {
-            .Request(bytes) => assert bytes == frame,
+            .Request(length) => {
+                assert length == frame.len()
+                assert destination == frame
+            },
             _ => assert false,
         }
     }
@@ -486,22 +497,26 @@ test "connection retries transient read errors and reports EOF and disconnect" {
     provide { Kernel.Fake(Shared.share(state)) } {
         let connection = LinuxConnection.from_external_fd_with_limit(7, 128)
         defer LinuxConnection.close(move connection)
-        let event = connection.read_request()?
+        let destination: Vec<u8> = Vec.with_capacity(128)
+        let event = connection.read_request_into(mut destination)?
         match event {
-            .Request(bytes) => assert bytes == frame,
+            .Request(length) => {
+                assert length == frame.len()
+                assert destination == frame
+            },
             _ => assert false,
         }
-        let eof = connection.read_request()?
+        let eof = connection.read_request_into(mut destination)?
         match eof {
             .EndOfStream => (),
             _ => assert false,
         }
-        let disconnected = connection.read_request()?
+        let disconnected = connection.read_request_into(mut destination)?
         match disconnected {
             .Disconnected => (),
             _ => assert false,
         }
-        let aborted = connection.read_request()?
+        let aborted = connection.read_request_into(mut destination)?
         match aborted {
             .Disconnected => (),
             _ => assert false,
@@ -522,10 +537,14 @@ test "connection bounds repeated EINTR and retains partial frames for the next r
     provide { Kernel.Fake(Shared.share(state)) } {
         let connection = LinuxConnection.from_external_fd_with_limit(7, 128)
         defer LinuxConnection.close(move connection)
-        let exhausted = try connection.read_request()
+        let destination: Vec<u8> = Vec.with_capacity(128)
+        let exhausted = try connection.read_request_into(mut destination)
         assert exhausted.err() == .Some(bfuser.errno.Errno.EAGAIN)
-        match connection.read_request()? {
-            .Request(bytes) => assert bytes == frame,
+        match connection.read_request_into(mut destination)? {
+            .Request(length) => {
+                assert length == frame.len()
+                assert destination == frame
+            },
             _ => assert false,
         }
     }
@@ -543,13 +562,14 @@ test "connection maps fatal read errors and rejects malformed or oversized frame
     provide { Kernel.Fake(Shared.share(state)) } {
         let connection = LinuxConnection.from_external_fd_with_limit(8, 64)
         defer LinuxConnection.close(move connection)
-        let denied = try connection.read_request()
+        let destination: Vec<u8> = Vec.with_capacity(64)
+        let denied = try connection.read_request_into(mut destination)
         assert denied.err() == .Some(bfuser.errno.Errno.EACCES)
-        let short = try connection.read_request()
+        let short = try connection.read_request_into(mut destination)
         assert short.err() == .Some(bfuser.errno.Errno.EIO)
-        let large = try connection.read_request()
+        let large = try connection.read_request_into(mut destination)
         assert large.err() == .Some(bfuser.errno.Errno.EIO)
-        let truncated = try connection.read_request()
+        let truncated = try connection.read_request_into(mut destination)
         assert truncated.err() == .Some(bfuser.errno.Errno.EIO)
     }
 }
@@ -664,7 +684,8 @@ test "external fd connection owns its descriptor and never unmounts" {
     provide { Kernel.Fake(Shared.share(state)) } {
         let connection = LinuxConnection.from_external_fd_with_limit(42, 128)
         defer LinuxConnection.close(move connection)
-        let event = connection.read_request()?
+        let destination: Vec<u8> = Vec.with_capacity(128)
+        let event = connection.read_request_into(mut destination)?
         match event {
             .EndOfStream => (),
             _ => assert false,
@@ -1019,11 +1040,13 @@ test "connection request frames decode through the protocol codec" {
     provide { Kernel.Fake(Shared.share(state)) } {
         let connection = LinuxConnection.from_external_fd_with_limit(13, 128)
         defer LinuxConnection.close(move connection)
-        let event = connection.read_request()?
-        let .Request(bytes) = event else {
+        let bytes: Vec<u8> = Vec.with_capacity(128)
+        let event = connection.read_request_into(mut bytes)?
+        let .Request(length) = event else {
             assert false
             return
         };
+        assert length == bytes.len()
         let scratch = bfuser.protocol.DecodeScratch.new()
         let parsed = bfuser.protocol.parse_request_view(
             bytes, bfuser.flags.InitFlags.empty(), mut scratch,
