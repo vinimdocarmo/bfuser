@@ -128,67 +128,77 @@ priv fn encode_io_message(move message: bfuser.session.ReplyMessage) -> bfuser.p
     encode_reply_message(id, move outcome, directory_size, copy_wide)?
 }
 
+priv fn dispatch_io_checked(
+    header: bfuser.protocol.RequestHeader,
+    context: bfuser.filesystem.RequestContext,
+    move operation: bfuser.protocol.OperationView,
+    outbox: ReplyOutbox,
+    page_size: u32,
+) -> () needs { SyncFilesystem } {
+    assert dispatch_operation_view(header, context, move operation, outbox, page_size) == .Dispatched
+}
+
 priv fn dispatch_io_defaults(outbox: ReplyOutbox) -> () needs { SyncFilesystem } {
-    dispatch_operation(io_header(1, 5), io_context(1), .Open {
+    dispatch_io_checked(io_header(1, 5), io_context(1), .Open {
         flags: bfuser.flags.OpenFlags { bits: 0x802 },
         kill_suid_gid: true,
     }, outbox, 4096)
-    dispatch_operation(io_header(2, 5), io_context(2), .Read {
+    dispatch_io_checked(io_header(2, 5), io_context(2), .Read {
         file: io_position(5, 11, 10),
         size: 5,
         flags: bfuser.flags.OpenFlags { bits: 0x800 },
         lock_owner: .Some(io_owner(77)),
     }, outbox, 4096)
-    dispatch_operation(io_header(3, 5), io_context(3), .Write {
+    dispatch_io_checked(io_header(3, 5), io_context(3), .Write {
         file: io_position(5, 11, 10),
         data: [1, 2],
         write_flags: bfuser.flags.WriteFlags.FUSE_WRITE_CACHE,
         flags: bfuser.flags.OpenFlags { bits: 0x800 },
         lock_owner: .None,
     }, outbox, 4096)
-    dispatch_operation(io_header(4, 5), io_context(4), .Flush {
+    dispatch_io_checked(io_header(4, 5), io_context(4), .Flush {
         handle: io_handle(11),
         lock_owner: io_owner(77),
     }, outbox, 4096)
-    dispatch_operation(io_header(5, 5), io_context(5), .Release {
+    dispatch_io_checked(io_header(5, 5), io_context(5), .Release {
         handle: io_handle(11),
         flags: bfuser.flags.OpenFlags { bits: 0x800 },
         lock_owner: .Some(io_owner(77)),
         flush: true,
     }, outbox, 4096)
-    dispatch_operation(io_header(6, 5), io_context(6), .FSync {
+    dispatch_io_checked(io_header(6, 5), io_context(6), .FSync {
         handle: io_handle(11),
         datasync: true,
     }, outbox, 4096)
-    dispatch_operation(io_header(7, 5), io_context(7), .OpenDir {
+    dispatch_io_checked(io_header(7, 5), io_context(7), .OpenDir {
         flags: bfuser.flags.OpenFlags { bits: 0x800 },
     }, outbox, 4096)
-    dispatch_operation(io_header(8, 5), io_context(8), .ReadDir {
+    dispatch_io_checked(io_header(8, 5), io_context(8), .ReadDir {
         dir: io_dir_position(5, 11, 0),
         size: 128,
     }, outbox, 4096)
-    dispatch_operation(io_header(9, 5), io_context(9), .ReadDirPlus {
+    dispatch_io_checked(io_header(9, 5), io_context(9), .ReadDirPlus {
         dir: io_dir_position(5, 11, 0),
         size: 256,
     }, outbox, 4096)
-    dispatch_operation(io_header(10, 5), io_context(10), .ReleaseDir {
+    dispatch_io_checked(io_header(10, 5), io_context(10), .ReleaseDir {
         handle: io_handle(11),
         flags: bfuser.flags.OpenFlags { bits: 0x800 },
     }, outbox, 4096)
-    dispatch_operation(io_header(11, 5), io_context(11), .FSyncDir {
+    dispatch_io_checked(io_header(11, 5), io_context(11), .FSyncDir {
         handle: io_handle(11),
         datasync: true,
     }, outbox, 4096)
-    dispatch_operation(io_header(12, 5), io_context(12), .FAllocate {
+    dispatch_io_checked(io_header(12, 5), io_context(12), .FAllocate {
         file: io_position(5, 11, 100),
         length: 200,
         mode: bfuser.flags.FallocateFlags.FALLOC_FL_KEEP_SIZE,
     }, outbox, 4096)
-    dispatch_operation(io_header(13, 5), io_context(13), .Lseek {
+    dispatch_io_checked(io_header(13, 5), io_context(13), .Lseek {
         file: io_position(5, 11, 100),
         whence: .Data,
     }, outbox, 4096)
-    dispatch_operation(io_header(14, 6), io_context(14), .CopyFileRange {
+    dispatch_io_checked(io_header(14, 6), io_context(14), .CopyFileRange {
         source: io_position(5, 11, 100),
         destination: io_position(2, 3, 200),
         length: 300,
@@ -456,17 +466,17 @@ test "file I/O dispatch preserves arguments, short results, and repeated flush e
     defer std.sync.Shared.release_mutex(move state)
     let outbox = ReplyOutbox.new()
     provide { FileIoFs(state.share()) } {
-        dispatch_operation(io_header(1, 5), io_context(1), .Open {
+        dispatch_io_checked(io_header(1, 5), io_context(1), .Open {
             flags: bfuser.flags.OpenFlags { bits: 0x802 },
             kill_suid_gid: true,
         }, outbox, 4096)
-        dispatch_operation(io_header(2, 5), io_context(2), .Read {
+        dispatch_io_checked(io_header(2, 5), io_context(2), .Read {
             file: io_position(5, 0x22, 123),
             size: 5,
             flags: bfuser.flags.OpenFlags { bits: 0x800 },
             lock_owner: .Some(io_owner(77)),
         }, outbox, 4096)
-        dispatch_operation(io_header(3, 5), io_context(3), .Read {
+        dispatch_io_checked(io_header(3, 5), io_context(3), .Read {
             file: io_position(5, 0x22, 200),
             size: 4,
             flags: bfuser.flags.OpenFlags { bits: 0x801 },
@@ -474,39 +484,39 @@ test "file I/O dispatch preserves arguments, short results, and repeated flush e
         }, outbox, 4096)
         let data: Vec<u8> = [1, 2, 3, 4, 5, 6, 7, 8]
         let write_flags = bfuser.flags.WriteFlags.FUSE_WRITE_CACHE.union(bfuser.flags.WriteFlags.FUSE_WRITE_LOCKOWNER)
-        dispatch_operation(io_header(4, 5), io_context(4), .Write {
+        dispatch_io_checked(io_header(4, 5), io_context(4), .Write {
             file: io_position(5, 0x22, 4096),
             data,
             write_flags,
             flags: bfuser.flags.OpenFlags { bits: 0x401 },
             lock_owner: .Some(io_owner(88)),
         }, outbox, 4096)
-        dispatch_operation(io_header(5, 5), io_context(5), .Write {
+        dispatch_io_checked(io_header(5, 5), io_context(5), .Write {
             file: io_position(5, 0x22, 4097),
             data: [9, 9],
             write_flags: bfuser.flags.WriteFlags.FUSE_WRITE_CACHE,
             flags: bfuser.flags.OpenFlags { bits: 0x400 },
             lock_owner: .None,
         }, outbox, 4096)
-        dispatch_operation(io_header(6, 5), io_context(6), .Flush {
+        dispatch_io_checked(io_header(6, 5), io_context(6), .Flush {
             handle: io_handle(0x22),
             lock_owner: io_owner(88),
         }, outbox, 4096)
-        dispatch_operation(io_header(7, 5), io_context(7), .Flush {
+        dispatch_io_checked(io_header(7, 5), io_context(7), .Flush {
             handle: io_handle(0x22),
             lock_owner: io_owner(88),
         }, outbox, 4096)
-        dispatch_operation(io_header(8, 5), io_context(8), .Flush {
+        dispatch_io_checked(io_header(8, 5), io_context(8), .Flush {
             handle: io_handle(0x22),
             lock_owner: io_owner(88),
         }, outbox, 4096)
-        dispatch_operation(io_header(9, 5), io_context(9), .Release {
+        dispatch_io_checked(io_header(9, 5), io_context(9), .Release {
             handle: io_handle(0x22),
             flags: bfuser.flags.OpenFlags { bits: 0x800 },
             lock_owner: .Some(io_owner(99)),
             flush: true,
         }, outbox, 4096)
-        dispatch_operation(io_header(10, 5), io_context(10), .FSync {
+        dispatch_io_checked(io_header(10, 5), io_context(10), .FSync {
             handle: io_handle(0x22),
             datasync: true,
         }, outbox, 4096)
@@ -697,46 +707,46 @@ test "plain readdir stays byte bounded and resumes from cookies" {
     defer std.sync.Shared.release_mutex(move state)
     let outbox = ReplyOutbox.new()
     provide { DirIoFs(state.share()) } {
-        dispatch_operation(io_header(1, 5), io_context(1), .OpenDir {
+        dispatch_io_checked(io_header(1, 5), io_context(1), .OpenDir {
             flags: bfuser.flags.OpenFlags { bits: 0x800 },
         }, outbox, 4096)
-        dispatch_operation(io_header(2, 5), io_context(2), .ReadDir {
+        dispatch_io_checked(io_header(2, 5), io_context(2), .ReadDir {
             dir: io_dir_position(5, 0x44, 0),
             size: 64,
         }, outbox, 4096)
-        dispatch_operation(io_header(3, 5), io_context(3), .ReadDir {
+        dispatch_io_checked(io_header(3, 5), io_context(3), .ReadDir {
             dir: io_dir_position(5, 0x44, 2),
             size: 64,
         }, outbox, 4096)
-        dispatch_operation(io_header(4, 5), io_context(4), .ReadDir {
+        dispatch_io_checked(io_header(4, 5), io_context(4), .ReadDir {
             dir: io_dir_position(5, 0x44, 3),
             size: 64,
         }, outbox, 4096)
-        dispatch_operation(io_header(5, 5), io_context(5), .ReadDir {
+        dispatch_io_checked(io_header(5, 5), io_context(5), .ReadDir {
             dir: io_dir_position(5, 0x44, 4),
             size: 4096,
         }, outbox, 4096)
-        dispatch_operation(io_header(6, 5), io_context(6), .ReadDir {
+        dispatch_io_checked(io_header(6, 5), io_context(6), .ReadDir {
             dir: io_dir_position(5, 0x44, 0),
             size: 96,
         }, outbox, 4096)
-        dispatch_operation(io_header(7, 5), io_context(7), .ReadDir {
+        dispatch_io_checked(io_header(7, 5), io_context(7), .ReadDir {
             dir: io_dir_position(5, 0x44, 0),
             size: 95,
         }, outbox, 4096)
-        dispatch_operation(io_header(8, 5), io_context(8), .ReadDir {
+        dispatch_io_checked(io_header(8, 5), io_context(8), .ReadDir {
             dir: io_dir_position(5, 0x44, 0),
             size: 136,
         }, outbox, 4096)
-        dispatch_operation(io_header(9, 5), io_context(9), .ReadDir {
+        dispatch_io_checked(io_header(9, 5), io_context(9), .ReadDir {
             dir: io_dir_position(5, 0x44, 0),
             size: 135,
         }, outbox, 4096)
-        dispatch_operation(io_header(10, 5), io_context(10), .ReleaseDir {
+        dispatch_io_checked(io_header(10, 5), io_context(10), .ReleaseDir {
             handle: io_handle(0x44),
             flags: bfuser.flags.OpenFlags { bits: 0x800 },
         }, outbox, 4096)
-        dispatch_operation(io_header(11, 5), io_context(11), .FSyncDir {
+        dispatch_io_checked(io_header(11, 5), io_context(11), .FSyncDir {
             handle: io_handle(0x44),
             datasync: true,
         }, outbox, 4096)
@@ -813,28 +823,28 @@ test "readdirplus bounds entries, exposes attributes, and counts lookups" {
     defer std.sync.Shared.release_mutex(move state)
     let outbox = ReplyOutbox.new()
     provide { DirIoFs(state.share()) } {
-        dispatch_operation(io_header(1, 5), io_context(1), .ReadDirPlus {
+        dispatch_io_checked(io_header(1, 5), io_context(1), .ReadDirPlus {
             dir: io_dir_position(5, 0x44, 0),
             size: 320,
         }, outbox, 4096)
-        dispatch_operation(io_header(2, 5), io_context(2), .ReadDirPlus {
+        dispatch_io_checked(io_header(2, 5), io_context(2), .ReadDirPlus {
             dir: io_dir_position(5, 0x44, 2),
             size: 320,
         }, outbox, 4096)
-        dispatch_operation(io_header(3, 5), io_context(3), .ReadDirPlus {
+        dispatch_io_checked(io_header(3, 5), io_context(3), .ReadDirPlus {
             dir: io_dir_position(5, 0x44, 0),
             size: 648,
         }, outbox, 4096)
-        dispatch_operation(io_header(4, 5), io_context(4), .ReadDirPlus {
+        dispatch_io_checked(io_header(4, 5), io_context(4), .ReadDirPlus {
             dir: io_dir_position(5, 0x44, 0),
             size: 647,
         }, outbox, 4096)
-        dispatch_operation(io_header(5, 5), io_context(5), .ReadDirPlus {
+        dispatch_io_checked(io_header(5, 5), io_context(5), .ReadDirPlus {
             dir: io_dir_position(5, 0x44, 2),
             size: 160,
         }, outbox, 4096)
         std.sync.Shared.with_mutex(state, { mut s => s.unattr_file = true })
-        dispatch_operation(io_header(6, 5), io_context(6), .ReadDirPlus {
+        dispatch_io_checked(io_header(6, 5), io_context(6), .ReadDirPlus {
             dir: io_dir_position(5, 0x44, 2),
             size: 160,
         }, outbox, 4096)
@@ -971,7 +981,7 @@ priv fn new_range_io_state() -> std.sync.Shared<std.sync.Mutex<RangeIoState>> {
     })
 }
 
-priv fn range_copy_op(unique: u64, length: u64, wide: bool, flags: u64) -> bfuser.protocol.Operation {
+priv fn range_copy_op(unique: u64, length: u64, wide: bool, flags: u64) -> bfuser.protocol.OperationView {
     .CopyFileRange {
         source: io_position(6, 1, 512),
         destination: io_position(8, 2, 8192),
@@ -986,24 +996,24 @@ test "fallocate, lseek, and distinct copy widths dispatch with pinned limits" {
     defer std.sync.Shared.release_mutex(move state)
     let outbox = ReplyOutbox.new()
     provide { RangeIoFs(state.share()) } {
-        dispatch_operation(io_header(1, 6), io_context(1), .FAllocate {
+        dispatch_io_checked(io_header(1, 6), io_context(1), .FAllocate {
             file: io_position(6, 1, 4096),
             length: 1024,
             mode: bfuser.flags.FallocateFlags.FALLOC_FL_KEEP_SIZE.union(bfuser.flags.FallocateFlags.FALLOC_FL_PUNCH_HOLE),
         }, outbox, 4096)
-        dispatch_operation(io_header(2, 6), io_context(2), .Lseek {
+        dispatch_io_checked(io_header(2, 6), io_context(2), .Lseek {
             file: io_position(6, 1, 2048),
             whence: .Data,
         }, outbox, 4096)
-        dispatch_operation(io_header(3, 6), io_context(3), .Lseek {
+        dispatch_io_checked(io_header(3, 6), io_context(3), .Lseek {
             file: io_position(6, 1, 0),
             whence: .Hole,
         }, outbox, 4096)
-        dispatch_operation(io_header(4, 6), io_context(4), range_copy_op(4, 5_000_000_000, false, 0), outbox, 4096)
-        dispatch_operation(io_header(5, 6), io_context(5), range_copy_op(5, 5_000_000_000, true, 0), outbox, 4096)
-        dispatch_operation(io_header(6, 6), io_context(6), range_copy_op(6, 100, false, 0), outbox, 8192)
-        dispatch_operation(io_header(7, 6), io_context(7), range_copy_op(7, 5_000_000_000, false, 0), outbox, 8192)
-        dispatch_operation(io_header(8, 6), io_context(8), range_copy_op(8, 5_000_000_000, false, 5), outbox, 0)
+        dispatch_io_checked(io_header(4, 6), io_context(4), range_copy_op(4, 5_000_000_000, false, 0), outbox, 4096)
+        dispatch_io_checked(io_header(5, 6), io_context(5), range_copy_op(5, 5_000_000_000, true, 0), outbox, 4096)
+        dispatch_io_checked(io_header(6, 6), io_context(6), range_copy_op(6, 100, false, 0), outbox, 8192)
+        dispatch_io_checked(io_header(7, 6), io_context(7), range_copy_op(7, 5_000_000_000, false, 0), outbox, 8192)
+        dispatch_io_checked(io_header(8, 6), io_context(8), range_copy_op(8, 5_000_000_000, false, 5), outbox, 0)
     }
     let messages = outbox.take()
     outbox.release()
@@ -1246,49 +1256,49 @@ priv layer FoundationIo: bfuser.filesystem.Filesystem {
 test "sync adapter forwards typed-return I/O callbacks and errors" {
     let outbox = ReplyOutbox.new()
     provide { FoundationIo, SyncFilesystem.Adapter } {
-        dispatch_operation(io_header(1, 6), io_context(1), .Open {
+        dispatch_io_checked(io_header(1, 6), io_context(1), .Open {
             flags: bfuser.flags.OpenFlags { bits: 0 },
             kill_suid_gid: false,
         }, outbox, 4096)
-        dispatch_operation(io_header(2, 6), io_context(2), .Read {
+        dispatch_io_checked(io_header(2, 6), io_context(2), .Read {
             file: io_position(6, 1, 0),
             size: 2,
             flags: bfuser.flags.OpenFlags { bits: 0 },
             lock_owner: .None,
         }, outbox, 4096)
-        dispatch_operation(io_header(3, 6), io_context(3), .Write {
+        dispatch_io_checked(io_header(3, 6), io_context(3), .Write {
             file: io_position(6, 1, 0),
             data: [1],
             write_flags: bfuser.flags.WriteFlags.empty(),
             flags: bfuser.flags.OpenFlags { bits: 0 },
             lock_owner: .None,
         }, outbox, 4096)
-        dispatch_operation(io_header(4, 6), io_context(4), .Flush {
+        dispatch_io_checked(io_header(4, 6), io_context(4), .Flush {
             handle: io_handle(1),
             lock_owner: io_owner(1),
         }, outbox, 4096)
-        dispatch_operation(io_header(5, 6), io_context(5), .Release {
+        dispatch_io_checked(io_header(5, 6), io_context(5), .Release {
             handle: io_handle(1),
             flags: bfuser.flags.OpenFlags { bits: 0 },
             lock_owner: .None,
             flush: false,
         }, outbox, 4096)
-        dispatch_operation(io_header(6, 6), io_context(6), .OpenDir {
+        dispatch_io_checked(io_header(6, 6), io_context(6), .OpenDir {
             flags: bfuser.flags.OpenFlags { bits: 0 },
         }, outbox, 4096)
-        dispatch_operation(io_header(7, 6), io_context(7), .ReadDir {
+        dispatch_io_checked(io_header(7, 6), io_context(7), .ReadDir {
             dir: io_dir_position(6, 1, 0),
             size: 4096,
         }, outbox, 4096)
-        dispatch_operation(io_header(8, 6), io_context(8), .ReadDirPlus {
+        dispatch_io_checked(io_header(8, 6), io_context(8), .ReadDirPlus {
             dir: io_dir_position(6, 1, 0),
             size: 4096,
         }, outbox, 4096)
-        dispatch_operation(io_header(9, 6), io_context(9), .Lseek {
+        dispatch_io_checked(io_header(9, 6), io_context(9), .Lseek {
             file: io_position(6, 1, 0),
             whence: .Data,
         }, outbox, 4096)
-        dispatch_operation(io_header(10, 6), io_context(10), range_copy_op(10, 5_000_000_000, false, 0), outbox, 4096)
+        dispatch_io_checked(io_header(10, 6), io_context(10), range_copy_op(10, 5_000_000_000, false, 0), outbox, 4096)
     }
     let messages = outbox.take()
     outbox.release()
@@ -1506,71 +1516,71 @@ priv layer TypedIoFs(move state: std.sync.Shared<std.sync.Mutex<TypedIoState>>):
 }
 
 priv fn dispatch_typed_io_ops(outbox: ReplyOutbox) -> () needs { SyncFilesystem } {
-        dispatch_operation(io_header(1, 6), io_context(1), .Open {
+        dispatch_io_checked(io_header(1, 6), io_context(1), .Open {
             flags: bfuser.flags.OpenFlags { bits: 0 },
             kill_suid_gid: false,
         }, outbox, 4096)
-        dispatch_operation(io_header(2, 6), io_context(2), .Read {
+        dispatch_io_checked(io_header(2, 6), io_context(2), .Read {
             file: io_position(6, 1, 0),
             size: 3,
             flags: bfuser.flags.OpenFlags { bits: 0 },
             lock_owner: .None,
         }, outbox, 4096)
-        dispatch_operation(io_header(3, 6), io_context(3), .Write {
+        dispatch_io_checked(io_header(3, 6), io_context(3), .Write {
             file: io_position(6, 1, 0),
             data: [1, 2, 3, 4, 5, 6, 7, 8],
             write_flags: bfuser.flags.WriteFlags.FUSE_WRITE_CACHE,
             flags: bfuser.flags.OpenFlags { bits: 0 },
             lock_owner: .None,
         }, outbox, 4096)
-        dispatch_operation(io_header(4, 6), io_context(4), .Flush {
+        dispatch_io_checked(io_header(4, 6), io_context(4), .Flush {
             handle: io_handle(0x77),
             lock_owner: io_owner(1),
         }, outbox, 4096)
-        dispatch_operation(io_header(5, 6), io_context(5), .Release {
+        dispatch_io_checked(io_header(5, 6), io_context(5), .Release {
             handle: io_handle(0x77),
             flags: bfuser.flags.OpenFlags { bits: 0 },
             lock_owner: .None,
             flush: false,
         }, outbox, 4096)
-        dispatch_operation(io_header(6, 6), io_context(6), .FSync {
+        dispatch_io_checked(io_header(6, 6), io_context(6), .FSync {
             handle: io_handle(0x77),
             datasync: true,
         }, outbox, 4096)
-        dispatch_operation(io_header(7, 6), io_context(7), .OpenDir {
+        dispatch_io_checked(io_header(7, 6), io_context(7), .OpenDir {
             flags: bfuser.flags.OpenFlags { bits: 0 },
         }, outbox, 4096)
-        dispatch_operation(io_header(8, 6), io_context(8), .ReadDir {
+        dispatch_io_checked(io_header(8, 6), io_context(8), .ReadDir {
             dir: io_dir_position(6, 0x79, 0),
             size: 64,
         }, outbox, 4096)
-        dispatch_operation(io_header(9, 6), io_context(9), .ReadDir {
+        dispatch_io_checked(io_header(9, 6), io_context(9), .ReadDir {
             dir: io_dir_position(6, 0x79, 2),
             size: 64,
         }, outbox, 4096)
-        dispatch_operation(io_header(10, 6), io_context(10), .ReadDirPlus {
+        dispatch_io_checked(io_header(10, 6), io_context(10), .ReadDirPlus {
             dir: io_dir_position(6, 0x79, 0),
             size: 648,
         }, outbox, 4096)
-        dispatch_operation(io_header(11, 6), io_context(11), .ReleaseDir {
+        dispatch_io_checked(io_header(11, 6), io_context(11), .ReleaseDir {
             handle: io_handle(0x79),
             flags: bfuser.flags.OpenFlags { bits: 0 },
         }, outbox, 4096)
-        dispatch_operation(io_header(12, 6), io_context(12), .FSyncDir {
+        dispatch_io_checked(io_header(12, 6), io_context(12), .FSyncDir {
             handle: io_handle(0x79),
             datasync: false,
         }, outbox, 4096)
-        dispatch_operation(io_header(13, 6), io_context(13), .FAllocate {
+        dispatch_io_checked(io_header(13, 6), io_context(13), .FAllocate {
             file: io_position(6, 1, 100),
             length: 200,
             mode: bfuser.flags.FallocateFlags.FALLOC_FL_ZERO_RANGE,
         }, outbox, 4096)
-        dispatch_operation(io_header(14, 6), io_context(14), .Lseek {
+        dispatch_io_checked(io_header(14, 6), io_context(14), .Lseek {
             file: io_position(6, 1, 10),
             whence: .Hole,
         }, outbox, 4096)
-        dispatch_operation(io_header(15, 6), io_context(15), range_copy_op(15, 5_000_000_000, false, 0), outbox, 4096)
-        dispatch_operation(io_header(16, 6), io_context(16), range_copy_op(16, 5_000_000_000, true, 0), outbox, 4096)
+        dispatch_io_checked(io_header(15, 6), io_context(15), range_copy_op(15, 5_000_000_000, false, 0), outbox, 4096)
+        dispatch_io_checked(io_header(16, 6), io_context(16), range_copy_op(16, 5_000_000_000, true, 0), outbox, 4096)
 }
 
 test "session-thread adapter runs file and directory callbacks with the shared seam" {
@@ -1707,7 +1717,7 @@ test "lseek reply offsets above i64 max become EOVERFLOW" {
     let outbox = ReplyOutbox.new()
     defer outbox.release()
     provide { OverflowSeekFs } {
-        dispatch_operation(io_header(1, 6), io_context(1), .Lseek {
+        dispatch_io_checked(io_header(1, 6), io_context(1), .Lseek {
             file: io_position(6, 1, 0),
             whence: .Data,
         }, outbox, 4096)
@@ -1744,7 +1754,7 @@ test "a failing readdirplus sends an error and none of the accepted entries" {
     let outbox = ReplyOutbox.new()
     defer outbox.release()
     provide { FailingPlusFs } {
-        dispatch_operation(io_header(1, 5), io_context(1), .ReadDirPlus {
+        dispatch_io_checked(io_header(1, 5), io_context(1), .ReadDirPlus {
             dir: io_dir_position(5, 0x44, 0),
             size: 4096,
         }, outbox, 4096)
