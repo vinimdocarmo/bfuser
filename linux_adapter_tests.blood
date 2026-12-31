@@ -1020,7 +1020,10 @@ test "connection request frames decode through the protocol codec" {
             assert false
             return
         };
-        let parsed = bfuser.protocol.parse_request(bytes, bfuser.flags.InitFlags.empty())?
+        let scratch = bfuser.protocol.DecodeScratch.new()
+        let parsed = bfuser.protocol.parse_request_view(
+            bytes, bfuser.flags.InitFlags.empty(), mut scratch,
+        )?
         assert parsed.id().value == 7
         assert parsed.nodeid().value == 1
         let .Lookup { name } = parsed.operation else {
