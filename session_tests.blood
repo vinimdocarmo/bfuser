@@ -487,7 +487,8 @@ test "INIT newer-major retry sends version only and keeps waiting" {
     let sent = link.sent_frames()
     assert sent.len() == 2
     assert frame_unique(sent[0]) == 101 && frame_error(sent[0]) == 0
-    assert sent[0].to_bytes() == bfuser.protocol.encode_init_version_only(id(101)).to_bytes()
+    let scratch = bfuser.protocol.EncodeScratch.new()
+    assert sent[0].to_bytes() == bfuser.protocol.encode_init_version_only_scratch(mut scratch, id(101)).to_bytes()
     assert frame_unique(sent[1]) == 102 && frame_error(sent[1]) == 0
     assert fs_snapshot(state).events == [1]
 }
@@ -512,7 +513,8 @@ test "INIT unsupported version sends encode_init_unsupported with EPROTO" {
     }
     let sent = link.sent_frames()
     assert sent.len() == 1
-    assert sent[0].to_bytes() == bfuser.protocol.encode_init_unsupported(id(103)).to_bytes()
+    let scratch = bfuser.protocol.EncodeScratch.new()
+    assert sent[0].to_bytes() == bfuser.protocol.encode_init_unsupported_scratch(mut scratch, id(103)).to_bytes()
     assert frame_error(sent[0]) == -71
     assert fs_snapshot(state).events.len() == 0
 }

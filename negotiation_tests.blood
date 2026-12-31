@@ -123,14 +123,16 @@ test "INIT handshake retries newer majors, rejects below 7.6, and accepts 7.6" {
     assert config.version == bfuser.values.Version { major: 7, minor: 6 }
     assert config.max_readahead == 0x10000
     assert config.kernel_abi() == bfuser.values.Version { major: 7, minor: 6 }
-    let unsupported_reply = bfuser.protocol.encode_init_unsupported(bfuser.values.RequestId { value: 0x55 }).to_bytes()
+    let scratch = bfuser.protocol.EncodeScratch.new()
+    let unsupported_reply = bfuser.protocol.encode_init_unsupported_scratch(mut scratch, bfuser.values.RequestId { value: 0x55 }).to_bytes()
     assert unsupported_reply.len() == 16
     assert std.bytes.load_i32_le(unsupported_reply, 4) == -71
 }
 
 test "INIT reply and version-only reply follow the negotiated fields and sizes" {
     let unique = bfuser.values.RequestId { value: 0x55 }
-    let version_only = bfuser.protocol.encode_init_version_only(unique).to_bytes()
+    let scratch = bfuser.protocol.EncodeScratch.new()
+    let version_only = bfuser.protocol.encode_init_version_only_scratch(mut scratch, unique).to_bytes()
     assert version_only.len() == 80
     assert std.bytes.load_u32_le(version_only, 16) == 7
     assert std.bytes.load_u32_le(version_only, 20) == 47
@@ -147,7 +149,7 @@ test "INIT reply and version-only reply follow the negotiated fields and sizes" 
     assert config.set_max_stack_depth(2).ok() == .Some(0)
     assert (try config.add_capabilities(bfuser.flags.InitFlags.FUSE_PASSTHROUGH)).ok() == .Some(())
     assert (config.set_request_timeout_seconds(30)).ok() == .Some(0)
-    let reply = bfuser.protocol.encode_init_reply(unique, config).to_bytes()
+    let reply = bfuser.protocol.encode_init_reply_scratch(mut scratch, unique, config).to_bytes()
     assert reply.len() == 80
     assert std.bytes.load_u32_le(reply, 16) == 7
     assert std.bytes.load_u32_le(reply, 20) == 47
@@ -167,7 +169,7 @@ test "INIT reply and version-only reply follow the negotiated fields and sizes" 
     assert std.bytes.load_u16_le(reply, 58) == 0
 
     let compat = config_for(22, linux_defaults(), false, .Owner)
-    let compat_reply = bfuser.protocol.encode_init_reply(unique, compat).to_bytes()
+    let compat_reply = bfuser.protocol.encode_init_reply_scratch(mut scratch, unique, compat).to_bytes()
     assert compat_reply.len() == 16 + 24
     assert std.bytes.load_u32_le(compat_reply, 16) == 7
     assert std.bytes.load_u32_le(compat_reply, 20) == 47
