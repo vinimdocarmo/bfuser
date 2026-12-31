@@ -157,12 +157,14 @@ priv fn protocol_check() -> u8 needs { std.sys.Stdio } {
     raw.push_u16_le(0)
     raw.push_u16_le(0)
     raw.push_bytes(name.view_of())
-    let request: Result<bfuser.protocol.Request, bfuser.protocol.RequestError> =
-        try { bfuser.protocol.parse_request(raw.into_vec(), bfuser.flags.InitFlags.empty())? }
+    let scratch = bfuser.protocol.DecodeScratch.new()
+    let input = raw.into_vec()
+    let request: Result<bfuser.protocol.RequestView, bfuser.protocol.RequestError> =
+        try { bfuser.protocol.parse_request_view(input, bfuser.flags.InitFlags.empty(), mut scratch)? }
     let request = match move request {
         .Ok(request) => request,
         .Err(error) => {
-            std.sys.Stdio.eprintln("protocol check: parse_request failed: ${error}")
+            std.sys.Stdio.eprintln("protocol check: parse_request_view failed: ${error}")
             return 1
         },
     }
@@ -176,7 +178,7 @@ priv fn protocol_check() -> u8 needs { std.sys.Stdio } {
     }
     match request.operation {
         .Lookup { name } => {
-            if !bytes_eq_text(name.view_of(), "consumer.txt") {
+            if !bytes_eq_text(name, "consumer.txt") {
                 std.sys.Stdio.eprintln("protocol check: lookup name mismatch")
                 return 1
             }
