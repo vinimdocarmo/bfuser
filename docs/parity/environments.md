@@ -87,8 +87,8 @@ the value. A run covers one or more values and records them in its metadata.
 
 | Axis | Required values | Evidence required | Status |
 | --- | --- | --- | --- |
-| Target | `linux-x64`, `linux-arm64` | Build, mount-free, and live runs on both targets | partial: hosted mount-free run 52728324197 at `75a4401` passed 466 tests on both targets and records [D-x64-20261230-a](evidence/D-x64-20261230-a.md) and [D-arm64-20261230-a](evidence/D-arm64-20261230-a.md) map all 150 rows to that unchanged test selection (arm64 also verified in local native container at `937d9df`; x64 also checked locally under QEMU at `937d9df`); hosted live run 52157641694 at `775654b` records live, pjdfstest sync/async, and example evidence on both targets; full live parity axes remain pending [live] and the canonical fetched consumer remains pending [fetched] |
-| Mount mode | Direct, `fusermount3`, legacy `fusermount` | Live runs with each available mode per target | partial: hosted x64/arm64 and local arm64 direct, root/non-root AutoUnmount helper, helper-disabled direct mount, host-suite ACL config phases, and unprivileged helper fallback with fusermount3 3.14.0 recorded; local arm64 legacy `fusermount` 2.9.9 sync/async owner mount/read/deny/unmount passes; hosted x64/arm64 legacy rerun still pending queued CI ([L-sync-arm64-20261230-b](evidence/L-sync-arm64-20261230-b.md)) [mount, helper, live] |
+| Target | `linux-x64`, `linux-arm64` | Build, mount-free, and live runs on both targets | Hosted mount-free and live lanes passed on both targets for `v0.0.5`; see the release evidence below. Full coverage of the live axes remains pending [live]. |
+| Mount mode | Direct, `fusermount3`, legacy `fusermount` | Live runs with each available mode per target | Hosted x64/arm64 live CI covers direct, `fusermount3`, and legacy `fusermount` on `v0.0.5`. Local arm64 legacy `fusermount` 2.9.9 sync/async records are in [L-sync-arm64-20261230-b](evidence/L-sync-arm64-20261230-b.md). |
 | Privilege | Elevated with root or `CAP_SYS_ADMIN`, unprivileged | Live runs for each mode. Record effective IDs, capabilities, and helper availability. | partial: elevated root/CAP_SYS_ADMIN, unprivileged uid/euid 1001 CapEff 0 helper fallback, and host-suite multi-user uid 1002/1003/1004 ACL phases recorded on hosted x64/arm64; broader unprivileged coverage pending [mount, helper, live] |
 | Descriptor topology | Shared `/dev/fuse` fd, cloned fd per worker with multiple workers | Live runs with `clone_fd` false and true and more than one worker | pass (hosted x64/arm64 root-live aggregate includes 2-worker shared-FD and cloned-FD background tests; example smokes also cover 2-worker shared/cloned FD) ([L-sync-x64-20261227-c](evidence/L-sync-x64-20261227-c.md), [L-sync-arm64-20261227-e](evidence/L-sync-arm64-20261227-e.md)) |
 | Connection source | Owned mount, external fd | Mount-free socket or fd tests and live external connection run | pending [session, mount, live] |
@@ -271,7 +271,7 @@ reported `Passed all 9 tests`. Idmap sync and async passed `generic/696`/`697`/
 setfacl output (sync idmap also recorded `generic/699` not run for overlayfs
 idmapped layers). The same record's pjdfstest recheck logs report `Files=205,
 Tests=2732` and `Result: PASS` in sync and async. Full fuse-xfstests, x86-64
-suite evidence, and the canonical fetched consumer remain pending.
+suite evidence, and the canonical fetched consumer were out of scope for that subset.
 
 Hosted live run `52157641694` at `775654b` records the same five named
 notifier-test ABI diagnostics on both hosted kernels `7.0.0-1020-azure`:
@@ -315,12 +315,26 @@ as universal claims.
 | `PJDFS-sync` | Pinned pjdfstest synchronous variant through `examples/simple` with no upstream exclusions | `linux-x64`, `linux-arm64` | Fixture compatibility and disposable privileged Linux environment | pass on hosted x64 and arm64 at `41a3baf`, `0e97d80`, and `775654b` (205 files, 2,732/2,732 assertions each, no exclusions) ([PJDFS-sync-x64-20261227-a](evidence/PJDFS-sync-x64-20261227-a.md), [PJDFS-sync-arm64-20261227-c](evidence/PJDFS-sync-arm64-20261227-c.md), [L-sync-x64-20261227-f](evidence/L-sync-x64-20261227-f.md), [L-sync-arm64-20261227-h](evidence/L-sync-arm64-20261227-h.md), [XFSTESTS-sync-arm64-20261227-e](evidence/XFSTESTS-sync-arm64-20261227-e.md)); historical baseline failures resolved |
 | `PJDFS-async` | Pinned pjdfstest session-thread `--async` variant through `examples/simple` with no upstream exclusions | `linux-x64`, `linux-arm64` | Fixture compatibility and disposable privileged Linux environment | pass on hosted x64 and arm64 at `41a3baf`, `0e97d80`, and `775654b` (205 files, 2,732/2,732 assertions each, no exclusions) ([PJDFS-async-x64-20261227-a](evidence/PJDFS-async-x64-20261227-a.md), [PJDFS-async-arm64-20261227-c](evidence/PJDFS-async-arm64-20261227-c.md), [L-sync-x64-20261227-f](evidence/L-sync-x64-20261227-f.md), [L-sync-arm64-20261227-h](evidence/L-sync-arm64-20261227-h.md), [XFSTESTS-async-arm64-20261227-e](evidence/XFSTESTS-async-arm64-20261227-e.md)); historical baseline failures resolved |
 | `XFSTESTS-subset` | Bounded extended-simple subsets through `examples/simple` (not the full matrix) | `linux-arm64` | Fixture subset run | partial: bounded arm64 subset at `9478429` passes targeted main, ACL 9/9, and idmap `696`/`697`/`698` (sync/async), with `644`/`689` environment-limited and local pjdfstest still 205 files/2,732 assertions each ([XFSTESTS-subset-arm64-20261227-a](evidence/XFSTESTS-subset-arm64-20261227-a.md)); not full 743-test matrix |
-| `XFSTESTS-sync`, `XFSTESTS-async` | Full pinned fuse-xfstests matrix through `examples/simple` | `linux-x64`, `linux-arm64` | Fixture compatibility and disposable privileged Linux environment | partial: full arm64 runs at code `bd0eb9f`/integration `775654b` pass fixture tests; main reports only environment-limited `generic/633` (563 not run, 58 expunged), ACL `Passed all 15 tests`, idmapped `656`/`698` pass with `633`/`644`/`689` environment-limited and `696`/`697` upstream-kernel EOVERFLOW limitation, `699` not run; historical `e589b4d` fixture failures fixed ([sync e](evidence/XFSTESTS-sync-arm64-20261227-e.md), [async e](evidence/XFSTESTS-async-arm64-20261227-e.md)); new bound runner validates both variants on local arm64 at `b883ad7`, recording every `Not run`/excluded outcome separately as non-pass ([sync a](evidence/XFSTESTS-sync-arm64-20261230-a.md), [async a](evidence/XFSTESTS-async-arm64-20261230-a.md)); hosted x86-64/arm64 rerun pending queued CI [live] |
-| `F-x64`, `F-arm64` | GitHub-fetched consumer build and checks | `linux-x64`, `linux-arm64` | Release pin | pending [fetched]: fixture added at `fixtures/fetched-consumer/`; canonical tag/commit locks and anonymous evidence remain pending because the canonical repository is private and has no release tag; no hosted live or mount-free run exercised the canonical consumer |
+| `XFSTESTS-sync`, `XFSTESTS-async` | Full pinned fuse-xfstests matrix through `examples/simple` | `linux-x64`, `linux-arm64` | Fixture compatibility and disposable privileged Linux environment | Both variants completed on both hosted targets for `v0.0.5` with `known-limitations` and no unexpected failures. Known limitations, exclusions, and `Not run` cases remain non-passes. Earlier local arm64 records: [sync](evidence/XFSTESTS-sync-arm64-20261230-a.md), [async](evidence/XFSTESTS-async-arm64-20261230-a.md). |
+| `F-x64`, `F-arm64` | GitHub-fetched consumer build and checks | `linux-x64`, `linux-arm64` | Release pin | pass for `v0.0.5`: fresh anonymous tag and commit locks matched, and build, protocol, and real-mount smoke passed on [x86-64](evidence/F-x64-20261231-a.md) and [arm64](evidence/F-arm64-20261231-a.md) |
+
+### v0.0.5 release evidence
+
+The [mount-free run](https://github.com/vinimdocarmo/bfuser/actions/runs/52944455188)
+and [live run](https://github.com/vinimdocarmo/bfuser/actions/runs/52944451693)
+passed on both hosted Linux targets at `ed7a452`. The live run covers legacy
+`fusermount`, async backing, and the pinned pjdfstest and fuse-xfstests variants.
+Both xfstests variants passed `generic/036`, `generic/037`, and `generic/075` on
+both targets. The remaining known limitations and `Not run` cases are non-passes
+in the job artifacts. Anonymous release-pin evidence is in
+[F-x64-20261231-a](evidence/F-x64-20261231-a.md) and
+[F-arm64-20261231-a](evidence/F-arm64-20261231-a.md).
+
+### Earlier hosted live evidence
 
 The native `/dev/fuse` workflow
 [`.github/workflows/live-linux.yml`](../../.github/workflows/live-linux.yml)
-passed its latest hosted live run, [52157641694](https://github.com/vinimdocarmo/bfuser/actions/runs/52157641694),
+passed hosted live run [52157641694](https://github.com/vinimdocarmo/bfuser/actions/runs/52157641694)
 on `775654b` for both hosted `linux-x64` and `linux-arm64`. Per-target root,
 unprivileged, host-suite, smoke, and separate pjdfstest summary evidence is
 [L-sync-x64-20261227-f](evidence/L-sync-x64-20261227-f.md) and
