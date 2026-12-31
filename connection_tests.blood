@@ -11,15 +11,17 @@ test "memory connection delivers complete request frames and records reply frame
     link.push([4, 5])
     link.close()
     provide { Connection.Memory(link.state()) } {
-        let first = Connection.receive()?
-        let second = Connection.receive()?
-        let done = Connection.receive()?
-        let .Request(a) = first else { assert false; return }
-        let .Request(b) = second else { assert false; return }
-        assert a == [1, 2, 3]
-        assert b == [4, 5]
+        let buffer: Vec<u8> = Vec.with_capacity(128)
+        let first = Connection.receive_into(mut buffer)?
+        assert first == .Request(3)
+        assert buffer == [1, 2, 3]
+        let second = Connection.receive_into(mut buffer)?
+        assert second == .Request(2)
+        assert buffer == [4, 5]
+        let done = Connection.receive_into(mut buffer)?
         assert done is .EndOfStream
-        Connection.send(bfuser.protocol.encode_error(conn_id(11), bfuser.errno.Errno.ENOENT))?
+        let scratch = bfuser.protocol.EncodeScratch.new()
+        Connection.send_encoded(0, bfuser.protocol.encode_error_scratch(mut scratch, conn_id(11), bfuser.errno.Errno.ENOENT))?
     }
     let sent = link.sent_frames()
     assert sent.len() == 1
@@ -33,7 +35,8 @@ test "memory connection reports send failure without recording the frame" {
     link.fail_next_send(true)
     let failed = provide { Connection.Memory(link.state()) } {
         try {
-            Connection.send(bfuser.protocol.encode_empty(conn_id(1)))?
+            let scratch = bfuser.protocol.EncodeScratch.new()
+            Connection.send_encoded(0, bfuser.protocol.encode_empty_scratch(mut scratch, conn_id(1)))?
             false
         } catch {
             e => {
@@ -45,7 +48,8 @@ test "memory connection reports send failure without recording the frame" {
     assert failed
     link.fail_next_send(false)
     provide { Connection.Memory(link.state()) } {
-        Connection.send(bfuser.protocol.encode_empty(conn_id(2)))?
+        let scratch = bfuser.protocol.EncodeScratch.new()
+        Connection.send_encoded(0, bfuser.protocol.encode_empty_scratch(mut scratch, conn_id(2)))?
     }
     let sent = link.sent_frames()
     assert sent.len() == 1
@@ -57,22 +61,22 @@ test "memory connection reports disconnect separately from end of stream" {
     defer link.release()
     link.disconnect()
     provide { Connection.Memory(link.state()) } {
-        assert Connection.receive()? is .Disconnected
+        let buffer: Vec<u8> = Vec.with_capacity(128)
+        assert Connection.receive_into(mut buffer)? is .Disconnected
     }
 }
 
-test "memory connection preserves vectored reply frame parts" {
+test "memory connection snapshots vectored reply wire bytes" {
     let link = MemoryConnection.new()
     defer link.release()
     let segments: Vec<Vec<u8>> = [[0x68, 0x65], [0x6c, 0x6c, 0x6f]]
-    let frame = bfuser.protocol.encode_response(conn_id(7), .Data(.Vectored(move segments)))?
+    let scratch = bfuser.protocol.EncodeScratch.new()
+    let frame = bfuser.protocol.encode_response_scratch(mut scratch, conn_id(7), .Data(.Vectored(move segments)))?
     provide { Connection.Memory(link.state()) } {
-        Connection.send(frame)?
+        Connection.send_encoded(0, frame)?
     }
     let sent = link.sent_frames()
     assert sent.len() == 1
-    assert sent[0].parts.len() == 3
-    assert sent[0].parts[1] == [0x68, 0x65]
-    assert sent[0].parts[2] == [0x6c, 0x6c, 0x6f]
+    assert sent[0].bytes[16..21] == [0x68, 0x65, 0x6c, 0x6c, 0x6f]
     assert sent[0].total_len == 21
 }

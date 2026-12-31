@@ -151,10 +151,11 @@ priv fn mn_dispatch_frame(
     negotiated: bfuser.flags.InitFlags,
     outbox: ReplyOutbox,
 ) -> () needs { SyncFilesystem } fails { bfuser.protocol.RequestError } {
-    let request = bfuser.protocol.parse_request(frame, negotiated)?
+    let scratch = bfuser.protocol.DecodeScratch.new()
+    let request = bfuser.protocol.parse_request_view(frame, negotiated, mut scratch)?
     let header = request.header
     let context = request.context
-    dispatch_operation(header, context, move request.operation, outbox, 4096)
+    assert dispatch_operation_view(header, context, move request.operation, outbox, 4096) == .Dispatched
 }
 
 priv layer MetadataAnswers: bfuser.filesystem.Filesystem {
@@ -363,7 +364,10 @@ test "symlink keeps decoded creation owner, supplementary group, and security co
     args.push_bytes([0x2f, 0xfe, 0])
     let extension = mn_creation_extension()
     let frame = mn_extension_frame(6, 106, 10, args.view_of(), extension.view_of())
-    let parsed = bfuser.protocol.parse_request(frame, bfuser.flags.InitFlags.FUSE_ALLOW_IDMAP)?
+    let scratch = bfuser.protocol.DecodeScratch.new()
+    let parsed = bfuser.protocol.parse_request_view(
+        frame, bfuser.flags.InitFlags.FUSE_ALLOW_IDMAP, mut scratch,
+    )?
     let .SymLink { name, target, owner, security_contexts } = parsed.operation else {
         assert false
         return

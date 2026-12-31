@@ -50,13 +50,14 @@ test "a high-bit resent request is answered under its full received id" {
         assert step == .Ready
         assert Session.flush_replies(session).sent == 1
 
-        let request = bfuser.protocol.parse_request(
-            resend_frame(17, resent, 1, []),
-            bfuser.flags.InitFlags.empty(),
+        let frame_bytes = resend_frame(17, resent, 1, [])
+        let scratch = bfuser.protocol.DecodeScratch.new()
+        let request = bfuser.protocol.parse_request_view(
+            frame_bytes, bfuser.flags.InitFlags.empty(), mut scratch,
         )?
         assert request.header.unique == expected_id
         assert request.context.id == expected_id
-        assert Session.dispatch(session, move request, 0) == .Dispatched
+        assert Session.dispatch_frame_zero_alloc(session, mut scratch, frame_bytes, 0)? == .Dispatched
         assert Session.flush_replies(session).sent == 1
     }
 

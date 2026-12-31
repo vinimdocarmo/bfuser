@@ -1,5 +1,14 @@
 namespace bfuser.examples.notify_inval_inode
 
+priv fn notification_wire(view: bfuser.protocol.NotificationView) -> Vec<u8>
+    fails { bfuser.protocol.EncodeError }
+{
+    let size = bfuser.protocol.notification_view_bytes(view, bfuser.protocol.NOTIFICATION_PAYLOAD_BYTES_MAX)?
+    let out = std.bytes.Bytes.zeroed(size)
+    let _ = bfuser.protocol.encode_notification_view_flat(view, mut out.slice_mut(0, size))?
+    out.into_vec()
+}
+
 priv const REQUEST: bfuser.filesystem.RequestContext = bfuser.filesystem.RequestContext {
     id: bfuser.values.RequestId { value: 1 },
     pid: 7,
@@ -107,11 +116,11 @@ test "notify_inval_inode update emits invalidation and store frames through the 
             }
         })?
         assert sent.len() == 1
-        assert sent[0] == bfuser.protocol.encode_notification(.InvalidateInode {
+        assert sent[0] == notification_wire(.InvalidateInode {
             ino: FILE,
             offset: 0,
             length: old_len.to_i64(),
-        })?.to_bytes()
+        })?
         let after_invalidate = bfuser.examples.support.read_bytes(bfuser.filesystem.Filesystem.read(REQUEST, file_at(0), 4096, READ_FLAGS, .None)?)
         assert after_invalidate == std.bytes.of_str("The current time is 300\n")
 
@@ -122,11 +131,11 @@ test "notify_inval_inode update emits invalidation and store frames through the 
             }
         })?
         assert sent.len() == 2
-        assert sent[1] == bfuser.protocol.encode_notification(.Store {
+        assert sent[1] == notification_wire(.Store {
             ino: FILE,
             offset: 0,
-            data: std.bytes.of_str("The current time is 400\n"),
-        })?.to_bytes()
+            data: std.bytes.of_str("The current time is 400\n").view_of(),
+        })?
         let after_store = bfuser.examples.support.read_bytes(bfuser.filesystem.Filesystem.read(REQUEST, file_at(0), 4096, READ_FLAGS, .None)?)
         assert after_store == std.bytes.of_str("The current time is 400\n")
 
@@ -171,14 +180,14 @@ test "notify_inval_inode connection update sends invalidation and store frames" 
     }
     let sent = link.sent_frames()
     assert sent.len() == 2
-    assert sent[0].to_bytes() == bfuser.protocol.encode_notification(.InvalidateInode {
+    assert sent[0].to_bytes() == notification_wire(.InvalidateInode {
         ino: FILE,
         offset: 0,
         length: old_len.to_i64(),
-    })?.to_bytes()
-    assert sent[1].to_bytes() == bfuser.protocol.encode_notification(.Store {
+    })?
+    assert sent[1].to_bytes() == notification_wire(.Store {
         ino: FILE,
         offset: 0,
-        data: std.bytes.of_str("The current time is 300\n"),
-    })?.to_bytes()
+        data: std.bytes.of_str("The current time is 300\n").view_of(),
+    })?
 }

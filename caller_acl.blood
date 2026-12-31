@@ -1,22 +1,5 @@
 namespace bfuser.session
 
-/// Operations the session always lets through regardless of the caller ACL. These are the
-/// kernel maintenance operations and requests on handles that were already checked at open.
-pub fn operation_exempt_from_caller_acl(
-    operation: bfuser.protocol.Operation,
-) -> bool {
-    match operation {
-        .Init(_) | .Destroy | .Interrupt { .. } | .Forget { .. } => true,
-        .BatchForget { .. } | .SyncFs => true,
-        .Read { .. } | .ReadDir { .. } | .ReadDirPlus { .. } | .Write { .. } => true,
-        .Flush { .. } | .FSync { .. } | .FSyncDir { .. } => true,
-        .Release { .. } | .ReleaseDir { .. } => true,
-        .Lseek { .. } | .GetLk { .. } | .SetLk { .. } | .FAllocate { .. } => true,
-        .CopyFileRange { .. } | .IoCtl { .. } | .Poll { .. } => true,
-        _ => false,
-    }
-}
-
 /// Apply the pinned fuser session ACL identity rule. `Owner` admits only the session owner
 /// (root is not special); `RootAndOwner` also admits root (`uid == 0`); `All` admits every
 /// caller. A missing caller or owner identity never matches a restricted ACL.
@@ -58,22 +41,7 @@ pub fn caller_identity_allowed(
     allowed
 }
 
-/// Whether `operation` from `caller_uid` reaches the filesystem under `acl` and
-/// `owner_uid`. Exempt kernel maintenance and already-open handle operations bypass the
-/// identity check; every other operation is denied with `EACCES` when identity fails.
-pub fn caller_allowed(
-    operation: bfuser.protocol.Operation,
-    acl: bfuser.linux.SessionAcl,
-    owner_uid: Option<u32>,
-    caller_uid: Option<u32>,
-) -> bool {
-    if operation_exempt_from_caller_acl(operation) {
-        return true
-    }
-    caller_identity_allowed(acl, owner_uid, caller_uid)
-}
-
-/// Borrowed-operation form of the caller ACL exemption table.
+/// Kernel maintenance and already-open handle operations bypass the caller ACL.
 pub fn operation_exempt_from_caller_acl_view(
     operation: bfuser.protocol.OperationView,
 ) -> bool {
@@ -89,7 +57,7 @@ pub fn operation_exempt_from_caller_acl_view(
     }
 }
 
-/// Borrowed-operation form of the session caller ACL admission policy.
+/// Exempt operations bypass the identity check; all others require the caller ACL.
 pub fn caller_allowed_view(
     operation: bfuser.protocol.OperationView,
     acl: bfuser.linux.SessionAcl,

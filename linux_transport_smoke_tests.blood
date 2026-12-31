@@ -230,8 +230,9 @@ test "real Linux transport timed receive waits on idle poll and wakes on a concu
         defer pause.close()
         let expected = smoke_request_frame([4, 5, 6])
         provide { bfuser.session.Connection.Linux(transport.state()) } {
+            let buffer: Vec<u8> = Vec.with_capacity(128)
             let idle_started = std.perf.now_ns()
-            assert bfuser.session.Connection.receive_timeout(2_000_000u64)? is .Timeout
+            assert bfuser.session.Connection.receive_timeout_into(2_000_000u64, mut buffer)? is .Timeout
             assert std.perf.now_ns() - idle_started >= 1_000_000u64
             scope {
                 let wake_started = std.perf.now_ns()
@@ -240,8 +241,8 @@ test "real Linux transport timed receive waits on idle poll and wakes on a concu
                     let frame = smoke_request_frame([4, 5, 6])
                     let _ = std.os.Libc.write(writer_raw, frame) ?? 0
                 }
-                let wake_result: Result<bfuser.session.ReceiveResult, bfuser.errno.Errno> =
-                    try bfuser.session.Connection.receive_timeout(1_000_000_000u64)
+                let wake_result: Result<bfuser.session.ReceiveIntoResult, bfuser.errno.Errno> =
+                    try bfuser.session.Connection.receive_timeout_into(1_000_000_000u64, mut buffer)
                 let wake_elapsed = std.perf.now_ns() - wake_started
                 worker.join_ok()
                 let woke = match wake_result {
@@ -249,7 +250,10 @@ test "real Linux transport timed receive waits on idle poll and wakes on a concu
                     .Err(error) => fail error,
                 }
                 match woke {
-                    .Incoming(.Request(bytes)) => assert bytes == expected,
+                    .Request(length) => {
+                        assert length == expected.len()
+                        assert buffer == expected
+                    },
                     _ => assert false,
                 }
                 assert wake_elapsed >= 5_000_000u64 && wake_elapsed < 1_000_000_000u64
@@ -271,7 +275,9 @@ test "real Linux transport send wakes a peer while another task is blocked recei
         let peer = std.os.from_raw(peer_raw)
         defer std.os.close_quiet(move peer)
         let segments: Vec<Vec<u8>> = [[0x68, 0x65], [0x6c, 0x6c, 0x6f]]
-        let frame = bfuser.protocol.encode_response(
+        let scratch = bfuser.protocol.EncodeScratch.new()
+        let frame = bfuser.protocol.encode_response_scratch(
+            mut scratch,
             bfuser.values.RequestId { value: 7 },
             .Data(.Vectored(segments)),
         )?
@@ -288,9 +294,10 @@ test "real Linux transport send wakes a peer while another task is blocked recei
             scope {
                 let receiver = fork {
                     receive_started.notify_all()
-                    let incoming: Result<bfuser.session.Incoming, bfuser.errno.Errno> =
-                        try bfuser.session.Connection.receive()
-                    incoming
+                    let buffer: Vec<u8> = Vec.with_capacity(128)
+                    let incoming: Result<bfuser.session.ReceiveIntoResult, bfuser.errno.Errno> =
+                        try bfuser.session.Connection.receive_into(mut buffer)
+                    (incoming, buffer)
                 }
                 let peer_reader = fork {
                     let bytes: Result<Vec<u8>, std.os.Errno> =
@@ -303,7 +310,7 @@ test "real Linux transport send wakes a peer while another task is blocked recei
                 let _ = pause.wait_timeout(50_000_000u64)
                 let send_started = std.perf.now_ns()
                 let send_result: Result<(), bfuser.errno.Errno> =
-                    try bfuser.session.Connection.send(move frame)
+                    try bfuser.session.Connection.send_encoded(0, frame)
                 let send_elapsed = std.perf.now_ns() - send_started
                 let write_result: Result<(), std.os.Errno> =
                     try smoke_write_all(peer_raw, request)
@@ -322,12 +329,13 @@ test "real Linux transport send wakes a peer while another task is blocked recei
                     .Ok(()) => (),
                     .Err(error) => fail error,
                 }
-                let incoming = match receive_result {
-                    .Ok(value) => value,
-                    .Err(error) => fail error,
-                }
+                let (incoming, buffer) = receive_result
                 match incoming {
-                    .Request(bytes) => assert bytes == request,
+                    .Ok(.Request(length)) => {
+                        assert length == request.len()
+                        assert buffer == request
+                    },
+                    .Err(error) => fail error,
                     _ => assert false,
                 }
             }
@@ -371,12 +379,13 @@ test "real Linux transport performs a sync INIT exchange over /dev/fuse" {
                     bfuser.session.SyncFilesystem.Default,
                     std.sys.Stdio.Null,
                 } {
-                    let incoming: Result<bfuser.session.Incoming, bfuser.errno.Errno> =
-                        try bfuser.session.Connection.receive()
+                    let buffer: Vec<u8> = Vec.with_capacity(bfuser.protocol.READ_BUFFER_SIZE)
+                    let incoming: Result<bfuser.session.ReceiveIntoResult, bfuser.errno.Errno> =
+                        try bfuser.session.Connection.receive_into(mut buffer)
                     match incoming {
-                        .Ok(.Request(frame)) => {
+                        .Ok(.Request(length)) => {
                             let step: Result<bfuser.session.HandshakeStep, bfuser.session.SessionFailure> =
-                                try bfuser.session.Session.handshake_frame(session, frame, init)
+                                try bfuser.session.Session.handshake_frame(session, buffer.view_range(0, length), init)
                             match step {
                                 .Ok(.Ready) => {
                                     let report = bfuser.session.Session.flush_replies(session)

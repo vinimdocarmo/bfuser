@@ -1,5 +1,12 @@
 namespace bfuser.linux
 
+priv fn transport_send_empty(id: bfuser.values.RequestId)
+    needs { bfuser.session.Connection } fails { bfuser.errno.Errno }
+{
+    let scratch = bfuser.protocol.EncodeScratch.new()
+    bfuser.session.Connection.send_encoded(0, bfuser.protocol.encode_empty_scratch(mut scratch, id))?
+}
+
 @derive(Eq, Show)
 enum TransportReadStep {
     Chunk(Vec<u8>),
@@ -323,17 +330,21 @@ test "Linux transport maps read outcomes, errors, and device bytes through Conne
         let layer_state = transport.state()
         defer LinuxTransport.close(move transport)
         provide { bfuser.session.Connection.Linux(layer_state) } {
-            let first = bfuser.session.Connection.receive()?
+            let buffer: Vec<u8> = Vec.with_capacity(64)
+            let first = bfuser.session.Connection.receive_into(mut buffer)?
             match first {
-                .Request(bytes) => assert bytes == request,
+                .Request(length) => {
+                    assert length == request.len()
+                    assert buffer == request
+                },
                 _ => assert false,
             }
-            assert bfuser.session.Connection.receive()? is .EndOfStream
-            assert bfuser.session.Connection.receive()? is .Disconnected
-            assert bfuser.session.Connection.receive()? is .Disconnected
-            let denied = try bfuser.session.Connection.receive()
+            assert bfuser.session.Connection.receive_into(mut buffer)? is .EndOfStream
+            assert bfuser.session.Connection.receive_into(mut buffer)? is .Disconnected
+            assert bfuser.session.Connection.receive_into(mut buffer)? is .Disconnected
+            let denied = try bfuser.session.Connection.receive_into(mut buffer)
             assert denied.err() == .Some(bfuser.errno.Errno.EACCES)
-            let oversized = try bfuser.session.Connection.receive()
+            let oversized = try bfuser.session.Connection.receive_into(mut buffer)
             assert oversized.err() == .Some(bfuser.errno.Errno.EIO)
         }
     }
@@ -360,19 +371,23 @@ test "Linux transport sends vectored reply frames unchanged and maps write error
         let second_payload: Vec<u8> = []
         provide { bfuser.session.Connection.Linux(layer_state) } {
             let segments: Vec<Vec<u8>> = [[0x68, 0x65], [0x6c, 0x6c, 0x6f]]
-            let frame = bfuser.protocol.encode_response(
+            let scratch = bfuser.protocol.EncodeScratch.new()
+            let frame = bfuser.protocol.encode_response_scratch(
+                mut scratch,
                 transport_request_id(7),
                 .Data(.Vectored(segments)),
             )?
-            assert frame.parts.len() == 3
-            header = frame.parts[0].clone()
-            first_payload = frame.parts[1].clone()
-            second_payload = frame.parts[2].clone()
-            bfuser.session.Connection.send(frame)?
+            let parts = frame.parts()
+            assert parts.len() == 3
+            header = parts[0].to_vec()
+            first_payload = parts[1].to_vec()
+            second_payload = parts[2].to_vec()
+            bfuser.session.Connection.send_encoded(0, frame)?
 
             Shared.with_mutex(state, { mut s => s.writev_errno = bfuser.errno.Errno.EPIPE.code() })
-            let broken = try bfuser.session.Connection.send(
-                bfuser.protocol.encode_error(transport_request_id(8), bfuser.errno.Errno.EACCES),
+            let broken = try bfuser.session.Connection.send_encoded(
+                0,
+                bfuser.protocol.encode_error_scratch(mut scratch, transport_request_id(8), bfuser.errno.Errno.EACCES),
             )
             assert broken.err() == .Some(bfuser.errno.Errno.EPIPE)
 
@@ -380,18 +395,9 @@ test "Linux transport sends vectored reply frames unchanged and maps write error
                 s.writev_errno = 0
                 s.writev_limit = 10
             } })
-            let short = try bfuser.session.Connection.send(
-                bfuser.protocol.encode_empty(transport_request_id(9)),
-            )
+            let short = try transport_send_empty(transport_request_id(9))
             assert short.err() == .Some(bfuser.errno.Errno.EIO)
 
-            let malformed = try bfuser.session.Connection.send(bfuser.protocol.ReplyFrame {
-                unique: transport_request_id(10),
-                error: 0,
-                total_len: 0,
-                parts: [],
-            })
-            assert malformed.err() == .Some(bfuser.errno.Errno.EINVAL)
             let writes = Shared.with_mutex(state, { s => s.write_calls.clone() })
             assert writes.len() == 3
             assert writes[0].fd == 43
@@ -419,12 +425,13 @@ test "Linux transport timed receive rounds waits and returns Timeout without rea
         let layer_state = transport.state()
         defer LinuxTransport.close(move transport)
         provide { bfuser.session.Connection.Linux(layer_state) } {
-            assert bfuser.session.Connection.receive_timeout(0u64)? is .Timeout
-            assert bfuser.session.Connection.receive_timeout(1u64)? is .Timeout
-            assert bfuser.session.Connection.receive_timeout(1_000_000u64)? is .Timeout
-            assert bfuser.session.Connection.receive_timeout(1_000_001u64)? is .Timeout
-            assert bfuser.session.Connection.receive_timeout(10_000_000u64)? is .Timeout
-            assert bfuser.session.Connection.receive_timeout(u64.MAX)? is .Timeout
+            let buffer: Vec<u8> = Vec.with_capacity(128)
+            assert bfuser.session.Connection.receive_timeout_into(0u64, mut buffer)? is .Timeout
+            assert bfuser.session.Connection.receive_timeout_into(1u64, mut buffer)? is .Timeout
+            assert bfuser.session.Connection.receive_timeout_into(1_000_000u64, mut buffer)? is .Timeout
+            assert bfuser.session.Connection.receive_timeout_into(1_000_001u64, mut buffer)? is .Timeout
+            assert bfuser.session.Connection.receive_timeout_into(10_000_000u64, mut buffer)? is .Timeout
+            assert bfuser.session.Connection.receive_timeout_into(u64.MAX, mut buffer)? is .Timeout
         }
     }
     let polls = transport_polls(state)
@@ -455,14 +462,21 @@ test "Linux transport timed receive serves buffered frames without polling" {
         let layer_state = transport.state()
         defer LinuxTransport.close(move transport)
         provide { bfuser.session.Connection.Linux(layer_state) } {
-            let got_first = bfuser.session.Connection.receive()?
+            let buffer: Vec<u8> = Vec.with_capacity(128)
+            let got_first = bfuser.session.Connection.receive_into(mut buffer)?
             match got_first {
-                .Request(bytes) => assert bytes == first,
+                .Request(length) => {
+                    assert length == first.len()
+                    assert buffer == first
+                },
                 _ => assert false,
             }
-            let got_second = bfuser.session.Connection.receive_timeout(0u64)?
+            let got_second = bfuser.session.Connection.receive_timeout_into(0u64, mut buffer)?
             match got_second {
-                .Incoming(.Request(bytes)) => assert bytes == second,
+                .Request(length) => {
+                    assert length == second.len()
+                    assert buffer == second
+                },
                 _ => assert false,
             }
         }
@@ -485,10 +499,14 @@ test "Linux transport timed receive keeps partial buffered bytes across timeouts
         let layer_state = transport.state()
         defer LinuxTransport.close(move transport)
         provide { bfuser.session.Connection.Linux(layer_state) } {
-            assert bfuser.session.Connection.receive_timeout(5_000_000u64)? is .Timeout
-            let complete = bfuser.session.Connection.receive_timeout(5_000_000u64)?
+            let buffer: Vec<u8> = Vec.with_capacity(128)
+            assert bfuser.session.Connection.receive_timeout_into(5_000_000u64, mut buffer)? is .Timeout
+            let complete = bfuser.session.Connection.receive_timeout_into(5_000_000u64, mut buffer)?
             match complete {
-                .Incoming(.Request(bytes)) => assert bytes == frame,
+                .Request(length) => {
+                    assert length == frame.len()
+                    assert buffer == frame
+                },
                 _ => assert false,
             }
         }
@@ -514,9 +532,13 @@ test "Linux transport timed receive finishes a ready partial frame with zero tim
         let layer_state = transport.state()
         defer LinuxTransport.close(move transport)
         provide { bfuser.session.Connection.Linux(layer_state) } {
-            let complete = bfuser.session.Connection.receive_timeout(0u64)?
+            let buffer: Vec<u8> = Vec.with_capacity(128)
+            let complete = bfuser.session.Connection.receive_timeout_into(0u64, mut buffer)?
             match complete {
-                .Incoming(.Request(bytes)) => assert bytes == frame,
+                .Request(length) => {
+                    assert length == frame.len()
+                    assert buffer == frame
+                },
                 _ => assert false,
             }
         }
@@ -544,14 +566,21 @@ test "Linux transport timed receive retries zero-timeout EINTR" {
         let layer_state = transport.state()
         defer LinuxTransport.close(move transport)
         provide { bfuser.session.Connection.Linux(layer_state) } {
-            let first = bfuser.session.Connection.receive_timeout(0u64)?
+            let buffer: Vec<u8> = Vec.with_capacity(128)
+            let first = bfuser.session.Connection.receive_timeout_into(0u64, mut buffer)?
             match first {
-                .Incoming(.Request(bytes)) => assert bytes == poll_frame,
+                .Request(length) => {
+                    assert length == poll_frame.len()
+                    assert buffer == poll_frame
+                },
                 _ => assert false,
             }
-            let second = bfuser.session.Connection.receive_timeout(0u64)?
+            let second = bfuser.session.Connection.receive_timeout_into(0u64, mut buffer)?
             match second {
-                .Incoming(.Request(bytes)) => assert bytes == read_frame,
+                .Request(length) => {
+                    assert length == read_frame.len()
+                    assert buffer == read_frame
+                },
                 _ => assert false,
             }
         }
@@ -589,26 +618,33 @@ test "Linux transport timed receive maps poll errors EINTR and revents" {
         let layer_state = transport.state()
         defer LinuxTransport.close(move transport)
         provide { bfuser.session.Connection.Linux(layer_state) } {
-            assert bfuser.session.Connection.receive_timeout(4_000_000u64)? is .Timeout
-            let bad_poll = try bfuser.session.Connection.receive_timeout(1_000_000u64)
+            let buffer: Vec<u8> = Vec.with_capacity(128)
+            assert bfuser.session.Connection.receive_timeout_into(4_000_000u64, mut buffer)? is .Timeout
+            let bad_poll = try bfuser.session.Connection.receive_timeout_into(1_000_000u64, mut buffer)
             assert bad_poll.err() == .Some(bfuser.errno.Errno.EBADF)
-            let got_first = bfuser.session.Connection.receive_timeout(1_000_000u64)?
+            let got_first = bfuser.session.Connection.receive_timeout_into(1_000_000u64, mut buffer)?
             match got_first {
-                .Incoming(.Request(bytes)) => assert bytes == first,
+                .Request(length) => {
+                    assert length == first.len()
+                    assert buffer == first
+                },
                 _ => assert false,
             }
-            let got_second = bfuser.session.Connection.receive_timeout(1_000_000u64)?
+            let got_second = bfuser.session.Connection.receive_timeout_into(1_000_000u64, mut buffer)?
             match got_second {
-                .Incoming(.Request(bytes)) => assert bytes == second,
+                .Request(length) => {
+                    assert length == second.len()
+                    assert buffer == second
+                },
                 _ => assert false,
             }
-            assert bfuser.session.Connection.receive_timeout(1_000_000u64)? is .Incoming(.Disconnected)
-            assert bfuser.session.Connection.receive_timeout(1_000_000u64)? is .Incoming(.EndOfStream)
-            let invalid = try bfuser.session.Connection.receive_timeout(1_000_000u64)
+            assert bfuser.session.Connection.receive_timeout_into(1_000_000u64, mut buffer)? is .Disconnected
+            assert bfuser.session.Connection.receive_timeout_into(1_000_000u64, mut buffer)? is .EndOfStream
+            let invalid = try bfuser.session.Connection.receive_timeout_into(1_000_000u64, mut buffer)
             assert invalid.err() == .Some(bfuser.errno.Errno.EBADF)
-            let denied = try bfuser.session.Connection.receive_timeout(1_000_000u64)
+            let denied = try bfuser.session.Connection.receive_timeout_into(1_000_000u64, mut buffer)
             assert denied.err() == .Some(bfuser.errno.Errno.EACCES)
-            let unexpected = try bfuser.session.Connection.receive_timeout(1_000_000u64)
+            let unexpected = try bfuser.session.Connection.receive_timeout_into(1_000_000u64, mut buffer)
             assert unexpected.err() == .Some(bfuser.errno.Errno.EIO)
         }
     }
@@ -642,14 +678,18 @@ test "Linux transport timed receive retries read EINTR and EAGAIN without spinni
         let layer_state = transport.state()
         defer LinuxTransport.close(move transport)
         provide { bfuser.session.Connection.Linux(layer_state) } {
-            let retried = bfuser.session.Connection.receive_timeout(3_000_000u64)?
+            let buffer: Vec<u8> = Vec.with_capacity(128)
+            let retried = bfuser.session.Connection.receive_timeout_into(3_000_000u64, mut buffer)?
             match retried {
-                .Incoming(.Request(bytes)) => assert bytes == frame,
+                .Request(length) => {
+                    assert length == frame.len()
+                    assert buffer == frame
+                },
                 _ => assert false,
             }
-            assert bfuser.session.Connection.receive_timeout(3_000_000u64)? is .Timeout
-            assert bfuser.session.Connection.receive_timeout(3_000_000u64)? is .Incoming(.EndOfStream)
-            assert bfuser.session.Connection.receive_timeout(0u64)? is .Timeout
+            assert bfuser.session.Connection.receive_timeout_into(3_000_000u64, mut buffer)? is .Timeout
+            assert bfuser.session.Connection.receive_timeout_into(3_000_000u64, mut buffer)? is .EndOfStream
+            assert bfuser.session.Connection.receive_timeout_into(0u64, mut buffer)? is .Timeout
         }
     }
     let polls = transport_polls(state)
@@ -806,11 +846,10 @@ test "Linux transport closes once and a closed layer rejects reads and writes wi
         assert LinuxTransport.raw_fd(transport) == .Some(44)
         transport.close()
         provide { bfuser.session.Connection.Linux(layer_state) } {
-            assert bfuser.session.Connection.receive()? is .Disconnected
-            assert bfuser.session.Connection.receive_timeout(1_000_000u64)? is .Incoming(.Disconnected)
-            let sent = try bfuser.session.Connection.send(
-                bfuser.protocol.encode_empty(transport_request_id(1)),
-            )
+            let buffer: Vec<u8> = Vec.with_capacity(128)
+            assert bfuser.session.Connection.receive_into(mut buffer)? is .Disconnected
+            assert bfuser.session.Connection.receive_timeout_into(1_000_000u64, mut buffer)? is .Disconnected
+            let sent = try transport_send_empty(transport_request_id(1))
             assert sent.err() == .Some(bfuser.errno.Errno.EBADF)
         }
     }
@@ -852,8 +891,9 @@ test "Linux transport send failure while receive waits keeps receive usable and 
         provide { bfuser.session.Connection.Linux(layer_state) } {
             scope {
                 let receiver = fork {
-                    let result: Result<bfuser.session.ReceiveResult, bfuser.errno.Errno> =
-                        try bfuser.session.Connection.receive_timeout(500_000_000u64)
+                    let buffer: Vec<u8> = Vec.with_capacity(128)
+                    let result: Result<bfuser.session.ReceiveIntoResult, bfuser.errno.Errno> =
+                        try bfuser.session.Connection.receive_timeout_into(500_000_000u64, mut buffer)
                     result
                 }
                 while transport_polls(state).is_empty() {
@@ -861,23 +901,17 @@ test "Linux transport send failure while receive waits keeps receive usable and 
                 }
                 Shared.with_mutex(state, { mut s => s.writev_errno = bfuser.errno.Errno.EPIPE.code() })
                 let started = std.perf.now_ns()
-                let broken = try bfuser.session.Connection.send(
-                    bfuser.protocol.encode_empty(transport_request_id(71)),
-                )
+                let broken = try transport_send_empty(transport_request_id(71))
                 assert broken.err() == .Some(bfuser.errno.Errno.EPIPE)
                 Shared.with_mutex(state, { mut s => {
                     s.writev_errno = 0
                     s.writev_limit = 10
                 } })
-                let short = try bfuser.session.Connection.send(
-                    bfuser.protocol.encode_empty(transport_request_id(72)),
-                )
+                let short = try transport_send_empty(transport_request_id(72))
                 assert short.err() == .Some(bfuser.errno.Errno.EIO)
                 Shared.with_mutex(state, { mut s => s.writev_limit = 0 })
                 let send_result: Result<(), bfuser.errno.Errno> =
-                    try bfuser.session.Connection.send(
-                        bfuser.protocol.encode_empty(transport_request_id(73)),
-                    )
+                    try transport_send_empty(transport_request_id(73))
                 let sent_ok = match send_result {
                     .Ok(()) => true,
                     .Err(_) => false,
@@ -891,15 +925,19 @@ test "Linux transport send failure while receive waits keeps receive usable and 
                     _ => assert false,
                 }
             }
-            let received_result: Result<bfuser.session.Incoming, bfuser.errno.Errno> =
-                try bfuser.session.Connection.receive()
+            let buffer: Vec<u8> = Vec.with_capacity(128)
+            let received_result: Result<bfuser.session.ReceiveIntoResult, bfuser.errno.Errno> =
+                try bfuser.session.Connection.receive_into(mut buffer)
             transport.close()
             let received = match received_result {
                 .Ok(value) => value,
                 .Err(error) => fail error,
             }
             match received {
-                .Request(bytes) => assert bytes == request,
+                .Request(length) => {
+                    assert length == request.len()
+                    assert buffer == request
+                },
                 _ => assert false,
             }
         }
@@ -925,8 +963,9 @@ test "Linux transport take and close keep descriptor alive until a blocked recei
         provide { bfuser.session.Connection.Linux(layer_state) } {
             scope {
                 let receiver = fork {
-                    let result: Result<bfuser.session.ReceiveResult, bfuser.errno.Errno> =
-                        try bfuser.session.Connection.receive_timeout(400_000_000u64)
+                    let buffer: Vec<u8> = Vec.with_capacity(128)
+                    let result: Result<bfuser.session.ReceiveIntoResult, bfuser.errno.Errno> =
+                        try bfuser.session.Connection.receive_timeout_into(400_000_000u64, mut buffer)
                     result
                 }
                 while transport_polls(state).is_empty() {
@@ -941,21 +980,20 @@ test "Linux transport take and close keep descriptor alive until a blocked recei
                 assert connection.raw_fd() == 59
                 connection.close()
                 assert Shared.with_mutex(state, { s => s.close_calls.is_empty() })
-                let receive_result: Result<bfuser.session.Incoming, bfuser.errno.Errno> =
-                    try bfuser.session.Connection.receive()
+                let buffer: Vec<u8> = Vec.with_capacity(128)
+                let receive_result: Result<bfuser.session.ReceiveIntoResult, bfuser.errno.Errno> =
+                    try bfuser.session.Connection.receive_into(mut buffer)
                 match receive_result {
                     .Ok(.Disconnected) => (),
                     _ => assert false,
                 }
-                let timeout_result: Result<bfuser.session.ReceiveResult, bfuser.errno.Errno> =
-                    try bfuser.session.Connection.receive_timeout(0u64)
+                let timeout_result: Result<bfuser.session.ReceiveIntoResult, bfuser.errno.Errno> =
+                    try bfuser.session.Connection.receive_timeout_into(0u64, mut buffer)
                 match timeout_result {
-                    .Ok(.Incoming(.Disconnected)) => (),
+                    .Ok(.Disconnected) => (),
                     _ => assert false,
                 }
-                let sent = try bfuser.session.Connection.send(
-                    bfuser.protocol.encode_empty(transport_request_id(74)),
-                )
+                let sent = try transport_send_empty(transport_request_id(74))
                 assert sent.err() == .Some(bfuser.errno.Errno.EBADF)
                 let timed = receiver.join_ok()
                 match timed {

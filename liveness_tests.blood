@@ -187,7 +187,6 @@ test "Session.run wakes on a due EAGAIN interrupt retry without another request"
     assert history[1] == SESSION_REPLY_POLL_NS
     assert link.sent_frames().len() == 1
 }
-
 @timeout(ms: 5000)
 test "Session.run flushes a deferred reply completed while waiting with no new request" {
     let state = live_new_state(0)
@@ -312,28 +311,4 @@ test "post-INIT malformed protocol frame still runs destroy and finish before re
     assert Session.phase(session) == .Ended
     assert live_snapshot(state).destroy_calls == 1
     assert link.sent_frames().len() == 1
-}
-
-priv layer LegacyConnection: Connection {
-    fn receive() -> Incoming fails { bfuser.errno.Errno } {
-        .EndOfStream
-    }
-
-    fn send(move frame: bfuser.protocol.ReplyFrame) fails { bfuser.errno.Errno } {
-        let _ = frame
-        fail bfuser.errno.Errno.EIO
-    }
-}
-
-test "existing transports keep old receive behavior with the default timed receive" {
-    provide { LegacyConnection } {
-        let received = Connection.receive_timeout(1_000_000)?
-        match received {
-            .Incoming(incoming) => match incoming {
-                .EndOfStream => (),
-                _ => assert false,
-            },
-            .Timeout => assert false,
-        }
-    }
 }

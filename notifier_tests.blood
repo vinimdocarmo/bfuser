@@ -29,23 +29,46 @@ priv fn prune_nodes() -> Vec<bfuser.values.INodeNo> {
 }
 
 priv struct ScriptedConnectionState {
-    sent: Vec<bfuser.protocol.ReplyFrame>,
+    sent: Vec<ScriptedFrame>,
     failure: Option<bfuser.errno.Errno> = .None,
+}
+
+priv struct ScriptedFrame {
+    unique: bfuser.values.RequestId,
+    total_len: u32,
+    parts: Vec<Vec<u8>>,
+}
+
+priv fn ScriptedFrame.to_bytes(frame: ScriptedFrame) -> Vec<u8> {
+    let bytes: Vec<u8> = []
+    for part in frame.parts {
+        bytes.push_bytes(part.view_of())
+    }
+    bytes
 }
 
 priv layer bfuser.session.Connection.Scripted(
     move state: std.sync.Shared<std.sync.Mutex<ScriptedConnectionState>>,
 ): bfuser.session.Connection {
-    fn receive() -> bfuser.session.Incoming fails { bfuser.errno.Errno } {
+    fn receive_into(mut _buffer: Vec<u8>) -> bfuser.session.ReceiveIntoResult fails { bfuser.errno.Errno } {
         .Disconnected
     }
 
-    fn send(move frame: bfuser.protocol.ReplyFrame) fails { bfuser.errno.Errno } {
+    fn receive_timeout_into(_timeout_ns: u64, mut _buffer: Vec<u8>) -> bfuser.session.ReceiveIntoResult fails { bfuser.errno.Errno } {
+        .Disconnected
+    }
+
+    fn send_encoded(_route: u64, frame: bfuser.protocol.EncodedFrame) fails { bfuser.errno.Errno } {
+        let parts: Vec<Vec<u8>> = []
+        for part in frame.parts() {
+            parts.push(part.to_vec())
+        }
+        let sent = ScriptedFrame { unique: frame.unique, total_len: frame.total_len, parts }
         let failure: Option<bfuser.errno.Errno> = std.sync.Shared.with_mutex(state, { mut s =>
             match s.failure {
                 .Some(error) => .Some(error),
                 .None => {
-                    s.sent.push(move frame)
+                    s.sent.push(move sent)
                     .None
                 },
             }
@@ -59,7 +82,7 @@ priv layer bfuser.session.Connection.Scripted(
 
 priv fn connection_frames(
     state: std.sync.Shared<std.sync.Mutex<ScriptedConnectionState>>,
-) -> Vec<bfuser.protocol.ReplyFrame> {
+) -> Vec<ScriptedFrame> {
     std.sync.Shared.with_mutex(state, { mut s => std.mem.take(mut s.sent) })
 }
 
@@ -71,13 +94,21 @@ priv fn set_connection_failure(
 }
 
 priv fn assert_reply_frame(
-    actual: bfuser.protocol.ReplyFrame,
-    expected: bfuser.protocol.ReplyFrame,
+    actual: ScriptedFrame,
+    expected: [u8],
 ) {
-    assert actual.unique == expected.unique
-    assert actual.error == expected.error
-    assert actual.total_len == expected.total_len
-    assert actual.to_bytes() == expected.to_bytes()
+    assert actual.unique.value == 0
+    assert actual.total_len.to_u64() == expected.len()
+    assert actual.to_bytes() == expected
+}
+
+priv fn notification_wire(view: bfuser.protocol.NotificationView) -> Vec<u8>
+    fails { bfuser.protocol.EncodeError }
+{
+    let size = bfuser.protocol.notification_view_bytes(view, bfuser.protocol.NOTIFICATION_PAYLOAD_BYTES_MAX)?
+    let out = std.bytes.Bytes.zeroed(size)
+    let _ = bfuser.protocol.encode_notification_view_flat(view, mut out.slice_mut(0, size))?
+    out.into_vec()
 }
 
 priv fn notifier_init_frame(
@@ -144,15 +175,15 @@ test "notifier sends every notification record through the transport callback" {
     Notifier.resend(notifier, { bytes => { sent.push(bytes.to_vec()); .Ok(()) } })?
 
     let expected: Vec<Vec<u8>> = []
-    expected.push(bfuser.protocol.encode_notification(.Poll(handle))?.to_bytes())
-    expected.push(bfuser.protocol.encode_notification(.InvalidateEntry { parent, name: name.clone() })?.to_bytes())
-    expected.push(bfuser.protocol.encode_notification(.InvalidateInode { ino: parent, offset: 100, length: 200 })?.to_bytes())
-    expected.push(bfuser.protocol.encode_notification(.Store { ino: parent, offset: 50, data: data.clone() })?.to_bytes())
-    expected.push(bfuser.protocol.encode_notification(.Delete { parent, child, name: name.clone() })?.to_bytes())
-    expected.push(bfuser.protocol.encode_notification(.ExpireEntry { parent, name: name.clone() })?.to_bytes())
-    expected.push(bfuser.protocol.encode_notification(.IncEpoch)?.to_bytes())
-    expected.push(bfuser.protocol.encode_notification(.Prune(move inos))?.to_bytes())
-    expected.push(bfuser.protocol.encode_notification(.Resend)?.to_bytes())
+    expected.push(notification_wire(.Poll(handle))?)
+    expected.push(notification_wire(.InvalidateEntry { parent, name: name.view_of() })?)
+    expected.push(notification_wire(.InvalidateInode { ino: parent, offset: 100, length: 200 })?)
+    expected.push(notification_wire(.Store { ino: parent, offset: 50, data: data.view_of() })?)
+    expected.push(notification_wire(.Delete { parent, child, name: name.view_of() })?)
+    expected.push(notification_wire(.ExpireEntry { parent, name: name.view_of() })?)
+    expected.push(notification_wire(.IncEpoch)?)
+    expected.push(notification_wire(.Prune(inos.view_of()))?)
+    expected.push(notification_wire(.Resend)?)
 
     assert sent.len() == 9
     assert sent.len() == expected.len()
@@ -194,8 +225,8 @@ test "expire_entry and resend gate on kernel capability bits" {
     Notifier.expire_entry(allowed, parent, name, { bytes => { sent.push(bytes.to_vec()); .Ok(()) } })?
     Notifier.resend(allowed, { bytes => { sent.push(bytes.to_vec()); .Ok(()) } })?
     assert sent.len() == 2
-    assert sent[0] == bfuser.protocol.encode_notification(.ExpireEntry { parent, name: name.clone() })?.to_bytes()
-    assert sent[1] == bfuser.protocol.encode_notification(.Resend)?.to_bytes()
+    assert sent[0] == notification_wire(.ExpireEntry { parent, name: name.view_of() })?
+    assert sent[1] == notification_wire(.Resend)?
 
     let expire_only = Notifier.new(bfuser.flags.InitFlags.FUSE_HAS_EXPIRE_ONLY, .None)
     let resend_only = Notifier.new(bfuser.flags.InitFlags.FUSE_HAS_RESEND, .None)
@@ -205,8 +236,8 @@ test "expire_entry and resend gate on kernel capability bits" {
     Notifier.resend(resend_only, { bytes => { bit_sent.push(bytes.to_vec()); .Ok(()) } })?
     expect_unsupported(try Notifier.expire_entry(resend_only, parent, name, send_ok))
     assert bit_sent.len() == 2
-    assert bit_sent[0] == bfuser.protocol.encode_notification(.ExpireEntry { parent, name: name.clone() })?.to_bytes()
-    assert bit_sent[1] == bfuser.protocol.encode_notification(.Resend)?.to_bytes()
+    assert bit_sent[0] == notification_wire(.ExpireEntry { parent, name: name.view_of() })?
+    assert bit_sent[1] == notification_wire(.Resend)?
 }
 
 test "inc_epoch requires an ABI of at least 7.44 from the capped offer" {
@@ -229,7 +260,7 @@ test "inc_epoch requires an ABI of at least 7.44 from the capped offer" {
         version(7, 47),
         version(7, 99),
     ]
-    let expected = bfuser.protocol.encode_notification(.IncEpoch)?.to_bytes()
+    let expected = notification_wire(.IncEpoch)?
     for abi in allowed_abis {
         let notifier = Notifier.new(bfuser.flags.InitFlags.empty(), .Some(abi))
         let sent: Vec<Vec<u8>> = []
@@ -260,7 +291,7 @@ test "prune requires an ABI of at least 7.45 from the capped offer" {
         let nodes = prune_nodes()
         Notifier.prune(notifier, nodes, { bytes => { sent.push(bytes.to_vec()); .Ok(()) } })?
         assert sent.len() == 1
-        assert sent[0] == bfuser.protocol.encode_notification(.Prune(move nodes.clone()))?.to_bytes()
+        assert sent[0] == notification_wire(.Prune(nodes.view_of()))?
     }
 }
 
@@ -334,7 +365,7 @@ test "notifier preserves encoding failures and sends complete frames" {
     assert entries == NotifierError.Encode(.TooManyEntries)
 
     let notifier = Notifier.new(expire_resend_offer(), .Some(version(7, 47)))
-    let expected = bfuser.protocol.encode_notification(.Resend)?.to_bytes()
+    let expected = notification_wire(.Resend)?
     Notifier.resend(notifier, { bytes => { sent.push(bytes.to_vec()); .Ok(()) } })?
     assert sent.len() == 1
     assert sent[0] == expected
@@ -371,15 +402,15 @@ test "notifier copies keep gates and PollNotifier retains handle, copies, and co
     poll.notify({ bytes => { sent.push(bytes.to_vec()); .Ok(()) } })?
     copy.notify({ bytes => { sent.push(bytes.to_vec()); .Ok(()) } })?
     assert sent.len() == 2
-    let expected = bfuser.protocol.encode_notification(.Poll(handle))?.to_bytes()
+    let expected = notification_wire(.Poll(handle))?
     assert sent[0] == expected
     assert sent[1] == expected
 
     Notifier.resend(original, { bytes => { sent.push(bytes.to_vec()); .Ok(()) } })?
     Notifier.inc_epoch(retained, { bytes => { sent.push(bytes.to_vec()); .Ok(()) } })?
     assert sent.len() == 4
-    assert sent[2] == bfuser.protocol.encode_notification(.Resend)?.to_bytes()
-    assert sent[3] == bfuser.protocol.encode_notification(.IncEpoch)?.to_bytes()
+    assert sent[2] == notification_wire(.Resend)?
+    assert sent[3] == notification_wire(.IncEpoch)?
     let nodes = prune_nodes()
     expect_unsupported(try Notifier.prune(retained, nodes, send_ok))
 }
@@ -411,16 +442,16 @@ test "connection notifier sends every notification frame through Connection with
 
     let sent = connection_frames(state)
     assert sent.len() == 10
-    assert_reply_frame(sent[0], bfuser.protocol.encode_notification(.Poll(handle))?)
-    assert_reply_frame(sent[1], bfuser.protocol.encode_notification(.InvalidateEntry { parent, name: name.clone() })?)
-    assert_reply_frame(sent[2], bfuser.protocol.encode_notification(.InvalidateInode { ino: parent, offset: 100, length: 200 })?)
-    assert_reply_frame(sent[3], bfuser.protocol.encode_notification(.Store { ino: parent, offset: 50, data: data.clone() })?)
-    assert_reply_frame(sent[4], bfuser.protocol.encode_notification(.Delete { parent, child, name: name.clone() })?)
-    assert_reply_frame(sent[5], bfuser.protocol.encode_notification(.ExpireEntry { parent, name: name.clone() })?)
-    assert_reply_frame(sent[6], bfuser.protocol.encode_notification(.IncEpoch)?)
-    assert_reply_frame(sent[7], bfuser.protocol.encode_notification(.Prune(inos.clone()))?)
-    assert_reply_frame(sent[8], bfuser.protocol.encode_notification(.Resend)?)
-    assert_reply_frame(sent[9], bfuser.protocol.encode_notification(.Poll(handle))?)
+    assert_reply_frame(sent[0], notification_wire(.Poll(handle))?)
+    assert_reply_frame(sent[1], notification_wire(.InvalidateEntry { parent, name: name.view_of() })?)
+    assert_reply_frame(sent[2], notification_wire(.InvalidateInode { ino: parent, offset: 100, length: 200 })?)
+    assert_reply_frame(sent[3], notification_wire(.Store { ino: parent, offset: 50, data: data.view_of() })?)
+    assert_reply_frame(sent[4], notification_wire(.Delete { parent, child, name: name.view_of() })?)
+    assert_reply_frame(sent[5], notification_wire(.ExpireEntry { parent, name: name.view_of() })?)
+    assert_reply_frame(sent[6], notification_wire(.IncEpoch)?)
+    assert_reply_frame(sent[7], notification_wire(.Prune(inos.view_of()))?)
+    assert_reply_frame(sent[8], notification_wire(.Resend)?)
+    assert_reply_frame(sent[9], notification_wire(.Poll(handle))?)
 
     // Name and STORE bytes each get a separate borrowed iovec.
     assert sent[0].parts.len() == 2
@@ -504,7 +535,7 @@ test "connection notifier applies capability and ABI gates before sending" {
 
     let sent = connection_frames(state)
     assert sent.len() == 1
-    assert_reply_frame(sent[0], bfuser.protocol.encode_notification(.Poll(handle))?)
+    assert_reply_frame(sent[0], notification_wire(.Poll(handle))?)
 }
 
 test "notifier metadata from a negotiated session uses the kernel offer and offered ABI" {
@@ -552,9 +583,9 @@ test "notifier metadata from a negotiated session uses the kernel offer and offe
     let sent = link.sent_frames()
     assert sent.len() == 4
     assert sent[0].unique.value == 700
-    assert_reply_frame(sent[1], bfuser.protocol.encode_notification(.ExpireEntry { parent: root, name: name.clone() })?)
-    assert_reply_frame(sent[2], bfuser.protocol.encode_notification(.Resend)?)
-    assert_reply_frame(sent[3], bfuser.protocol.encode_notification(.IncEpoch)?)
+    assert sent[1].bytes == notification_wire(.ExpireEntry { parent: root, name: name.view_of() })?
+    assert sent[2].bytes == notification_wire(.Resend)?
+    assert sent[3].bytes == notification_wire(.IncEpoch)?
 }
 
 test "session notifier enforces the configured connection payload budget" {
@@ -586,7 +617,7 @@ test "session notifier enforces the configured connection payload budget" {
     let sent = link.sent_frames()
     assert sent.len() == 2
     assert sent[1].total_len == 304
-    assert sent[1].parts[2].len() == 264
+    assert sent[1].bytes[40..304] == [0xaa; 264]
 }
 
 priv fn send_frame_nonempty(bytes: [u8]) -> Result<(), std.sys.IoError> {
@@ -668,13 +699,12 @@ priv struct NoAllocSinkState {
 priv layer NoAllocConnection(
     move state: std.sync.Shared<std.sync.Mutex<NoAllocSinkState>>,
 ): bfuser.session.Connection {
-    fn receive() -> bfuser.session.Incoming fails { bfuser.errno.Errno } {
+    fn receive_into(mut _buffer: Vec<u8>) -> bfuser.session.ReceiveIntoResult fails { bfuser.errno.Errno } {
         .Disconnected
     }
 
-    fn send(move frame: bfuser.protocol.ReplyFrame) fails { bfuser.errno.Errno } {
-        let _ = frame
-        fail bfuser.errno.Errno.ENOSYS
+    fn receive_timeout_into(_timeout_ns: u64, mut _buffer: Vec<u8>) -> bfuser.session.ReceiveIntoResult fails { bfuser.errno.Errno } {
+        .Disconnected
     }
 
     fn send_encoded(

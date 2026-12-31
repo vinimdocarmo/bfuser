@@ -1,22 +1,5 @@
 namespace bfuser.session
 
-/// A transport event supplied by the connection to the session. Request events carry one
-/// complete request frame as bytes; protocol decoding belongs to the protocol layer.
-/// `EndOfStream` and `Disconnected` are both normal session endings, matching the Linux
-/// adapter's `ReadEvent` outcomes.
-pub enum Incoming {
-    Request(Vec<u8>),
-    EndOfStream,
-    Disconnected,
-}
-
-/// Result of a timed receive. Kept separate from `Incoming` so existing transports and
-/// callers that only know the original receive variants remain source compatible.
-pub enum ReceiveResult {
-    Incoming(Incoming),
-    Timeout,
-}
-
 /// Result of a receive into a caller-owned preallocated buffer. `Request(length)` means
 /// the complete frame now sits at the front of that buffer.
 @derive(Copy, Eq)
@@ -25,17 +8,6 @@ pub enum ReceiveIntoResult {
     EndOfStream,
     Disconnected,
     Timeout,
-}
-
-priv fn receive_into_result_from_incoming(
-    mut buffer: Vec<u8>,
-    move incoming: Incoming,
-) -> ReceiveIntoResult fails { bfuser.errno.Errno } {
-    match move incoming {
-        .Request(frame) => .Request(copy_request_into(mut buffer, frame.view_of())?),
-        .EndOfStream => .EndOfStream,
-        .Disconnected => .Disconnected,
-    }
 }
 
 priv fn copy_request_into(mut buffer: Vec<u8>, frame: [u8]) -> u64 fails { bfuser.errno.Errno } {
@@ -47,104 +19,41 @@ priv fn copy_request_into(mut buffer: Vec<u8>, frame: [u8]) -> u64 fails { bfuse
     frame.len()
 }
 
-/// Convert a borrowed zero-allocation encoded frame into an owned `ReplyFrame` for legacy
-/// transports that take ownership of their frame parts.
-priv fn connection_own_encoded_frame(
-    frame: bfuser.protocol.EncodedFrame,
-) -> bfuser.protocol.ReplyFrame {
-    let unique = frame.unique
-    let error = frame.error
-    let total_len = frame.total_len
-    let count = frame.part_count()
-    assert count >= 1u64
-    assert count <= bfuser.protocol.MAX_IOVECS
-    let views = frame.parts()
-    assert views.len() == count
-    let parts: Vec<Vec<u8>> = Vec.with_capacity(count)
-    let index = 0u64
-    while index < count {
-        assert index < count
-        assert index < views.len()
-        parts.push(views[index].to_vec())
-        index += 1u64
-    }
-    assert parts.len() == count
-    let owned = bfuser.protocol.ReplyFrame {
-        unique,
-        error,
-        total_len,
-        parts,
-    }
-    assert owned.parts.len() == count
-    assert owned.unique == unique
-    assert owned.total_len == total_len
-    owned
-}
-
 /// Transport seam between the session core and the Linux adapter or a test link.
-/// Replies stay vectored through `ReplyFrame.parts`; `send_encoded` lets a transport that
-/// can write borrowed parts avoid owning them while legacy transports adapt a copy.
+/// The caller owns request storage and encoded replies borrow its encoder scratch.
 pub shareable service Connection {
-    fn receive() -> Incoming fails { bfuser.errno.Errno };
+    /// Receive into the existing capacity. An oversized frame fails with `EMSGSIZE`.
+    fn receive_into(mut buffer: Vec<u8>) -> ReceiveIntoResult fails { bfuser.errno.Errno };
 
-    /// Wait up to `timeout_ns` for the next frame or close event, returning `Timeout` if the
-    /// deadline passes with no transport event. The default keeps old implements working
-    /// by delegating to `receive()` unchanged.
-    fn receive_timeout(
-        timeout_ns: u64,
-    ) -> ReceiveResult fails { bfuser.errno.Errno } {
-        .Incoming(Connection.receive()?)
-    }
-
-    fn send(move frame: bfuser.protocol.ReplyFrame) fails { bfuser.errno.Errno };
-
-    /// Receive a request using the existing capacity of `buffer`. A frame too large for
-    /// the buffer fails with `EMSGSIZE`. The default adapts `receive`.
-    fn receive_into(mut buffer: Vec<u8>) -> ReceiveIntoResult fails { bfuser.errno.Errno } {
-        let incoming = Connection.receive()?
-        receive_into_result_from_incoming(mut buffer, move incoming)?
-    }
-
-    /// Timed variant of `receive_into`. The default adapts `receive_timeout`.
+    /// Timed receive into the same reusable buffer.
     fn receive_timeout_into(
         timeout_ns: u64,
         mut buffer: Vec<u8>,
-    ) -> ReceiveIntoResult fails { bfuser.errno.Errno } {
-        let result = Connection.receive_timeout(timeout_ns)?
-        match move result {
-            .Timeout => .Timeout,
-            .Incoming(incoming) => receive_into_result_from_incoming(mut buffer, move incoming)?,
-        }
-    }
+    ) -> ReceiveIntoResult fails { bfuser.errno.Errno };
 
-    /// Send a reply on the connection that read its request when the transport has
-    /// worker-local descriptors. Transports with one shared descriptor ignore the route.
-    fn send_routed(
-        _route: u64,
-        move frame: bfuser.protocol.ReplyFrame,
-    ) fails { bfuser.errno.Errno } {
-        assert frame.parts.len() >= 1u64
-        Connection.send(move frame)?
-    }
-
-    /// Send a zero-allocation encoded frame whose parts borrow the session's encoder
-    /// scratch. The default adapts the frame into an owned `ReplyFrame`; transports that
-    /// support borrowed vectored writes override this method.
+    /// Send borrowed segments; route identifies the reading worker for cloned descriptors.
     fn send_encoded(
         route: u64,
         frame: bfuser.protocol.EncodedFrame,
-    ) fails { bfuser.errno.Errno } {
-        assert frame.part_count() >= 1u64
-        let owned = connection_own_encoded_frame(frame)
-        assert owned.parts.len() >= 1u64
-        Connection.send_routed(route, move owned)?
-    }
+    ) fails { bfuser.errno.Errno };
+}
+
+/// Wire bytes captured from a sent frame by the in-memory transport.
+pub struct MemorySentFrame {
+    pub unique: bfuser.values.RequestId,
+    pub error: i32,
+    pub total_len: u32,
+    pub bytes: Vec<u8>,
+}
+
+pub fn MemorySentFrame.to_bytes(frame: MemorySentFrame) -> Vec<u8> {
+    frame.bytes.clone()
 }
 
 pub struct MemoryState {
     priv inbound: Vec<Vec<u8>>,
     priv next: u64,
-    priv sent: Vec<bfuser.protocol.ReplyFrame>,
+    priv sent: Vec<MemorySentFrame>,
     priv fail_send: bool,
     priv fail_receive_code: i32,
     priv disconnected: bool,
@@ -281,10 +190,10 @@ pub fn MemoryConnection.timeout_history(connection: MemoryConnection) -> Vec<u64
     history
 }
 
-/// Remove all sent frames, preserving their vectored parts.
+/// Remove all sent wire-byte snapshots.
 pub fn MemoryConnection.sent_frames(
     connection: MemoryConnection,
-) -> Vec<bfuser.protocol.ReplyFrame> {
+) -> Vec<MemorySentFrame> {
     let frames = std.sync.Shared.with_mutex(connection.state, { mut state =>
         std.mem.take(mut state.sent)
     })
@@ -296,29 +205,6 @@ pub fn MemoryConnection.release(move connection: MemoryConnection) {
     let MemoryConnection { state } = move connection
     assert std.sync.Shared.strong_count(state) >= 1
     std.sync.Shared.release_mutex(move state)
-}
-
-priv fn memory_take_frame(
-    state: std.sync.Shared<std.sync.Mutex<MemoryState>>,
-) -> Option<Vec<u8>> {
-    let frame = std.sync.Shared.with_mutex(state, { mut s =>
-        if s.next < s.inbound.len() {
-            let index = s.next
-            assert index < s.inbound.len()
-            s.next += 1u64
-            assert s.next <= s.inbound.len()
-            .Some(s.inbound[index].clone())
-        } else {
-            assert s.next >= s.inbound.len()
-            .None
-        }
-    })
-    if frame is .Some(_) {
-        assert frame is .Some(_)
-    } else {
-        assert frame is .None
-    }
-    frame
 }
 
 priv fn memory_take_frame_into(
@@ -370,7 +256,7 @@ priv fn memory_take_receive_error(
 
 priv fn memory_take_sent(
     state: std.sync.Shared<std.sync.Mutex<MemoryState>>,
-    move frame: bfuser.protocol.ReplyFrame,
+    move frame: MemorySentFrame,
 ) -> bool {
     let failed = std.sync.Shared.with_mutex(state, { mut s =>
         if s.fail_send {
@@ -420,89 +306,9 @@ priv fn memory_mark_timeout(
     end_now
 }
 
-priv fn memory_after_wait(
-    state: std.sync.Shared<std.sync.Mutex<MemoryState>>,
-) -> ReceiveResult {
-    let next = memory_take_frame(state)
-    let found_frame = next is .Some(_)
-    match move next {
-        .Some(frame) => {
-            assert found_frame
-            return .Incoming(.Request(move frame))
-        },
-        .None => assert !found_frame,
-    }
-    let disconnected = std.sync.Shared.with_mutex(state, { s => s.disconnected })
-    if disconnected {
-        return .Incoming(.Disconnected)
-    }
-    let closed = std.sync.Shared.with_mutex(state, { s => s.closed })
-    if closed {
-        return .Incoming(.EndOfStream)
-    }
-    .Timeout
-}
-
 pub layer Connection.Memory(
     move state: std.sync.Shared<std.sync.Mutex<MemoryState>>,
 ): Connection {
-    fn receive() -> Incoming fails { bfuser.errno.Errno } {
-        let next = memory_take_frame(state)
-        match move next {
-            .Some(frame) => .Request(move frame),
-            .None => {
-                let fail_code = memory_take_receive_error(state)
-                if fail_code != 0 {
-                    assert fail_code > 0
-                    fail bfuser.errno.Errno.from_i32(fail_code)
-                }
-                let disconnected = std.sync.Shared.with_mutex(state, { s =>
-                    s.disconnected
-                })
-                if disconnected {
-                    .Disconnected
-                } else {
-                    .EndOfStream
-                }
-            },
-        }
-    }
-
-    fn receive_timeout(
-        timeout_ns: u64,
-    ) -> ReceiveResult fails { bfuser.errno.Errno } {
-        let next = memory_take_frame(state)
-        match move next {
-            .Some(frame) => return .Incoming(.Request(move frame)),
-            .None => (),
-        }
-        let fail_code = memory_take_receive_error(state)
-        if fail_code != 0 {
-            assert fail_code > 0
-            fail bfuser.errno.Errno.from_i32(fail_code)
-        }
-        let disconnected = std.sync.Shared.with_mutex(state, { s => s.disconnected })
-        if disconnected {
-            return .Incoming(.Disconnected)
-        }
-        let closed = std.sync.Shared.with_mutex(state, { s => s.closed })
-        if closed {
-            return .Incoming(.EndOfStream)
-        }
-        let hold_open = std.sync.Shared.with_mutex(state, { s => s.hold_open })
-        if !hold_open {
-            return .Incoming(.EndOfStream)
-        }
-        let end_now = memory_mark_timeout(state, timeout_ns)
-        if end_now {
-            return .Incoming(.EndOfStream)
-        }
-        if timeout_ns > 0u64 {
-            memory_wait_timeout(timeout_ns)
-        }
-        memory_after_wait(state)
-    }
-
     fn receive_into(mut buffer: Vec<u8>) -> ReceiveIntoResult fails { bfuser.errno.Errno } {
         assert buffer.len() <= buffer.cap()
         let next = memory_take_frame_into(state, mut buffer)?
@@ -561,9 +367,16 @@ pub layer Connection.Memory(
         .Timeout
     }
 
-    fn send(move frame: bfuser.protocol.ReplyFrame) fails { bfuser.errno.Errno } {
-        assert frame.parts.len() >= 1u64
-        let failed = memory_take_sent(state, move frame)
+    fn send_encoded(
+        _route: u64,
+        frame: bfuser.protocol.EncodedFrame,
+    ) fails { bfuser.errno.Errno } {
+        let failed = memory_take_sent(state, MemorySentFrame {
+            unique: frame.unique,
+            error: frame.error,
+            total_len: frame.total_len,
+            bytes: frame.to_bytes(),
+        })
         if failed {
             fail bfuser.errno.Errno.EIO
         }

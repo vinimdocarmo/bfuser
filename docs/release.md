@@ -144,7 +144,8 @@ services at the root:
 - A consumer that root-provides `std.os.Libc` also needs `ffi: Ffi {}` in its
   own manifest; `allow_ffi: true` on the bfuser `Dep` grants its C services.
 - The fixture's protocol check uses the public `bfuser.protocol` API
-  (`parse_request`, `start_init`, `encode_init_reply`, `encode_response`). Its
+  (`parse_request_view`, `start_init`, `encode_init_reply_scratch`,
+  `encode_response_scratch`). Its
   real-mount check uses the public `bfuser.linux.mount_and_serve` entrypoint
   from `linux_entrypoint.blood` and a read-only consumer filesystem layer.
 

@@ -540,7 +540,9 @@ test "reused backing registration encodes open and create passthrough replies" {
             second_handle,
             bfuser.flags.FopenFlags.FOPEN_KEEP_CACHE,
         )
-        let first_bytes = bfuser.protocol.encode_response(
+        let scratch = bfuser.protocol.EncodeScratch.new()
+        let first_bytes = bfuser.protocol.encode_response_scratch(
+            mut scratch,
             bfuser.values.RequestId { value: 1 },
             .Open(first),
         )?.to_bytes()
@@ -549,7 +551,8 @@ test "reused backing registration encodes open and create passthrough replies" {
         assert std.bytes.load_u32_le(first_bytes, 24) == 0x80
         assert std.bytes.load_u32_le(first_bytes, 28) == 0x55
 
-        let second_bytes = bfuser.protocol.encode_response(
+        let second_bytes = bfuser.protocol.encode_response_scratch(
+            mut scratch,
             bfuser.values.RequestId { value: 2 },
             .Open(second),
         )?.to_bytes()
@@ -563,7 +566,8 @@ test "reused backing registration encodes open and create passthrough replies" {
             first_handle,
             bfuser.flags.FopenFlags.FOPEN_DIRECT_IO,
         )
-        let create_bytes = bfuser.protocol.encode_response(
+        let create_bytes = bfuser.protocol.encode_response_scratch(
+            mut scratch,
             bfuser.values.RequestId { value: 3 },
             .Create(created),
         )?.to_bytes()
@@ -583,7 +587,8 @@ test "reused backing registration encodes open and create passthrough replies" {
             bfuser.flags.FopenFlags.FOPEN_PASSTHROUGH,
         )
         assert invalid_create.err() == .Some(bfuser.errno.Errno.EINVAL)
-        let ordinary_create = bfuser.protocol.encode_response(
+        let ordinary_create = bfuser.protocol.encode_response_scratch(
+            mut scratch,
             bfuser.values.RequestId { value: 4 },
             .Create(bfuser.filesystem.CreateReply.ordinary(
                 backing_entry(),

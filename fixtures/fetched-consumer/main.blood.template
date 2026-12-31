@@ -157,12 +157,14 @@ priv fn protocol_check() -> u8 needs { std.sys.Stdio } {
     raw.push_u16_le(0)
     raw.push_u16_le(0)
     raw.push_bytes(name.view_of())
-    let request: Result<bfuser.protocol.Request, bfuser.protocol.RequestError> =
-        try { bfuser.protocol.parse_request(raw.into_vec(), bfuser.flags.InitFlags.empty())? }
+    let scratch = bfuser.protocol.DecodeScratch.new()
+    let input = raw.into_vec()
+    let request: Result<bfuser.protocol.RequestView, bfuser.protocol.RequestError> =
+        try { bfuser.protocol.parse_request_view(input, bfuser.flags.InitFlags.empty(), mut scratch)? }
     let request = match move request {
         .Ok(request) => request,
         .Err(error) => {
-            std.sys.Stdio.eprintln("protocol check: parse_request failed: ${error}")
+            std.sys.Stdio.eprintln("protocol check: parse_request_view failed: ${error}")
             return 1
         },
     }
@@ -176,7 +178,7 @@ priv fn protocol_check() -> u8 needs { std.sys.Stdio } {
     }
     match request.operation {
         .Lookup { name } => {
-            if !bytes_eq_text(name.view_of(), "consumer.txt") {
+            if !bytes_eq_text(name, "consumer.txt") {
                 std.sys.Stdio.eprintln("protocol check: lookup name mismatch")
                 return 1
             }
@@ -210,7 +212,10 @@ priv fn protocol_check() -> u8 needs { std.sys.Stdio } {
             return 1
         },
     }
-    let init_reply = bfuser.protocol.encode_init_reply(bfuser.values.RequestId { value: 1 }, config).to_bytes()
+    let encode_scratch = bfuser.protocol.EncodeScratch.new()
+    let init_reply = bfuser.protocol.encode_init_reply_scratch(
+        mut encode_scratch, bfuser.values.RequestId { value: 1 }, config,
+    ).to_bytes()
     if init_reply.len() != bfuser.protocol.REPLY_HEADER_SIZE + bfuser.protocol.INIT_OUT_SIZE {
         std.sys.Stdio.eprintln("protocol check: INIT reply size mismatch")
         return 1
@@ -220,12 +225,17 @@ priv fn protocol_check() -> u8 needs { std.sys.Stdio } {
         return 1
     }
 
-    let data_reply: Result<bfuser.protocol.ReplyFrame, bfuser.protocol.EncodeError> =
-        try { bfuser.protocol.encode_response(request.header.unique, .Data(.Bytes(std.bytes.of_str(CONTENT))))? }
+    let data_reply: Result<Vec<u8>, bfuser.protocol.EncodeError> =
+        try {
+            bfuser.protocol.encode_response_scratch(
+                mut encode_scratch, request.header.unique,
+                .Data(.Bytes(std.bytes.of_str(CONTENT))),
+            )?.to_bytes()
+        }
     let data_reply = match move data_reply {
-        .Ok(frame) => frame.to_bytes(),
+        .Ok(bytes) => bytes,
         .Err(error) => {
-            std.sys.Stdio.eprintln("protocol check: encode_response failed: ${error}")
+            std.sys.Stdio.eprintln("protocol check: encode_response_scratch failed: ${error}")
             return 1
         },
     }
