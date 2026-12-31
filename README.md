@@ -6,7 +6,7 @@
   <img alt="bfuser" src="assets/header-light.svg" width="480">
 </picture>
 
-`bfuser` is a Blood port of the Rust `fuser` userspace filesystem library for GNU/Linux.
+`bfuser` is a Blood userspace filesystem library for GNU/Linux.
 The package targets Blood v0.0.27. The foundation defines the filesystem callbacks, their
 default outcomes, and the values shared by the FUSE protocol, session, and Linux adapter.
 The pure protocol codec adds Linux FUSE ABI 7.47 request, reply, notification, and INIT
@@ -24,3 +24,7 @@ mounts and helper handoffs on GNU/Linux with `/dev/fuse`; select them explicitly
 - [API inventory map](docs/api.md) covers callback defaults, backend availability, and the native encoding contract.
 - [Parity matrix](docs/parity/README.md) records the evidence required for full GNU/Linux parity.
 - [Glossary](GLOSSARY.md) defines the project terms.
+
+## Credits
+
+Thanks to [Christopher Berner](https://github.com/cberner), author of the Rust [`fuser`](https://github.com/cberner/fuser) library, for the original API and design that inspired `bfuser`.
