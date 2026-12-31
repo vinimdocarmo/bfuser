@@ -1,5 +1,15 @@
 namespace bfuser.examples.poll
 
+priv fn poll_wire(handle: bfuser.filesystem.PollHandle) -> Vec<u8>
+    fails { bfuser.protocol.EncodeError }
+{
+    let view = bfuser.protocol.NotificationView.Poll(handle)
+    let size = bfuser.protocol.notification_view_bytes(view, bfuser.protocol.NOTIFICATION_PAYLOAD_BYTES_MAX)?
+    let out = std.bytes.Bytes.zeroed(size)
+    let _ = bfuser.protocol.encode_notification_view_flat(view, mut out.slice_mut(0, size))?
+    out.into_vec()
+}
+
 priv const REQUEST: bfuser.filesystem.RequestContext = bfuser.filesystem.RequestContext {
     id: bfuser.values.RequestId { value: 1 },
     pid: 7,
@@ -106,7 +116,7 @@ test "poll readiness and producer wakeups send encoded poll notification frames"
             }
         })?
         assert sent.len() == 1
-        let expected = bfuser.protocol.encode_notification(.Poll(first_wake))?.to_bytes()
+        let expected = poll_wire(first_wake)?
         assert sent[0] == expected
 
         let ready = bfuser.filesystem.Filesystem.poll(REQUEST, bfuser.values.INodeNo { value: 2 }, handle, bfuser.flags.PollEvents.POLLIN, .None)?
@@ -127,7 +137,7 @@ test "poll readiness and producer wakeups send encoded poll notification frames"
             }
         })?
         assert sent.len() == 2
-        assert sent[1] == bfuser.protocol.encode_notification(.Poll(second_wake))?.to_bytes()
+        assert sent[1] == poll_wire(second_wake)?
         let ready_one = bfuser.filesystem.Filesystem.poll(REQUEST, bfuser.values.INodeNo { value: 3 }, one_handle, bfuser.flags.PollEvents.POLLIN, .None)?
         assert ready_one == bfuser.flags.PollEvents.POLLIN
         let one_data = bfuser.examples.support.read_bytes(bfuser.filesystem.Filesystem.read(REQUEST, file_at(bfuser.values.INodeNo { value: 3 }, one_handle), 10, READ_FLAGS, .None)?)
@@ -155,5 +165,5 @@ test "poll produce_connection wakes stored handle through PollNotifier connectio
     }
     let sent = link.sent_frames()
     assert sent.len() == 1
-    assert sent[0].to_bytes() == bfuser.protocol.encode_notification(.Poll(wake))?.to_bytes()
+    assert sent[0].to_bytes() == poll_wire(wake)?
 }

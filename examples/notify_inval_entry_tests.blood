@@ -17,6 +17,15 @@ priv fn dir_at(ino: bfuser.values.INodeNo, cookie: u64) -> bfuser.filesystem.Dir
     }
 }
 
+priv fn notification_wire(view: bfuser.protocol.NotificationView) -> Vec<u8>
+    fails { bfuser.protocol.EncodeError }
+{
+    let size = bfuser.protocol.notification_view_bytes(view, bfuser.protocol.NOTIFICATION_PAYLOAD_BYTES_MAX)?
+    let out = std.bytes.Bytes.zeroed(size)
+    let _ = bfuser.protocol.encode_notification_view_flat(view, mut out.slice_mut(0, size))?
+    out.into_vec()
+}
+
 test "notify_inval_entry layer serves the timestamp name and tracks lookups" {
     let state = Shared.new_mutex(EntryClockState.new(100, TIMEOUT))
     defer Shared.release_mutex(move state)
@@ -78,10 +87,10 @@ test "notify_inval_entry update emits invalidation and expire frames through the
             }
         })?
         assert sent.len() == 1
-        assert sent[0] == bfuser.protocol.encode_notification(.InvalidateEntry {
+        assert sent[0] == notification_wire(.InvalidateEntry {
             parent: ROOT,
-            name: std.bytes.of_str("Time_is_200"),
-        })?.to_bytes()
+            name: std.bytes.of_str("Time_is_200").view_of(),
+        })?
 
         let refused = try update_name(state, 400, .Expire, notifier, {
             bytes => {
@@ -106,10 +115,10 @@ test "notify_inval_entry update emits invalidation and expire frames through the
             }
         })?
         assert sent.len() == 2
-        assert sent[1] == bfuser.protocol.encode_notification(.ExpireEntry {
+        assert sent[1] == notification_wire(.ExpireEntry {
             parent: ROOT,
-            name: std.bytes.of_str("Time_is_400"),
-        })?.to_bytes()
+            name: std.bytes.of_str("Time_is_400").view_of(),
+        })?
 
         update_name(state, 600, .Disabled, capable, {
             bytes => {
@@ -151,12 +160,12 @@ test "notify_inval_entry connection update sends invalidation and expiry frames"
     }
     let sent = link.sent_frames()
     assert sent.len() == 2
-    assert sent[0].to_bytes() == bfuser.protocol.encode_notification(.InvalidateEntry {
+    assert sent[0].to_bytes() == notification_wire(.InvalidateEntry {
         parent: ROOT,
-        name: std.bytes.of_str("Time_is_100"),
-    })?.to_bytes()
-    assert sent[1].to_bytes() == bfuser.protocol.encode_notification(.ExpireEntry {
+        name: std.bytes.of_str("Time_is_100").view_of(),
+    })?
+    assert sent[1].to_bytes() == notification_wire(.ExpireEntry {
         parent: ROOT,
-        name: std.bytes.of_str("Time_is_200"),
-    })?.to_bytes()
+        name: std.bytes.of_str("Time_is_200").view_of(),
+    })?
 }
