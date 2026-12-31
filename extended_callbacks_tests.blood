@@ -836,15 +836,16 @@ test "ioctl reply encodes negative results, empty data, and oversized data verba
 test "protocol bounds reject malformed xattr lock and extended requests" {
     let none = bfuser.flags.InitFlags.empty()
     let ext = bfuser.flags.InitFlags.FUSE_SETXATTR_EXT
+    let scratch = bfuser.protocol.DecodeScratch.new()
 
     let mismatch = ext_setxattr_payload([117], [1, 2, 3], 4, 0, false, 0)
-    assert (try bfuser.protocol.parse_request(ext_frame(21, 1, 5, mismatch), none)).err() ==
+    assert (try bfuser.protocol.parse_request_view(ext_frame(21, 1, 5, mismatch), none, mut scratch)).err() ==
         .Some(bfuser.protocol.RequestError.InsufficientData)
 
     let extended = ext_setxattr_payload([117, 115, 101, 114, 46, 97], [86, 65, 76], 3, 0x11, true, 1)
-    assert (try bfuser.protocol.parse_request(ext_frame(21, 1, 5, extended.clone()), none)).err() ==
+    assert (try bfuser.protocol.parse_request_view(ext_frame(21, 1, 5, extended.clone()), none, mut scratch)).err() ==
         .Some(bfuser.protocol.RequestError.InsufficientData)
-    let parsed_ext = bfuser.protocol.parse_request(ext_frame(21, 1, 5, extended), ext)?
+    let parsed_ext = bfuser.protocol.parse_request_view(ext_frame(21, 1, 5, extended), ext, mut scratch)?
     let .SetXAttr { name: ext_name, value: ext_value, flags: ext_user_flags, ext_flags: parsed_flags, kill_sgid } = parsed_ext.operation else {
         assert false
         return
@@ -859,11 +860,11 @@ test "protocol bounds reject malformed xattr lock and extended requests" {
     truncated_ext.push_u32_le(0)
     truncated_ext.push_u32_le(0)
     truncated_ext.push_u32_le(1)
-    assert (try bfuser.protocol.parse_request(ext_frame(21, 1, 5, truncated_ext.into_vec()), ext)).err() ==
+    assert (try bfuser.protocol.parse_request_view(ext_frame(21, 1, 5, truncated_ext.into_vec()), ext, mut scratch)).err() ==
         .Some(bfuser.protocol.RequestError.InsufficientData)
 
     let nul_value = ext_setxattr_payload([117], [0, 255, 0], 3, 0, false, 0)
-    let parsed_nul = bfuser.protocol.parse_request(ext_frame(21, 1, 5, nul_value), none)?
+    let parsed_nul = bfuser.protocol.parse_request_view(ext_frame(21, 1, 5, nul_value), none, mut scratch)?
     let .SetXAttr { value: nul_bytes, .. } = parsed_nul.operation else {
         assert false
         return
@@ -873,40 +874,40 @@ test "protocol bounds reject malformed xattr lock and extended requests" {
     let get_no_name = std.bytes.Bytes.new()
     get_no_name.push_u32_le(4)
     get_no_name.push_u32_le(0)
-    assert (try bfuser.protocol.parse_request(ext_frame(22, 1, 5, get_no_name.into_vec()), none)).err() ==
+    assert (try bfuser.protocol.parse_request_view(ext_frame(22, 1, 5, get_no_name.into_vec()), none, mut scratch)).err() ==
         .Some(bfuser.protocol.RequestError.InsufficientData)
     let get_no_nul = std.bytes.Bytes.new()
     get_no_nul.push_u32_le(4)
     get_no_nul.push_u32_le(0)
     get_no_nul.push_bytes([117])
-    assert (try bfuser.protocol.parse_request(ext_frame(22, 1, 5, get_no_nul.into_vec()), none)).err() ==
+    assert (try bfuser.protocol.parse_request_view(ext_frame(22, 1, 5, get_no_nul.into_vec()), none, mut scratch)).err() ==
         .Some(bfuser.protocol.RequestError.InsufficientData)
     let list_short = std.bytes.Bytes.new()
     list_short.push_u32_le(0)
-    assert (try bfuser.protocol.parse_request(ext_frame(23, 1, 5, list_short.into_vec()), none)).err() ==
+    assert (try bfuser.protocol.parse_request_view(ext_frame(23, 1, 5, list_short.into_vec()), none, mut scratch)).err() ==
         .Some(bfuser.protocol.RequestError.InsufficientData)
-    assert (try bfuser.protocol.parse_request(ext_frame(24, 1, 5, [117]), none)).err() ==
+    assert (try bfuser.protocol.parse_request_view(ext_frame(24, 1, 5, [117]), none, mut scratch)).err() ==
         .Some(bfuser.protocol.RequestError.InsufficientData)
 
     let lock_short = ext_lock_payload(7, 8, 10, 20, 1, 9, 0)
-    assert (try bfuser.protocol.parse_request(ext_frame(31, 1, 5, lock_short[0..36].to_vec()), none)).err() ==
+    assert (try bfuser.protocol.parse_request_view(ext_frame(31, 1, 5, lock_short[0..36].to_vec()), none, mut scratch)).err() ==
         .Some(bfuser.protocol.RequestError.InsufficientData)
     let bad_lock = ext_lock_payload(7, 8, 10, 20, 7, 9, 0)
-    assert (try bfuser.protocol.parse_request(ext_frame(31, 1, 5, bad_lock), none)).err() ==
+    assert (try bfuser.protocol.parse_request_view(ext_frame(31, 1, 5, bad_lock), none, mut scratch)).err() ==
         .Some(bfuser.protocol.RequestError.InvalidLockType)
     let bad_setlk = ext_lock_payload(7, 8, 10, 20, 7, 9, 0)
-    let bad_setlk_result = try bfuser.protocol.parse_request(ext_frame(32, 1, 5, bad_setlk), none)
+    let bad_setlk_result = try bfuser.protocol.parse_request_view(ext_frame(32, 1, 5, bad_setlk), none, mut scratch)
     assert bad_setlk_result.err() == .Some(bfuser.protocol.RequestError.InvalidLockType)
     assert bfuser.protocol.RequestError.errno(.InvalidLockType) == bfuser.errno.Errno.EINVAL
 
     let access_short = std.bytes.Bytes.new()
     access_short.push_u32_le(5)
-    assert (try bfuser.protocol.parse_request(ext_frame(34, 1, 5, access_short.into_vec()), none)).err() ==
+    assert (try bfuser.protocol.parse_request_view(ext_frame(34, 1, 5, access_short.into_vec()), none, mut scratch)).err() ==
         .Some(bfuser.protocol.RequestError.InsufficientData)
     let access_unknown = std.bytes.Bytes.new()
     access_unknown.push_u32_le(0x105)
     access_unknown.push_u32_le(0)
-    let parsed_access = bfuser.protocol.parse_request(ext_frame(34, 1, 5, access_unknown.into_vec()), none)?
+    let parsed_access = bfuser.protocol.parse_request_view(ext_frame(34, 1, 5, access_unknown.into_vec()), none, mut scratch)?
     let .Access { mask } = parsed_access.operation else {
         assert false
         return
@@ -915,7 +916,7 @@ test "protocol bounds reject malformed xattr lock and extended requests" {
 
     let bmap_short = std.bytes.Bytes.new()
     bmap_short.push_u64_le(0x1234)
-    assert (try bfuser.protocol.parse_request(ext_frame(37, 1, 5, bmap_short.into_vec()), none)).err() ==
+    assert (try bfuser.protocol.parse_request_view(ext_frame(37, 1, 5, bmap_short.into_vec()), none, mut scratch)).err() ==
         .Some(bfuser.protocol.RequestError.InsufficientData)
 
     let ioctl_short_header = std.bytes.Bytes.with_capacity(28)
@@ -924,13 +925,13 @@ test "protocol bounds reject malformed xattr lock and extended requests" {
     ioctl_short_header.push_u32_le(9)
     ioctl_short_header.push_u64_le(0)
     ioctl_short_header.push_u32_le(0)
-    assert (try bfuser.protocol.parse_request(ext_frame(39, 1, 5, ioctl_short_header.into_vec()), none)).err() ==
+    assert (try bfuser.protocol.parse_request_view(ext_frame(39, 1, 5, ioctl_short_header.into_vec()), none, mut scratch)).err() ==
         .Some(bfuser.protocol.RequestError.InsufficientData)
     let ioctl_short_input = ext_ioctl_payload(1, 0, 9, 4, 8, [0xde, 0xad, 0xbe])
-    assert (try bfuser.protocol.parse_request(ext_frame(39, 1, 5, ioctl_short_input), none)).err() ==
+    assert (try bfuser.protocol.parse_request_view(ext_frame(39, 1, 5, ioctl_short_input), none, mut scratch)).err() ==
         .Some(bfuser.protocol.RequestError.InsufficientData)
     let ioctl_extra = ext_ioctl_payload(1, 0, 9, 2, 8, [0xde, 0xad, 0xbe])
-    let parsed_ioctl = bfuser.protocol.parse_request(ext_frame(39, 1, 5, ioctl_extra), none)?
+    let parsed_ioctl = bfuser.protocol.parse_request_view(ext_frame(39, 1, 5, ioctl_extra), none, mut scratch)?
     let .IoCtl { input, out_size, .. } = parsed_ioctl.operation else {
         assert false
         return
@@ -939,30 +940,30 @@ test "protocol bounds reject malformed xattr lock and extended requests" {
     assert out_size == 8
 
     let poll_short = ext_poll_payload(1, 0x4321, 1, 5)
-    assert (try bfuser.protocol.parse_request(ext_frame(40, 1, 5, poll_short[0..20].to_vec()), none)).err() ==
+    assert (try bfuser.protocol.parse_request_view(ext_frame(40, 1, 5, poll_short[0..20].to_vec()), none, mut scratch)).err() ==
         .Some(bfuser.protocol.RequestError.InsufficientData)
-    let parsed_poll = bfuser.protocol.parse_request(ext_frame(40, 1, 5, ext_poll_payload(1, 0x4321, 1, 5)), none)?
+    let parsed_poll = bfuser.protocol.parse_request_view(ext_frame(40, 1, 5, ext_poll_payload(1, 0x4321, 1, 5)), none, mut scratch)?
     let .Poll { wake_handle: woke, .. } = parsed_poll.operation else {
         assert false
         return
     }
     assert woke == .Some(bfuser.filesystem.PollHandle { value: 0x4321 })
-    let parsed_poll_plain = bfuser.protocol.parse_request(ext_frame(40, 1, 5, ext_poll_payload(1, 0x4321, 0, 4)), none)?
+    let parsed_poll_plain = bfuser.protocol.parse_request_view(ext_frame(40, 1, 5, ext_poll_payload(1, 0x4321, 0, 4)), none, mut scratch)?
     let .Poll { wake_handle: plain, .. } = parsed_poll_plain.operation else {
         assert false
         return
     }
     assert plain.is_none()
 
-    assert (try bfuser.protocol.parse_request(ext_frame(50, 1, 5, []), none)).err() ==
+    assert (try bfuser.protocol.parse_request_view(ext_frame(50, 1, 5, []), none, mut scratch)).err() ==
         .Some(bfuser.protocol.RequestError.InsufficientData)
     let short_syncfs = std.bytes.Bytes.with_capacity(4)
     short_syncfs.push_u32_le(0)
-    assert (try bfuser.protocol.parse_request(ext_frame(50, 1, 5, short_syncfs.into_vec()), none)).err() ==
+    assert (try bfuser.protocol.parse_request_view(ext_frame(50, 1, 5, short_syncfs.into_vec()), none, mut scratch)).err() ==
         .Some(bfuser.protocol.RequestError.InsufficientData)
     let syncfs_payload = std.bytes.Bytes.with_capacity(8)
     syncfs_payload.push_u64_le(0)
-    let parsed_syncfs = bfuser.protocol.parse_request(ext_frame(50, 1, 5, syncfs_payload.into_vec()), none)?
+    let parsed_syncfs = bfuser.protocol.parse_request_view(ext_frame(50, 1, 5, syncfs_payload.into_vec()), none, mut scratch)?
     let .SyncFs = parsed_syncfs.operation else {
         assert false
         return
@@ -1046,6 +1047,7 @@ priv layer ExtPolicyFs: SyncFilesystem {
 test "dispatch enforces setxattr ext flags and ioctl restrictions before callbacks" {
     let outbox = ReplyOutbox.new()
     defer outbox.release()
+    let scratch = bfuser.protocol.DecodeScratch.new()
     let ext = bfuser.flags.InitFlags.FUSE_SETXATTR_EXT
     let valid_set = ext_setxattr_payload(
         [115, 121, 115, 116, 101, 109, 46, 112, 111, 115, 105, 120, 95, 97, 99, 108, 95, 97, 99, 99, 101, 115, 115],
@@ -1059,25 +1061,26 @@ test "dispatch enforces setxattr ext flags and ioctl restrictions before callbac
     let restricted_ioctl = ext_ioctl_payload(4, 0x11, 0x1234, 2, 8, [0xde, 0xad, 0xbe])
     let unrestricted_ioctl = ext_ioctl_payload(4, 0x2, 0x1234, 2, 8, [0xde, 0xad, 0xbe])
     provide { ExtPolicyFs } {
-        let request = bfuser.protocol.parse_request(ext_frame(21, 1, 5, valid_set), ext)?
-        dispatch_operation(request.header, request.context, move request.operation, outbox, 4096)
-        let rejected = bfuser.protocol.parse_request(ext_frame(21, 2, 5, unknown_set), ext)?
-        dispatch_operation(rejected.header, rejected.context, move rejected.operation, outbox, 4096)
-        let ioctl = bfuser.protocol.parse_request(ext_frame(39, 3, 5, restricted_ioctl), ext)?
-        dispatch_operation(ioctl.header, ioctl.context, move ioctl.operation, outbox, 4096)
-        let denied = bfuser.protocol.parse_request(ext_frame(39, 4, 5, unrestricted_ioctl), ext)?
-        dispatch_operation(denied.header, denied.context, move denied.operation, outbox, 4096)
-        let poll_wake = bfuser.protocol.parse_request(ext_frame(40, 5, 5, ext_poll_payload(4, 0x4321, 1, 5)), ext)?
-        dispatch_operation(poll_wake.header, poll_wake.context, move poll_wake.operation, outbox, 4096)
-        let poll_plain = bfuser.protocol.parse_request(ext_frame(40, 6, 5, ext_poll_payload(4, 0, 0, 4)), ext)?
-        dispatch_operation(poll_plain.header, poll_plain.context, move poll_plain.operation, outbox, 4096)
+        let request = bfuser.protocol.parse_request_view(ext_frame(21, 1, 5, valid_set), ext, mut scratch)?
+        assert dispatch_operation_view(request.header, request.context, move request.operation, outbox, 4096) == .Dispatched
+        let rejected = bfuser.protocol.parse_request_view(ext_frame(21, 2, 5, unknown_set), ext, mut scratch)?
+        assert dispatch_operation_view(rejected.header, rejected.context, move rejected.operation, outbox, 4096) == .Dispatched
+        let ioctl = bfuser.protocol.parse_request_view(ext_frame(39, 3, 5, restricted_ioctl), ext, mut scratch)?
+        assert dispatch_operation_view(ioctl.header, ioctl.context, move ioctl.operation, outbox, 4096) == .Dispatched
+        let denied = bfuser.protocol.parse_request_view(ext_frame(39, 4, 5, unrestricted_ioctl), ext, mut scratch)?
+        assert dispatch_operation_view(denied.header, denied.context, move denied.operation, outbox, 4096) == .Dispatched
+        let poll_wake = bfuser.protocol.parse_request_view(ext_frame(40, 5, 5, ext_poll_payload(4, 0x4321, 1, 5)), ext, mut scratch)?
+        assert dispatch_operation_view(poll_wake.header, poll_wake.context, move poll_wake.operation, outbox, 4096) == .Dispatched
+        let poll_plain = bfuser.protocol.parse_request_view(ext_frame(40, 6, 5, ext_poll_payload(4, 0, 0, 4)), ext, mut scratch)?
+        assert dispatch_operation_view(poll_plain.header, poll_plain.context, move poll_plain.operation, outbox, 4096) == .Dispatched
         let syncfs_payload = std.bytes.Bytes.with_capacity(8)
         syncfs_payload.push_u64_le(0)
-        let sync = bfuser.protocol.parse_request(
+        let sync = bfuser.protocol.parse_request_view(
             ext_frame_for(50, 7, 1, 1234, 2000, 42, syncfs_payload.into_vec()),
             ext,
+            mut scratch,
         )?
-        dispatch_operation(sync.header, sync.context, move sync.operation, outbox, 4096)
+        assert dispatch_operation_view(sync.header, sync.context, move sync.operation, outbox, 4096) == .Dispatched
     }
     let messages = outbox.take()
     assert messages.len() == 7
@@ -1227,6 +1230,7 @@ priv layer ExtDispatchFs: SyncFilesystem {
 test "dispatch delivers statfs access lock and bmap callback arguments" {
     let outbox = ReplyOutbox.new()
     defer outbox.release()
+    let scratch = bfuser.protocol.DecodeScratch.new()
     let none = bfuser.flags.InitFlags.empty()
     let get_lock = ext_lock_payload(3, 4, 10, 20, 0, 0, 0)
     let set_lock = ext_lock_payload(3, 4, 10, 20, 2, 0, 0)
@@ -1239,18 +1243,18 @@ test "dispatch delivers statfs access lock and bmap callback arguments" {
     bmap_payload.push_u32_le(4096)
     bmap_payload.push_u32_le(0)
     provide { ExtDispatchFs } {
-        let stats = bfuser.protocol.parse_request(ext_frame(17, 1, 8, []), none)?
-        dispatch_operation(stats.header, stats.context, move stats.operation, outbox, 4096)
-        let access = bfuser.protocol.parse_request(ext_frame(34, 2, 8, access_payload.view_of()), none)?
-        dispatch_operation(access.header, access.context, move access.operation, outbox, 4096)
-        let get = bfuser.protocol.parse_request(ext_frame(31, 3, 8, get_lock), none)?
-        dispatch_operation(get.header, get.context, move get.operation, outbox, 4096)
-        let set = bfuser.protocol.parse_request(ext_frame(32, 4, 8, set_lock), none)?
-        dispatch_operation(set.header, set.context, move set.operation, outbox, 4096)
-        let flock = bfuser.protocol.parse_request(ext_frame(33, 5, 8, flock_lock), none)?
-        dispatch_operation(flock.header, flock.context, move flock.operation, outbox, 4096)
-        let bmap = bfuser.protocol.parse_request(ext_frame(37, 6, 8, bmap_payload.view_of()), none)?
-        dispatch_operation(bmap.header, bmap.context, move bmap.operation, outbox, 4096)
+        let stats = bfuser.protocol.parse_request_view(ext_frame(17, 1, 8, []), none, mut scratch)?
+        assert dispatch_operation_view(stats.header, stats.context, move stats.operation, outbox, 4096) == .Dispatched
+        let access = bfuser.protocol.parse_request_view(ext_frame(34, 2, 8, access_payload.view_of()), none, mut scratch)?
+        assert dispatch_operation_view(access.header, access.context, move access.operation, outbox, 4096) == .Dispatched
+        let get = bfuser.protocol.parse_request_view(ext_frame(31, 3, 8, get_lock), none, mut scratch)?
+        assert dispatch_operation_view(get.header, get.context, move get.operation, outbox, 4096) == .Dispatched
+        let set = bfuser.protocol.parse_request_view(ext_frame(32, 4, 8, set_lock), none, mut scratch)?
+        assert dispatch_operation_view(set.header, set.context, move set.operation, outbox, 4096) == .Dispatched
+        let flock = bfuser.protocol.parse_request_view(ext_frame(33, 5, 8, flock_lock), none, mut scratch)?
+        assert dispatch_operation_view(flock.header, flock.context, move flock.operation, outbox, 4096) == .Dispatched
+        let bmap = bfuser.protocol.parse_request_view(ext_frame(37, 6, 8, bmap_payload.view_of()), none, mut scratch)?
+        assert dispatch_operation_view(bmap.header, bmap.context, move bmap.operation, outbox, 4096) == .Dispatched
     }
     let messages = outbox.take()
     assert messages.len() == 6
@@ -1668,13 +1672,15 @@ priv layer ExtSeparateLockFs: SyncFilesystem {
 test "dispatch routes POSIX SETLKW through setlk with wait preserved" {
     let outbox = ReplyOutbox.new()
     defer outbox.release()
+    let scratch = bfuser.protocol.DecodeScratch.new()
     let payload = ext_lock_payload(3, 4, 1, 50, 1, 88, 0)
     provide { ExtSeparateLockFs } {
-        let request = bfuser.protocol.parse_request(
+        let request = bfuser.protocol.parse_request_view(
             ext_frame(33, 1, 12, payload),
             bfuser.flags.InitFlags.FUSE_POSIX_LOCKS,
+            mut scratch,
         )?
-        dispatch_operation(request.header, request.context, move request.operation, outbox, 4096)
+        assert dispatch_operation_view(request.header, request.context, move request.operation, outbox, 4096) == .Dispatched
     }
     let messages = outbox.take()
     assert messages.len() == 1
