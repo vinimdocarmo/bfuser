@@ -835,13 +835,14 @@ test "read, write, flush, release, fsync, and directory handles decode flags" {
 }
 
 test "xattr, lock, access, bmap, ioctl, poll, fallocate, seek, and copy requests decode records" {
+    let scratch = bfuser.protocol.DecodeScratch.new()
     let none = bfuser.flags.InitFlags.empty()
     let setxattr = std.bytes.Bytes.new()
     setxattr.push_u32_le(3)
     setxattr.push_u32_le(1)
     setxattr.push_bytes([0x75, 0x73, 0x65, 0x72, 0x2e, 0x78, 0x00])
     setxattr.push_bytes([1, 2, 3])
-    let parsed_xattr = bfuser.protocol.parse_request(frame(21, 1, 5, setxattr.into_vec()), none)?
+    let parsed_xattr = bfuser.protocol.parse_request_view(frame(21, 1, 5, setxattr.into_vec()), none, mut scratch)?
     let .SetXAttr { name: xattr_name, value: xattr_value, flags: xattr_flags, kill_sgid, .. } = parsed_xattr.operation else {
         assert false
         return
@@ -859,7 +860,7 @@ test "xattr, lock, access, bmap, ioctl, poll, fallocate, seek, and copy requests
     ext.push_bytes([0x75, 0x73, 0x65, 0x72, 0x2e, 0x78, 0x00])
     ext.push_bytes([1, 2, 3])
     let negotiated = bfuser.flags.InitFlags.FUSE_SETXATTR_EXT
-    let parsed_ext = bfuser.protocol.parse_request(frame(21, 1, 5, ext.into_vec()), negotiated)?
+    let parsed_ext = bfuser.protocol.parse_request_view(frame(21, 1, 5, ext.into_vec()), negotiated, mut scratch)?
     let .SetXAttr { flags: ext_user_flags, ext_flags, kill_sgid: ext_kill, value: ext_value, .. } = parsed_ext.operation else {
         assert false
         return
@@ -873,7 +874,7 @@ test "xattr, lock, access, bmap, ioctl, poll, fallocate, seek, and copy requests
     getxattr.push_u32_le(8)
     getxattr.push_u32_le(0)
     getxattr.push_bytes([0x75, 0x00])
-    let parsed_get = bfuser.protocol.parse_request(frame(22, 1, 5, getxattr.into_vec()), none)?
+    let parsed_get = bfuser.protocol.parse_request_view(frame(22, 1, 5, getxattr.into_vec()), none, mut scratch)?
     let .GetXAttr { name: get_name, size: get_size } = parsed_get.operation else {
         assert false
         return
@@ -883,13 +884,13 @@ test "xattr, lock, access, bmap, ioctl, poll, fallocate, seek, and copy requests
     let listxattr = std.bytes.Bytes.new()
     listxattr.push_u32_le(0)
     listxattr.push_u32_le(0)
-    let parsed_list = bfuser.protocol.parse_request(frame(23, 1, 5, listxattr.into_vec()), none)?
+    let parsed_list = bfuser.protocol.parse_request_view(frame(23, 1, 5, listxattr.into_vec()), none, mut scratch)?
     let .ListXAttr { size: list_size } = parsed_list.operation else {
         assert false
         return
     }
     assert list_size == 0
-    let parsed_remove = bfuser.protocol.parse_request(frame(24, 1, 5, [0x75, 0x00]), none)?
+    let parsed_remove = bfuser.protocol.parse_request_view(frame(24, 1, 5, [0x75, 0x00]), none, mut scratch)?
     let .RemoveXAttr { name: removed } = parsed_remove.operation else {
         assert false
         return
@@ -905,7 +906,7 @@ test "xattr, lock, access, bmap, ioctl, poll, fallocate, seek, and copy requests
     lock.push_u32_le(9)
     lock.push_u32_le(1)
     lock.push_u32_le(0)
-    let parsed_lock = bfuser.protocol.parse_request(frame(31, 1, 5, lock.view_of()), none)?
+    let parsed_lock = bfuser.protocol.parse_request_view(frame(31, 1, 5, lock.view_of()), none, mut scratch)?
     let .GetLk { handle: lk_handle, owner: lk_owner, range, lock_type } = parsed_lock.operation else {
         assert false
         return
@@ -915,7 +916,7 @@ test "xattr, lock, access, bmap, ioctl, poll, fallocate, seek, and copy requests
     assert range.start == 100
     assert range.end == 200
     assert lock_type == .Write
-    let parsed_setlk = bfuser.protocol.parse_request(frame(32, 1, 5, lock.view_of()), none)?
+    let parsed_setlk = bfuser.protocol.parse_request_view(frame(32, 1, 5, lock.view_of()), none, mut scratch)?
     let .SetLk { lock: set_lock, flock } = parsed_setlk.operation else {
         assert false
         return
@@ -923,7 +924,7 @@ test "xattr, lock, access, bmap, ioctl, poll, fallocate, seek, and copy requests
     assert flock
     assert !set_lock.wait
     assert set_lock.pid == 9
-    let parsed_setlkw = bfuser.protocol.parse_request(frame(33, 1, 5, lock.view_of()), none)?
+    let parsed_setlkw = bfuser.protocol.parse_request_view(frame(33, 1, 5, lock.view_of()), none, mut scratch)?
     let .SetLk { lock: blocking_lock, .. } = parsed_setlkw.operation else {
         assert false
         return
@@ -938,12 +939,12 @@ test "xattr, lock, access, bmap, ioctl, poll, fallocate, seek, and copy requests
     bad_lock.push_u32_le(9)
     bad_lock.push_u32_le(0)
     bad_lock.push_u32_le(0)
-    assert (try bfuser.protocol.parse_request(frame(31, 1, 5, bad_lock.into_vec()), none)).err() == .Some(.InvalidLockType)
+    assert (try bfuser.protocol.parse_request_view(frame(31, 1, 5, bad_lock.into_vec()), none, mut scratch)).err() == .Some(.InvalidLockType)
 
     let access = std.bytes.Bytes.new()
     access.push_u32_le(5)
     access.push_u32_le(0)
-    let parsed_access = bfuser.protocol.parse_request(frame(34, 1, 5, access.into_vec()), none)?
+    let parsed_access = bfuser.protocol.parse_request_view(frame(34, 1, 5, access.into_vec()), none, mut scratch)?
     let .Access { mask } = parsed_access.operation else {
         assert false
         return
@@ -954,7 +955,7 @@ test "xattr, lock, access, bmap, ioctl, poll, fallocate, seek, and copy requests
     bmap.push_u64_le(0x1234)
     bmap.push_u32_le(4096)
     bmap.push_u32_le(0)
-    let parsed_bmap = bfuser.protocol.parse_request(frame(37, 1, 5, bmap.into_vec()), none)?
+    let parsed_bmap = bfuser.protocol.parse_request_view(frame(37, 1, 5, bmap.into_vec()), none, mut scratch)?
     let .BMap { block_size, block } = parsed_bmap.operation else {
         assert false
         return
@@ -970,7 +971,7 @@ test "xattr, lock, access, bmap, ioctl, poll, fallocate, seek, and copy requests
     ioctl.push_u32_le(2)
     ioctl.push_u32_le(8)
     ioctl.push_bytes([0xde, 0xad, 0xbe])
-    let parsed_ioctl = bfuser.protocol.parse_request(frame(39, 1, 5, ioctl.into_vec()), none)?
+    let parsed_ioctl = bfuser.protocol.parse_request_view(frame(39, 1, 5, ioctl.into_vec()), none, mut scratch)?
     let .IoCtl { handle: ioctl_handle, flags: ioctl_flags, cmd, input, out_size } = parsed_ioctl.operation else {
         assert false
         return
@@ -988,14 +989,14 @@ test "xattr, lock, access, bmap, ioctl, poll, fallocate, seek, and copy requests
     short_ioctl.push_u32_le(4)
     short_ioctl.push_u32_le(0)
     short_ioctl.push_bytes([0xde, 0xad, 0xbe])
-    assert (try bfuser.protocol.parse_request(frame(39, 1, 5, short_ioctl.into_vec()), none)).err() == .Some(.InsufficientData)
+    assert (try bfuser.protocol.parse_request_view(frame(39, 1, 5, short_ioctl.into_vec()), none, mut scratch)).err() == .Some(.InsufficientData)
 
     let poll = std.bytes.Bytes.new()
     poll.push_u64_le(1)
     poll.push_u64_le(0x4321)
     poll.push_u32_le(1)
     poll.push_u32_le(5)
-    let parsed_poll = bfuser.protocol.parse_request(frame(40, 1, 5, poll.into_vec()), none)?
+    let parsed_poll = bfuser.protocol.parse_request_view(frame(40, 1, 5, poll.into_vec()), none, mut scratch)?
     let .Poll { handle: poll_handle, events, wake_handle } = parsed_poll.operation else {
         assert false
         return
@@ -1008,7 +1009,7 @@ test "xattr, lock, access, bmap, ioctl, poll, fallocate, seek, and copy requests
     poll_no_wake.push_u64_le(0x4321)
     poll_no_wake.push_u32_le(0)
     poll_no_wake.push_u32_le(5)
-    let parsed_no_wake = bfuser.protocol.parse_request(frame(40, 1, 5, poll_no_wake.into_vec()), none)?
+    let parsed_no_wake = bfuser.protocol.parse_request_view(frame(40, 1, 5, poll_no_wake.into_vec()), none, mut scratch)?
     let .Poll { wake_handle: absent_wake, .. } = parsed_no_wake.operation else {
         assert false
         return
@@ -1021,7 +1022,7 @@ test "xattr, lock, access, bmap, ioctl, poll, fallocate, seek, and copy requests
     falloc.push_u64_le(200)
     falloc.push_u32_le(3)
     falloc.push_u32_le(0)
-    let parsed_falloc = bfuser.protocol.parse_request(frame(43, 1, 5, falloc.into_vec()), none)?
+    let parsed_falloc = bfuser.protocol.parse_request_view(frame(43, 1, 5, falloc.into_vec()), none, mut scratch)?
     let .FAllocate { file: falloc_file, length, mode } = parsed_falloc.operation else {
         assert false
         return
@@ -1036,7 +1037,7 @@ test "xattr, lock, access, bmap, ioctl, poll, fallocate, seek, and copy requests
     lseek.push_u64_le(100)
     lseek.push_u32_le(3)
     lseek.push_u32_le(0)
-    let parsed_seek = bfuser.protocol.parse_request(frame(46, 1, 5, lseek.into_vec()), none)?
+    let parsed_seek = bfuser.protocol.parse_request_view(frame(46, 1, 5, lseek.into_vec()), none, mut scratch)?
     let .Lseek { file: seek_file, whence } = parsed_seek.operation else {
         assert false
         return
@@ -1048,14 +1049,14 @@ test "xattr, lock, access, bmap, ioctl, poll, fallocate, seek, and copy requests
     bad_whence.push_u64_le(100)
     bad_whence.push_u32_le(9)
     bad_whence.push_u32_le(0)
-    assert (try bfuser.protocol.parse_request(frame(46, 1, 5, bad_whence.into_vec()), none)).err() == .Some(.InvalidWhence)
+    assert (try bfuser.protocol.parse_request_view(frame(46, 1, 5, bad_whence.into_vec()), none, mut scratch)).err() == .Some(.InvalidWhence)
     let negative_seek = std.bytes.Bytes.new()
     negative_seek.push_u64_le(1)
     let minus_five: i64 = -5
     negative_seek.push_u64_le(minus_five.to_u64())
     negative_seek.push_u32_le(3)
     negative_seek.push_u32_le(0)
-    assert (try bfuser.protocol.parse_request(frame(46, 1, 5, negative_seek.into_vec()), none)).err() == .Some(.NegativeSeekOffset)
+    assert (try bfuser.protocol.parse_request_view(frame(46, 1, 5, negative_seek.into_vec()), none, mut scratch)).err() == .Some(.NegativeSeekOffset)
 
     let copy = std.bytes.Bytes.new()
     copy.push_u64_le(1)
@@ -1065,7 +1066,7 @@ test "xattr, lock, access, bmap, ioctl, poll, fallocate, seek, and copy requests
     copy.push_u64_le(200)
     copy.push_u64_le(300)
     copy.push_u64_le(0)
-    let parsed_copy = bfuser.protocol.parse_request(frame(47, 1, 5, copy.view_of()), none)?
+    let parsed_copy = bfuser.protocol.parse_request_view(frame(47, 1, 5, copy.view_of()), none, mut scratch)?
     let .CopyFileRange { source, destination, length: copy_len, wide } = parsed_copy.operation else {
         assert false
         return
@@ -1078,7 +1079,7 @@ test "xattr, lock, access, bmap, ioctl, poll, fallocate, seek, and copy requests
     assert destination.offset == 200
     assert copy_len == 300
     assert !wide
-    let parsed_wide = bfuser.protocol.parse_request(frame(53, 1, 5, copy.view_of()), none)?
+    let parsed_wide = bfuser.protocol.parse_request_view(frame(53, 1, 5, copy.view_of()), none, mut scratch)?
     let .CopyFileRange { wide: wide_flag, .. } = parsed_wide.operation else {
         assert false
         return
@@ -1087,37 +1088,37 @@ test "xattr, lock, access, bmap, ioctl, poll, fallocate, seek, and copy requests
 
     let syncfs = std.bytes.Bytes.new()
     syncfs.push_u64_le(0)
-    let parsed_syncfs = bfuser.protocol.parse_request(frame(50, 1, 5, syncfs.into_vec()), none)?
+    let parsed_syncfs = bfuser.protocol.parse_request_view(frame(50, 1, 5, syncfs.into_vec()), none, mut scratch)?
     let .SyncFs = parsed_syncfs.operation else {
         assert false
         return
     }
-    assert (try bfuser.protocol.parse_request(frame(50, 1, 5, []), none)).err() == .Some(.InsufficientData)
+    assert (try bfuser.protocol.parse_request_view(frame(50, 1, 5, []), none, mut scratch)).err() == .Some(.InsufficientData)
 
-    let parsed_statfs = bfuser.protocol.parse_request(frame(17, 1, 5, []), none)?
+    let parsed_statfs = bfuser.protocol.parse_request_view(frame(17, 1, 5, []), none, mut scratch)?
     let .StatFs = parsed_statfs.operation else {
         assert false
         return
     }
-    let parsed_readlink = bfuser.protocol.parse_request(frame(5, 1, 5, []), none)?
+    let parsed_readlink = bfuser.protocol.parse_request_view(frame(5, 1, 5, []), none, mut scratch)?
     let .ReadLink = parsed_readlink.operation else {
         assert false
         return
     }
-    let parsed_destroy = bfuser.protocol.parse_request(frame(38, 1, 5, []), none)?
+    let parsed_destroy = bfuser.protocol.parse_request_view(frame(38, 1, 5, []), none, mut scratch)?
     let .Destroy = parsed_destroy.operation else {
         assert false
         return
     }
     let interrupt = std.bytes.Bytes.new()
     interrupt.push_u64_le(7)
-    let parsed_interrupt = bfuser.protocol.parse_request(frame(36, 1, 5, interrupt.into_vec()), none)?
+    let parsed_interrupt = bfuser.protocol.parse_request_view(frame(36, 1, 5, interrupt.into_vec()), none, mut scratch)?
     let .Interrupt { target } = parsed_interrupt.operation else {
         assert false
         return
     }
     assert target.value == 7
-    let parsed_notify = bfuser.protocol.parse_request(frame(41, 1, 5, [1, 2]), none)?
+    let parsed_notify = bfuser.protocol.parse_request_view(frame(41, 1, 5, [1, 2]), none, mut scratch)?
     let .NotifyReply { data: notify_data } = parsed_notify.operation else {
         assert false
         return
@@ -1131,7 +1132,7 @@ test "xattr, lock, access, bmap, ioctl, poll, fallocate, seek, and copy requests
     batch.push_u64_le(3)
     batch.push_u64_le(7)
     batch.push_u64_le(4)
-    let parsed_batch = bfuser.protocol.parse_request(frame(42, 1, 5, batch.into_vec()), none)?
+    let parsed_batch = bfuser.protocol.parse_request_view(frame(42, 1, 5, batch.into_vec()), none, mut scratch)?
     let .BatchForget { nodes } = parsed_batch.operation else {
         assert false
         return
@@ -1141,16 +1142,17 @@ test "xattr, lock, access, bmap, ioctl, poll, fallocate, seek, and copy requests
     assert nodes[0].lookups == 3
     assert nodes[1].ino.value == 7
     assert nodes[1].lookups == 4
-    assert (try bfuser.protocol.parse_request(frame(42, 1, 5, [2, 0, 0, 0, 0, 0, 0, 0]), none)).err() == .Some(.InsufficientData)
+    assert (try bfuser.protocol.parse_request_view(frame(42, 1, 5, [2, 0, 0, 0, 0, 0, 0, 0]), none, mut scratch)).err() == .Some(.InsufficientData)
 }
 
 test "INIT requests decode legacy, extended, and truncated layouts" {
+    let scratch = bfuser.protocol.DecodeScratch.new()
     let old = std.bytes.Bytes.new()
     old.push_u32_le(7)
     old.push_u32_le(8)
     old.push_u32_le(0x20000)
     old.push_u32_le((1 << 0) | (1 << 5))
-    let parsed = bfuser.protocol.parse_request(frame(26, 0x55, 0, old.into_vec()), bfuser.flags.InitFlags.empty())?
+    let parsed = bfuser.protocol.parse_request_view(frame(26, 0x55, 0, old.into_vec()), bfuser.flags.InitFlags.empty(), mut scratch)?
     let .Init(init) = parsed.operation else {
         assert false
         return
@@ -1165,7 +1167,7 @@ test "INIT requests decode legacy, extended, and truncated layouts" {
     extended.push_u32_le(0x10000)
     extended.push_u32_le((1 << 30) | (1 << 0))
     extended.push_u32_le((1 << 0) | (1 << 10))
-    let parsed_ext = bfuser.protocol.parse_request(frame(26, 1, 0, extended.into_vec()), bfuser.flags.InitFlags.empty())?
+    let parsed_ext = bfuser.protocol.parse_request_view(frame(26, 1, 0, extended.into_vec()), bfuser.flags.InitFlags.empty(), mut scratch)?
     let .Init(init_ext) = parsed_ext.operation else {
         assert false
         return
@@ -1182,7 +1184,7 @@ test "INIT requests decode legacy, extended, and truncated layouts" {
     ignored_high.push_u32_le(0)
     ignored_high.push_u32_le(1 << 0)
     ignored_high.push_u32_le(0xffff_ffff)
-    let parsed_ignored = bfuser.protocol.parse_request(frame(26, 1, 0, ignored_high.into_vec()), bfuser.flags.InitFlags.empty())?
+    let parsed_ignored = bfuser.protocol.parse_request_view(frame(26, 1, 0, ignored_high.into_vec()), bfuser.flags.InitFlags.empty(), mut scratch)?
     let .Init(init_ignored) = parsed_ignored.operation else {
         assert false
         return
@@ -1193,7 +1195,7 @@ test "INIT requests decode legacy, extended, and truncated layouts" {
     short.push_u32_le(7)
     short.push_u32_le(8)
     short.push_u32_le(0)
-    assert (try bfuser.protocol.parse_request(frame(26, 1, 0, short.into_vec()), bfuser.flags.InitFlags.empty())).err() == .Some(.InsufficientData)
+    assert (try bfuser.protocol.parse_request_view(frame(26, 1, 0, short.into_vec()), bfuser.flags.InitFlags.empty(), mut scratch)).err() == .Some(.InsufficientData)
 }
 
 priv fn security_context_extension(name: [u8], value: [u8]) -> Vec<u8> {
@@ -1226,8 +1228,9 @@ priv fn groups_extension(groups: [u32]) -> Vec<u8> {
 }
 
 test "namespace and creation requests preserve raw bytes and owners" {
+    let scratch = bfuser.protocol.DecodeScratch.new()
     let none = bfuser.flags.InitFlags.empty()
-    let parsed_symlink = bfuser.protocol.parse_request(frame(6, 1, 10, [0xff, 0, 0x2f, 0xfe, 0]), none)?
+    let parsed_symlink = bfuser.protocol.parse_request_view(frame(6, 1, 10, [0xff, 0, 0x2f, 0xfe, 0]), none, mut scratch)?
     let .SymLink { name: sym_name, target: sym_target, owner: sym_owner, security_contexts: sym_contexts } = parsed_symlink.operation else {
         assert false
         return
@@ -1243,7 +1246,7 @@ test "namespace and creation requests preserve raw bytes and owners" {
     mknod.push_u32_le(0o022)
     mknod.push_u32_le(0)
     mknod.push_bytes([0x61, 0xff, 0x00])
-    let parsed_mknod = bfuser.protocol.parse_request(frame(8, 1, 5, mknod.into_vec()), none)?
+    let parsed_mknod = bfuser.protocol.parse_request_view(frame(8, 1, 5, mknod.into_vec()), none, mut scratch)?
     let .MkNod { creation, name: node_name, kind, rdev } = parsed_mknod.operation else {
         assert false
         return
@@ -1263,13 +1266,13 @@ test "namespace and creation requests preserve raw bytes and owners" {
     bad_mknod.push_u32_le(0)
     bad_mknod.push_u32_le(0)
     bad_mknod.push_bytes([0x61, 0x00])
-    assert (try bfuser.protocol.parse_request(frame(8, 1, 5, bad_mknod.into_vec()), none)).err() == .Some(.InvalidFileType)
+    assert (try bfuser.protocol.parse_request_view(frame(8, 1, 5, bad_mknod.into_vec()), none, mut scratch)).err() == .Some(.InvalidFileType)
 
     let mkdir = std.bytes.Bytes.new()
     mkdir.push_u32_le(0o755)
     mkdir.push_u32_le(0o027)
     mkdir.push_bytes([0x64, 0x00])
-    let parsed_mkdir = bfuser.protocol.parse_request(frame(9, 1, 5, mkdir.into_vec()), none)?
+    let parsed_mkdir = bfuser.protocol.parse_request_view(frame(9, 1, 5, mkdir.into_vec()), none, mut scratch)?
     let .MkDir { creation: dir_creation, name: dir_name } = parsed_mkdir.operation else {
         assert false
         return
@@ -1278,13 +1281,13 @@ test "namespace and creation requests preserve raw bytes and owners" {
     assert dir_creation.mode.bits == 0o755
     assert dir_creation.umask.bits == 0o027
 
-    let parsed_unlink = bfuser.protocol.parse_request(frame(10, 1, 5, [0x61, 0xff, 0x00]), none)?
+    let parsed_unlink = bfuser.protocol.parse_request_view(frame(10, 1, 5, [0x61, 0xff, 0x00]), none, mut scratch)?
     let .Unlink { name: unlink_name } = parsed_unlink.operation else {
         assert false
         return
     }
     assert unlink_name == [0x61, 0xff]
-    let parsed_rmdir = bfuser.protocol.parse_request(frame(11, 1, 5, [0x62, 0x00]), none)?
+    let parsed_rmdir = bfuser.protocol.parse_request_view(frame(11, 1, 5, [0x62, 0x00]), none, mut scratch)?
     let .RmDir { name: rmdir_name } = parsed_rmdir.operation else {
         assert false
         return
@@ -1294,7 +1297,7 @@ test "namespace and creation requests preserve raw bytes and owners" {
     let rename = std.bytes.Bytes.new()
     rename.push_u64_le(9)
     rename.push_bytes([0x61, 0x00, 0x62, 0x00])
-    let parsed_rename = bfuser.protocol.parse_request(frame(12, 1, 5, rename.into_vec()), none)?
+    let parsed_rename = bfuser.protocol.parse_request_view(frame(12, 1, 5, rename.into_vec()), none, mut scratch)?
     let .Rename { new_parent, name: old_name, new_name, flags: plain_flags, owner: plain_owner } = parsed_rename.operation else {
         assert false
         return
@@ -1310,14 +1313,14 @@ test "namespace and creation requests preserve raw bytes and owners" {
     rename2.push_u32_le(4)
     rename2.push_u32_le(0)
     rename2.push_bytes([0x61, 0x00, 0x62, 0x00])
-    let parsed_rename2 = bfuser.protocol.parse_request(frame(45, 1, 5, rename2.view_of()), none)?
+    let parsed_rename2 = bfuser.protocol.parse_request_view(frame(45, 1, 5, rename2.view_of()), none, mut scratch)?
     let .Rename { flags: whiteout_flags, owner: whiteout_owner, .. } = parsed_rename2.operation else {
         assert false
         return
     }
     assert whiteout_flags == bfuser.flags.RenameFlags.RENAME_WHITEOUT
     assert whiteout_owner == .Some(bfuser.values.Owner { uid: 1000, gid: 1001, supplementary_gid: .None })
-    let invalid_owner_rename = bfuser.protocol.parse_request(frame_full(45, 1, 5, std.u32.MAX, std.u32.MAX, 42, 0, rename2.view_of()), none)?
+    let invalid_owner_rename = bfuser.protocol.parse_request_view(frame_full(45, 1, 5, std.u32.MAX, std.u32.MAX, 42, 0, rename2.view_of()), none, mut scratch)?
     let .Rename { owner: no_owner, .. } = invalid_owner_rename.operation else {
         assert false
         return
@@ -1327,7 +1330,7 @@ test "namespace and creation requests preserve raw bytes and owners" {
     let link = std.bytes.Bytes.new()
     link.push_u64_le(7)
     link.push_bytes([0x6c, 0x00])
-    let parsed_link = bfuser.protocol.parse_request(frame(13, 1, 5, link.into_vec()), none)?
+    let parsed_link = bfuser.protocol.parse_request_view(frame(13, 1, 5, link.into_vec()), none, mut scratch)?
     let .Link { ino, new_name: link_name } = parsed_link.operation else {
         assert false
         return
@@ -1338,7 +1341,7 @@ test "namespace and creation requests preserve raw bytes and owners" {
     let open = std.bytes.Bytes.new()
     open.push_u32_le(0x802)
     open.push_u32_le(1)
-    let parsed_open = bfuser.protocol.parse_request(frame(14, 1, 5, open.into_vec()), none)?
+    let parsed_open = bfuser.protocol.parse_request_view(frame(14, 1, 5, open.into_vec()), none, mut scratch)?
     let .Open { flags: open_flags, kill_suid_gid } = parsed_open.operation else {
         assert false
         return
@@ -1352,7 +1355,7 @@ test "namespace and creation requests preserve raw bytes and owners" {
     create.push_u32_le(0o022)
     create.push_u32_le(1)
     create.push_bytes([0x63, 0x00])
-    let parsed_create = bfuser.protocol.parse_request(frame(35, 1, 5, create.view_of()), none)?
+    let parsed_create = bfuser.protocol.parse_request_view(frame(35, 1, 5, create.view_of()), none, mut scratch)?
     let .Create { creation: create_creation, name: create_name, flags: create_flags, kill_suid_gid: create_kill } = parsed_create.operation else {
         assert false
         return
@@ -1370,7 +1373,7 @@ test "namespace and creation requests preserve raw bytes and owners" {
     tmpfile_payload.push_u32_le(0)
     tmpfile_payload.push_u32_le(1)
     tmpfile_payload.push_bytes([0x2f, 0x00])
-    let parsed_tmpfile = bfuser.protocol.parse_request(frame(51, 1, 5, tmpfile_payload.into_vec()), none)?
+    let parsed_tmpfile = bfuser.protocol.parse_request_view(frame(51, 1, 5, tmpfile_payload.into_vec()), none, mut scratch)?
     let .TmpFile { creation: tmp_creation, flags: tmp_flags, kill_suid_gid: tmp_kill } = parsed_tmpfile.operation else {
         assert false
         return
@@ -1381,6 +1384,7 @@ test "namespace and creation requests preserve raw bytes and owners" {
 }
 
 test "extensions supply supplementary groups and security contexts" {
+    let scratch = bfuser.protocol.DecodeScratch.new()
     let args = std.bytes.Bytes.new()
     args.push_u32_le(0o755)
     args.push_u32_le(0o022)
@@ -1392,9 +1396,10 @@ test "extensions supply supplementary groups and security contexts" {
     args.push_bytes(secctx.view_of())
     args.push_bytes(groups.view_of())
     let total_extlen = (secctx.len() + groups.len()) / 8
-    let parsed = bfuser.protocol.parse_request(
+    let parsed = bfuser.protocol.parse_request_view(
         frame_full(9, 1, 5, 1000, 1001, 42, total_extlen.to_u16(), args.view_of()),
         bfuser.flags.InitFlags.empty(),
+        mut scratch,
     )?
     let .MkDir { creation, .. } = parsed.operation else {
         assert false
@@ -1413,20 +1418,22 @@ test "extensions supply supplementary groups and security contexts" {
     args_bad.push_bytes([0x64, 0x00])
     args_bad.push_bytes(malformed.view_of())
     let extlen_bad = malformed.len() / 8
-    assert (try bfuser.protocol.parse_request(
+    assert (try bfuser.protocol.parse_request_view(
         frame_full(9, 1, 5, 1000, 1001, 42, extlen_bad.to_u16(), args_bad.view_of()),
         bfuser.flags.InitFlags.empty(),
+        mut scratch,
     )).err() == .Some(.MalformedExtensions)
 }
 
 
 test "idmap hides caller ids while preserving creation owner ids" {
+    let scratch = bfuser.protocol.DecodeScratch.new()
     let args = std.bytes.Bytes.new()
     args.push_u32_le(0o755)
     args.push_u32_le(0)
     args.push_bytes([0x64, 0x00])
     let idmap = bfuser.flags.InitFlags.FUSE_ALLOW_IDMAP
-    let mapped = bfuser.protocol.parse_request(frame_full(9, 1, 5, 1000, 1001, 42, 0, args.view_of()), idmap)?
+    let mapped = bfuser.protocol.parse_request_view(frame_full(9, 1, 5, 1000, 1001, 42, 0, args.view_of()), idmap, mut scratch)?
     assert mapped.context.uid.is_none()
     assert mapped.context.gid.is_none()
     let .MkDir { creation, .. } = mapped.operation else {
@@ -1436,9 +1443,10 @@ test "idmap hides caller ids while preserving creation owner ids" {
     assert creation.owner.uid == 1000
     assert creation.owner.gid == 1001
 
-    let invalid = bfuser.protocol.parse_request(
+    let invalid = bfuser.protocol.parse_request_view(
         frame_full(9, 1, 5, std.u32.MAX, 1001, 42, 0, args.view_of()),
         bfuser.flags.InitFlags.empty(),
+        mut scratch,
     )?
     assert invalid.context.uid.is_none()
     assert invalid.context.gid == .Some(1001)
@@ -1521,10 +1529,11 @@ test "structure sizing constants match the Linux FUSE ABI" {
 }
 
 test "forget and directory reads decode lookup counts and resume cookies" {
+    let scratch = bfuser.protocol.DecodeScratch.new()
     let none = bfuser.flags.InitFlags.empty()
     let forget = std.bytes.Bytes.new()
     forget.push_u64_le(7)
-    let parsed_forget = bfuser.protocol.parse_request(frame(2, 1, 5, forget.into_vec()), none)?
+    let parsed_forget = bfuser.protocol.parse_request_view(frame(2, 1, 5, forget.into_vec()), none, mut scratch)?
     let .Forget { lookups } = parsed_forget.operation else {
         assert false
         return
@@ -1539,7 +1548,7 @@ test "forget and directory reads decode lookup counts and resume cookies" {
     readdir.push_u64_le(0)
     readdir.push_u32_le(0)
     readdir.push_u32_le(0)
-    let parsed_readdir = bfuser.protocol.parse_request(frame(28, 1, 5, readdir.view_of()), none)?
+    let parsed_readdir = bfuser.protocol.parse_request_view(frame(28, 1, 5, readdir.view_of()), none, mut scratch)?
     let .ReadDir { dir, size } = parsed_readdir.operation else {
         assert false
         return
@@ -1548,7 +1557,7 @@ test "forget and directory reads decode lookup counts and resume cookies" {
     assert dir.handle.value == 0x11
     assert dir.cookie.value == 0x1234
     assert size == 4096
-    let parsed_plus = bfuser.protocol.parse_request(frame(44, 1, 5, readdir.view_of()), none)?
+    let parsed_plus = bfuser.protocol.parse_request_view(frame(44, 1, 5, readdir.view_of()), none, mut scratch)?
     let .ReadDirPlus { dir: plus_dir, size: plus_size } = parsed_plus.operation else {
         assert false
         return
