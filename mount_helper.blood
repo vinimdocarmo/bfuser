@@ -190,7 +190,7 @@ priv struct RightsScan {
 }
 
 /// Creates a close-on-exec socket pair for one mount-helper handoff.
-pub fn create_socket_pair() -> SocketPair needs { Native } fails { std.os.Errno } {
+pub fn create_socket_pair() -> SocketPair needs { Native, std.sys.Stdio } fails { std.os.Errno } {
     let pair: SocketPair = SocketPair { child: -1, receive: -1 }
     let created = Native.socketpair(
         std.os.AF_UNIX,
@@ -235,7 +235,7 @@ pub fn spawn_helper(
     options: std.ffi.CStr,
     mountpoint: std.ffi.CStr,
     child_sock: i32,
-) -> i32 needs { Native } fails { std.os.Errno } {
+) -> i32 needs { Native, std.sys.Stdio } fails { std.os.Errno } {
     let spawned = spawn_common(helper, options, mountpoint, child_sock, false)?
     assert spawned.pid > 0
     assert spawned.stdout_fd == -1
@@ -244,7 +244,7 @@ pub fn spawn_helper(
 }
 
 /// Receives the helper's descriptor through SCM_RIGHTS. The result is close-on-exec.
-pub fn receive_fuse_fd(sock: i32) -> i32 needs { Native } fails { std.os.Errno } {
+pub fn receive_fuse_fd(sock: i32) -> i32 needs { Native, std.sys.Stdio } fails { std.os.Errno } {
     if sock < 0 {
         fail std.os.Errno { code: std.os.EBADF }
     }
@@ -422,7 +422,7 @@ priv fn parse_rights(
     control: [u8],
     length: u64,
     flags: u32,
-) -> i32 needs { Native } fails { std.os.Errno } {
+) -> i32 needs { Native, std.sys.Stdio } fails { std.os.Errno } {
     assert control.len() <= RIGHTS_CONTROL_BYTES_MAX
     if length > control.len() {
         fail std.os.Errno { code: bad_message() }
@@ -437,7 +437,7 @@ priv fn parse_rights_headers(
     control: [u8],
     length: u64,
     flags: u32,
-) -> i32 needs { Native } fails { std.os.Errno } {
+) -> i32 needs { Native, std.sys.Stdio } fails { std.os.Errno } {
     assert control.len() <= RIGHTS_CONTROL_BYTES_MAX
     assert length <= control.len()
     let linux = std.os.linux()
@@ -492,7 +492,7 @@ priv fn scan_control_header(
     alignment: u64,
     socket_level: u32,
     mut scan: RightsScan,
-) -> u64 needs { Native } {
+) -> u64 needs { Native, std.sys.Stdio } {
     assert offset < control.len()
     assert remaining >= header_size
     assert header_size >= 12
@@ -546,7 +546,7 @@ priv fn parse_rights_payload(
     control: [u8],
     payload_offset: u64,
     payload_bytes: u64,
-) -> RightsScan needs { Native } {
+) -> RightsScan needs { Native, std.sys.Stdio } {
     assert control.len() <= RIGHTS_CONTROL_BYTES_MAX
     assert payload_offset <= control.len()
     assert payload_bytes <= control.len() - payload_offset
@@ -602,7 +602,7 @@ priv fn finish_rights_scan(
     flags: u32,
     truncated_flag: u32,
     linux: bool,
-) -> i32 needs { Native } fails { std.os.Errno } {
+) -> i32 needs { Native, std.sys.Stdio } fails { std.os.Errno } {
     assert scan.first_fd >= -1
     assert scan.descriptor_count <= RIGHTS_DESCRIPTORS_MAX
     if (flags & truncated_flag) != 0 {
@@ -644,7 +644,7 @@ priv fn finish_rights_scan(
     scan.first_fd
 }
 
-priv fn make_pipe() -> PipePair needs { Native } fails { std.os.Errno } {
+priv fn make_pipe() -> PipePair needs { Native, std.sys.Stdio } fails { std.os.Errno } {
     let pair = PipePair { read: -1, write: -1 }
     if std.os.linux() {
         let created = Native.pipe2(mut pair, std.os.O_CLOEXEC)?
@@ -876,7 +876,7 @@ priv fn spawn_common(
     mountpoint: std.ffi.CStr,
     child_sock: i32,
     captured: bool,
-) -> SpawnedHelper needs { Native } fails { std.os.Errno } {
+) -> SpawnedHelper needs { Native, std.sys.Stdio } fails { std.os.Errno } {
     validate_spawn_inputs(helper, mountpoint, child_sock)?
     let stdout = PipePair { read: -1, write: -1 }
     let stderr = PipePair { read: -1, write: -1 }
@@ -1007,13 +1007,19 @@ priv fn wait_child_bounded(
     fail std.os.Errno { code: std.os.ETIMEDOUT }
 }
 
-/// Closes a raw descriptor without surfacing close errors during cleanup.
-pub fn close_fd(fd: i32) needs { Native } {
+/// Closes a raw descriptor once and reports any close failure to stderr.
+pub fn close_fd(fd: i32) needs { Native, std.sys.Stdio } {
     if fd < 0 {
         return
     }
     // Retrying close can close a reused descriptor, and cannot restore ownership.
-    let _ = Native.close(fd) catch { std.os.Errno { .. } => -1 };
+    let closed = Native.close(fd) catch {
+        std.os.Errno { code } => {
+            std.sys.Stdio.eprintln("bfuser: mount helper close of fd $fd failed (errno $code)")
+            return
+        },
+    };
+    assert closed == 0
 }
 
 /// Creates the socket pair, spawns the helper, and closes the parent's child endpoint.
@@ -1022,7 +1028,7 @@ pub fn start_helper(
     helper: std.ffi.CStr,
     options: std.ffi.CStr,
     mountpoint: std.ffi.CStr,
-) -> PendingHelper needs { Native } fails { std.os.Errno } {
+) -> PendingHelper needs { Native, std.sys.Stdio } fails { std.os.Errno } {
     let started = start_helper_common(helper, options, mountpoint, false)?
     PendingHelper { receive_sock: started.receive_sock, helper_pid: started.helper_pid }
 }
@@ -1035,7 +1041,7 @@ pub fn handshake(
     helper: std.ffi.CStr,
     options: std.ffi.CStr,
     mountpoint: std.ffi.CStr,
-) -> Handoff needs { Native } fails { std.os.Errno } {
+) -> Handoff needs { Native, std.sys.Stdio } fails { std.os.Errno } {
     let pending = start_helper(helper, options, mountpoint)?
     let received: Result<i32, std.os.Errno> = try { receive_fuse_fd(pending.receive_sock)? }
     close_fd(pending.receive_sock)
@@ -1064,7 +1070,7 @@ pub fn start_captured_helper(
     helper: std.ffi.CStr,
     options: std.ffi.CStr,
     mountpoint: std.ffi.CStr,
-) -> CapturedHelper needs { Native } fails { std.os.Errno } {
+) -> CapturedHelper needs { Native, std.sys.Stdio } fails { std.os.Errno } {
     start_helper_common(helper, options, mountpoint, true)?
 }
 
@@ -1073,7 +1079,7 @@ priv fn start_helper_common(
     options: std.ffi.CStr,
     mountpoint: std.ffi.CStr,
     captured: bool,
-) -> CapturedHelper needs { Native } fails { std.os.Errno } {
+) -> CapturedHelper needs { Native, std.sys.Stdio } fails { std.os.Errno } {
     let pair = create_socket_pair()?
     defer close_fd(pair.child)
     errdefer close_fd(pair.receive)
@@ -1128,7 +1134,7 @@ pub fn finish_captured(
     pid: i32,
     stdout_fd: i32,
     stderr_fd: i32,
-) -> HelperOutput needs { Native } fails { std.os.Errno } {
+) -> HelperOutput needs { Native, std.sys.Stdio } fails { std.os.Errno } {
     if pid <= 0 {
         fail std.os.Errno { code: std.os.EINVAL }
     }
@@ -1320,14 +1326,28 @@ priv fn terminate_child(pid: i32) -> () needs { Native } fails { std.os.Errno } 
     let _ = wait_child_bounded(mut child, CHILD_KILL_WAIT_TURNS_MAX)?
 }
 
-priv fn cleanup_child(pid: i32) -> () needs { Native } {
-    terminate_child(pid) catch {
+priv fn cleanup_child(pid: i32) -> () needs { Native, std.sys.Stdio } {
+    let terminated = try terminate_child(pid)
+    let .Err(error) = terminated else { return };
+    if error.code == std.os.ECHILD {
+        return
+    }
+
+    // A child stuck in the kernel can outlive the bounded synchronous wait.
+    let thread = create_reaper(pid) catch {
         std.os.Errno { code } => {
-            if code != std.os.ECHILD {
-                // A child stuck in the kernel can outlive the bounded synchronous wait.
-                // Transfer reaping when possible; the original operation's errno wins.
-                let _ = start_reaper(pid) catch { std.os.Errno { .. } => return };
-            }
+            let cleanup = "bfuser: mount helper $pid cleanup failed (errno ${error.code})"
+            std.sys.Stdio.eprintln(
+                "$cleanup; fallback reaper creation failed (errno $code)",
+            )
+            return
+        },
+    };
+    detach_reaper(thread) catch {
+        std.os.Errno { code } => {
+            std.sys.Stdio.eprintln(
+                "bfuser: mount helper $pid fallback reaper detach failed (errno $code)",
+            )
         },
     };
 }
@@ -1354,14 +1374,9 @@ priv fn detach_reaper(thread: u64) -> () needs { Native } fails { std.os.Errno }
     }
 }
 
-priv fn start_reaper(pid: i32) -> () needs { Native } fails { std.os.Errno } {
-    let thread = create_reaper(pid)?
-    detach_reaper(thread)?
-}
-
 /// Reaps a helper after the caller has closed the AutoUnmount handoff socket.
 /// If the thread cannot start, allow a bounded grace period before terminating the child.
-pub fn reap_async(pid: i32) -> () needs { Native } fails { std.os.Errno } {
+pub fn reap_async(pid: i32) -> () needs { Native, std.sys.Stdio } fails { std.os.Errno } {
     if pid <= 0 {
         fail std.os.Errno { code: std.os.EINVAL }
     }

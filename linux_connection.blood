@@ -369,7 +369,7 @@ pub fn LinuxConnection.write_encoded_frame(
 /// Open a fresh `/dev/fuse` descriptor and clone this connection into it after INIT.
 pub fn LinuxConnection.clone_fd(
     connection: LinuxConnection,
-) -> LinuxConnection needs { Kernel } fails { bfuser.errno.Errno } {
+) -> LinuxConnection needs { Kernel, std.sys.Stdio } fails { bfuser.errno.Errno } {
     let source_fd = connection.raw_fd()
     if source_fd < 0 {
         fail bfuser.errno.Errno.EBADF
@@ -378,7 +378,7 @@ pub fn LinuxConnection.clone_fd(
     let attempt = try Kernel.ioctl_clone(cloned_fd, source_fd)
     if attempt is .Err(error) {
         // Preserve the clone failure; closing a Linux descriptor cannot be retried.
-        close_quiet(cloned_fd)
+        close_owned_fd(cloned_fd)
         fail bfuser.errno.Errno.from_i32(error.code)
     }
     LinuxConnection.from_external_fd_with_limit(cloned_fd, connection.request_bytes_max)

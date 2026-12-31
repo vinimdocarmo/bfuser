@@ -266,7 +266,7 @@ pub fn serve_device_fd(
         .Ok(selected) => selected,
         .Err(error) => {
             // Report the setup error; Linux does not allow retrying close on this fd.
-            close_quiet(fd)
+            close_owned_fd(fd)
             fail error
         },
     }
@@ -325,7 +325,7 @@ priv fn abort_prepared_session(
 priv fn clone_worker_transports(
     transport: LinuxTransport,
     workers: u64,
-) -> Result<Vec<LinuxTransport>, bfuser.errno.Errno> needs { Kernel } {
+) -> Result<Vec<LinuxTransport>, bfuser.errno.Errno> needs { Kernel, std.sys.Stdio } {
     assert workers > 0u64
     assert workers <= WORKER_CONNECTIONS_MAX
     let clone_count = workers - 1u64
@@ -675,7 +675,7 @@ pub fn serve_device_fd_background<T: ?Discard>(
     let (options, workers) = match options {
         .Ok(selected) => selected,
         .Err(error) => {
-            close_quiet(fd)
+            close_owned_fd(fd)
             fail error
         },
     }
