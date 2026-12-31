@@ -560,9 +560,9 @@ test "notifier metadata from a negotiated session uses the kernel offer and offe
     let sent = link.sent_frames()
     assert sent.len() == 4
     assert sent[0].unique.value == 700
-    assert_reply_frame(sent[1], notification_wire(.ExpireEntry { parent: root, name: name.view_of() })?)
-    assert_reply_frame(sent[2], notification_wire(.Resend)?)
-    assert_reply_frame(sent[3], notification_wire(.IncEpoch)?)
+    assert sent[1].bytes == notification_wire(.ExpireEntry { parent: root, name: name.view_of() })?
+    assert sent[2].bytes == notification_wire(.Resend)?
+    assert sent[3].bytes == notification_wire(.IncEpoch)?
 }
 
 test "session notifier enforces the configured connection payload budget" {
@@ -594,7 +594,7 @@ test "session notifier enforces the configured connection payload budget" {
     let sent = link.sent_frames()
     assert sent.len() == 2
     assert sent[1].total_len == 304
-    assert sent[1].parts[2].len() == 264
+    assert sent[1].bytes[40..304] == [0xaa; 264]
 }
 
 priv fn send_frame_nonempty(bytes: [u8]) -> Result<(), std.sys.IoError> {

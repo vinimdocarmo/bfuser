@@ -64,7 +64,7 @@ test "memory connection reports disconnect separately from end of stream" {
     }
 }
 
-test "memory connection preserves vectored reply frame parts" {
+test "memory connection snapshots vectored reply wire bytes" {
     let link = MemoryConnection.new()
     defer link.release()
     let segments: Vec<Vec<u8>> = [[0x68, 0x65], [0x6c, 0x6c, 0x6f]]
@@ -75,8 +75,6 @@ test "memory connection preserves vectored reply frame parts" {
     }
     let sent = link.sent_frames()
     assert sent.len() == 1
-    assert sent[0].parts.len() == 3
-    assert sent[0].parts[1] == [0x68, 0x65]
-    assert sent[0].parts[2] == [0x6c, 0x6c, 0x6f]
+    assert sent[0].bytes[16..21] == [0x68, 0x65, 0x6c, 0x6c, 0x6f]
     assert sent[0].total_len == 21
 }

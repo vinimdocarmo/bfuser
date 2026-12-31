@@ -141,10 +141,22 @@ pub shareable service Connection {
     }
 }
 
+/// Wire bytes captured from a sent frame by the in-memory transport.
+pub struct MemorySentFrame {
+    pub unique: bfuser.values.RequestId,
+    pub error: i32,
+    pub total_len: u32,
+    pub bytes: Vec<u8>,
+}
+
+pub fn MemorySentFrame.to_bytes(frame: MemorySentFrame) -> Vec<u8> {
+    frame.bytes.clone()
+}
+
 pub struct MemoryState {
     priv inbound: Vec<Vec<u8>>,
     priv next: u64,
-    priv sent: Vec<bfuser.protocol.ReplyFrame>,
+    priv sent: Vec<MemorySentFrame>,
     priv fail_send: bool,
     priv fail_receive_code: i32,
     priv disconnected: bool,
@@ -281,10 +293,10 @@ pub fn MemoryConnection.timeout_history(connection: MemoryConnection) -> Vec<u64
     history
 }
 
-/// Remove all sent frames, preserving their vectored parts.
+/// Remove all sent wire-byte snapshots.
 pub fn MemoryConnection.sent_frames(
     connection: MemoryConnection,
-) -> Vec<bfuser.protocol.ReplyFrame> {
+) -> Vec<MemorySentFrame> {
     let frames = std.sync.Shared.with_mutex(connection.state, { mut state =>
         std.mem.take(mut state.sent)
     })
@@ -370,7 +382,7 @@ priv fn memory_take_receive_error(
 
 priv fn memory_take_sent(
     state: std.sync.Shared<std.sync.Mutex<MemoryState>>,
-    move frame: bfuser.protocol.ReplyFrame,
+    move frame: MemorySentFrame,
 ) -> bool {
     let failed = std.sync.Shared.with_mutex(state, { mut s =>
         if s.fail_send {
@@ -563,7 +575,28 @@ pub layer Connection.Memory(
 
     fn send(move frame: bfuser.protocol.ReplyFrame) fails { bfuser.errno.Errno } {
         assert frame.parts.len() >= 1u64
-        let failed = memory_take_sent(state, move frame)
+        let sent = MemorySentFrame {
+            unique: frame.unique,
+            error: frame.error,
+            total_len: frame.total_len,
+            bytes: frame.to_bytes(),
+        }
+        let failed = memory_take_sent(state, move sent)
+        if failed {
+            fail bfuser.errno.Errno.EIO
+        }
+    }
+
+    fn send_encoded(
+        _route: u64,
+        frame: bfuser.protocol.EncodedFrame,
+    ) fails { bfuser.errno.Errno } {
+        let failed = memory_take_sent(state, MemorySentFrame {
+            unique: frame.unique,
+            error: frame.error,
+            total_len: frame.total_len,
+            bytes: frame.to_bytes(),
+        })
         if failed {
             fail bfuser.errno.Errno.EIO
         }
