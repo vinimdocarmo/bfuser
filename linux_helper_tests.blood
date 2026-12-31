@@ -436,6 +436,7 @@ priv fn helper_config(move options: Vec<MountOption>, acl: SessionAcl) -> Config
 priv fn helper_mount_error(path: str, config: Config) -> Option<bfuser.errno.Errno> needs {
     Kernel,
     MountHelperHost,
+    std.sys.Stdio,
 } {
     let outcome = try mount(path, config)
     match move outcome {
@@ -763,6 +764,7 @@ test "unified mount prefers direct mount when permitted and starts no helper" {
     provide {
         Kernel.HelperFake(Shared.share(kernel_state)),
         MountHelperHost.Fake(Shared.share(helper_state)),
+        std.sys.Stdio.Null,
     } {
         let mounted = mount("/mnt/direct", helper_config([], .Owner))?
         let Mounted { connection, owner } = move mounted
@@ -809,6 +811,7 @@ test "direct mount EPERM falls back to helper with escaped options and reaps it"
     provide {
         Kernel.HelperFake(Shared.share(kernel_state)),
         MountHelperHost.Fake(Shared.share(helper_state)),
+        std.sys.Stdio.Null,
     } {
         let mounted = mount("/mnt/helper", config)?
         let Mounted { connection, owner } = move mounted
@@ -875,6 +878,7 @@ test "AutoUnmount mounts through the helper, drains diagnostics, and releases wa
     provide {
         Kernel.HelperFake(Shared.share(kernel_state)),
         MountHelperHost.Fake(Shared.share(helper_state)),
+        std.sys.Stdio.Null,
     } {
         let mounted = mount("/mnt/auto", config)?
         let Mounted { connection, owner } = move mounted
@@ -944,6 +948,7 @@ test "AutoUnmount dead connection skips path unmount and releases only its watch
     provide {
         Kernel.HelperFake(Shared.share(kernel_state)),
         MountHelperHost.Fake(Shared.share(helper_state)),
+        std.sys.Stdio.Null,
     } {
         let mounted = mount("/mnt/auto-dead", config)?
         let Mounted { connection, owner } = move mounted
@@ -981,6 +986,7 @@ test "AutoUnmount EPERM unmount uses helper and releases watcher after success" 
     provide {
         Kernel.HelperFake(Shared.share(kernel_state)),
         MountHelperHost.Fake(Shared.share(helper_state)),
+        std.sys.Stdio.Null,
     } {
         let mounted = mount("/mnt/auto-unmount", config)?
         let Mounted { connection, owner } = move mounted
@@ -1026,6 +1032,7 @@ test "failed helper unmount keeps owner retryable and still drops the AutoUnmoun
     provide {
         Kernel.HelperFake(Shared.share(kernel_state)),
         MountHelperHost.Fake(Shared.share(helper_state)),
+        std.sys.Stdio.Null,
     } {
         let mounted = mount("/mnt/auto-fail", config)?
         let Mounted { connection, owner } = move mounted
@@ -1058,6 +1065,7 @@ test "direct owner helper unmount preserves spawn errno, reports nonzero status,
     provide {
         Kernel.HelperFake(Shared.share(kernel_state)),
         MountHelperHost.Fake(Shared.share(helper_state)),
+        std.sys.Stdio.Null,
     } {
         let direct = mount_direct("/mnt/direct-owner", helper_config([], .Owner))?
         let .Mounted { connection, owner } = direct else {
@@ -1105,6 +1113,7 @@ test "failed helper handoff classifies allow_other, silent failures, and spawn e
     provide {
         Kernel.HelperFake(Shared.share(allow_kernel)),
         MountHelperHost.Fake(Shared.share(allow_state)),
+        std.sys.Stdio.Null,
     } {
         assert helper_mount_error("/mnt/allow", config) == .Some(bfuser.errno.Errno.EACCES)
     }
@@ -1124,6 +1133,7 @@ test "failed helper handoff classifies allow_other, silent failures, and spawn e
     provide {
         Kernel.HelperFake(Shared.share(silent_kernel)),
         MountHelperHost.Fake(Shared.share(silent_state)),
+        std.sys.Stdio.Null,
     } {
         let recv_error = bfuser.errno.Errno.from_i32(std.os.ECONNRESET)
         assert helper_mount_error("/mnt/silent", config) == .Some(recv_error)
@@ -1138,6 +1148,7 @@ test "failed helper handoff classifies allow_other, silent failures, and spawn e
     provide {
         Kernel.HelperFake(Shared.share(start_kernel)),
         MountHelperHost.Fake(Shared.share(start_state)),
+        std.sys.Stdio.Null,
     } {
         assert helper_mount_error("/mnt/start", config) == .Some(bfuser.errno.Errno.ENOENT)
     }
@@ -1232,6 +1243,7 @@ test "AutoUnmount Owner version failure happens before resolve or helper start" 
     provide {
         Kernel.HelperFake(Shared.share(kernel_state)),
         MountHelperHost.Fake(Shared.share(helper_state)),
+        std.sys.Stdio.Null,
     } {
         assert helper_mount_error("/mnt/old-helper", config) == .Some(bfuser.errno.Errno.EINVAL)
     }
@@ -1264,6 +1276,7 @@ test "concurrent helper mounts keep independent watchers and replacement unmount
     provide {
         Kernel.HelperFake(Shared.share(kernel_state)),
         MountHelperHost.Fake(Shared.share(helper_state)),
+        std.sys.Stdio.Null,
     } {
         let first = mount("/mnt/one", config)?
         let Mounted { connection: first_connection, owner: first_owner } = move first
@@ -1333,6 +1346,7 @@ test "helper unmount propagates liveness failure and keeps the owner retryable" 
     provide {
         Kernel.HelperFake(Shared.share(kernel_state)),
         MountHelperHost.Fake(Shared.share(helper_state)),
+        std.sys.Stdio.Null,
     } {
         let mounted = mount("/mnt/auto-poll-fail", config)?
         let Mounted { connection, owner } = move mounted
@@ -1367,6 +1381,7 @@ test "empty and NUL mountpoints are rejected before resolve or syscalls" {
     provide {
         Kernel.HelperFake(Shared.share(kernel_state)),
         MountHelperHost.Fake(Shared.share(helper_state)),
+        std.sys.Stdio.Null,
     } {
         let invalid: Option<bfuser.errno.Errno> = .Some(bfuser.errno.Errno.EINVAL)
         for path in ["", "/mnt/test\0suffix"] {

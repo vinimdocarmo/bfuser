@@ -16,11 +16,11 @@ priv fn send_rights(sock: i32, fds: [i32], split: bool) needs { Native, RightsSe
     defer Native.free(block)
     let _ = Native.memset(block, 0, 1024)
     let control = block + 80
-    put_u64(block + 64, block + 800)
-    put_u64(block + 72, 1)
-    put_u64(block + 16, block + 64)
+    put_u64(U64Write { address: block + 64, value: block + 800 })
+    put_u64(U64Write { address: block + 72, value: 1 })
+    put_u64(U64Write { address: block + 16, value: block + 64 })
     put_u32(block + 24, 1)
-    put_u64(block + 32, control)
+    put_u64(U64Write { address: block + 32, value: control })
     let linux = std.os.linux()
     let header: u64 = if linux { 16 } else { 12 }
     let alignment: u64 = if linux { 8 } else { 4 }
@@ -30,7 +30,7 @@ priv fn send_rights(sock: i32, fds: [i32], split: bool) needs { Native, RightsSe
         let count = if split { 1 } else { fds.len() }
         let length = header + count * 4
         if linux {
-            put_u64(control + offset, length)
+            put_u64(U64Write { address: control + offset, value: length })
             put_u32(control + offset + 8, 1)
             put_u32(control + offset + 12, 1)
         } else {
@@ -44,7 +44,7 @@ priv fn send_rights(sock: i32, fds: [i32], split: bool) needs { Native, RightsSe
         index += count
         offset += ((length + alignment - 1) / alignment) * alignment
     }
-    if linux { put_u64(block + 40, offset) } else { put_u32(block + 40, offset.to_u32()) }
+    if linux { put_u64(U64Write { address: block + 40, value: offset }) } else { put_u32(block + 40, offset.to_u32()) }
     let sent = RightsSender.sendmsg(sock, block, 0)?
     assert sent == 1
 }
@@ -69,7 +69,7 @@ priv fn write_script(
 }
 
 test "mount helper native calls reject invalid arguments without side effects" {
-    provide { Native } {
+    provide { Native, std.sys.SystemStdio } {
         let bad_spawn: i32 = try {
             let _ = spawn_helper(c"", c"", c"/tmp", -1)?;
             0
@@ -106,7 +106,7 @@ test "mount helper native calls reject invalid arguments without side effects" {
 }
 
 test "socket pair sets close-on-exec on both ends" {
-    provide { Native } {
+    provide { Native, std.sys.SystemStdio } {
         let pair = create_socket_pair()?
         let child_flags: i32 = Native.fcntl(pair.child, F_GETFD, 0)?
         let receive_flags: i32 = Native.fcntl(pair.receive, F_GETFD, 0)?
@@ -118,7 +118,7 @@ test "socket pair sets close-on-exec on both ends" {
 }
 
 test "spawned helper inherits only the handoff socket with _FUSE_COMMFD" {
-    provide { Native, std.sys.SystemFs, std.sys.SystemEnv, std.mem.Arena } {
+    provide { Native, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemStdio, std.mem.Arena } {
         let dir = std.r#test.TempDir.with_prefix("bfuser-mount-helper")?
         defer std.r#test.TempDir.close_quiet(move dir)
         let script = write_script(std.r#test.TempDir.path(dir), "send.sh", HELPER_SCRIPT)?
@@ -149,7 +149,7 @@ test "spawned helper inherits only the handoff socket with _FUSE_COMMFD" {
 }
 
 test "receive rejects a helper message without SCM_RIGHTS" {
-    provide { Native, std.sys.SystemFs, std.sys.SystemEnv, std.mem.Arena } {
+    provide { Native, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemStdio, std.mem.Arena } {
         let dir = std.r#test.TempDir.with_prefix("bfuser-mount-helper")?
         defer std.r#test.TempDir.close_quiet(move dir)
         let script = write_script(std.r#test.TempDir.path(dir), "send.sh", HELPER_SCRIPT)?
@@ -171,7 +171,7 @@ test "receive rejects a helper message without SCM_RIGHTS" {
 }
 
 test "receive reports a closed helper socket as connection reset" {
-    provide { Native } {
+    provide { Native, std.sys.SystemStdio } {
         let pair = create_socket_pair()?
         close_fd(pair.child)
         let recv_code: i32 = try {
@@ -186,7 +186,7 @@ test "receive reports a closed helper socket as connection reset" {
 }
 
 test "receive transfers exactly one close-on-exec descriptor" {
-    provide { Native, RightsSender, std.os.Libc } {
+    provide { Native, RightsSender, std.os.Libc, std.sys.SystemStdio } {
         let pair = create_socket_pair()?
         defer close_fd(pair.child)
         defer close_fd(pair.receive)
@@ -207,7 +207,7 @@ test "receive transfers exactly one close-on-exec descriptor" {
 }
 
 test "receive closes all rights from multiple headers and rejects multiple descriptors" {
-    provide { Native, RightsSender } {
+    provide { Native, RightsSender, std.sys.SystemStdio } {
         let pair = create_socket_pair()?
         defer close_fd(pair.child)
         defer close_fd(pair.receive)
@@ -225,7 +225,7 @@ test "receive closes all rights from multiple headers and rejects multiple descr
 }
 
 test "multiple control headers and malformed rights close every delivered descriptor" {
-    provide { Native } {
+    provide { Native, std.sys.SystemStdio } {
         let pair = create_socket_pair()?
         defer close_fd(pair.child)
         defer close_fd(pair.receive)
@@ -242,7 +242,7 @@ test "multiple control headers and malformed rights close every delivered descri
         for i in 0..2 {
             let at = block + i * step
             if std.os.linux() {
-                put_u64(at, header + 4)
+                put_u64(U64Write { address: at, value: header + 4 })
                 put_u32(at + 8, 1)
                 put_u32(at + 12, 1)
             } else {
@@ -262,7 +262,7 @@ test "multiple control headers and malformed rights close every delivered descri
 
         let malformed = Native.fcntl(pair.child, command, 3)?
         put_u32(block + header, malformed.to_u32())
-        if std.os.linux() { put_u64(block, header + 5) } else { put_u32(block, (header + 5).to_u32()) }
+        if std.os.linux() { put_u64(U64Write { address: block, value: header + 5 }) } else { put_u32(block, (header + 5).to_u32()) }
         let _ = Native.copy(mut bytes.view_of_mut(), block, 64)
         let error = try { parse_rights(bytes.view_of(), step, 0)?; 0 } catch {
             std.os.Errno { code } => code,
@@ -273,7 +273,7 @@ test "multiple control headers and malformed rights close every delivered descri
 }
 
 test "receive closes delivered descriptors when ancillary data is truncated" {
-    provide { Native, RightsSender } {
+    provide { Native, RightsSender, std.sys.SystemStdio } {
         let pair = create_socket_pair()?
         defer close_fd(pair.child)
         defer close_fd(pair.receive)
@@ -293,7 +293,7 @@ test "receive closes delivered descriptors when ancillary data is truncated" {
 }
 
 test "spawn preserves parent environment and keeps unrelated close-on-exec fds private" {
-    provide { Native, std.sys.SystemFs, std.sys.SystemEnv, std.mem.Arena } {
+    provide { Native, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemStdio, std.mem.Arena } {
         let dir = std.r#test.TempDir.with_prefix("bfuser-mount-helper")?
         defer std.r#test.TempDir.close_quiet(move dir)
         let pair = create_socket_pair()?
@@ -326,7 +326,7 @@ test "spawn preserves parent environment and keeps unrelated close-on-exec fds p
 }
 
 test "handshake fails cleanly when the helper exits without sending a descriptor" {
-    provide { Native, std.sys.SystemFs, std.sys.SystemEnv, std.mem.Arena } {
+    provide { Native, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemStdio, std.mem.Arena } {
         let dir = std.r#test.TempDir.with_prefix("bfuser-mount-helper")?
         defer std.r#test.TempDir.close_quiet(move dir)
         let script = write_script(std.r#test.TempDir.path(dir), "silent.sh", SILENT_SCRIPT)?
@@ -341,7 +341,7 @@ test "handshake fails cleanly when the helper exits without sending a descriptor
 }
 
 test "handshake closes its socket and returns timeout for a silent running helper" {
-    provide { Native, std.sys.SystemFs, std.sys.SystemEnv, std.mem.Arena } {
+    provide { Native, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemStdio, std.mem.Arena } {
         let dir = std.r#test.TempDir.with_prefix("bfuser-mount-helper")?
         defer std.r#test.TempDir.close_quiet(move dir)
         let script = write_script(std.r#test.TempDir.path(dir), "slow.sh", "exec sleep 30\n")?
@@ -355,7 +355,7 @@ test "handshake closes its socket and returns timeout for a silent running helpe
 }
 
 test "captured helper spawn waits drains both pipes and returns output and status" {
-    provide { Native, std.sys.SystemFs, std.sys.SystemEnv, std.mem.Arena } {
+    provide { Native, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemStdio, std.mem.Arena } {
         let dir = std.r#test.TempDir.with_prefix("bfuser-mount-helper")?
         defer std.r#test.TempDir.close_quiet(move dir)
         let script = write_script(
@@ -387,7 +387,7 @@ test "captured helper spawn waits drains both pipes and returns output and statu
 }
 
 test "failed captured spawn leaves no parent descriptors open" {
-    provide { Native } {
+    provide { Native, std.sys.SystemStdio } {
         let before = open_fd_count()
         let code = try {
             let _ = start_captured_helper(c"/bfuser-no-such-helper", c"", c"/tmp")?
@@ -401,7 +401,7 @@ test "failed captured spawn leaves no parent descriptors open" {
 }
 
 test "captured helper output stays bounded without blocking on a full pipe" {
-    provide { Native, std.sys.SystemFs, std.sys.SystemEnv, std.mem.Arena } {
+    provide { Native, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemStdio, std.mem.Arena } {
         let dir = std.r#test.TempDir.with_prefix("bfuser-mount-helper")?
         defer std.r#test.TempDir.close_quiet(move dir)
         // Concurrent writers exercise legal cross-stream interleaving without a
@@ -429,7 +429,7 @@ test "captured helper output stays bounded without blocking on a full pipe" {
 }
 
 test "mount helper wait and capture report the terminating signal" {
-    provide { Native, std.sys.SystemFs, std.sys.SystemEnv, std.mem.Arena } {
+    provide { Native, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemStdio, std.mem.Arena } {
         let dir = std.r#test.TempDir.with_prefix("bfuser-mount-helper")?
         defer std.r#test.TempDir.close_quiet(move dir)
         let script = write_script(std.r#test.TempDir.path(dir), "signal.sh", "printf ready\nkill -TERM $$$$\n")?
@@ -448,7 +448,7 @@ test "mount helper wait and capture report the terminating signal" {
 }
 
 test "nonblocking helper drain reads pending bytes without waiting for EOF" {
-    provide { Native, std.os.Libc } {
+    provide { Native, std.os.Libc, std.sys.SystemStdio } {
         let pair = create_socket_pair()?
         defer close_fd(pair.child)
         defer close_fd(pair.receive)
@@ -461,7 +461,7 @@ test "nonblocking helper drain reads pending bytes without waiting for EOF" {
 }
 
 test "captured helper closes both output descriptors when the child is already reaped" {
-    provide { Native, std.sys.SystemFs, std.sys.SystemEnv, std.mem.Arena } {
+    provide { Native, std.sys.SystemFs, std.sys.SystemEnv, std.sys.Stdio.Capture, std.mem.Arena } {
         let dir = std.r#test.TempDir.with_prefix("bfuser-mount-helper")?
         defer std.r#test.TempDir.close_quiet(move dir)
         let script = write_script(std.r#test.TempDir.path(dir), "reaped.sh", SILENT_SCRIPT)?
@@ -477,6 +477,7 @@ test "captured helper closes both output descriptors when the child is already r
             std.os.Errno { code } => code,
         }
         assert err == std.os.ECHILD
+        assert std.sys.Stdio.Capture.stderr_bytes().is_empty()
 
         for fd in [started.stdout_fd, started.stderr_fd] {
             let err = try { Native.fcntl(fd, F_GETFD, 0)? } catch {
@@ -488,7 +489,7 @@ test "captured helper closes both output descriptors when the child is already r
 }
 
 test "capture rejects duplicate or negative pipe descriptors before taking ownership" {
-    provide { Native } {
+    provide { Native, std.sys.SystemStdio } {
         let pair = create_socket_pair()?
         defer close_fd(pair.child)
         defer close_fd(pair.receive)
@@ -502,7 +503,7 @@ test "capture rejects duplicate or negative pipe descriptors before taking owner
 }
 
 test "capture returns the setup errno and reaps a helper that is still running" {
-    provide { Native, std.sys.SystemFs, std.sys.SystemEnv, std.mem.Arena } {
+    provide { Native, std.sys.SystemFs, std.sys.SystemEnv, std.sys.Stdio.Capture, std.mem.Arena } {
         let dir = std.r#test.TempDir.with_prefix("bfuser-mount-helper")?
         defer std.r#test.TempDir.close_quiet(move dir)
         let script = write_script(std.r#test.TempDir.path(dir), "slow.sh", "exec sleep 30\n")?
@@ -515,6 +516,8 @@ test "capture returns the setup errno and reaps a helper that is still running" 
         let result = try finish_captured(started.helper_pid, started.stdout_fd, std.i32.MAX)
         let .Err(error) = move result else { assert false; return };
         assert error.code == std.os.EBADF
+        let diagnostic = std.sys.Stdio.Capture.stderr_text()?
+        assert diagnostic == "bfuser: close of fd ${std.i32.MAX} failed (errno ${std.os.EBADF})\n"
         let stdout_flags = try Native.fcntl(started.stdout_fd, F_GETFD, 0)
         let .Err(close_error) = stdout_flags else { assert false; return };
         assert close_error.code == std.os.EBADF
@@ -525,7 +528,7 @@ test "capture returns the setup errno and reaps a helper that is still running" 
 }
 
 test "capture drain preserves a read errno" {
-    provide { Native } {
+    provide { Native, std.sys.SystemStdio } {
         // A pipe write end supports fcntl but read fails with EBADF.
         let pair = make_pipe()?
         defer close_fd(pair.read)
@@ -540,7 +543,7 @@ test "capture drain preserves a read errno" {
 }
 
 test "capture timeout reaps a helper even after both output pipes reach EOF" {
-    provide { Native, std.sys.SystemFs, std.sys.SystemEnv, std.mem.Arena } {
+    provide { Native, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemStdio, std.mem.Arena } {
         let dir = std.r#test.TempDir.with_prefix("bfuser-mount-helper")?
         defer std.r#test.TempDir.close_quiet(move dir)
         let script = write_script(
@@ -567,7 +570,7 @@ test "capture timeout reaps a helper even after both output pipes reach EOF" {
 }
 
 test "nonblocking helper drain and invalid async reap have safe boundaries" {
-    provide { Native } {
+    provide { Native, std.sys.SystemStdio } {
         let empty = drain_nonblocking(-1)
         assert empty.is_empty()
         let bad_reap: i32 = try {
@@ -590,7 +593,7 @@ test "wait status decoding reports exit, signal, and unknown states" {
 }
 
 test "detached reap returns while the child runs and eventually collects it" {
-    provide { Native, RightsSender, std.sys.SystemFs, std.sys.SystemEnv, std.mem.Arena } {
+    provide { Native, RightsSender, std.sys.Host, std.mem.Arena } {
         let dir = std.r#test.TempDir.with_prefix("bfuser-mount-helper")?
         defer std.r#test.TempDir.close_quiet(move dir)
         let script = write_script(std.r#test.TempDir.path(dir), "slow.sh", "sleep 0.3\nexit 3\n")?

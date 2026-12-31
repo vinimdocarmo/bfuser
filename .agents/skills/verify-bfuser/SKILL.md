@@ -9,7 +9,7 @@ description: Verify the bfuser Blood FUSE library and its runnable Filesystem ex
 
 ## Launch
 
-Run every command from the repository root (`pwd -P` must equal the checkout root). The package is pinned to Blood `0.0.27` by `workspace.blood`.
+Run every command from the repository root (`pwd -P` must equal the checkout root). The package is pinned to Blood `0.0.29` by `workspace.blood`.
 
 Set up an isolated verification run before driving:
 
@@ -52,7 +52,7 @@ Ready means the mountpoint appears in `/proc/self/mounts` with fstype `fuse`/`fu
 .agents/skills/verify-bfuser/scripts/control-bfuser prepare-docker
 ```
 
-`prepare-docker` is idempotent: when `bfuser-verify-toolchain:0.0.27-<arch>` is present it prints `state=present (reused)` and does nothing. Use `--rebuild` only when the Dockerfile or pinned Blood asset changes. The image is built from [`docker/Dockerfile`](docker/Dockerfile) with the checksum-verified Blood `0.0.27` asset, `clang`, `fuse3`, and the host-suite test users. `doctor` must then report `mode=live-docker`.
+`prepare-docker` is idempotent: when `bfuser-verify-toolchain:0.0.29-<arch>` is present it prints `state=present (reused)` and does nothing. Use `--rebuild` only when the Dockerfile or pinned Blood asset changes. The image is built from [`docker/Dockerfile`](docker/Dockerfile) with the checksum-verified Blood `0.0.29` asset, `clang`, `fuse3`, and the host-suite test users. `doctor` must then report `mode=live-docker`.
 
 Each live drive runs the normal repo command unchanged inside a disposable privileged container:
 
@@ -73,7 +73,7 @@ Run this read-only check first, and again whenever anything looks off:
 .agents/skills/verify-bfuser/scripts/control-bfuser doctor
 ```
 
-It verifies the invocation directory is the repository root, the Blood executable matches the `workspace.blood` toolchain pin (`0.0.27`), and reports host OS/architecture and git revision/dirty state. On GNU/Linux it checks `/dev/fuse`, `fuse` in `/proc/filesystems`, uid, discovered helper (`FUSERMOUNT_PATH`, `fusermount3`, `fusermount`, `mount_fusefs`), and `user_allow_other` in `/etc/fuse.conf`. On non-Linux hosts it checks the Docker daemon, server OS/architecture/kernel, the cached verification image, runs a `--rm` privileged probe container for `/dev/fuse`, `fuse` in `/proc/filesystems`, a mount helper, and the pinned Blood version, and reports leftover verification containers.
+It verifies the invocation directory is the repository root, the Blood executable matches the `workspace.blood` toolchain pin (`0.0.29`), and reports host OS/architecture and git revision/dirty state. On GNU/Linux it checks `/dev/fuse`, `fuse` in `/proc/filesystems`, uid, discovered helper (`FUSERMOUNT_PATH`, `fusermount3`, `fusermount`, `mount_fusefs`), and `user_allow_other` in `/etc/fuse.conf`. On non-Linux hosts it checks the Docker daemon, server OS/architecture/kernel, the cached verification image, runs a `--rm` privileged probe container for `/dev/fuse`, `fuse` in `/proc/filesystems`, a mount helper, and the pinned Blood version, and reports leftover verification containers.
 
 It prints key=value lines and finishes with `doctor: ok (mode=..., live=...)`; exit non-zero means the checkout/toolchain is not worth driving. `mode=live-linux` means host GNU/Linux live recipes are available; `mode=live-docker` means the Docker live lane is ready (mount-free recipes also work); `mode=mount-free` with `live=docker-image-missing` means run `prepare-docker`; `mode=mount-free` with `live=blocked` or `live=unavailable` names the missing live prerequisite. `doctor` itself builds nothing and leaves no container behind.
 
@@ -113,7 +113,7 @@ docker ps -a --filter label=bfuser.verify=1 --format '{{.Names}} {{.Status}}'
 ```
 
 `cleanup` removes only containers labelled `bfuser.verify.run=$BFUSER_VERIFY_RUN_ID` (use `--run-id ID` for a crashed prior run) and the default host scratch directory `${TMPDIR:-/tmp}/bfuser-verify-scratch-$RUN_ID` if present and not a mountpoint. The `docker ps` check should report no containers; if a leftover is yours, remove that exact container/run, never broad daemon resources. Because the Docker daemon may be shared with unrelated work, **never** run `docker system prune`, `docker container prune`, `docker image prune -a`, `docker volume prune`, or kill/remove containers/images you did not create.
-- The cached toolchain image `bfuser-verify-toolchain:0.0.27-<arch>` is intentionally reused across runs (no per-run image build). Keep it while verifying; remove only its exact tag with `.agents/skills/verify-bfuser/scripts/control-bfuser cleanup --remove-image`, or `docker image rm bfuser-verify-toolchain:0.0.27-<arch>`, when you are done and no other verification is using it. Do not prune the shared builder cache. If a pin changes, remove the old exact image tag rather than leaving obsolete tags behind.
+- The cached toolchain image `bfuser-verify-toolchain:0.0.29-<arch>` is intentionally reused across runs (no per-run image build). Keep it while verifying; remove only its exact tag with `.agents/skills/verify-bfuser/scripts/control-bfuser cleanup --remove-image`, or `docker image rm bfuser-verify-toolchain:0.0.29-<arch>`, when you are done and no other verification is using it. Do not prune the shared builder cache. If a pin changes, remove the old exact image tag rather than leaving obsolete tags behind.
 - For host-live runs, unmount only the mountpoint this run created using the path-specific unmount fallback above, wait for the recorded server PID, kill only that PID if still alive, and confirm `/proc/self/mounts` no longer lists the mountpoint before deleting `$SCRATCH_ROOT`. If a mount remains, leave the scratch tree in place and report it; never recursively remove a mounted directory.
 - Never run `umount -a`, `pkill`, or `killall`, and never tear down mounts, containers, or processes started by someone else. Evidence is kept by cleanup; delete older evidence run directories explicitly only after you no longer need the proof. Confirm current evidence survives:
 
@@ -127,5 +127,5 @@ ls -la "$BFUSER_VERIFY_EVIDENCE/$BFUSER_VERIFY_RUN_ID"
 - `.agents/skills/verify-bfuser/scripts/control-bfuser prepare-docker [--rebuild]` — build or reuse the cached native-architecture verification image.
 - `.agents/skills/verify-bfuser/scripts/control-bfuser capture [--runner host|docker] --feature ID --label NAME -- COMMAND [ARGS...]` — run and record evidence; invocation and environment setup are shown in **Launch** and **Drive**.
 - `.agents/skills/verify-bfuser/scripts/control-bfuser cleanup [--run-id ID] [--remove-image]` — remove only this run's verification containers and host scratch; optionally remove the exact cached image tag.
-- [`docker/Dockerfile`](docker/Dockerfile) — pinned Ubuntu 24.04 + checksum-verified Blood `0.0.27` + `fuse3`/`clang`/test-user image built by `prepare-docker`.
+- [`docker/Dockerfile`](docker/Dockerfile) — pinned Ubuntu 24.04 + checksum-verified Blood `0.0.29` + `fuse3`/`clang`/test-user image built by `prepare-docker`.
 - Feature recipes live in [`features/README.md`](features/README.md), [`features/mount-free-suite.md`](features/mount-free-suite.md), [`features/example-filesystems.md`](features/example-filesystems.md), [`features/simple-persistence.md`](features/simple-persistence.md), [`features/kernel-effects.md`](features/kernel-effects.md), and [`features/passthrough-backing.md`](features/passthrough-backing.md).

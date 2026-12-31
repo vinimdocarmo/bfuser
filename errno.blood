@@ -223,7 +223,14 @@ pub fn Errno.from_io_parts(raw: Option<i32>, kind: IoKind) -> Errno
         .None => Errno.from_io_kind(kind),
     }
     match raw {
-        .Some(code) => assert result.value == code || code <= 0,
+        .Some(code) => {
+            if code > 0 {
+                assert result.value == code
+            } else {
+                assert code <= 0
+                assert result == Errno.EIO
+            }
+        },
         .None => assert result == Errno.from_io_kind(kind),
     }
     assert result.value > 0

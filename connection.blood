@@ -31,6 +31,23 @@ pub shareable service Connection {
         mut buffer: Vec<u8>,
     ) -> ReceiveIntoResult fails { bfuser.errno.Errno };
 
+    /// Receive a frame into an initialized buffer that can stay full-sized for reuse.
+    /// Only the first `length` bytes are the frame on `Request(length)`.
+    priv fn receive_storage_into(
+        timeout_ns: Option<u64>,
+        mut buffer: Vec<u8>,
+    ) -> ReceiveIntoResult fails { bfuser.errno.Errno } {
+        let received = if timeout_ns is .Some(limit) {
+            Connection.receive_timeout_into(limit, mut buffer)?
+        } else {
+            Connection.receive_into(mut buffer)?
+        }
+        if received is .Request(length) {
+            assert length <= buffer.len()
+        }
+        received
+    }
+
     /// Send borrowed segments; route identifies the reading worker for cloned descriptors.
     fn send_encoded(
         route: u64,

@@ -333,18 +333,23 @@ priv fn deliver_prune_connection(
         send_connection(view, payload_max, mut out[0..total])?
         return
     }
-    send_large_prune_connection(view, payload_max, total)?
+    send_large_prune_connection(view, NotificationSize { payload_max, total })?
+}
+
+@derive(Copy)
+priv struct NotificationSize {
+    payload_max: u64,
+    total: u64,
 }
 
 priv fn send_large_prune_connection(
     view: bfuser.protocol.NotificationView,
-    payload_max: u64,
-    total: u64,
+    size: NotificationSize,
 ) -> () needs { bfuser.session.Connection } fails { NotifierError } {
     assert view is .Prune(_)
     let out: [u8; 65_552] = [0; 65_552]
-    assert total <= out.len()
-    send_connection(view, payload_max, mut out[0..total])?
+    assert size.total <= out.len()
+    send_connection(view, size.payload_max, mut out[0..size.total])?
 }
 
 priv fn send_connection(

@@ -25,19 +25,19 @@ jobs:
             runner: ubuntu-24.04
             host: linux-x86_64
             machine: x86_64
-            sha256: cf8ed8424b7a6bf28425c3464ba9f4d4c005bd0a3c424a14df612ece0e28878a
+            sha256: 9b79537d6096747979ea1d63d92a14aacd4a041ab8e1b4c6e8e74329ab421083
           - target: linux-arm64
             runner: ubuntu-24.04-arm
             host: linux-arm64
             machine: aarch64
-            sha256: ad4bcbe4fe12e65ca046b0d20f3ee0da6071c7149c9a466cf1626da9133971a8
+            sha256: 7d89c373b932ae318c022644e7101fa9a2cd792ff293e76012c19abcc5b51025
     env:
-      BLOOD_VERSION: "0.0.27"
+      BLOOD_VERSION: "0.0.29"
     steps:
       - name: Check out repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - name: Install Blood v0.0.27
+      - name: Install Blood v0.0.29
         shell: bash
         env:
           BLOOD_HOST: ${{ matrix.host }}
@@ -86,6 +86,18 @@ jobs:
         run: |
           python3 scripts/check-tigerstyle.py --self-test
           python3 scripts/check-tigerstyle.py
+
+      - name: TigerStyle workspace review
+        if: matrix.target == 'linux-x64'
+        shell: bash
+        run: |
+          status=0
+          python3 scripts/check-tigerstyle.py --workspace --review || status=$?
+          if [[ "$status" -eq 1 ]]; then
+            echo "::warning::TigerStyle workspace review found violations. See this step's log."
+          else
+            exit "$status"
+          fi
 
       - name: Blood check
         id: blood-check

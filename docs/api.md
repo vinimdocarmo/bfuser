@@ -28,17 +28,23 @@ or a `KernelConfig`. `encode_init_reply_scratch`, `encode_init_version_only_scra
 handshake replies. Directory encoding bounds payload bytes by the request limit, including
 entry headers and 8-byte alignment. Sizing constants such as `READ_BUFFER_SIZE`,
 `MAX_WRITE_SIZE`, and `MAX_IOVECS` live in `bfuser.protocol`. `DirectoryBuilder` and
-`DirectoryPlusBuilder` build owned entries. Reply-taking callbacks can instead serialize
+`DirectoryPlusBuilder` build owned entries and copy names into owned
+`DirectoryEntry` values. Reply-taking callbacks can instead serialize
 entries into `DirectoryScratch` and transfer it through `Reply.complete_directory_scratch`
 or `Reply.complete_directory_plus_scratch`. The reply checks the request's byte limit and
-borrows the serialized bytes when sending.
+borrows the serialized bytes when sending. A `DataReply.Vectored` reply accepts at most
+`ENCODE_VECTORED_SEGMENTS_MAX` segments, counting empty ones; more fails with
+`EncodeError.TooManySegments` before scanning segments.
 
 `InitOptions` carries the session's ACL, default-permissions choice, and page size for
 `max_pages`; the session or Linux adapter must supply the real page size.
 `SessionLimits.validate` rejects out-of-range request, in-flight, deferred, interrupt,
 worker, directory-scratch, and notification bounds; `Session.new_with_limits` and
 `Session.new_with_owner_limits` return typed `SessionLimitsError` values instead of
-asserting. `Session` dispatches operations borrowed from its request buffer and allocates
+asserting. `InterruptTracker.new_with_limits` takes `InterruptLimits`, and
+`background_outcome` takes `BackgroundCaller`; `SessionInterrupt.new_state_with_limits`
+replaces the removed capacity-only constructor. `Session` dispatches operations borrowed
+from its request buffer and allocates
 each serving worker's decode workspace before INIT. `DecodeScratch` pairs that workspace
 with request-local borrows. `Connection` requires `receive_into`,
 `receive_timeout_into`, and `send_encoded`; each transport receives into the
@@ -139,9 +145,15 @@ its own channel share instead.
 
 `bfuser.linux.LinuxTransport` wraps one owned `LinuxConnection` for the session's
 shareable `Connection` seam as `Connection.Linux`. `receive_into` and
-`receive_timeout_into` deliver a complete frame to the Session's reusable request buffer;
-the Linux reader retains partial frames and unread bytes from combined reads. It copies
-each complete frame into the session's preallocated buffer.
+`receive_timeout_into` set the destination length to the frame length without reducing
+its reusable capacity. If the frame exceeds that capacity, the reader returns `EMSGSIZE`
+and retains the buffered input.
+The session keeps its request buffer initialized at the read size and decodes only the
+returned frame prefix. When one complete frame occupies the buffered bytes at offset zero,
+the Linux reader swaps buffers of the same capacity if the replacement is initialized
+at the read size. The reader releases its lock before decode and dispatch. It copies
+frames that start at a nonzero offset, leave unread bytes, or lack a compatible replacement
+buffer. The reader retains partial frames and compacts unread bytes before another read if needed.
 `send_encoded` hands borrowed `EncodedFrame` parts to
 `LinuxConnection.write_encoded_frame`, which uses the connection's
 init-time pre-allocated `WritevScratch` via `Kernel.writev_with_scratch` instead of
@@ -171,7 +183,7 @@ unmount failures; an external device descriptor is closed after serving. `ServeO
 carries the session outcome and unmount outcome, and `ServeError` identifies the failing
 seam.
 
-Scoped background serving uses Blood 0.0.27 `scope`/`fork` tasks for one real session
+Scoped background serving uses Blood 0.0.29 `scope`/`fork` tasks for one real session
 worker. `Session.with_background` and `Session.with_background_context` run INIT
 synchronously, then execute the serve loop on one scoped worker while the caller body runs
 on the caller's thread. They return `BackgroundResult<T>` with the body value and the
@@ -235,7 +247,7 @@ and reject `n_threads > 1` and `clone_fd` with `ENOTSUP`. The shared-FD backgrou
 serializes receives on one connection read lane and shares its partial-read buffer, while
 replies and notifications write on the separate write lane. The cloned-FD background path
 uses per-worker transport lanes and routes replies back to the reading worker's
-descriptor. Blood 0.0.27 requires shareable state for scoped workers and does not provide
+descriptor. Blood 0.0.29 requires shareable state for scoped workers and does not provide
 detached task handles. An in-body unmount that needs helper fallback defers it to final
 cleanup. Every `Connection` implementation must provide `receive_timeout_into` so a
 background worker can observe a stop request while idle.
@@ -352,7 +364,10 @@ provide {
 ```
 
 The mount-helper handoff and detached watcher reaper use Blood code and
-libc FFI. The package does not link libfuse. `mount` is the session-adapter seam:
+libc FFI. Close and reap cleanup failures report to stderr through `std.sys.Stdio`;
+public helper, mount, and unmount entry points therefore require `std.sys.Stdio` in
+their `needs` and preserve the original errno after reporting cleanup failures.
+The package does not link libfuse. `mount` is the session-adapter seam:
 the session owns INIT and request serving over `Mounted.connection`, while the
 caller retains `Mounted.owner` for unmount and teardown.
 

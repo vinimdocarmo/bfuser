@@ -1105,18 +1105,18 @@ test "background outcomes distinguish waiting, unmounting, self-join, and detach
     let ok = BackgroundStatus { unmount_succeeded: true, connection_ended: true }
     let live = BackgroundStatus { unmount_succeeded: true, connection_ended: false }
     let bad_unmount = BackgroundStatus { unmount_succeeded: false, connection_ended: true }
-    assert background_outcome(1, 2, .OwnedMount, .Join, ok) == .Wait
-    assert background_outcome(2, 2, .OwnedMount, .Join, ok) == .SelfJoin
-    assert background_outcome(2, 2, .OwnedMount, .UnmountAndJoin, ok) == .SelfJoin
-    assert background_outcome(2, 2, .OwnedMount, .Drop, ok) == .SelfDetached
-    assert background_outcome(2, 2, .OwnedMount, .Drop, bad_unmount) == .UnmountFailed
-    assert background_outcome(1, 2, .External, .Join, ok) == .Wait
-    assert background_outcome(1, 2, .External, .UnmountAndJoin, ok) == .Wait
-    assert background_outcome(1, 2, .External, .Drop, ok) == .DetachedExternal
-    assert background_outcome(1, 2, .OwnedMount, .UnmountAndJoin, bad_unmount) == .UnmountFailed
-    assert background_outcome(1, 2, .OwnedMount, .UnmountAndJoin, live) == .DetachedAfterUnmount
-    assert background_outcome(1, 2, .OwnedMount, .UnmountAndJoin, ok) == .UnmountThenWait
-    assert background_outcome(1, 2, .OwnedMount, .Drop, ok) == .UnmountThenWait
+    assert background_outcome(BackgroundCaller { caller_session: 1, session_id: 2 }, .OwnedMount, .Join, ok) == .Wait
+    assert background_outcome(BackgroundCaller { caller_session: 2, session_id: 2 }, .OwnedMount, .Join, ok) == .SelfJoin
+    assert background_outcome(BackgroundCaller { caller_session: 2, session_id: 2 }, .OwnedMount, .UnmountAndJoin, ok) == .SelfJoin
+    assert background_outcome(BackgroundCaller { caller_session: 2, session_id: 2 }, .OwnedMount, .Drop, ok) == .SelfDetached
+    assert background_outcome(BackgroundCaller { caller_session: 2, session_id: 2 }, .OwnedMount, .Drop, bad_unmount) == .UnmountFailed
+    assert background_outcome(BackgroundCaller { caller_session: 1, session_id: 2 }, .External, .Join, ok) == .Wait
+    assert background_outcome(BackgroundCaller { caller_session: 1, session_id: 2 }, .External, .UnmountAndJoin, ok) == .Wait
+    assert background_outcome(BackgroundCaller { caller_session: 1, session_id: 2 }, .External, .Drop, ok) == .DetachedExternal
+    assert background_outcome(BackgroundCaller { caller_session: 1, session_id: 2 }, .OwnedMount, .UnmountAndJoin, bad_unmount) == .UnmountFailed
+    assert background_outcome(BackgroundCaller { caller_session: 1, session_id: 2 }, .OwnedMount, .UnmountAndJoin, live) == .DetachedAfterUnmount
+    assert background_outcome(BackgroundCaller { caller_session: 1, session_id: 2 }, .OwnedMount, .UnmountAndJoin, ok) == .UnmountThenWait
+    assert background_outcome(BackgroundCaller { caller_session: 1, session_id: 2 }, .OwnedMount, .Drop, ok) == .UnmountThenWait
 }
 
 @timeout(ms: 5000)

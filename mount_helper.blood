@@ -190,7 +190,7 @@ priv struct RightsScan {
 }
 
 /// Creates a close-on-exec socket pair for one mount-helper handoff.
-pub fn create_socket_pair() -> SocketPair needs { Native } fails { std.os.Errno } {
+pub fn create_socket_pair() -> SocketPair needs { Native, std.sys.Stdio } fails { std.os.Errno } {
     let pair: SocketPair = SocketPair { child: -1, receive: -1 }
     let created = Native.socketpair(
         std.os.AF_UNIX,
@@ -235,7 +235,7 @@ pub fn spawn_helper(
     options: std.ffi.CStr,
     mountpoint: std.ffi.CStr,
     child_sock: i32,
-) -> i32 needs { Native } fails { std.os.Errno } {
+) -> i32 needs { Native, std.sys.Stdio } fails { std.os.Errno } {
     let spawned = spawn_common(helper, options, mountpoint, child_sock, false)?
     assert spawned.pid > 0
     assert spawned.stdout_fd == -1
@@ -244,7 +244,7 @@ pub fn spawn_helper(
 }
 
 /// Receives the helper's descriptor through SCM_RIGHTS. The result is close-on-exec.
-pub fn receive_fuse_fd(sock: i32) -> i32 needs { Native } fails { std.os.Errno } {
+pub fn receive_fuse_fd(sock: i32) -> i32 needs { Native, std.sys.Stdio } fails { std.os.Errno } {
     if sock < 0 {
         fail std.os.Errno { code: std.os.EBADF }
     }
@@ -263,7 +263,10 @@ pub fn receive_fuse_fd(sock: i32) -> i32 needs { Native } fails { std.os.Errno }
     defer Native.free(block)
     let control = block + RECEIVE_CONTROL_OFFSET
     assert control + control_capacity <= block + RECEIVE_BLOCK_BYTES_MAX
-    prepare_receive_block(block, control, control_capacity, linux)
+    prepare_receive_block(
+        ReceiveBlock { block, control, control_capacity },
+        linux,
+    )
     let flags = if linux {
         MSG_DONTWAIT_LINUX | MSG_CMSG_CLOEXEC_LINUX
     } else {
@@ -323,29 +326,36 @@ priv fn wait_handoff(
     fail std.os.Errno { code: std.os.ETIMEDOUT }
 }
 
-priv fn prepare_receive_block(
+@derive(Copy)
+priv struct ReceiveBlock {
     block: u64,
     control: u64,
     control_capacity: u64,
+}
+
+priv fn prepare_receive_block(
+    layout: ReceiveBlock,
     linux: bool,
 ) -> () needs { Native } {
-    assert block != 0
-    assert control > block
-    assert control_capacity <= RIGHTS_CONTROL_BYTES_MAX
-    let _ = Native.memset(block, 0, RECEIVE_BLOCK_BYTES_MAX)
-    put_u64(block + RECEIVE_IOV_OFFSET, block + RECEIVE_DATA_OFFSET)
-    put_u64(block + RECEIVE_IOV_OFFSET + 8, 1)
-    put_u64(block + 16, block + RECEIVE_IOV_OFFSET)
-    put_u32(block + 24, 1)
-    put_u64(block + 32, control)
+    assert layout.block != 0
+    assert layout.control > layout.block
+    assert layout.control_capacity <= RIGHTS_CONTROL_BYTES_MAX
+    let _ = Native.memset(layout.block, 0, RECEIVE_BLOCK_BYTES_MAX)
+    let iov_at = layout.block + RECEIVE_IOV_OFFSET
+    let data_at = layout.block + RECEIVE_DATA_OFFSET
+    put_u64(U64Write { address: iov_at, value: data_at })
+    put_u64(U64Write { address: iov_at + 8, value: 1 })
+    put_u64(U64Write { address: layout.block + 16, value: iov_at })
+    put_u32(layout.block + 24, 1)
+    put_u64(U64Write { address: layout.block + 32, value: layout.control })
     if linux {
-        put_u64(block + 40, control_capacity)
+        put_u64(U64Write { address: layout.block + 40, value: layout.control_capacity })
     } else {
-        assert control_capacity <= std.u32.MAX.to_u64()
-        put_u32(block + 40, control_capacity.to_u32())
+        assert layout.control_capacity <= std.u32.MAX.to_u64()
+        put_u32(layout.block + 40, layout.control_capacity.to_u32())
     }
     assert RECEIVE_DATA_OFFSET + 1 <= RECEIVE_BLOCK_BYTES_MAX
-    assert RECEIVE_CONTROL_OFFSET + control_capacity <= RECEIVE_DATA_OFFSET
+    assert RECEIVE_CONTROL_OFFSET + layout.control_capacity <= RECEIVE_DATA_OFFSET
 }
 
 priv fn recvmsg_retry(
@@ -382,12 +392,18 @@ priv fn put_u32(address: u64, value: u32) needs { Native } {
     let _ = Native.copy_from(address, bytes.view_of(), 4)
 }
 
-priv fn put_u64(address: u64, value: u64) needs { Native } {
-    assert address != 0
+@derive(Copy)
+priv struct U64Write {
+    address: u64,
+    value: u64,
+}
+
+priv fn put_u64(write: U64Write) needs { Native } {
+    assert write.address != 0
     let bytes = std.bytes.Bytes.with_capacity(8)
-    bytes.push_u64_le(value)
+    bytes.push_u64_le(write.value)
     assert bytes.len() == 8
-    let _ = Native.copy_from(address, bytes.view_of(), 8)
+    let _ = Native.copy_from(write.address, bytes.view_of(), 8)
 }
 
 priv fn get_u32(address: u64) -> u32 needs { Native } {
@@ -422,7 +438,7 @@ priv fn parse_rights(
     control: [u8],
     length: u64,
     flags: u32,
-) -> i32 needs { Native } fails { std.os.Errno } {
+) -> i32 needs { Native, std.sys.Stdio } fails { std.os.Errno } {
     assert control.len() <= RIGHTS_CONTROL_BYTES_MAX
     if length > control.len() {
         fail std.os.Errno { code: bad_message() }
@@ -433,26 +449,34 @@ priv fn parse_rights(
     fd
 }
 
+@derive(Copy)
+priv struct RightsPlatform {
+    linux: bool,
+    header_size: u64,
+    alignment: u64,
+    socket_level: u32,
+    truncated_flag: u32,
+}
+
+priv fn rights_platform() -> RightsPlatform {
+    let linux = std.os.linux()
+    RightsPlatform {
+        linux,
+        header_size: if linux { 16 } else { 12 },
+        alignment: if linux { 8 } else { 4 },
+        socket_level: if linux { SOCKET_LEVEL_LINUX } else { SOCKET_LEVEL_DARWIN },
+        truncated_flag: if linux { MSG_CTRUNC_LINUX } else { MSG_CTRUNC_DARWIN },
+    }
+}
+
 priv fn parse_rights_headers(
     control: [u8],
     length: u64,
     flags: u32,
-) -> i32 needs { Native } fails { std.os.Errno } {
+) -> i32 needs { Native, std.sys.Stdio } fails { std.os.Errno } {
     assert control.len() <= RIGHTS_CONTROL_BYTES_MAX
     assert length <= control.len()
-    let linux = std.os.linux()
-    let header_size: u64 = if linux { 16 } else { 12 }
-    let alignment: u64 = if linux { 8 } else { 4 }
-    let socket_level: u32 = if linux {
-        SOCKET_LEVEL_LINUX
-    } else {
-        SOCKET_LEVEL_DARWIN
-    }
-    let truncated_flag: u32 = if linux {
-        MSG_CTRUNC_LINUX
-    } else {
-        MSG_CTRUNC_DARWIN
-    }
+    let platform = rights_platform()
     let scan = RightsScan { first_fd: -1, descriptor_count: 0, error_code: 0 }
     let offset: u64 = 0
     for _ in 0..CONTROL_HEADERS_MAX {
@@ -460,18 +484,15 @@ priv fn parse_rights_headers(
             break
         }
         let remaining = length - offset
-        if remaining < header_size {
+        if remaining < platform.header_size {
             break
         }
         assert offset < control.len()
-        assert remaining >= header_size
+        assert remaining >= platform.header_size
         let next_offset = scan_control_header(
             control,
-            offset,
-            remaining,
-            header_size,
-            alignment,
-            socket_level,
+            platform,
+            RightsHeaderWindow { offset, remaining },
             mut scan,
         )
         if next_offset == 0 {
@@ -481,42 +502,47 @@ priv fn parse_rights_headers(
         assert offset <= RIGHTS_CONTROL_BYTES_MAX + 8
     }
     assert scan.descriptor_count <= RIGHTS_DESCRIPTORS_MAX
-    finish_rights_scan(mut scan, flags, truncated_flag, linux)?
+    finish_rights_scan(mut scan, flags, platform.truncated_flag, platform.linux)?
+}
+
+@derive(Copy)
+priv struct RightsHeaderWindow {
+    offset: u64,
+    remaining: u64,
 }
 
 priv fn scan_control_header(
     control: [u8],
-    offset: u64,
-    remaining: u64,
-    header_size: u64,
-    alignment: u64,
-    socket_level: u32,
+    platform: RightsPlatform,
+    window: RightsHeaderWindow,
     mut scan: RightsScan,
-) -> u64 needs { Native } {
-    assert offset < control.len()
-    assert remaining >= header_size
-    assert header_size >= 12
-    let linux = std.os.linux()
-    let raw_size = if linux {
-        std.bytes.load_u64_le(control, offset)
+) -> u64 needs { Native, std.sys.Stdio } {
+    assert window.offset < control.len()
+    assert window.remaining >= platform.header_size
+    assert platform.header_size >= 12
+    let raw_size = if platform.linux {
+        std.bytes.load_u64_le(control, window.offset)
     } else {
-        std.bytes.load_u32_le(control, offset).to_u64()
+        std.bytes.load_u32_le(control, window.offset).to_u64()
     }
-    if raw_size < header_size {
+    if raw_size < platform.header_size {
         scan.error_code = bad_message()
         return 0
     }
-    let header_available = std.num.min(raw_size, remaining)
-    assert header_available >= header_size
-    let kind_offset = if linux { offset + 8 } else { offset + 4 }
-    assert kind_offset + 8 <= offset + header_available
+    let header_available = std.num.min(raw_size, window.remaining)
+    assert header_available >= platform.header_size
+    let kind_offset = if platform.linux { window.offset + 8 } else { window.offset + 4 }
+    assert kind_offset + 8 <= window.offset + header_available
     let kind = std.bytes.load_u32_le(control, kind_offset)
     let kind_type = std.bytes.load_u32_le(control, kind_offset + 4)
-    if kind == socket_level {
+    if kind == platform.socket_level {
         if kind_type == SCM_RIGHTS_TYPE {
-            let payload_bytes = header_available - header_size
-            let payload_offset = offset + header_size
-            let payload = parse_rights_payload(control, payload_offset, payload_bytes)
+            let payload_bytes = header_available - platform.header_size
+            let payload_offset = window.offset + platform.header_size
+            let payload = parse_rights_payload(
+                control,
+                RightsPayload { offset: payload_offset, bytes: payload_bytes },
+            )
             if payload.error_code != 0 {
                 scan.error_code = payload.error_code
             }
@@ -531,33 +557,40 @@ priv fn scan_control_header(
             assert scan.descriptor_count <= RIGHTS_DESCRIPTORS_MAX
         }
     }
-    if raw_size > remaining {
+    if raw_size > window.remaining {
         scan.error_code = bad_message()
-        return offset + remaining + 1
+        return window.offset + window.remaining + 1
     }
-    let step = align_control_size(raw_size, alignment)
-    assert step >= header_size
-    let next_offset = offset + step
-    assert next_offset > offset
+    let step = align_control_size(
+        ControlSize { size: raw_size, alignment: platform.alignment },
+    )
+    assert step >= platform.header_size
+    let next_offset = window.offset + step
+    assert next_offset > window.offset
     next_offset
+}
+
+@derive(Copy)
+priv struct RightsPayload {
+    offset: u64,
+    bytes: u64,
 }
 
 priv fn parse_rights_payload(
     control: [u8],
-    payload_offset: u64,
-    payload_bytes: u64,
-) -> RightsScan needs { Native } {
+    payload: RightsPayload,
+) -> RightsScan needs { Native, std.sys.Stdio } {
     assert control.len() <= RIGHTS_CONTROL_BYTES_MAX
-    assert payload_offset <= control.len()
-    assert payload_bytes <= control.len() - payload_offset
+    assert payload.offset <= control.len()
+    assert payload.bytes <= control.len() - payload.offset
     let scan = RightsScan { first_fd: -1, descriptor_count: 0, error_code: 0 }
-    if payload_bytes < 4 {
+    if payload.bytes < 4 {
         scan.error_code = bad_message()
     }
-    if payload_bytes % 4 != 0 {
+    if payload.bytes % 4 != 0 {
         scan.error_code = bad_message()
     }
-    let descriptor_total = payload_bytes / 4
+    let descriptor_total = payload.bytes / 4
     if descriptor_total > RIGHTS_DESCRIPTORS_MAX {
         scan.error_code = bad_message()
     }
@@ -567,7 +600,7 @@ priv fn parse_rights_payload(
         if index >= bounded_total {
             break
         }
-        let offset = payload_offset + index * 4
+        let offset = payload.offset + index * 4
         assert offset + 4 <= control.len()
         let raw_fd = std.bytes.load_u32_le(control, offset)
         if raw_fd.to_u64() > std.i32.MAX.to_u64() {
@@ -587,12 +620,19 @@ priv fn parse_rights_payload(
     scan
 }
 
-priv fn align_control_size(size: u64, alignment: u64) -> u64 {
-    assert size >= 12
-    assert alignment >= 4
-    let mask = alignment - 1
-    let rounded = ((size + mask) / alignment) * alignment
-    assert rounded >= size
+@derive(Copy)
+priv struct ControlSize {
+    size: u64,
+    alignment: u64,
+}
+
+priv fn align_control_size(control_size: ControlSize) -> u64 {
+    assert control_size.size >= 12
+    assert control_size.alignment >= 4
+    let mask = control_size.alignment - 1
+    let rounded = ((control_size.size + mask) / control_size.alignment)
+        * control_size.alignment
+    assert rounded >= control_size.size
     assert rounded <= RIGHTS_CONTROL_BYTES_MAX
     rounded
 }
@@ -602,7 +642,7 @@ priv fn finish_rights_scan(
     flags: u32,
     truncated_flag: u32,
     linux: bool,
-) -> i32 needs { Native } fails { std.os.Errno } {
+) -> i32 needs { Native, std.sys.Stdio } fails { std.os.Errno } {
     assert scan.first_fd >= -1
     assert scan.descriptor_count <= RIGHTS_DESCRIPTORS_MAX
     if (flags & truncated_flag) != 0 {
@@ -644,7 +684,7 @@ priv fn finish_rights_scan(
     scan.first_fd
 }
 
-priv fn make_pipe() -> PipePair needs { Native } fails { std.os.Errno } {
+priv fn make_pipe() -> PipePair needs { Native, std.sys.Stdio } fails { std.os.Errno } {
     let pair = PipePair { read: -1, write: -1 }
     if std.os.linux() {
         let created = Native.pipe2(mut pair, std.os.O_CLOEXEC)?
@@ -767,19 +807,24 @@ priv fn environment_entry_count(
     fail std.os.Errno { code: ARGUMENT_LIST_TOO_LONG_ERROR }
 }
 
-priv fn copy_environment_entries(
+@derive(Copy)
+priv struct EnvironmentCopy {
     envp: u64,
     env_base: u64,
     entry_count: u64,
+}
+
+priv fn copy_environment_entries(
+    copy: EnvironmentCopy,
 ) -> u64 needs { Native } fails { std.os.Errno } {
-    assert envp != 0
-    assert entry_count <= ENVIRONMENT_ENTRIES_MAX
+    assert copy.envp != 0
+    assert copy.entry_count <= ENVIRONMENT_ENTRIES_MAX
     let out_index: u64 = 0
     let terminated = for index in 0..ENVIRONMENT_ENTRIES_MAX {
-        if env_base == 0 {
+        if copy.env_base == 0 {
             break true
         }
-        let address = get_u64(env_base + index * 8)
+        let address = get_u64(copy.env_base + index * 8)
         if address == 0 {
             break true
         }
@@ -789,20 +834,20 @@ priv fn copy_environment_entries(
             COMMFD_PREFIX_BYTES,
         )
         if filtered != 0 {
-            if out_index >= entry_count {
+            if out_index >= copy.entry_count {
                 fail std.os.Errno { code: ARGUMENT_LIST_TOO_LONG_ERROR }
             }
-            put_u64(envp + out_index * 8, address)
+            put_u64(U64Write { address: copy.envp + out_index * 8, value: address })
             out_index += 1
         }
-        assert out_index <= entry_count
+        assert out_index <= copy.entry_count
     } else {
         false
     };
     if !terminated {
         fail std.os.Errno { code: ARGUMENT_LIST_TOO_LONG_ERROR }
     }
-    assert out_index <= entry_count
+    assert out_index <= copy.entry_count
     out_index
 }
 
@@ -829,10 +874,12 @@ priv fn build_environment(
     errdefer Native.free(comm)
     let _ = Native.memset(comm, 0, comm_text.len() + 1)
     let _ = Native.copy_from(comm, comm_text.view_of(), comm_text.len())
-    let copied = copy_environment_entries(envp, env_base, entry_count)?
+    let copied = copy_environment_entries(
+        EnvironmentCopy { envp, env_base, entry_count },
+    )?
     assert copied <= entry_count
-    put_u64(envp + copied * 8, comm)
-    put_u64(envp + (copied + 1) * 8, 0)
+    put_u64(U64Write { address: envp + copied * 8, value: comm })
+    put_u64(U64Write { address: envp + (copied + 1) * 8, value: 0 })
     let environment = SpawnEnvironment { envp, comm }
     assert environment.envp != 0
     assert environment.comm != 0
@@ -851,20 +898,20 @@ priv fn build_arguments(
         fail std.os.Errno { code: std.os.ENOMEM }
     }
     let argc: u64 = 0
-    put_u64(argv, helper.as_ptr())
+    put_u64(U64Write { address: argv, value: helper.as_ptr() })
     argc = 1
     if options.len() != 0 {
-        put_u64(argv + argc * 8, c"-o".as_ptr())
+        put_u64(U64Write { address: argv + argc * 8, value: c"-o".as_ptr() })
         argc += 1
-        put_u64(argv + argc * 8, options.as_ptr())
+        put_u64(U64Write { address: argv + argc * 8, value: options.as_ptr() })
         argc += 1
     }
-    put_u64(argv + argc * 8, c"--".as_ptr())
+    put_u64(U64Write { address: argv + argc * 8, value: c"--".as_ptr() })
     argc += 1
-    put_u64(argv + argc * 8, mountpoint.as_ptr())
+    put_u64(U64Write { address: argv + argc * 8, value: mountpoint.as_ptr() })
     argc += 1
     assert argc + 1 <= ARGUMENT_POINTERS_MAX
-    put_u64(argv + argc * 8, 0)
+    put_u64(U64Write { address: argv + argc * 8, value: 0 })
     argc += 1
     assert argc <= ARGUMENT_POINTERS_MAX
     argv
@@ -876,7 +923,7 @@ priv fn spawn_common(
     mountpoint: std.ffi.CStr,
     child_sock: i32,
     captured: bool,
-) -> SpawnedHelper needs { Native } fails { std.os.Errno } {
+) -> SpawnedHelper needs { Native, std.sys.Stdio } fails { std.os.Errno } {
     validate_spawn_inputs(helper, mountpoint, child_sock)?
     let stdout = PipePair { read: -1, write: -1 }
     let stderr = PipePair { read: -1, write: -1 }
@@ -1007,13 +1054,19 @@ priv fn wait_child_bounded(
     fail std.os.Errno { code: std.os.ETIMEDOUT }
 }
 
-/// Closes a raw descriptor without surfacing close errors during cleanup.
-pub fn close_fd(fd: i32) needs { Native } {
+/// Closes a raw descriptor once and reports any close failure to stderr.
+pub fn close_fd(fd: i32) needs { Native, std.sys.Stdio } {
     if fd < 0 {
         return
     }
     // Retrying close can close a reused descriptor, and cannot restore ownership.
-    let _ = Native.close(fd) catch { std.os.Errno { .. } => -1 };
+    let closed = Native.close(fd) catch {
+        std.os.Errno { code } => {
+            std.sys.Stdio.eprintln("bfuser: close of fd $fd failed (errno $code)")
+            return
+        },
+    };
+    assert closed == 0
 }
 
 /// Creates the socket pair, spawns the helper, and closes the parent's child endpoint.
@@ -1022,7 +1075,7 @@ pub fn start_helper(
     helper: std.ffi.CStr,
     options: std.ffi.CStr,
     mountpoint: std.ffi.CStr,
-) -> PendingHelper needs { Native } fails { std.os.Errno } {
+) -> PendingHelper needs { Native, std.sys.Stdio } fails { std.os.Errno } {
     let started = start_helper_common(helper, options, mountpoint, false)?
     PendingHelper { receive_sock: started.receive_sock, helper_pid: started.helper_pid }
 }
@@ -1035,7 +1088,7 @@ pub fn handshake(
     helper: std.ffi.CStr,
     options: std.ffi.CStr,
     mountpoint: std.ffi.CStr,
-) -> Handoff needs { Native } fails { std.os.Errno } {
+) -> Handoff needs { Native, std.sys.Stdio } fails { std.os.Errno } {
     let pending = start_helper(helper, options, mountpoint)?
     let received: Result<i32, std.os.Errno> = try { receive_fuse_fd(pending.receive_sock)? }
     close_fd(pending.receive_sock)
@@ -1064,7 +1117,7 @@ pub fn start_captured_helper(
     helper: std.ffi.CStr,
     options: std.ffi.CStr,
     mountpoint: std.ffi.CStr,
-) -> CapturedHelper needs { Native } fails { std.os.Errno } {
+) -> CapturedHelper needs { Native, std.sys.Stdio } fails { std.os.Errno } {
     start_helper_common(helper, options, mountpoint, true)?
 }
 
@@ -1073,7 +1126,7 @@ priv fn start_helper_common(
     options: std.ffi.CStr,
     mountpoint: std.ffi.CStr,
     captured: bool,
-) -> CapturedHelper needs { Native } fails { std.os.Errno } {
+) -> CapturedHelper needs { Native, std.sys.Stdio } fails { std.os.Errno } {
     let pair = create_socket_pair()?
     defer close_fd(pair.child)
     errdefer close_fd(pair.receive)
@@ -1128,7 +1181,7 @@ pub fn finish_captured(
     pid: i32,
     stdout_fd: i32,
     stderr_fd: i32,
-) -> HelperOutput needs { Native } fails { std.os.Errno } {
+) -> HelperOutput needs { Native, std.sys.Stdio } fails { std.os.Errno } {
     if pid <= 0 {
         fail std.os.Errno { code: std.os.EINVAL }
     }
@@ -1320,14 +1373,28 @@ priv fn terminate_child(pid: i32) -> () needs { Native } fails { std.os.Errno } 
     let _ = wait_child_bounded(mut child, CHILD_KILL_WAIT_TURNS_MAX)?
 }
 
-priv fn cleanup_child(pid: i32) -> () needs { Native } {
-    terminate_child(pid) catch {
+priv fn cleanup_child(pid: i32) -> () needs { Native, std.sys.Stdio } {
+    let terminated = try terminate_child(pid)
+    let .Err(error) = terminated else { return };
+    if error.code == std.os.ECHILD {
+        return
+    }
+
+    // A child stuck in the kernel can outlive the bounded synchronous wait.
+    let thread = create_reaper(pid) catch {
         std.os.Errno { code } => {
-            if code != std.os.ECHILD {
-                // A child stuck in the kernel can outlive the bounded synchronous wait.
-                // Transfer reaping when possible; the original operation's errno wins.
-                let _ = start_reaper(pid) catch { std.os.Errno { .. } => return };
-            }
+            let cleanup = "bfuser: mount helper $pid cleanup failed (errno ${error.code})"
+            std.sys.Stdio.eprintln(
+                "$cleanup; fallback reaper creation failed (errno $code)",
+            )
+            return
+        },
+    };
+    detach_reaper(thread) catch {
+        std.os.Errno { code } => {
+            std.sys.Stdio.eprintln(
+                "bfuser: mount helper $pid fallback reaper detach failed (errno $code)",
+            )
         },
     };
 }
@@ -1354,14 +1421,9 @@ priv fn detach_reaper(thread: u64) -> () needs { Native } fails { std.os.Errno }
     }
 }
 
-priv fn start_reaper(pid: i32) -> () needs { Native } fails { std.os.Errno } {
-    let thread = create_reaper(pid)?
-    detach_reaper(thread)?
-}
-
 /// Reaps a helper after the caller has closed the AutoUnmount handoff socket.
 /// If the thread cannot start, allow a bounded grace period before terminating the child.
-pub fn reap_async(pid: i32) -> () needs { Native } fails { std.os.Errno } {
+pub fn reap_async(pid: i32) -> () needs { Native, std.sys.Stdio } fails { std.os.Errno } {
     if pid <= 0 {
         fail std.os.Errno { code: std.os.EINVAL }
     }

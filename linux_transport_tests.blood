@@ -1026,9 +1026,12 @@ test "session run performs sync INIT and reply through the Linux transport layer
     defer Shared.release_mutex(move state)
     transport_push_read(state, .Chunk(transport_init_frame(400)))
     transport_push_read(state, .Eof)
-    let session = bfuser.session.Session.new(60)
+    let limits = bfuser.filesystem.SessionLimits { request_bytes_max: 4096 }
+    let session = bfuser.session.Session.new_with_limits(60, limits)?
     defer bfuser.session.Session.release(session)
-    let transport = LinuxTransport.new(LinuxConnection.from_external_fd_with_limit(46, 4096))
+    let transport = LinuxTransport.new(
+        LinuxConnection.from_external_fd_with_limit(46, limits.request_bytes_max),
+    )
     let session_result: Result<bfuser.session.SessionOutcome, bfuser.session.SessionFailure> = provide {
         Kernel.TransportFake(Shared.share(state)),
         bfuser.session.SyncFilesystem.Default,

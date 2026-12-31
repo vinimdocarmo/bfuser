@@ -353,7 +353,10 @@ priv fn fake_config(move options: Vec<MountOption>, acl: SessionAcl) -> Config {
     }
 }
 
-fn mount_error(path: str, config: Config) -> Option<bfuser.errno.Errno> needs { Kernel } {
+fn mount_error(
+    path: str,
+    config: Config,
+) -> Option<bfuser.errno.Errno> needs { Kernel, std.sys.Stdio } {
     let outcome = try mount_direct(path, config)
     match move outcome {
         .Ok(mounted) => {
@@ -370,7 +373,9 @@ fn mount_error(path: str, config: Config) -> Option<bfuser.errno.Errno> needs { 
     }
 }
 
-fn clone_fd_error(connection: LinuxConnection) -> Option<bfuser.errno.Errno> needs { Kernel } {
+fn clone_fd_error(
+    connection: LinuxConnection,
+) -> Option<bfuser.errno.Errno> needs { Kernel, std.sys.Stdio } {
     let outcome = try connection.clone_fd()
     match move outcome {
         .Ok(cloned) => {
@@ -481,6 +486,39 @@ test "connection preserves caller capacity and buffered bytes across EMSGSIZE" {
         FakeCall.Read { fd: 6, max: 120 },
         FakeCall.Close { fd: 6 },
     ]
+}
+
+test "connection preserves reader capacity and delivered bytes across shared receives" {
+    let state = Shared.new_mutex(FakeState {})
+    defer Shared.release_mutex(move state)
+    let first = fake_request_frame([1])
+    let second = fake_request_frame([2, 3])
+    let last = fake_request_frame(Vec.zeroed_u8(128 - FUSE_IN_HEADER_BYTES))
+    push_read(state, .Chunk(first.clone()))
+    push_read(state, .Chunk(second.clone()))
+    push_read(state, .Chunk(last.clone()))
+    provide { Kernel.Fake(Shared.share(state)) } {
+        let connection = LinuxConnection.from_external_fd_with_limit(6, 128)
+        defer LinuxConnection.close(move connection)
+        let shared = connection.share()
+        defer LinuxConnection.close(move shared)
+        let small: Vec<u8> = Vec.with_capacity(64)
+        let small_capacity = small.cap()
+        assert connection.read_request_into(mut small)? == .Request(first.len())
+        assert small == first
+        assert small.cap() == small_capacity
+
+        let destination = Vec.zeroed_u8(128)
+        let destination_capacity = destination.cap()
+        assert shared.read_request_into(mut destination)? == .Request(second.len())
+        assert destination == second
+        assert destination.cap() == destination_capacity
+
+        let next: Vec<u8> = Vec.with_capacity(128)
+        assert connection.read_request_into(mut next)? == .Request(last.len())
+        assert next == last
+        assert destination == second
+    }
 }
 
 test "connection retries transient read errors and reports EOF and disconnect" {
@@ -652,7 +690,7 @@ test "connection liveness retries EINTR and distinguishes POLLERR from a live de
 test "connection clone uses FUSE_DEV_IOC_CLONE and closes a failed clone" {
     let state = Shared.new_mutex(FakeState { next_fd: 11 })
     defer Shared.release_mutex(move state)
-    provide { Kernel.Fake(Shared.share(state)) } {
+    provide { Kernel.Fake(Shared.share(state)), std.sys.Stdio.Null } {
         let original = LinuxConnection.from_external_fd_with_limit(10, 128)
         defer LinuxConnection.close(move original)
         let cloned = original.clone_fd()?
@@ -724,7 +762,7 @@ test "direct mount builds kernel options flags source and ACL" {
     let config = fake_config(options, .All)
     let state = Shared.new_mutex(FakeState { next_fd: 10, fstat_mode: 0o40755, uid: 1000, gid: 2000 })
     defer Shared.release_mutex(move state)
-    provide { Kernel.Fake(Shared.share(state)) } {
+    provide { Kernel.Fake(Shared.share(state)), std.sys.Stdio.Null } {
         let result = mount_direct("/mnt/test", config)?
         match result {
             .Mounted { connection, owner } => {
@@ -765,7 +803,7 @@ test "direct mount defaults to nodev nosuid owner ACL and /dev/fuse source" {
     let config = fake_config([], .Owner)
     let state = Shared.new_mutex(FakeState { next_fd: 10, fstat_mode: 0o40700, uid: 12, gid: 34 })
     defer Shared.release_mutex(move state)
-    provide { Kernel.Fake(Shared.share(state)) } {
+    provide { Kernel.Fake(Shared.share(state)), std.sys.Stdio.Null } {
         let result = mount_direct("/mnt/default", config)?
         match result {
             .Mounted { connection, owner } => {
@@ -794,7 +832,7 @@ test "direct mount subtype supplies source and root-and-owner mounts allow_other
     let config = fake_config(options, .RootAndOwner)
     let state = Shared.new_mutex(FakeState { next_fd: 10 })
     defer Shared.release_mutex(move state)
-    provide { Kernel.Fake(Shared.share(state)) } {
+    provide { Kernel.Fake(Shared.share(state)), std.sys.Stdio.Null } {
         let result = mount_direct("/mnt/sub", config)?
         match result {
             .Mounted { connection, owner } => {
@@ -818,7 +856,7 @@ test "direct mount subtype supplies source and root-and-owner mounts allow_other
 test "mount validation and AutoUnmount fallback happen before syscalls" {
     let state = Shared.new_mutex(FakeState {})
     defer Shared.release_mutex(move state)
-    provide { Kernel.Fake(Shared.share(state)) } {
+    provide { Kernel.Fake(Shared.share(state)), std.sys.Stdio.Null } {
         let conflict_options: Vec<MountOption> = []
         conflict_options.push(.Suid)
         conflict_options.push(.NoSuid)
@@ -849,17 +887,23 @@ test "direct mount failure paths close opened descriptors" {
     let open_state = Shared.new_mutex(FakeState {})
     defer Shared.release_mutex(move open_state)
     push_open(open_state, bfuser.errno.Errno.ENOENT.code())
-    provide { Kernel.Fake(Shared.share(open_state)) } {
+    provide { Kernel.Fake(Shared.share(open_state)), std.sys.Stdio.Null } {
         assert mount_error("/missing", fake_config([], .Owner)) == .Some(bfuser.errno.Errno.ENOENT)
     }
     let open_calls = fake_calls(open_state)
     assert open_calls.len() == 1
     assert open_calls[0] == FakeCall.Open { path: "/missing", flags: O_RDONLY | O_CLOEXEC, mode: 0 }
 
-    let stat_state = Shared.new_mutex(FakeState { fstat_errno: bfuser.errno.Errno.EACCES.code() })
+    let close_errno = std.os.EIO
+    let stat_state = Shared.new_mutex(FakeState {
+        fstat_errno: bfuser.errno.Errno.EACCES.code(),
+        close_errno,
+    })
     defer Shared.release_mutex(move stat_state)
-    provide { Kernel.Fake(Shared.share(stat_state)) } {
+    provide { Kernel.Fake(Shared.share(stat_state)), std.sys.Stdio.Capture } {
         assert mount_error("/mnt", fake_config([], .Owner)) == .Some(bfuser.errno.Errno.EACCES)
+        let diagnostic = std.sys.Stdio.Capture.stderr_text()?
+        assert diagnostic == "bfuser: close of fd 10 failed (errno $close_errno)\n"
     }
     let stat_calls = fake_calls(stat_state)
     assert stat_calls.len() == 3
@@ -869,7 +913,7 @@ test "direct mount failure paths close opened descriptors" {
     defer Shared.release_mutex(move device_state)
     push_open(device_state, 0)
     push_open(device_state, bfuser.errno.Errno.EACCES.code())
-    provide { Kernel.Fake(Shared.share(device_state)) } {
+    provide { Kernel.Fake(Shared.share(device_state)), std.sys.Stdio.Null } {
         assert mount_error("/mnt", fake_config([], .Owner)) == .Some(bfuser.errno.Errno.EACCES)
     }
     let device_calls = fake_calls(device_state)
@@ -879,7 +923,7 @@ test "direct mount failure paths close opened descriptors" {
 
     let conflict_state = Shared.new_mutex(FakeState { next_fd: 1 })
     defer Shared.release_mutex(move conflict_state)
-    provide { Kernel.Fake(Shared.share(conflict_state)) } {
+    provide { Kernel.Fake(Shared.share(conflict_state)), std.sys.Stdio.Null } {
         assert mount_error("/mnt", fake_config([], .Owner)) == .Some(bfuser.errno.Errno.EIO)
     }
     let conflict_calls = fake_calls(conflict_state)
@@ -891,7 +935,7 @@ test "direct mount failure paths close opened descriptors" {
 test "direct mount EPERM falls back and other mount errors close the device" {
     let denied_state = Shared.new_mutex(FakeState { mount_errno: bfuser.errno.Errno.EPERM.code() })
     defer Shared.release_mutex(move denied_state)
-    provide { Kernel.Fake(Shared.share(denied_state)) } {
+    provide { Kernel.Fake(Shared.share(denied_state)), std.sys.Stdio.Null } {
         let result = mount_direct("/mnt/denied", fake_config([], .Owner))?
         match result {
             .Fallback(reason) => assert reason == .PermissionDenied,
@@ -915,7 +959,7 @@ test "direct mount EPERM falls back and other mount errors close the device" {
 
     let broken_state = Shared.new_mutex(FakeState { mount_errno: bfuser.errno.Errno.EIO.code() })
     defer Shared.release_mutex(move broken_state)
-    provide { Kernel.Fake(Shared.share(broken_state)) } {
+    provide { Kernel.Fake(Shared.share(broken_state)), std.sys.Stdio.Null } {
         assert mount_error("/mnt/broken", fake_config([], .Owner)) == .Some(bfuser.errno.Errno.EIO)
     }
     let broken_calls = fake_calls(broken_state)
@@ -927,7 +971,7 @@ test "unmount skips the syscall when the connection is dead" {
     let state = Shared.new_mutex(FakeState {})
     defer Shared.release_mutex(move state)
     push_poll(state, .Events(std.os.POLLERR))
-    provide { Kernel.Fake(Shared.share(state)) } {
+    provide { Kernel.Fake(Shared.share(state)), std.sys.Stdio.Null } {
         let result = mount_direct("/mnt/dead", fake_config([], .Owner))?
         match result {
             .Mounted { connection, owner } => {
@@ -958,7 +1002,7 @@ test "unmount EPERM requires a helper and leaves the mount retryable" {
     defer Shared.release_mutex(move state)
     push_umount2(state, bfuser.errno.Errno.EPERM.code())
     push_umount2(state, 0)
-    provide { Kernel.Fake(Shared.share(state)) } {
+    provide { Kernel.Fake(Shared.share(state)), std.sys.Stdio.Null } {
         let result = mount_direct("/mnt/helper", fake_config([], .Owner))?
         match result {
             .Mounted { connection, owner } => {
@@ -985,7 +1029,7 @@ test "unmount other errors preserve attachment for a later retry" {
     defer Shared.release_mutex(move state)
     push_umount2(state, bfuser.errno.Errno.EBUSY.code())
     push_umount2(state, 0)
-    provide { Kernel.Fake(Shared.share(state)) } {
+    provide { Kernel.Fake(Shared.share(state)), std.sys.Stdio.Null } {
         let result = mount_direct("/mnt/retry", fake_config([], .Owner))?
         match result {
             .Mounted { connection, owner } => {
@@ -1008,7 +1052,7 @@ test "unmount other errors preserve attachment for a later retry" {
 test "helper unmount can mark the direct mount owner detached" {
     let state = Shared.new_mutex(FakeState {})
     defer Shared.release_mutex(move state)
-    provide { Kernel.Fake(Shared.share(state)) } {
+    provide { Kernel.Fake(Shared.share(state)), std.sys.Stdio.Null } {
         let result = mount_direct("/mnt/record", fake_config([], .Owner))?
         match result {
             .Mounted { connection, owner } => {
@@ -1096,7 +1140,7 @@ test "unmount keeps the mount attached when liveness poll fails" {
     defer Shared.release_mutex(move state)
     push_poll(state, .Err(bfuser.errno.Errno.EBADF.code()))
     push_poll(state, .Events(0))
-    provide { Kernel.Fake(Shared.share(state)) } {
+    provide { Kernel.Fake(Shared.share(state)), std.sys.Stdio.Null } {
         let result = mount_direct("/mnt/poll-retry", fake_config([], .Owner))?
         match result {
             .Mounted { connection, owner } => {
@@ -1250,6 +1294,7 @@ priv layer Kernel.AdapterBudget(
 priv fn adapter_hot_path_no_alloc(
     mut connection: LinuxConnection,
     mut destination: Vec<u8>,
+    mut storage: Vec<u8>,
     frame: bfuser.protocol.EncodedFrame,
 ) -> bool needs { Kernel } fails { bfuser.errno.Errno } {
     let first = connection.read_request_into(mut destination)?
@@ -1269,6 +1314,10 @@ priv fn adapter_hot_path_no_alloc(
     }
     if destination.len() != second_len { return false }
     if second_len < FUSE_IN_HEADER_BYTES { return false }
+    let third = receive_request(connection, .None, .Keep, mut storage)?
+    if third != .Some(.Request(FUSE_IN_HEADER_BYTES + 8)) { return false }
+    if storage.len() != 128 { return false }
+    if storage[FUSE_IN_HEADER_BYTES] != 8 { return false }
     let written = connection.write_encoded_frame(frame)?
     if written != frame.total_len.to_u64() { return false }
     true
@@ -1277,9 +1326,11 @@ priv fn adapter_hot_path_no_alloc(
 test "Linux adapter read framing and encoded write allocate nothing after init" {
     let first = fake_request_frame([1, 2, 3])
     let second = fake_request_frame([9])
+    let third = fake_request_frame([8, 0, 0, 0, 0, 0, 0, 0])
     let input: Vec<u8> = []
     input.push_bytes(first.view_of())
     input.push_bytes(second.view_of())
+    input.push_bytes(third.view_of())
     let state = Shared.new_mutex(AdapterBudgetKernelState {
         input,
         offset: 0u64,
@@ -1292,6 +1343,7 @@ test "Linux adapter read framing and encoded write allocate nothing after init" 
         let connection = LinuxConnection.from_external_fd_with_limit(21, 128)
         defer LinuxConnection.close(move connection)
         let destination = Vec.with_capacity(128)
+        let storage = Vec.zeroed_u8(128)
         let encode_scratch = bfuser.protocol.EncodeScratch.new()
         let frame = bfuser.protocol.encode_response_scratch(
             mut encode_scratch,
@@ -1299,7 +1351,7 @@ test "Linux adapter read framing and encoded write allocate nothing after init" 
             .Empty,
         )?
         let before = std.perf.heap_allocs()
-        let ok = adapter_hot_path_no_alloc(mut connection, mut destination, frame)?
+        let ok = adapter_hot_path_no_alloc(mut connection, mut destination, mut storage, frame)?
         let after = std.perf.heap_allocs()
         assert ok
         assert after == before

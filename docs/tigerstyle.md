@@ -1,9 +1,9 @@
-# TigerStyle for bfuser (Blood v0.0.27)
+# TigerStyle for bfuser (Blood v0.0.29)
 
 This is the repo-level TigerStyle reference for the `bfuser` library core and its narrow
 native bridge. It is a faithful translation of TigerBeetle's
 [TIGER_STYLE.md](https://github.com/tigerbeetle/tigerbeetle/blob/main/docs/TIGER_STYLE.md)
-to Blood v0.0.27: the rules come from TigerBeetle's Safety, Performance, and Developer
+to Blood v0.0.29: the rules come from TigerBeetle's Safety, Performance, and Developer
 Experience guidelines, translated to Blood idioms, with no extra project-specific rules
 invented.
 
@@ -434,7 +434,7 @@ times. For foundational infrastructure, the cost of any dependency is amplified 
 the stack.
 
 For bfuser, the Blood toolchain and the narrow `native/linux_writev.c` bridge are the only
-native surface; the bridge exists solely because Blood v0.0.27 cannot pass a `[[u8]]` slice
+native surface; the bridge exists solely because Blood v0.0.29 cannot pass a `[[u8]]` slice
 to an extern service from package code and cannot take the address of a slice without
 `std.Unsafe`. Keep it narrow and dependency-free; do not add third-party Blood packages or
 system libraries.
@@ -459,7 +459,9 @@ it runs everywhere the repository does; do not add tooling dependencies casually
 `scripts/check-tigerstyle.py` is the lightweight mechanical gate for the enforceable
 TigerStyle rules. It defaults to the root non-test library `.blood` files—excluding
 `*_tests.blood`, `package.blood`, and `workspace.blood`—plus `native/linux_writev.c`.
-Explicit paths may be passed to check a subset.
+Use `--workspace` to include examples and manifests. Workspace discovery checks Blood
+and C sources, skips hidden directories, and excludes test files and fixtures.
+Pass explicit paths to check a subset.
 
 ```sh
 # Verify the checker itself catches violations and passes clean code.
@@ -467,6 +469,9 @@ python3 scripts/check-tigerstyle.py --self-test
 
 # Check the default library core and native C bridge.
 python3 scripts/check-tigerstyle.py
+
+# Check the workspace, including findings that need review.
+python3 scripts/check-tigerstyle.py --workspace --review
 
 # Check specific paths.
 python3 scripts/check-tigerstyle.py protocol.blood native/linux_writev.c
@@ -479,18 +484,24 @@ violations are found, and `2` for usage or I/O errors.
 | --- | --- | --- |
 | `function-length` | Safety: hard limit of 70 lines per function | Blood spans `fn` through closing `}`; C spans the declaration line through closing `}`; both inclusive. |
 | `line-length` | Style By The Numbers: at most 100 columns | Checks all lines in `.blood` and C targets using Python `str.expandtabs(4)` (tab stops at four-column intervals). |
-| `recursion` | Safety: do not use recursion | Flags syntactically named self-calls and same-file call cycles (see below). |
+| `recursion` | Safety: do not use recursion | Flags syntactically named self-calls and call cycles among the selected files (see below). |
 | `loop-bound` | Safety: put a limit on everything | Checks bare Blood `loop`, Blood and C `while`, C `for`, and braced C `do` loops for visible bound evidence (see below). |
-| `block-comment` | Blood v0.0.27 syntax + comments are prose | Flags `/* */` in `.blood`; only `//` and `///` are valid Blood comments. C block comments remain valid C and are not flagged. |
+| `block-comment` | Blood v0.0.29 syntax + comments are prose | Flags `/* */` in `.blood`; only `//` and `///` are valid Blood comments. C block comments remain valid C and are not flagged. |
+| `compound-condition`, `compound-assertion` | Safety: split compound conditions and assertions | `--review` reports a top-level `&&` or `\|\|` in an `if`, `while`, or `assert`. |
+| `positional-u64` | Naming: use an options struct when arguments can be mixed up | `--review` reports Blood function definitions with multiple positional `u64` parameters. |
+| `discarded-catch` | Safety: handle all errors | `--review` reports Blood catch arms with an empty action or a plain return. It also reports literal fallbacks when the statement explicitly discards the result. |
 
 For Blood, the recursion check recognizes ordinary `name(...)`, `Type.method(...)`,
 fully namespace-qualified calls, and method calls on a first parameter typed as the method's
 owner. For C, it recognizes bare `name(...)` calls and excludes member access. Call cycles
-are checked among uniquely named top-level definitions within each file, taking each Blood
-definition's namespace into account. Review must check
-other routes to recursion, including cross-file calls, callbacks, aliases, generic calls
-with explicit type arguments, and service or trait dispatch. The checker has no compiler
-name resolution.
+are checked among uniquely named top-level definitions across selected Blood files, and
+within each selected C file. Layer and trait bodies do not join the cross-file graph because
+a bare call can refer to an unrelated free function; they still report a direct self-call
+when no top-level function shares the name. Review must check callbacks, aliases, generic
+calls with explicit type arguments, and service or trait dispatch.
+The checker has no compiler name resolution. See
+[Blood toolchain research](tigerstyle-toolchain-research.md) for what the compiler and its
+runtime counters can enforce.
 
 The loop check accepts a header with a visible ordered comparison or `!=` (`||` requires
 evidence on both sides; `&&` needs it on one side), or a literal-false condition. A test
@@ -508,6 +519,10 @@ path, including early `continue`, iterator behavior, and changes through calls o
 Review, `blood check`, `blood lint`, `blood test`, and live verification also cover the other
 rules, including assertions, static allocation and `@budget(max_heap_allocs: 0)` proofs,
 naming, formatting, error handling, documentation, and performance sketches.
+
+CI gates the default scope and reports workspace findings separately. The review rules are
+syntactic. They do not prove that a bound is fixed, that a fallback handles an operational
+failure, or that a request path avoids heap allocation and copies.
 
 ## The Last Stage
 

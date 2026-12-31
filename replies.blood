@@ -126,6 +126,8 @@ pub fn CreateReply.passthrough(
 }
 
 /// The protocol can send segments without concatenating them.
+/// `Vectored` accepts at most `bfuser.protocol.ENCODE_VECTORED_SEGMENTS_MAX` segments,
+/// including empty ones.
 pub enum DataReply {
     Bytes(Vec<u8>),
     Vectored(Vec<Vec<u8>>),
@@ -499,6 +501,8 @@ pub fn DirectoryBuilder.new(size: u32) -> DirectoryBuilder {
 }
 
 /// Construct a plain builder with preallocated entry slots bounded by the reply size.
+/// Entry names are still copied into owned `DirectoryEntry` values when added; use
+/// `DirectoryScratch` when a serving callback must avoid per-entry allocations.
 pub fn DirectoryBuilder.with_capacity(size: u32, entries_max: u64) -> DirectoryBuilder {
     let capacity = size.to_u64()
     let allowed = capacity / DIRECTORY_ENTRY_MIN_BYTES
@@ -981,15 +985,20 @@ pub fn DirectoryScratch.add_plus_without_attr(
     .Ok(())
 }
 
-priv fn DirectoryScratch.fits_reply(
-    scratch: DirectoryScratch,
+@derive(Copy)
+priv struct ReplySize {
     entry_bytes: u64,
     requested: u64,
+}
+
+priv fn DirectoryScratch.fits_reply(
+    scratch: DirectoryScratch,
+    size: ReplySize,
 ) -> bool fails { bfuser.protocol.EncodeError } {
     let used = scratch.len()
-    assert used <= requested
-    if entry_bytes > requested - used { return false }
-    if entry_bytes <= scratch.remaining_capacity() { return true }
+    assert used <= size.requested
+    if size.entry_bytes > size.requested - used { return false }
+    if size.entry_bytes <= scratch.remaining_capacity() { return true }
     // An empty success says EOF. Report a configuration error if we cannot send the
     // first actual entry even though it fits the kernel's requested size.
     if used == 0 { fail bfuser.protocol.EncodeError.MessageTooLarge }
@@ -1006,7 +1015,11 @@ pub fn DirectoryScratch.write_reply(
     for entry in reply.entries {
         let name = entry.name.view_of()
         if name.len() > std.u32.MAX.to_u64() { fail bfuser.protocol.EncodeError.NameTooLong }
-        if !scratch.fits_reply(entry.serialized_len(), size.to_u64())? { break }
+        let entry_size = ReplySize {
+            entry_bytes: entry.serialized_len(),
+            requested: size.to_u64(),
+        }
+        if !scratch.fits_reply(entry_size)? { break }
         if scratch.add(entry.ino, entry.kind, name, entry.next_cookie).is_err() {
             fail bfuser.protocol.EncodeError.MessageTooLarge
         }
@@ -1026,7 +1039,11 @@ pub fn DirectoryScratch.write_plus_reply(
             .WithoutAttr(entry) => entry.name.len(),
         }
         if name_len > std.u32.MAX.to_u64() { fail bfuser.protocol.EncodeError.NameTooLong }
-        if !scratch.fits_reply(item.serialized_len(), size.to_u64())? { break }
+        let item_size = ReplySize {
+            entry_bytes: item.serialized_len(),
+            requested: size.to_u64(),
+        }
+        if !scratch.fits_reply(item_size)? { break }
         let added = match item {
             .WithAttr { name, next_cookie, entry } =>
                 scratch.append_plus(name.view_of(), next_cookie, entry),

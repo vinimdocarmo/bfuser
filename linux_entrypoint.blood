@@ -116,7 +116,10 @@ priv fn prepare_background_session(
 
 priv fn validate_single_worker(config: view Config) -> () fails { ServeError } {
     let workers = validate_background_workers(config)?
-    if config.clone_fd || workers != 1u64 {
+    if config.clone_fd {
+        fail ServeError.UnsupportedConfig(bfuser.errno.Errno.ENOTSUP)
+    }
+    if workers != 1u64 {
         fail ServeError.UnsupportedConfig(bfuser.errno.Errno.ENOTSUP)
     }
 }
@@ -126,7 +129,10 @@ priv fn validate_background_workers(config: view Config) -> u64 fails { ServeErr
         fail ServeError.UnsupportedConfig(bfuser.errno.Errno.EINVAL)
     }
     let workers = config.n_threads ?? 1u64
-    if workers == 0u64 || workers > config.session_limits.worker_count_max {
+    if workers == 0u64 {
+        fail ServeError.UnsupportedConfig(bfuser.errno.Errno.ENOTSUP)
+    }
+    if workers > config.session_limits.worker_count_max {
         fail ServeError.UnsupportedConfig(bfuser.errno.Errno.ENOTSUP)
     }
     workers
@@ -266,7 +272,7 @@ pub fn serve_device_fd(
         .Ok(selected) => selected,
         .Err(error) => {
             // Report the setup error; Linux does not allow retrying close on this fd.
-            close_quiet(fd)
+            close_owned_fd(fd)
             fail error
         },
     }
@@ -325,7 +331,7 @@ priv fn abort_prepared_session(
 priv fn clone_worker_transports(
     transport: LinuxTransport,
     workers: u64,
-) -> Result<Vec<LinuxTransport>, bfuser.errno.Errno> needs { Kernel } {
+) -> Result<Vec<LinuxTransport>, bfuser.errno.Errno> needs { Kernel, std.sys.Stdio } {
     assert workers > 0u64
     assert workers <= WORKER_CONNECTIONS_MAX
     let clone_count = workers - 1u64
@@ -675,7 +681,7 @@ pub fn serve_device_fd_background<T: ?Discard>(
     let (options, workers) = match options {
         .Ok(selected) => selected,
         .Err(error) => {
-            close_quiet(fd)
+            close_owned_fd(fd)
             fail error
         },
     }

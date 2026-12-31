@@ -174,13 +174,15 @@ priv fn mapped(error: std.os.Errno) -> bfuser.errno.Errno {
     bfuser.errno.Errno.from_i32(error.code)
 }
 
-priv fn close_quiet(fd: i32) needs { Kernel } {
+priv fn close_owned_fd(fd: i32) needs { Kernel, std.sys.Stdio } {
     if fd < 0 {
         return
     }
     Kernel.close(fd) catch {
         // The fd cannot be used again; retrying close can close a reused descriptor.
-        std.os.Errno { code } => assert code > 0,
+        std.os.Errno { code } => {
+            std.sys.Stdio.eprintln("bfuser: close of fd $fd failed (errno $code)")
+        },
     }
 }
 
@@ -198,9 +200,9 @@ priv fn open_mountpoint(
 
 priv fn mountpoint_mode(
     mountpoint: str,
-) -> u32 needs { Kernel } fails { bfuser.errno.Errno } {
+) -> u32 needs { Kernel, std.sys.Stdio } fails { bfuser.errno.Errno } {
     let fd = open_mountpoint(mountpoint)?
-    defer close_quiet(fd)
+    defer close_owned_fd(fd)
     try {
         Kernel.fstat_mode(fd)?
     } catch {
@@ -265,10 +267,13 @@ priv fn direct_mount_fstype(options: [MountOption]) -> str {
     "fuse"
 }
 
-priv fn open_direct_device_fd() -> i32 needs { Kernel } fails { bfuser.errno.Errno } {
+priv fn open_direct_device_fd() -> i32 needs {
+    Kernel,
+    std.sys.Stdio,
+} fails { bfuser.errno.Errno } {
     let device_fd = open_fuse_device()?
     if device_fd <= 2 {
-        close_quiet(device_fd)
+        close_owned_fd(device_fd)
         fail bfuser.errno.Errno.EIO
     }
     device_fd
@@ -279,7 +284,7 @@ priv fn open_direct_device_fd() -> i32 needs { Kernel } fails { bfuser.errno.Err
 pub fn mount_direct(
     mountpoint: str,
     config: view Config,
-) -> DirectMountResult needs { Kernel } fails { bfuser.errno.Errno } {
+) -> DirectMountResult needs { Kernel, std.sys.Stdio } fails { bfuser.errno.Errno } {
     validate_config(config)?
     validate_mountpoint(mountpoint)?
     if contains_option(config.mount_options, .AutoUnmount) {
@@ -287,7 +292,7 @@ pub fn mount_direct(
     }
     let rootmode = mountpoint_mode(mountpoint)?
     let device_fd = open_direct_device_fd()?
-    errdefer close_quiet(device_fd)
+    errdefer close_owned_fd(device_fd)
     let uid = Kernel.getuid()
     let gid = Kernel.getgid()
     let data = direct_mount_data(config, device_fd, rootmode, uid, gid)
@@ -308,7 +313,7 @@ pub fn mount_direct(
         },
     };
     if fallback is .Some(reason) {
-        close_quiet(device_fd)
+        close_owned_fd(device_fd)
         return .Fallback(reason)
     }
     let connection = LinuxConnection.from_external_fd_with_limit(
@@ -475,7 +480,7 @@ priv fn release_auto_unmount(mut owner: MountOwner) -> () needs { MountHelperHos
 pub fn mount(
     mountpoint: str,
     config: view Config,
-) -> Mounted needs { Kernel, MountHelperHost } fails { bfuser.errno.Errno } {
+) -> Mounted needs { Kernel, MountHelperHost, std.sys.Stdio } fails { bfuser.errno.Errno } {
     validate_config(config)?
     validate_mountpoint(mountpoint)?
     check_auto_unmount(config.mount_options, config.acl)?

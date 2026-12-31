@@ -144,8 +144,10 @@ pub fn check_option_values(options: [MountOption]) -> () fails { bfuser.errno.Er
 
 /// Check the session's capacities and the Linux device's minimum read size.
 priv fn validate_session_limits(config: view Config) -> () fails { bfuser.errno.Errno } {
-    if config.session_limits.validate().is_err()
-        || config.session_limits.request_bytes_max < bfuser.protocol.MIN_READ_BUFFER {
+    if config.session_limits.validate().is_err() {
+        fail bfuser.errno.Errno.EINVAL
+    }
+    if config.session_limits.request_bytes_max < bfuser.protocol.MIN_READ_BUFFER {
         fail bfuser.errno.Errno.EINVAL
     }
 }

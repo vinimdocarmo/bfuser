@@ -6,7 +6,7 @@ The authoritative guide is docs/tigerstyle.md. Mechanical checks:
 * line length <= 100 columns (all targets);
 * function length <= 70 lines, measured from the line declaring ``fn`` (or the
   C return-type/declaration line) through the closing ``}`` line inclusive;
-* no direct recursion or statically named same-file call cycles;
+* no direct recursion or statically named call cycles;
 * explicit loop bounds: bare loops and predicate-only conditions need a
   persistent counter that advances toward an ``assert`` or ``break`` bound;
 * no ``/* */`` block comments in ``.blood`` files (Blood accepts only ``//``
@@ -14,13 +14,15 @@ The authoritative guide is docs/tigerstyle.md. Mechanical checks:
 
 With no paths, the checker selects the root non-test library ``.blood`` files
 (``*_tests.blood``, ``package.blood``, and ``workspace.blood`` are excluded)
-plus ``native/linux_writev.c``. Pass explicit paths to check a subset.
+plus ``native/linux_writev.c``. Use ``--workspace`` to include examples and
+manifests, ``--review`` for additional style findings, or pass explicit paths.
 """
 
 from __future__ import annotations
 
 import argparse
 import bisect
+import os
 import re
 import subprocess
 import sys
@@ -128,6 +130,7 @@ class Token:
 
 @dataclass
 class BloodFunction:
+    path: str
     namespace: Tuple[str, ...]
     name_parts: Tuple[str, ...]
     first_param: Optional[str]
@@ -167,6 +170,21 @@ def default_targets(root: Path) -> List[Path]:
     if native.is_file():
         blood.append(native)
     return blood
+
+
+def workspace_targets(root: Path) -> List[Path]:
+    targets = []
+    for directory, subdirectories, files in os.walk(root):
+        subdirectories[:] = [
+            name for name in subdirectories
+            if not name.startswith(".") and name not in ("fixtures", "tests")
+        ]
+        for name in files:
+            path = Path(directory) / name
+            if path.suffix in (".blood", ".c", ".h") and not name.startswith("."):
+                if not path.stem.endswith(("_test", "_tests")):
+                    targets.append(path)
+    return sorted(targets)
 
 
 def line_starts(source: str) -> List[int]:
@@ -252,10 +270,12 @@ def tokenize_blood(path: str, source: str) -> Tuple[List[Token], List[Violation]
         if char == "r":
             if source.startswith('r"""', index):
                 close = source.find('"""', index + 4)
+                emit("<literal>", "literal", index)
                 index = length if close == -1 else close + 3
                 continue
             if source.startswith('r"', index):
                 close = source.find('"', index + 2)
+                emit("<literal>", "literal", index)
                 index = length if close == -1 else close + 1
                 continue
             if source.startswith("r#", index):
@@ -267,6 +287,7 @@ def tokenize_blood(path: str, source: str) -> Tuple[List[Token], List[Violation]
                 if cursor < length and source[cursor] == '"':
                     closing = '"' + ("#" * hashes)
                     close = source.find(closing, cursor + 1)
+                    emit("<literal>", "literal", index)
                     index = length if close == -1 else close + len(closing)
                     continue
                 start = index
@@ -278,13 +299,12 @@ def tokenize_blood(path: str, source: str) -> Tuple[List[Token], List[Violation]
                 continue
         if source.startswith('"""', index):
             close = source.find('"""', index + 3)
+            emit("<literal>", "literal", index)
             index = length if close == -1 else close + 3
             continue
-        if char == '"':
-            index = scan_escaped_literal(source, index, '"')
-            continue
-        if char == "'":
-            index = scan_escaped_literal(source, index, "'")
+        if char in ("'", '"'):
+            emit("<literal>", "literal", index)
+            index = scan_escaped_literal(source, index, char)
             continue
         if char.isalpha() or char == "_":
             start = index
@@ -635,7 +655,13 @@ def extract_receiver(tokens: Sequence[Token], owner: Tuple[str, ...]) -> Optiona
     return None
 
 
-def parse_blood_functions(path: str, tokens: Sequence[Token], violations: List[Violation]) -> List[BloodFunction]:
+def parse_blood_functions(
+    path: str,
+    tokens: Sequence[Token],
+    violations: List[Violation],
+    *,
+    review: bool = False,
+) -> List[BloodFunction]:
     functions: List[BloodFunction] = []
     index = 0
     brace_depth = 0
@@ -677,11 +703,13 @@ def parse_blood_functions(path: str, tokens: Sequence[Token], violations: List[V
                 if depth == 0:
                     break
         first_param: Optional[str] = None
+        parameters: Sequence[Token] = ()
         if cursor < len(tokens) and tokens[cursor].text == "(":
             close_paren = find_matching(tokens, cursor, "(", ")")
             if close_paren is not None:
+                parameters = tokens[cursor + 1 : close_paren]
                 if len(parts) > 1:
-                    first_param = extract_receiver(tokens[cursor + 1 : close_paren], tuple(parts[:-1]))
+                    first_param = extract_receiver(parameters, tuple(parts[:-1]))
                 cursor = close_paren + 1
         body_open: Optional[int] = None
         while cursor < len(tokens):
@@ -715,6 +743,7 @@ def parse_blood_functions(path: str, tokens: Sequence[Token], violations: List[V
             body_tokens = list(tokens[body_open + 1 : body_close])
             end_line = tokens[body_close].line
         function = BloodFunction(
+            path=path,
             namespace=namespace,
             name_parts=tuple(parts),
             first_param=first_param,
@@ -724,6 +753,8 @@ def parse_blood_functions(path: str, tokens: Sequence[Token], violations: List[V
             top_level=brace_depth == 0,
         )
         functions.append(function)
+        if review:
+            check_positional_u64(path, parameters, violations)
         length = end_line - token.line + 1
         if length > MAX_FUNCTION_LINES:
             violations.append(
@@ -777,27 +808,29 @@ def blood_call_edges(
         if owner and len(parts) == 2 and parts[0] == function.first_param:
             parts = (*owner, parts[1])
         target = (*function.namespace, *parts)
-        if function.top_level and (parts in names or parts == function.qualified_name):
+        if target != function.qualified_name and target not in names and parts in names:
             target = parts
-        if target == function.qualified_name or (function.top_level and target in names):
+        if target == function.qualified_name or target in names:
             edges.setdefault(".".join(target), token)
     return edges
 
 
 def report_recursion(
-    path: str,
     name: str,
     edges: CallEdges,
     graph: Dict[str, CallEdges],
     violations: List[Violation],
+    paths: Dict[str, str],
 ) -> None:
     if name in edges:
         token = edges[name]
+        path = paths[name]
         message = f"function '{name}' calls itself directly"
     else:
         pending = list(edges)
         visited: Set[str] = set()
         token = None
+        path = paths[name]
         while pending:
             callee = pending.pop()
             if callee in visited:
@@ -806,7 +839,8 @@ def report_recursion(
             calls = graph.get(callee, {})
             if name in calls:
                 token = calls[name]
-                message = f"call from '{callee}' to '{name}' closes a same-file call cycle"
+                path = paths[callee]
+                message = f"call from '{callee}' to '{name}' closes a call cycle"
                 break
             pending.extend(calls)
         if token is None:
@@ -815,22 +849,32 @@ def report_recursion(
 
 
 def check_blood_recursion(
-    path: str,
     functions: List[BloodFunction],
     violations: List[Violation],
 ) -> None:
     counts = Counter(function.qualified_name for function in functions if function.top_level)
     names = {parts for parts, count in counts.items() if count == 1}
     graph: Dict[str, CallEdges] = {}
+    paths: Dict[str, str] = {}
     for function in functions:
-        edges = blood_call_edges(function, names)
         name = ".".join(function.qualified_name)
-        if function.top_level and function.qualified_name in names:
+        if not function.top_level:
+            # A bare call inside a layer or trait can target an unrelated free helper.
+            # Report a direct self-call only when no top-level function shares the name.
+            if counts.get(function.qualified_name, 0) != 0:
+                continue
+            edges = blood_call_edges(function, set())
+            if name in edges:
+                report_recursion(name, edges, {}, violations, {name: function.path})
+            continue
+        edges = blood_call_edges(function, names)
+        if function.qualified_name in names:
             graph[name] = edges
+            paths[name] = function.path
         elif name in edges:
-            report_recursion(path, name, edges, {}, violations)
+            report_recursion(name, edges, {}, violations, {name: function.path})
     for name, edges in graph.items():
-        report_recursion(path, name, edges, graph, violations)
+        report_recursion(name, edges, graph, violations, paths)
 
 
 def check_blood_loops(path: str, tokens: Sequence[Token], violations: List[Violation]) -> None:
@@ -879,14 +923,18 @@ def check_blood_loops(path: str, tokens: Sequence[Token], violations: List[Viola
                 )
 
 
-def check_blood_text(path: str, source: str) -> List[Violation]:
+def check_blood_text(
+    path: str, source: str, *, review: bool = False
+) -> Tuple[List[Violation], List[BloodFunction]]:
     violations = check_line_lengths(path, source)
     tokens, lexer_violations = tokenize_blood(path, source)
     violations.extend(lexer_violations)
-    functions = parse_blood_functions(path, tokens, violations)
-    check_blood_recursion(path, functions, violations)
+    functions = parse_blood_functions(path, tokens, violations, review=review)
     check_blood_loops(path, tokens, violations)
-    return violations
+    if review:
+        check_compound_conditions(path, tokens, violations)
+        check_discarded_catches(path, tokens, violations)
+    return violations, functions
 
 
 def split_top_level(tokens: Sequence[Token], separator: str) -> List[List[Token]]:
@@ -906,6 +954,111 @@ def split_top_level(tokens: Sequence[Token], separator: str) -> List[List[Token]
             current.append(token)
     segments.append(current)
     return segments
+
+
+def check_positional_u64(
+    path: str, parameters: Sequence[Token], violations: List[Violation]
+) -> None:
+    positional = [
+        parameter[-3]
+        for parameter in split_top_level(parameters, ",")
+        if len(parameter) >= 3 and [token.text for token in parameter[-2:]] == [":", "u64"]
+    ]
+    if len(positional) > 1:
+        first = positional[0]
+        names = ", ".join(token.text for token in positional)
+        violations.append(Violation(
+            path, first.line, first.column, "positional-u64",
+            f"pass same-type arguments through named fields: {names}",
+        ))
+
+
+def blood_condition(tokens: Sequence[Token], start: int, *, assertion: bool) -> Sequence[Token]:
+    depth = 0
+    for index in range(start, len(tokens)):
+        token = tokens[index]
+        if depth == 0:
+            if token.text in ("{", "}", ")", "]", "=>", ",", ";"):
+                return tokens[start:index]
+            if assertion and index > start and token.line > tokens[index - 1].line:
+                if token.text not in ("&&", "||") and tokens[index - 1].text not in ("&&", "||"):
+                    return tokens[start:index]
+        if token.text in ("(", "[", "{"):
+            depth += 1
+        if token.text in (")", "]", "}"):
+            depth -= 1
+    return tokens[start:]
+
+
+def check_compound_conditions(
+    path: str, tokens: Sequence[Token], violations: List[Violation], *, c_syntax: bool = False
+) -> None:
+    for index, keyword in enumerate(tokens[:-1]):
+        if keyword.text not in ("if", "while", "assert"):
+            continue
+        start = index + 1
+        if c_syntax:
+            if tokens[start].text != "(":
+                continue
+            end = find_matching(tokens, start, "(", ")")
+            if end is None:
+                continue
+            condition = tokens[start + 1 : end]
+        else:
+            if index > 0 and tokens[index - 1].text == ".":
+                continue
+            condition = blood_condition(tokens, start, assertion=keyword.text == "assert")
+        condition = strip_outer_parens(condition)
+        while condition and condition[0].text == "!":
+            condition = strip_outer_parens(condition[1:])
+        for cursor in top_level_indices(condition):
+            token = condition[cursor]
+            if token.text in ("&&", "||"):
+                rule = "compound-assertion" if keyword.text == "assert" else "compound-condition"
+                violations.append(Violation(
+                    path, token.line, token.column, rule,
+                    f"split the `{keyword.text}` condition at `{token.text}`",
+                ))
+                break
+
+
+def check_discarded_catches(
+    path: str, tokens: Sequence[Token], violations: List[Violation]
+) -> None:
+    no_op_handlers = {(), ("(", ")"), ("return",), ("return", "(", ")")}
+    for index, token in enumerate(tokens[:-1]):
+        if token.text != "catch" or tokens[index + 1].text != "{":
+            continue
+        end = find_matching(tokens, index + 1, "{", "}")
+        if end is None:
+            continue
+        # Match an explicit discard of the whole call, such as `let _ = close(...) catch ...`.
+        start = index
+        while start > 0 and tokens[start - 1].line == token.line:
+            if tokens[start - 1].text in (";", "{", "}"):
+                break
+            start -= 1
+        discards_result = [part.text for part in tokens[start : start + 3]] == ["let", "_", "="]
+        for arm in split_top_level(tokens[index + 2 : end], ","):
+            branch = split_top_level(arm, "=>")
+            if len(branch) != 2 or not branch[0]:
+                continue
+            handler_tokens = branch[1]
+            if handler_tokens and handler_tokens[0].text == "{" and handler_tokens[-1].text == "}":
+                handler_tokens = handler_tokens[1:-1]
+            action = tuple(part.text for part in handler_tokens)
+            discarded_fallback = (
+                discards_result
+                and len(action) in (1, 2)
+                and handler_tokens[-1].kind in ("number", "literal")
+                and (len(action) == 1 or action[0] == "-")
+            )
+            if action in no_op_handlers or discarded_fallback:
+                handler = branch[0][0]
+                violations.append(Violation(
+                    path, handler.line, handler.column, "discarded-catch",
+                    "catch arm discards the failure without propagating or reporting it",
+                ))
 
 
 def parse_c_functions(path: str, tokens: Sequence[Token], violations: List[Violation]) -> List[CFunction]:
@@ -1063,11 +1216,12 @@ def check_c_loops(path: str, tokens: Sequence[Token], violations: List[Violation
                             )
 
 
-def check_c_text(path: str, source: str) -> List[Violation]:
+def check_c_text(path: str, source: str, *, review: bool = False) -> List[Violation]:
     violations = check_line_lengths(path, source)
     tokens = tokenize_c(source)
     functions = parse_c_functions(path, tokens, violations)
     counts = Counter(function.name for function in functions)
+    paths = {function.name: path for function in functions}
     graph: Dict[str, CallEdges] = {}
     for function in functions:
         edges = {
@@ -1079,10 +1233,14 @@ def check_c_text(path: str, source: str) -> List[Violation]:
         if counts[function.name] == 1:
             graph[function.name] = edges
         elif function.name in edges:
-            report_recursion(path, function.name, edges, {}, violations)
+            report_recursion(
+                function.name, edges, {}, violations, {function.name: function.path}
+            )
     for name, edges in graph.items():
-        report_recursion(path, name, edges, graph, violations)
+        report_recursion(name, edges, graph, violations, paths)
     check_c_loops(path, tokens, violations)
+    if review:
+        check_compound_conditions(path, tokens, violations, c_syntax=True)
     return violations
 
 
@@ -1098,21 +1256,21 @@ def run_self_test() -> int:
             check=False,
         )
 
-    def expect_clean(name: str, filename: str, content: str) -> None:
+    def expect_clean(name: str, filename: str, content: str, *flags: str) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             target = Path(tmp) / filename
             target.write_text(content, encoding="utf-8")
-            result = invoke(str(target))
+            result = invoke(*flags, str(target))
             if result.returncode != 0:
                 failures.append(
                     f"{name}: expected exit 0, got {result.returncode}: {result.stdout}{result.stderr}"
                 )
 
-    def expect_violation(name: str, filename: str, content: str, rule: str) -> None:
+    def expect_violation(name: str, filename: str, content: str, rule: str, *flags: str) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             target = Path(tmp) / filename
             target.write_text(content, encoding="utf-8")
-            result = invoke(str(target))
+            result = invoke(*flags, str(target))
             if result.returncode != 1:
                 failures.append(
                     f"{name}: expected exit 1, got {result.returncode}: {result.stdout}{result.stderr}"
@@ -1195,6 +1353,72 @@ pub fn init() -> () {
     clean_blood += "}\n"
     expect_clean("clean blood", "clean.blood", clean_blood)
 
+    expect_clean(
+        "layer calls a same-named free function",
+        "layer.blood",
+        "namespace example\n"
+        "priv fn lookup(value: u64) -> u64 { value }\n"
+        "service Filesystem { fn lookup() -> u64 }\n"
+        "layer Filesystem.Example: Filesystem {\n"
+        "    fn lookup() -> u64 { lookup(1) }\n"
+        "}\n",
+    )
+    expect_violation(
+        "layer directly calls itself",
+        "layer_recursion.blood",
+        "namespace example\n"
+        "service Filesystem { fn lookup() -> u64 }\n"
+        "layer Filesystem.Example: Filesystem {\n"
+        "    fn lookup() -> u64 { lookup() }\n"
+        "}\n",
+        "recursion",
+    )
+    expect_violation(
+        "multiline compound if",
+        "compound.blood",
+        "fn choose(value: u64) -> bool {\n"
+        "    if value > 0\n"
+        "        && value < 10 { return true }\n"
+        "    false\n"
+        "}\n",
+        "compound-condition",
+        "--review",
+    )
+    expect_violation(
+        "compound assert",
+        "assert.blood",
+        "fn verify(value: u64) -> () { assert (value > 0 && value < 10) }\n",
+        "compound-assertion",
+        "--review",
+    )
+    expect_violation(
+        "same-type positional arguments",
+        "arguments.blood",
+        "fn interval(start: u64, end: u64) -> u64 { end - start }\n",
+        "positional-u64",
+        "--review",
+    )
+    expect_violation(
+        "discarded numeric catch fallback",
+        "discard.blood",
+        "fn clean() -> () {\n"
+        "    let _ = close() catch { Errno { .. } => -1 };\n"
+        "}\n",
+        "discarded-catch",
+        "--review",
+    )
+    expect_clean(
+        "reported catch, used fallback, and nested boolean value",
+        "handled.blood",
+        "fn clean(first: bool, second: bool) -> () {\n"
+        "    assert predicate(first && second)\n"
+        "    close() catch { Errno { code } => report(code) };\n"
+        "    let value = read() catch { Errno { .. } => \"fallback\" };\n"
+        "    use(value)\n"
+        "}\n",
+        "--review",
+    )
+
     clean_c = """#include <stddef.h>
 #include <sys/uio.h>
 
@@ -1269,6 +1493,18 @@ static size_t count_parts(const void *parts, size_t count) {
         "pub fn third() -> () { first() }\n",
         "recursion",
     )
+    with tempfile.TemporaryDirectory() as tmp:
+        first = Path(tmp) / "first.blood"
+        second = Path(tmp) / "second.blood"
+        first.write_text("namespace one\npub fn first() -> () { two.second() }\n", encoding="utf-8")
+        second.write_text("namespace two\npub fn second() -> () { one.first() }\n", encoding="utf-8")
+        result = invoke(str(first), str(second))
+        reports = [line for line in result.stdout.splitlines() if "[recursion]" in line]
+        if result.returncode != 1 or any(
+            not any(report.startswith(f"{path}:2:") for report in reports)
+            for path in (first, second)
+        ):
+            failures.append(f"cross-file call cycle: {result.stdout}{result.stderr}")
     expect_violation(
         "method recursion",
         "method_recursion.blood",
@@ -1503,16 +1739,31 @@ static size_t count_parts(const void *parts, size_t count) {
         root = Path(tmp)
         (root / "native").mkdir()
         (root / "examples").mkdir()
+        (root / "tests").mkdir()
+        (root / "fixtures").mkdir()
+        (root / ".blood").mkdir()
         (root / "a.blood").write_text("", encoding="utf-8")
         (root / "a_tests.blood").write_text("", encoding="utf-8")
         (root / "package.blood").write_text("", encoding="utf-8")
         (root / "workspace.blood").write_text("", encoding="utf-8")
         (root / "native" / "linux_writev.c").write_text("", encoding="utf-8")
         (root / "examples" / "example.blood").write_text("", encoding="utf-8")
+        (root / "examples" / "example_tests.blood").write_text("", encoding="utf-8")
+        (root / "examples" / "example_test.c").write_text("", encoding="utf-8")
+        (root / "tests" / "helper.c").write_text("", encoding="utf-8")
+        (root / "fixtures" / "sample.blood").write_text("", encoding="utf-8")
+        (root / ".blood" / "generated.blood").write_text("", encoding="utf-8")
         selected = [path.relative_to(root).as_posix() for path in default_targets(root)]
         expected = ["a.blood", "native/linux_writev.c"]
         if selected != expected:
             failures.append(f"default targets: expected {expected}, got {selected}")
+        selected = [path.relative_to(root).as_posix() for path in workspace_targets(root)]
+        expected = [
+            "a.blood", "examples/example.blood", "native/linux_writev.c",
+            "package.blood", "workspace.blood",
+        ]
+        if selected != expected:
+            failures.append(f"workspace targets: expected {expected}, got {selected}")
 
     if failures:
         for failure in failures:
@@ -1532,20 +1783,38 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         help="Verify the checker detects violations and passes clean code.",
     )
     parser.add_argument(
+        "--workspace",
+        action="store_true",
+        help="Check all non-test Blood and C sources, including examples and manifests.",
+    )
+    parser.add_argument(
+        "--review",
+        action="store_true",
+        help="Also report compound conditions, repeated positional u64s, and discarded catches.",
+    )
+    parser.add_argument(
         "paths",
         nargs="*",
         help="Files to check (default: root library .blood files and native/linux_writev.c).",
     )
     args = parser.parse_args(argv)
     if args.self_test:
-        if args.paths:
-            parser.error("--self-test does not accept file paths")
+        if args.paths or args.workspace or args.review:
+            parser.error("--self-test does not accept file paths or checking options")
         return run_self_test()
+    if args.workspace and args.paths:
+        parser.error("--workspace does not accept explicit file paths")
 
     repo_root = Path(__file__).resolve().parent.parent
     explicit = bool(args.paths)
-    targets = [Path(path) for path in args.paths] if explicit else default_targets(repo_root)
+    if explicit:
+        targets = [Path(path) for path in args.paths]
+    elif args.workspace:
+        targets = workspace_targets(repo_root)
+    else:
+        targets = default_targets(repo_root)
     violations: List[Violation] = []
+    blood_functions: List[BloodFunction] = []
     had_error = False
     for target in targets:
         if not target.is_file():
@@ -1554,7 +1823,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             continue
         try:
             source = target.read_text(encoding="utf-8")
-        except OSError as error:
+        except (OSError, UnicodeError) as error:
             print(f"check-tigerstyle: cannot read {target}: {error}", file=sys.stderr)
             had_error = True
             continue
@@ -1567,12 +1836,15 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         except ValueError:
             display = str(target)
         if target.suffix == ".blood":
-            violations.extend(check_blood_text(display, source))
+            findings, functions = check_blood_text(display, source, review=args.review)
+            violations.extend(findings)
+            blood_functions.extend(functions)
         elif target.suffix in (".c", ".h"):
-            violations.extend(check_c_text(display, source))
+            violations.extend(check_c_text(display, source, review=args.review))
         else:
             print(f"check-tigerstyle: unsupported file type: {target}", file=sys.stderr)
             had_error = True
+    check_blood_recursion(blood_functions, violations)
     for violation in violations:
         print(violation.format())
     if had_error:

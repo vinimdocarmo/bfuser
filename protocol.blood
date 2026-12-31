@@ -15,6 +15,9 @@ pub const READ_BUFFER_SIZE: u64 = 16_781_312
 pub const MIN_READ_BUFFER: u64 = 8192
 /// Linux `UIO_MAXIOV`, the most iovecs one `writev` accepts.
 pub const MAX_IOVECS: u64 = 1024
+/// Input scan limit, including empty segments. Allows two segments per 4 KiB chunk
+/// of a 16 MiB request.
+pub const ENCODE_VECTORED_SEGMENTS_MAX: u64 = 8192
 pub const FUSE_MAX_NR_SECCTX: u32 = 31
 pub const FUSE_EXT_GROUPS: u32 = 32
 pub const FUSE_LK_FLOCK: u32 = 1 << 0
@@ -147,6 +150,7 @@ pub enum EncodeError {
     MessageTooLarge,
     NameTooLong,
     TooManyEntries,
+    TooManySegments,
 }
 
 @derive(Copy, Eq)
@@ -360,18 +364,23 @@ priv fn rest_at(data: [u8], offset: u64) -> [u8] from { data } {
     rest
 }
 
-priv fn take_at(
-    data: [u8],
+@derive(Copy)
+priv struct ByteRange {
     offset: u64,
     count: u64,
+}
+
+priv fn take_at(
+    data: [u8],
+    range: ByteRange,
 ) -> ([u8], u64) from { data } fails { RequestError } {
-    assert offset <= data.len()
-    if count > data.len() - offset { fail RequestError.InsufficientData }
-    assert count <= data.len() - offset
-    let next = offset + count
+    assert range.offset <= data.len()
+    if range.count > data.len() - range.offset { fail RequestError.InsufficientData }
+    assert range.count <= data.len() - range.offset
+    let next = range.offset + range.count
     assert next <= data.len()
-    let taken = data[offset..next]
-    assert taken.len() == count
+    let taken = data[range.offset..next]
+    assert taken.len() == range.count
     (taken, next)
 }
 
@@ -434,12 +443,11 @@ priv fn malformed_cstr(
 
 priv fn malformed_take(
     data: [u8],
-    offset: u64,
-    count: u64,
+    range: ByteRange,
 ) -> ([u8], u64) from { data } fails { RequestError } {
-    assert offset <= data.len()
-    assert count <= std.u64.MAX
-    let result: Result<([u8], u64), RequestError> = try take_at(data, offset, count)
+    assert range.offset <= data.len()
+    assert range.count <= std.u64.MAX
+    let result: Result<([u8], u64), RequestError> = try take_at(data, range)
     match result {
         .Ok(value) => value,
         .Err(_) => fail RequestError.MalformedExtensions,
@@ -469,7 +477,10 @@ priv fn parse_security_contexts(
         let (name, next_name) = malformed_cstr(body, reader.offset)?
         reader.offset = next_name
         assert reader.offset <= body.len()
-        let (value, next_value) = malformed_take(body, reader.offset, record_size.to_u64())?
+        let (value, next_value) = malformed_take(
+            body,
+            ByteRange { offset: reader.offset, count: record_size.to_u64() },
+        )?
         reader.offset = next_value
         assert reader.offset <= body.len()
         let consumed = 8 + name.len() + 1 + value.len()
@@ -2247,6 +2258,9 @@ priv fn finish_vectored_frame(
     unique: bfuser.values.RequestId,
     segments: [Vec<u8>],
 ) -> EncodedFrame from { scratch, segments } fails { EncodeError } {
+    let segment_count = segments.len()
+    if segment_count > ENCODE_VECTORED_SEGMENTS_MAX { fail EncodeError.TooManySegments }
+    assert segment_count <= ENCODE_VECTORED_SEGMENTS_MAX
     let layout = vectored_reply_layout(segments)?
     if layout.tail_bytes > scratch.coalesced_read_bytes_max { fail EncodeError.MessageTooLarge }
     if layout.tail_bytes > 0 {
@@ -2271,7 +2285,6 @@ priv fn finish_vectored_frame(
     parts[0] = scratch.header[0..16]
     let part_count = 1u64
     let index = 0u64
-    let segment_count = segments.len()
     while index < segment_count {
         assert index < segment_count
         if part_count > layout.kept_segments { break }

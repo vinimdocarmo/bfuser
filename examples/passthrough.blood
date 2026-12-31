@@ -19,7 +19,7 @@ pub struct PassthroughState {
     priv uid: u32,
     priv gid: u32,
     priv backing: Vec<bfuser.linux.BackingId>,
-    priv backing_fd: i32 = -1,
+    priv backing_fd: Option<std.os.Fd>,
     priv open_handles: Vec<u64>,
     priv next_fh: u64 = 0,
 }
@@ -37,15 +37,15 @@ pub fn PassthroughState.new(
         uid,
         gid,
         backing,
-        backing_fd: -1,
+        backing_fd: .None,
         open_handles: [],
         next_fh: 0,
     }
 }
 
-priv fn close_backing_fd_quiet(fd: i32) needs { std.sys.Fs } {
-    if fd >= 0 {
-        std.sys.Fs.close_quiet(std.os.from_raw(fd))
+priv fn close_backing_fd_quiet(move fd: Option<std.os.Fd>) needs { std.sys.Fs } {
+    if move fd is .Some(opened) {
+        std.sys.Fs.close_quiet(move opened)
     }
     ()
 }
@@ -59,7 +59,7 @@ pub fn PassthroughState.close(move state: Shared<Mutex<PassthroughState>>) needs
     Shared.release_mutex_with(move state, { move current =>
         let PassthroughState { channel, backing, backing_fd, .. } = move current
         backing.drain_with({ move id => bfuser.linux.BackingId.close(move id) })
-        close_backing_fd_quiet(backing_fd)
+        close_backing_fd_quiet(move backing_fd)
         bfuser.linux.BackingChannel.close(move channel)
     })
 }
@@ -218,7 +218,9 @@ priv fn handle_open(
         };
         let raw = bfuser.linux.BackingId.raw(id)
         std.sys.Stdio.eprintln("MISS! new backing id ${raw}")
-        state.backing_fd = std.os.into_raw(move opened)
+        let previous = std.mem.replace(mut state.backing_fd, .Some(move opened))
+        assert previous.is_none()
+        close_backing_fd_quiet(move previous)
         state.backing.push_linear(move id)
     }
     state.open_handles.push(fh)
@@ -282,9 +284,7 @@ priv fn handle_release(
         },
         .Err(std.NotFound { .. }) => (),
     }
-    let fd = state.backing_fd
-    state.backing_fd = -1
-    close_backing_fd_quiet(fd)
+    close_backing_fd_quiet(state.backing_fd.take())
 }
 
 priv fn read_fallback(
@@ -292,21 +292,22 @@ priv fn read_fallback(
     file: bfuser.filesystem.FilePosition,
     size: u32,
 ) -> bfuser.filesystem.DataReply needs { std.sys.Stdio, std.sys.Fs } fails { bfuser.errno.Errno } {
-    if !state.open_handles.contains(file.handle.value) || state.backing_fd < 0 {
+    if !state.open_handles.contains(file.handle.value) {
         fail bfuser.errno.Errno.EBADF
     }
+    let .Some(fd) = state.backing_fd.view_of() else {
+        fail bfuser.errno.Errno.EBADF
+    };
     std.sys.Stdio.eprintln(
         "read() fallback: fh ${file.handle.value}, offset ${file.offset}, size ${size}",
     )
     let out = std.bytes.Bytes.with_capacity(size.to_u64())
-    let fd = std.os.from_raw(state.backing_fd)
     let read: Result<u64, bfuser.errno.Errno> = try {
         let count = std.sys.Fs.read_at(fd, file.offset, size.to_u64(), mut out)?
         .Ok(count)
     } catch {
         error => .Err(bfuser.errno.Errno.from_io_error(error)),
     };
-    let _ = std.os.into_raw(move fd)
     let reply: bfuser.filesystem.DataReply = match move read {
         .Ok(count) => if count == 0 { .Bytes([]) } else { .Bytes(out.into_vec()) },
         .Err(error) => fail error,

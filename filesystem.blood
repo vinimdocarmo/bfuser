@@ -145,31 +145,46 @@ pub fn SessionLimits.default() -> SessionLimits {
 
 /// Validate every bound before allocation so invalid configuration fails with a typed error.
 pub fn SessionLimits.validate(limits: SessionLimits) -> Result<(), SessionLimitsError> {
-    if limits.request_bytes_max < bfuser.protocol.REQUEST_HEADER_SIZE
-        || limits.request_bytes_max > bfuser.protocol.READ_BUFFER_SIZE {
+    if limits.request_bytes_max < bfuser.protocol.REQUEST_HEADER_SIZE {
         return .Err(.RequestBytesMax)
     }
-    if limits.in_flight_requests_max == 0
-        || limits.in_flight_requests_max > SESSION_IN_FLIGHT_REQUESTS_MAX {
+    if limits.request_bytes_max > bfuser.protocol.READ_BUFFER_SIZE {
+        return .Err(.RequestBytesMax)
+    }
+    if limits.in_flight_requests_max == 0 {
         return .Err(.InFlightRequestsMax)
     }
-    if limits.deferred_replies_max == 0
-        || limits.deferred_replies_max > SESSION_DEFERRED_REPLIES_MAX {
+    if limits.in_flight_requests_max > SESSION_IN_FLIGHT_REQUESTS_MAX {
+        return .Err(.InFlightRequestsMax)
+    }
+    if limits.deferred_replies_max == 0 {
         return .Err(.DeferredRepliesMax)
     }
-    if limits.parked_interrupts_max == 0
-        || limits.parked_interrupts_max > SESSION_PARKED_INTERRUPTS_MAX {
+    if limits.deferred_replies_max > SESSION_DEFERRED_REPLIES_MAX {
+        return .Err(.DeferredRepliesMax)
+    }
+    if limits.parked_interrupts_max == 0 {
         return .Err(.ParkedInterruptsMax)
     }
-    if limits.worker_count_max == 0 || limits.worker_count_max > SESSION_WORKER_COUNT_MAX {
+    if limits.parked_interrupts_max > SESSION_PARKED_INTERRUPTS_MAX {
+        return .Err(.ParkedInterruptsMax)
+    }
+    if limits.worker_count_max == 0 {
         return .Err(.WorkerCountMax)
     }
-    if limits.directory_scratch_bytes_max == 0
-        || limits.directory_scratch_bytes_max > SESSION_DIRECTORY_SCRATCH_BYTES_MAX {
+    if limits.worker_count_max > SESSION_WORKER_COUNT_MAX {
+        return .Err(.WorkerCountMax)
+    }
+    if limits.directory_scratch_bytes_max == 0 {
         return .Err(.DirectoryScratchBytesMax)
     }
-    if limits.notification_bytes_max < bfuser.protocol.ENCODE_FIXED_PAYLOAD_BYTES_MIN
-        || limits.notification_bytes_max > SESSION_NOTIFICATION_BYTES_MAX {
+    if limits.directory_scratch_bytes_max > SESSION_DIRECTORY_SCRATCH_BYTES_MAX {
+        return .Err(.DirectoryScratchBytesMax)
+    }
+    if limits.notification_bytes_max < bfuser.protocol.ENCODE_FIXED_PAYLOAD_BYTES_MIN {
+        return .Err(.NotificationBytesMax)
+    }
+    if limits.notification_bytes_max > SESSION_NOTIFICATION_BYTES_MAX {
         return .Err(.NotificationBytesMax)
     }
     .Ok(())
@@ -822,7 +837,9 @@ priv fn KernelConfig.idmap_available(
         assert config.acl == .All
         assert permission_source
     } else {
-        assert config.acl != .All || !permission_source
+        if config.acl == .All {
+            assert !permission_source
+        }
     }
     result
 }

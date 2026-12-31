@@ -12,7 +12,7 @@ file in the server process.
 ## Process and descriptor model
 
 The pinned upstream uses `SCM_RIGHTS` to pass the child's FUSE device descriptor
-to the parent broker. Blood 0.0.27's `std.os` has byte socket send/receive but no
+to the parent broker. Blood 0.0.29's `std.os` has byte socket send/receive but no
 `sendmsg`/`SCM_RIGHTS` API, and the repository's existing safe SCM wrapper
 (`bfuser.mount_helper.Native`) only receives descriptors. This port uses the
 existing safe process facilities instead: after mounting, the server creates a

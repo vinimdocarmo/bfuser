@@ -2,6 +2,7 @@ namespace bfuser_example_poll
 
 priv const SESSION_ID: u64 = 1
 priv const TICK_NS: u64 = 250_000_000
+priv const PRODUCER_TURNS_MAX: u64 = 1_000_000
 
 priv fn config_from(args: view bfuser.examples.poll_cli.PollArgs) -> bfuser.linux.Config {
     let mount_options: Vec<bfuser.linux.MountOption> = []
@@ -36,7 +37,12 @@ priv fn run_producer(
         return 1
     };
     let code = 0u64
-    while bfuser.session.SessionControl.is_ready(control) {
+    let turns = 0u64
+    while turns < PRODUCER_TURNS_MAX {
+        turns += 1u64
+        if !bfuser.session.SessionControl.is_ready(control) {
+            break
+        }
         let updated: Result<(), bfuser.notifier.NotifierError> = try {
             bfuser.examples.poll.produce_connection(state, notifier)?
         }

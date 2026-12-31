@@ -63,22 +63,77 @@ priv fn peek_frame_length(
         return .None
     }
     let length = std.bytes.load_u32_le(state.buffer.view_of(), state.start).to_u64()
-    if length < FUSE_IN_HEADER_BYTES || length > request_bytes_max {
+    if length < FUSE_IN_HEADER_BYTES {
+        fail bfuser.errno.Errno.EIO
+    }
+    if length > request_bytes_max {
         fail bfuser.errno.Errno.EIO
     }
     .Some(length)
 }
 
+@derive(Copy, Eq)
+priv enum ReadBufferPolicy {
+    Replace,
+    Keep,
+}
+
+priv fn is_read_buffer_swappable(
+    state: view LinuxConnectionReadState,
+    end: u64,
+    destination: Vec<u8>,
+) -> bool {
+    assert state.start <= state.end
+    assert end >= state.start
+    assert end <= state.end
+    if state.start != 0 {
+        return false
+    }
+    if end != state.end {
+        return false
+    }
+    if destination.len() < state.buffer.len() {
+        return false
+    }
+    destination.cap() == state.buffer.cap()
+}
+
+priv fn copy_frame_into(
+    state: view LinuxConnectionReadState,
+    length: u64,
+    policy: ReadBufferPolicy,
+    mut destination: Vec<u8>,
+) {
+    let start = state.start
+    let end = start + length
+    if policy is .Keep {
+        if destination.len() >= length {
+            destination.copy_from_slice(0, state.buffer.view_of(), start, length)
+            return
+        }
+    }
+    destination.clear()
+    destination.push_bytes(state.buffer[start..end])
+}
+
 priv fn consume_frame(
     mut state: LinuxConnectionReadState,
     length: u64,
+    policy: ReadBufferPolicy,
     mut destination: Vec<u8>,
 ) {
     let end = state.start + length
     assert length >= FUSE_IN_HEADER_BYTES
     assert end <= state.end
-    destination.clear()
-    destination.push_bytes(state.buffer[state.start..end])
+    if is_read_buffer_swappable(state, end, destination) {
+        destination.truncate(state.buffer.len())
+        std.mem.swap(mut state.buffer, mut destination)
+        if policy is .Replace {
+            destination.truncate(length)
+        }
+    } else {
+        copy_frame_into(state, length, policy, mut destination)
+    }
     state.start = end
     if state.start == state.end {
         state.start = 0
@@ -87,7 +142,7 @@ priv fn consume_frame(
 }
 
 /// Keep the scratch buffer initialized so each syscall can write into its unused tail.
-/// Blood 0.0.27's `Vec.read_from_fd_upto` retries `EINTR` internally without a limit.
+/// Blood 0.0.29's `Vec.read_from_fd_upto` retries `EINTR` internally without a limit.
 /// A raw read returns each interruption to the connection's deadline and retry checks.
 priv fn append_from_device(
     fd: i32,
@@ -159,6 +214,7 @@ priv fn read_request_locked(
     fd: i32,
     timeout: Option<u64>,
     request_bytes_max: u64,
+    policy: ReadBufferPolicy,
     mut state: LinuxConnectionReadState,
     mut destination: Vec<u8>,
 ) -> Option<ReadIntoEvent> needs { Kernel } fails { bfuser.errno.Errno } {
@@ -173,16 +229,24 @@ priv fn read_request_locked(
                 fail bfuser.errno.Errno.EMSGSIZE
             }
             if state.end - state.start >= length {
-                consume_frame(mut state, length, mut destination)
-                assert destination.len() == length
+                consume_frame(mut state, length, policy, mut destination)
+                if policy is .Keep {
+                    assert destination.len() >= length
+                } else {
+                    assert destination.len() == length
+                }
                 return .Some(.Request(length))
             }
         }
 
         if timeout is .Some(timeout_ns) {
             let elapsed = if step == 0 { 0u64 } else { std.perf.now_ns() - started }
-            if elapsed > 0 && timeout_ns > 0 && elapsed >= timeout_ns {
-                return .None
+            if elapsed > 0 {
+                if timeout_ns > 0 {
+                    if elapsed >= timeout_ns {
+                        return .None
+                    }
+                }
             }
             let remaining = timeout_ns - std.num.min(timeout_ns, elapsed)
             match poll_request(fd, remaining)? {
@@ -240,7 +304,10 @@ priv fn read_request_step(
         .Err(error) if error.code == bfuser.errno.Errno.ECONNABORTED.code() =>
             .Disconnected,
         .Err(error) if error.code == std.os.EINTR => .Retry,
-        .Err(error) if error.code == std.os.EAGAIN || error.code == std.os.ENOENT => {
+        .Err(error) if error.code == std.os.EAGAIN => {
+            if zero_timeout { .Timeout } else { .Retry }
+        },
+        .Err(error) if error.code == std.os.ENOENT => {
             if zero_timeout { .Timeout } else { .Retry }
         },
         .Err(error) => fail bfuser.errno.Errno.from_i32(error.code),
@@ -250,6 +317,7 @@ priv fn read_request_step(
 priv fn receive_request(
     connection: LinuxConnection,
     timeout: Option<u64>,
+    policy: ReadBufferPolicy,
     mut destination: Vec<u8>,
 ) -> Option<ReadIntoEvent> needs { Kernel } fails { bfuser.errno.Errno } {
     let fd = connection.raw_fd()
@@ -260,7 +328,7 @@ priv fn receive_request(
     let outcome: Result<Option<ReadIntoEvent>, bfuser.errno.Errno> =
         std.sync.Shared.with_mutex(connection.reads, { mut state =>
             try read_request_locked(
-                fd, timeout, request_bytes_max, mut state, mut destination,
+                fd, timeout, request_bytes_max, policy, mut state, mut destination,
             )
         })
     outcome?
@@ -271,7 +339,7 @@ pub fn LinuxConnection.read_request_into(
     mut connection: LinuxConnection,
     mut destination: Vec<u8>,
 ) -> ReadIntoEvent needs { Kernel } fails { bfuser.errno.Errno } {
-    let .Some(event) = receive_request(connection, .None, mut destination)? else {
+    let .Some(event) = receive_request(connection, .None, .Replace, mut destination)? else {
         fail bfuser.errno.Errno.EIO
     }
     event
@@ -282,7 +350,7 @@ pub fn LinuxConnection.read_request_timeout_into(
     timeout_ns: u64,
     mut destination: Vec<u8>,
 ) -> Option<ReadIntoEvent> needs { Kernel } fails { bfuser.errno.Errno } {
-    receive_request(connection, .Some(timeout_ns), mut destination)?
+    receive_request(connection, .Some(timeout_ns), .Replace, mut destination)?
 }
 
 /// Send borrowed segments with one vectored kernel call. A short write is returned
@@ -332,7 +400,7 @@ pub fn LinuxConnection.write_encoded_frame(
 /// Open a fresh `/dev/fuse` descriptor and clone this connection into it after INIT.
 pub fn LinuxConnection.clone_fd(
     connection: LinuxConnection,
-) -> LinuxConnection needs { Kernel } fails { bfuser.errno.Errno } {
+) -> LinuxConnection needs { Kernel, std.sys.Stdio } fails { bfuser.errno.Errno } {
     let source_fd = connection.raw_fd()
     if source_fd < 0 {
         fail bfuser.errno.Errno.EBADF
@@ -341,7 +409,7 @@ pub fn LinuxConnection.clone_fd(
     let attempt = try Kernel.ioctl_clone(cloned_fd, source_fd)
     if attempt is .Err(error) {
         // Preserve the clone failure; closing a Linux descriptor cannot be retried.
-        close_quiet(cloned_fd)
+        close_owned_fd(cloned_fd)
         fail bfuser.errno.Errno.from_i32(error.code)
     }
     LinuxConnection.from_external_fd_with_limit(cloned_fd, connection.request_bytes_max)
