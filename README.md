@@ -1,5 +1,11 @@
 # bfuser
 
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="assets/header-dark.svg">
+  <source media="(prefers-color-scheme: light)" srcset="assets/header-light.svg">
+  <img alt="bfuser" src="assets/header-light.svg" width="480">
+</picture>
+
 `bfuser` is a Blood port of the Rust `fuser` userspace filesystem library for GNU/Linux.
 The package targets Blood v0.0.27. The foundation defines the filesystem callbacks, their
 default outcomes, and the values shared by the FUSE protocol, session, and Linux adapter.
