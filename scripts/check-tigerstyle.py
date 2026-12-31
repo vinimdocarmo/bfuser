@@ -6,7 +6,7 @@ The authoritative guide is docs/tigerstyle.md. Mechanical checks:
 * line length <= 100 columns (all targets);
 * function length <= 70 lines, measured from the line declaring ``fn`` (or the
   C return-type/declaration line) through the closing ``}`` line inclusive;
-* no direct recursion or statically named same-file call cycles;
+* no direct recursion or statically named call cycles;
 * explicit loop bounds: bare loops and predicate-only conditions need a
   persistent counter that advances toward an ``assert`` or ``break`` bound;
 * no ``/* */`` block comments in ``.blood`` files (Blood accepts only ``//``
@@ -130,6 +130,7 @@ class Token:
 
 @dataclass
 class BloodFunction:
+    path: str
     namespace: Tuple[str, ...]
     name_parts: Tuple[str, ...]
     first_param: Optional[str]
@@ -742,6 +743,7 @@ def parse_blood_functions(
             body_tokens = list(tokens[body_open + 1 : body_close])
             end_line = tokens[body_close].line
         function = BloodFunction(
+            path=path,
             namespace=namespace,
             name_parts=tuple(parts),
             first_param=first_param,
@@ -806,7 +808,7 @@ def blood_call_edges(
         if owner and len(parts) == 2 and parts[0] == function.first_param:
             parts = (*owner, parts[1])
         target = (*function.namespace, *parts)
-        if parts in names or parts == function.qualified_name:
+        if target != function.qualified_name and target not in names and parts in names:
             target = parts
         if target == function.qualified_name or target in names:
             edges.setdefault(".".join(target), token)
@@ -819,6 +821,8 @@ def report_recursion(
     edges: CallEdges,
     graph: Dict[str, CallEdges],
     violations: List[Violation],
+    *,
+    paths: Optional[Dict[str, str]] = None,
 ) -> None:
     if name in edges:
         token = edges[name]
@@ -835,7 +839,9 @@ def report_recursion(
             calls = graph.get(callee, {})
             if name in calls:
                 token = calls[name]
-                message = f"call from '{callee}' to '{name}' closes a same-file call cycle"
+                if paths is not None:
+                    path = paths[callee]
+                message = f"call from '{callee}' to '{name}' closes a call cycle"
                 break
             pending.extend(calls)
         if token is None:
@@ -844,13 +850,13 @@ def report_recursion(
 
 
 def check_blood_recursion(
-    path: str,
     functions: List[BloodFunction],
     violations: List[Violation],
 ) -> None:
     counts = Counter(function.qualified_name for function in functions if function.top_level)
     names = {parts for parts, count in counts.items() if count == 1}
     graph: Dict[str, CallEdges] = {}
+    paths: Dict[str, str] = {}
     for function in functions:
         # A layer's `fn lookup` does not bind the bare name `lookup` to itself.
         # Service/trait dispatch needs name and effect resolution.
@@ -860,10 +866,11 @@ def check_blood_recursion(
         name = ".".join(function.qualified_name)
         if function.qualified_name in names:
             graph[name] = edges
+            paths[name] = function.path
         elif name in edges:
-            report_recursion(path, name, edges, {}, violations)
+            report_recursion(function.path, name, edges, {}, violations)
     for name, edges in graph.items():
-        report_recursion(path, name, edges, graph, violations)
+        report_recursion(paths[name], name, edges, graph, violations, paths=paths)
 
 
 def check_blood_loops(path: str, tokens: Sequence[Token], violations: List[Violation]) -> None:
@@ -912,17 +919,18 @@ def check_blood_loops(path: str, tokens: Sequence[Token], violations: List[Viola
                 )
 
 
-def check_blood_text(path: str, source: str, *, review: bool = False) -> List[Violation]:
+def check_blood_text(
+    path: str, source: str, *, review: bool = False
+) -> Tuple[List[Violation], List[BloodFunction]]:
     violations = check_line_lengths(path, source)
     tokens, lexer_violations = tokenize_blood(path, source)
     violations.extend(lexer_violations)
     functions = parse_blood_functions(path, tokens, violations, review=review)
-    check_blood_recursion(path, functions, violations)
     check_blood_loops(path, tokens, violations)
     if review:
         check_compound_conditions(path, tokens, violations)
         check_discarded_catches(path, tokens, violations)
-    return violations
+    return violations, functions
 
 
 def split_top_level(tokens: Sequence[Token], separator: str) -> List[List[Token]]:
@@ -1466,6 +1474,18 @@ static size_t count_parts(const void *parts, size_t count) {
         "pub fn third() -> () { first() }\n",
         "recursion",
     )
+    with tempfile.TemporaryDirectory() as tmp:
+        first = Path(tmp) / "first.blood"
+        second = Path(tmp) / "second.blood"
+        first.write_text("namespace one\npub fn first() -> () { two.second() }\n", encoding="utf-8")
+        second.write_text("namespace two\npub fn second() -> () { one.first() }\n", encoding="utf-8")
+        result = invoke(str(first), str(second))
+        reports = [line for line in result.stdout.splitlines() if "[recursion]" in line]
+        if result.returncode != 1 or any(
+            not any(report.startswith(f"{path}:2:") for report in reports)
+            for path in (first, second)
+        ):
+            failures.append(f"cross-file call cycle: {result.stdout}{result.stderr}")
     expect_violation(
         "method recursion",
         "method_recursion.blood",
@@ -1775,6 +1795,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     else:
         targets = default_targets(repo_root)
     violations: List[Violation] = []
+    blood_functions: List[BloodFunction] = []
     had_error = False
     for target in targets:
         if not target.is_file():
@@ -1796,12 +1817,15 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         except ValueError:
             display = str(target)
         if target.suffix == ".blood":
-            violations.extend(check_blood_text(display, source, review=args.review))
+            findings, functions = check_blood_text(display, source, review=args.review)
+            violations.extend(findings)
+            blood_functions.extend(functions)
         elif target.suffix in (".c", ".h"):
             violations.extend(check_c_text(display, source, review=args.review))
         else:
             print(f"check-tigerstyle: unsupported file type: {target}", file=sys.stderr)
             had_error = True
+    check_blood_recursion(blood_functions, violations)
     for violation in violations:
         print(violation.format())
     if had_error:

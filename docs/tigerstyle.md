@@ -484,7 +484,7 @@ violations are found, and `2` for usage or I/O errors.
 | --- | --- | --- |
 | `function-length` | Safety: hard limit of 70 lines per function | Blood spans `fn` through closing `}`; C spans the declaration line through closing `}`; both inclusive. |
 | `line-length` | Style By The Numbers: at most 100 columns | Checks all lines in `.blood` and C targets using Python `str.expandtabs(4)` (tab stops at four-column intervals). |
-| `recursion` | Safety: do not use recursion | Flags syntactically named self-calls and same-file call cycles (see below). |
+| `recursion` | Safety: do not use recursion | Flags syntactically named self-calls and call cycles among the selected files (see below). |
 | `loop-bound` | Safety: put a limit on everything | Checks bare Blood `loop`, Blood and C `while`, C `for`, and braced C `do` loops for visible bound evidence (see below). |
 | `block-comment` | Blood v0.0.27 syntax + comments are prose | Flags `/* */` in `.blood`; only `//` and `///` are valid Blood comments. C block comments remain valid C and are not flagged. |
 | `compound-condition`, `compound-assertion` | Safety: split compound conditions and assertions | `--review` reports a top-level `&&` or `\|\|` in an `if`, `while`, or `assert`. |
@@ -494,12 +494,11 @@ violations are found, and `2` for usage or I/O errors.
 For Blood, the recursion check recognizes ordinary `name(...)`, `Type.method(...)`,
 fully namespace-qualified calls, and method calls on a first parameter typed as the method's
 owner. For C, it recognizes bare `name(...)` calls and excludes member access. Call cycles
-are checked among uniquely named top-level definitions within each file, taking each Blood
-definition's namespace into account. Layer and trait bodies are excluded from the recursion
-check because a bare call can refer to an unrelated free function. Review must check
-other routes to recursion, including cross-file calls, callbacks, aliases, generic calls
-with explicit type arguments, and service or trait dispatch. The checker has no compiler
-name resolution.
+are checked among uniquely named top-level definitions across selected Blood files, and
+within each selected C file. Layer and trait bodies are excluded from the recursion check
+because a bare call can refer to an unrelated free function. Review must check callbacks,
+aliases, generic calls with explicit type arguments, and service or trait dispatch.
+The checker has no compiler name resolution.
 
 The loop check accepts a header with a visible ordered comparison or `!=` (`||` requires
 evidence on both sides; `&&` needs it on one side), or a literal-false condition. A test
