@@ -28,17 +28,23 @@ or a `KernelConfig`. `encode_init_reply_scratch`, `encode_init_version_only_scra
 handshake replies. Directory encoding bounds payload bytes by the request limit, including
 entry headers and 8-byte alignment. Sizing constants such as `READ_BUFFER_SIZE`,
 `MAX_WRITE_SIZE`, and `MAX_IOVECS` live in `bfuser.protocol`. `DirectoryBuilder` and
-`DirectoryPlusBuilder` build owned entries. Reply-taking callbacks can instead serialize
+`DirectoryPlusBuilder` build owned entries and copy names into owned
+`DirectoryEntry` values. Reply-taking callbacks can instead serialize
 entries into `DirectoryScratch` and transfer it through `Reply.complete_directory_scratch`
 or `Reply.complete_directory_plus_scratch`. The reply checks the request's byte limit and
-borrows the serialized bytes when sending.
+borrows the serialized bytes when sending. A `DataReply.Vectored` reply accepts at most
+`ENCODE_VECTORED_SEGMENTS_MAX` segments, counting empty ones; more fails with
+`EncodeError.TooManySegments` before scanning segments.
 
 `InitOptions` carries the session's ACL, default-permissions choice, and page size for
 `max_pages`; the session or Linux adapter must supply the real page size.
 `SessionLimits.validate` rejects out-of-range request, in-flight, deferred, interrupt,
 worker, directory-scratch, and notification bounds; `Session.new_with_limits` and
 `Session.new_with_owner_limits` return typed `SessionLimitsError` values instead of
-asserting. `Session` dispatches operations borrowed from its request buffer and allocates
+asserting. `InterruptTracker.new_with_limits` takes `InterruptLimits`, and
+`background_outcome` takes `BackgroundCaller`; `SessionInterrupt.new_state_with_limits`
+replaces the removed capacity-only constructor. `Session` dispatches operations borrowed
+from its request buffer and allocates
 each serving worker's decode workspace before INIT. `DecodeScratch` pairs that workspace
 with request-local borrows. `Connection` requires `receive_into`,
 `receive_timeout_into`, and `send_encoded`; each transport receives into the
@@ -358,7 +364,10 @@ provide {
 ```
 
 The mount-helper handoff and detached watcher reaper use Blood code and
-libc FFI. The package does not link libfuse. `mount` is the session-adapter seam:
+libc FFI. Close and reap cleanup failures report to stderr through `std.sys.Stdio`;
+public helper, mount, and unmount entry points therefore require `std.sys.Stdio` in
+their `needs` and preserve the original errno after reporting cleanup failures.
+The package does not link libfuse. `mount` is the session-adapter seam:
 the session owns INIT and request serving over `Mounted.connection`, while the
 caller retains `Mounted.owner` for unmount and teardown.
 

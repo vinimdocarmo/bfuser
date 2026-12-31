@@ -517,7 +517,7 @@ test "capture returns the setup errno and reaps a helper that is still running" 
         let .Err(error) = move result else { assert false; return };
         assert error.code == std.os.EBADF
         let diagnostic = std.sys.Stdio.Capture.stderr_text()?
-        assert diagnostic == "bfuser: mount helper close of fd ${std.i32.MAX} failed (errno ${std.os.EBADF})\n"
+        assert diagnostic == "bfuser: close of fd ${std.i32.MAX} failed (errno ${std.os.EBADF})\n"
         let stdout_flags = try Native.fcntl(started.stdout_fd, F_GETFD, 0)
         let .Err(close_error) = stdout_flags else { assert false; return };
         assert close_error.code == std.os.EBADF

@@ -495,10 +495,13 @@ For Blood, the recursion check recognizes ordinary `name(...)`, `Type.method(...
 fully namespace-qualified calls, and method calls on a first parameter typed as the method's
 owner. For C, it recognizes bare `name(...)` calls and excludes member access. Call cycles
 are checked among uniquely named top-level definitions across selected Blood files, and
-within each selected C file. Layer and trait bodies are excluded from the recursion check
-because a bare call can refer to an unrelated free function. Review must check callbacks,
-aliases, generic calls with explicit type arguments, and service or trait dispatch.
-The checker has no compiler name resolution.
+within each selected C file. Layer and trait bodies do not join the cross-file graph because
+a bare call can refer to an unrelated free function; they still report a direct self-call
+when no top-level function shares the name. Review must check callbacks, aliases, generic
+calls with explicit type arguments, and service or trait dispatch.
+The checker has no compiler name resolution. See
+[Blood toolchain research](tigerstyle-toolchain-research.md) for what the compiler and its
+runtime counters can enforce.
 
 The loop check accepts a header with a visible ordered comparison or `!=` (`||` requires
 evidence on both sides; `&&` needs it on one side), or a literal-false condition. A test

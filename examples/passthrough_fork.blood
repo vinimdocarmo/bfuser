@@ -10,6 +10,7 @@ priv const TTL: bfuser.filesystem.CacheTime = bfuser.filesystem.CacheTime { seco
 priv const EPOCH: bfuser.values.Timestamp = bfuser.values.Timestamp.EPOCH
 priv const MAX_REQUEST_PATH: u64 = 4096
 priv const SPAWN_TARGET_ATTEMPTS_MAX: u64 = 1000
+priv const BROKER_TURNS_MAX: u64 = 1_000_000
 
 priv fn close_raw_quiet(raw: i32) needs { std.os.Libc } {
     if raw < 0 {
@@ -156,7 +157,7 @@ pub fn run_broker(args: [str]) -> u8 needs {
         "[BROKER] pid=${std.sys.Process.pid()} waiting for backing registrations on ${backing_path}",
     )
     let turns = 0u64
-    while turns < std.u64.MAX {
+    while turns < BROKER_TURNS_MAX {
         turns += 1u64
         let prefix = recv_exact_opt(socket_fd, 4, true)
         let bytes = match move prefix {

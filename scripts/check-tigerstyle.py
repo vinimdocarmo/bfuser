@@ -816,21 +816,21 @@ def blood_call_edges(
 
 
 def report_recursion(
-    path: str,
     name: str,
     edges: CallEdges,
     graph: Dict[str, CallEdges],
     violations: List[Violation],
-    *,
-    paths: Optional[Dict[str, str]] = None,
+    paths: Dict[str, str],
 ) -> None:
     if name in edges:
         token = edges[name]
+        path = paths[name]
         message = f"function '{name}' calls itself directly"
     else:
         pending = list(edges)
         visited: Set[str] = set()
         token = None
+        path = paths[name]
         while pending:
             callee = pending.pop()
             if callee in visited:
@@ -839,8 +839,7 @@ def report_recursion(
             calls = graph.get(callee, {})
             if name in calls:
                 token = calls[name]
-                if paths is not None:
-                    path = paths[callee]
+                path = paths[callee]
                 message = f"call from '{callee}' to '{name}' closes a call cycle"
                 break
             pending.extend(calls)
@@ -858,19 +857,24 @@ def check_blood_recursion(
     graph: Dict[str, CallEdges] = {}
     paths: Dict[str, str] = {}
     for function in functions:
-        # A layer's `fn lookup` does not bind the bare name `lookup` to itself.
-        # Service/trait dispatch needs name and effect resolution.
+        name = ".".join(function.qualified_name)
         if not function.top_level:
+            # A bare call inside a layer or trait can target an unrelated free helper.
+            # Report a direct self-call only when no top-level function shares the name.
+            if counts.get(function.qualified_name, 0) != 0:
+                continue
+            edges = blood_call_edges(function, set())
+            if name in edges:
+                report_recursion(name, edges, {}, violations, {name: function.path})
             continue
         edges = blood_call_edges(function, names)
-        name = ".".join(function.qualified_name)
         if function.qualified_name in names:
             graph[name] = edges
             paths[name] = function.path
         elif name in edges:
-            report_recursion(function.path, name, edges, {}, violations)
+            report_recursion(name, edges, {}, violations, {name: function.path})
     for name, edges in graph.items():
-        report_recursion(paths[name], name, edges, graph, violations, paths=paths)
+        report_recursion(name, edges, graph, violations, paths)
 
 
 def check_blood_loops(path: str, tokens: Sequence[Token], violations: List[Violation]) -> None:
@@ -1031,6 +1035,8 @@ def check_discarded_catches(
         # Match an explicit discard of the whole call, such as `let _ = close(...) catch ...`.
         start = index
         while start > 0 and tokens[start - 1].line == token.line:
+            if tokens[start - 1].text in (";", "{", "}"):
+                break
             start -= 1
         discards_result = [part.text for part in tokens[start : start + 3]] == ["let", "_", "="]
         for arm in split_top_level(tokens[index + 2 : end], ","):
@@ -1215,6 +1221,7 @@ def check_c_text(path: str, source: str, *, review: bool = False) -> List[Violat
     tokens = tokenize_c(source)
     functions = parse_c_functions(path, tokens, violations)
     counts = Counter(function.name for function in functions)
+    paths = {function.name: path for function in functions}
     graph: Dict[str, CallEdges] = {}
     for function in functions:
         edges = {
@@ -1226,9 +1233,11 @@ def check_c_text(path: str, source: str, *, review: bool = False) -> List[Violat
         if counts[function.name] == 1:
             graph[function.name] = edges
         elif function.name in edges:
-            report_recursion(path, function.name, edges, {}, violations)
+            report_recursion(
+                function.name, edges, {}, violations, {function.name: function.path}
+            )
     for name, edges in graph.items():
-        report_recursion(path, name, edges, graph, violations)
+        report_recursion(name, edges, graph, violations, paths)
     check_c_loops(path, tokens, violations)
     if review:
         check_compound_conditions(path, tokens, violations, c_syntax=True)
@@ -1353,6 +1362,16 @@ pub fn init() -> () {
         "layer Filesystem.Example: Filesystem {\n"
         "    fn lookup() -> u64 { lookup(1) }\n"
         "}\n",
+    )
+    expect_violation(
+        "layer directly calls itself",
+        "layer_recursion.blood",
+        "namespace example\n"
+        "service Filesystem { fn lookup() -> u64 }\n"
+        "layer Filesystem.Example: Filesystem {\n"
+        "    fn lookup() -> u64 { lookup() }\n"
+        "}\n",
+        "recursion",
     )
     expect_violation(
         "multiline compound if",

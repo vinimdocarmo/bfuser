@@ -374,15 +374,13 @@ priv fn take_at(
     data: [u8],
     range: ByteRange,
 ) -> ([u8], u64) from { data } fails { RequestError } {
-    let offset = range.offset
-    let count = range.count
-    assert offset <= data.len()
-    if count > data.len() - offset { fail RequestError.InsufficientData }
-    assert count <= data.len() - offset
-    let next = offset + count
+    assert range.offset <= data.len()
+    if range.count > data.len() - range.offset { fail RequestError.InsufficientData }
+    assert range.count <= data.len() - range.offset
+    let next = range.offset + range.count
     assert next <= data.len()
-    let taken = data[offset..next]
-    assert taken.len() == count
+    let taken = data[range.offset..next]
+    assert taken.len() == range.count
     (taken, next)
 }
 

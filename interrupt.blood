@@ -154,20 +154,18 @@ pub fn InterruptTracker.new_with_limits(
     requires limits.parked_interrupts_max > 0
     requires limits.parked_interrupts_max <= std.u32.MAX.to_u64()
 {
-    let in_flight_requests_max = limits.in_flight_requests_max
-    let parked_interrupts_max = limits.parked_interrupts_max
-    assert in_flight_requests_max > 0
-    assert in_flight_requests_max <= std.u16.MAX.to_u64()
-    assert parked_interrupts_max > 0
-    assert parked_interrupts_max <= std.u32.MAX.to_u64()
-    let tracked = Vec.filled(in_flight_requests_max, tracked_slot_empty())
-    let parked = Vec.filled(parked_interrupts_max, parked_slot_empty())
-    let dispatching = Vec.filled(in_flight_requests_max, dispatch_slot_empty())
-    assert tracked.len() == in_flight_requests_max
-    assert parked.len() == parked_interrupts_max
-    assert dispatching.len() == in_flight_requests_max
-    assert in_flight_requests_max > 0
-    assert parked_interrupts_max > 0
+    assert limits.in_flight_requests_max > 0
+    assert limits.in_flight_requests_max <= std.u16.MAX.to_u64()
+    assert limits.parked_interrupts_max > 0
+    assert limits.parked_interrupts_max <= std.u32.MAX.to_u64()
+    let tracked = Vec.filled(limits.in_flight_requests_max, tracked_slot_empty())
+    let parked = Vec.filled(limits.parked_interrupts_max, parked_slot_empty())
+    let dispatching = Vec.filled(limits.in_flight_requests_max, dispatch_slot_empty())
+    assert tracked.len() == limits.in_flight_requests_max
+    assert parked.len() == limits.parked_interrupts_max
+    assert dispatching.len() == limits.in_flight_requests_max
+    assert limits.in_flight_requests_max > 0
+    assert limits.parked_interrupts_max > 0
     InterruptTracker {
         state: std.sync.Shared.new_mutex(InterruptState {
             tracked,
@@ -420,18 +418,16 @@ priv fn install_early_interrupt(
     placement: EarlyInterrupt,
     notice: InterruptNotice,
 ) -> InterruptDispatchDecision {
-    let index = placement.index
-    let now_ns = placement.now_ns
-    assert index < state.tracked.len()
-    assert state.tracked[index].occupied
+    assert placement.index < state.tracked.len()
+    assert state.tracked[placement.index].occupied
     if state.unsupported {
         let pending = PendingInterrupt {
             notice,
             retry_at: .None,
             delay_ns: INTERRUPT_AGAIN_FIRST_NS,
         }
-        state.tracked[index].interrupt = .Some(pending)
-        let stored = state.tracked[index].interrupt
+        state.tracked[placement.index].interrupt = .Some(pending)
+        let stored = state.tracked[placement.index].interrupt
         match stored {
             .Some(value) => {
                 assert value.delay_ns == INTERRUPT_AGAIN_FIRST_NS
@@ -443,15 +439,15 @@ priv fn install_early_interrupt(
         }
         return InterruptDispatchDecision { tracked: true, early_retry_at: .None }
     }
-    let retry_at = now_ns + INTERRUPT_AGAIN_FIRST_NS
-    assert retry_at >= now_ns
+    let retry_at = placement.now_ns + INTERRUPT_AGAIN_FIRST_NS
+    assert retry_at >= placement.now_ns
     let pending = PendingInterrupt {
         notice,
         retry_at: .Some(retry_at),
         delay_ns: INTERRUPT_AGAIN_FIRST_NS * 2,
     }
-    state.tracked[index].interrupt = .Some(pending)
-    let stored = state.tracked[index].interrupt
+    state.tracked[placement.index].interrupt = .Some(pending)
+    let stored = state.tracked[placement.index].interrupt
     match stored {
         .Some(value) => {
             assert value.retry_at == .Some(retry_at)
@@ -703,10 +699,8 @@ priv fn find_due_index(state: view InterruptState, now_ns: u64) -> Option<u64> {
             if interrupt is .Some(pending) {
                 if pending.retry_at is .Some(at) {
                     if at <= now_ns {
-                        if best.is_none() {
-                            best_at = at
-                            best = .Some(index)
-                        } else if at < best_at {
+                        let closer = if best.is_none() { true } else { at < best_at }
+                        if closer {
                             best_at = at
                             best = .Some(index)
                         }
@@ -779,10 +773,8 @@ priv fn find_next_retry_at(state: view InterruptState) -> Option<u64> {
             let interrupt = state.tracked[index].interrupt
             if interrupt is .Some(pending) {
                 if pending.retry_at is .Some(at) {
-                    if best.is_none() {
-                        best_at = at
-                        best = .Some(at)
-                    } else if at < best_at {
+                    let closer = if best.is_none() { true } else { at < best_at }
+                    if closer {
                         best_at = at
                         best = .Some(at)
                     }

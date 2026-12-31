@@ -1,5 +1,9 @@
 # Blood 0.0.27 and the TigerStyle audit
 
+The probes below record Blood 0.0.27. The repository pin moved to 0.0.29 after this
+research; the source-rule split still holds because 0.0.29's caller graph and copy counters
+did not change. Re-run the probes if a new rule depends on 0.0.29 lint or budget details.
+
 Keep the Python checker for source rules and scope. Use Blood's existing `check` and `lint`
 gates for typed failures and known code smells, and native budget tests for measured hot-path
 regressions. Blood's caller and IR tools are useful for investigating findings; neither is a

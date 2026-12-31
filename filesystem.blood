@@ -143,54 +143,48 @@ pub fn SessionLimits.default() -> SessionLimits {
     SessionLimits {}
 }
 
-@derive(Copy)
-priv struct LimitRange {
-    min: u64,
-    max: u64,
-}
-
-priv fn within_limit_range(value: u64, range: LimitRange) -> bool {
-    assert range.min <= range.max
-    if value < range.min {
-        return false
-    }
-    value <= range.max
-}
-
 /// Validate every bound before allocation so invalid configuration fails with a typed error.
 pub fn SessionLimits.validate(limits: SessionLimits) -> Result<(), SessionLimitsError> {
-    let request_range = LimitRange {
-        min: bfuser.protocol.REQUEST_HEADER_SIZE,
-        max: bfuser.protocol.READ_BUFFER_SIZE,
-    }
-    if !within_limit_range(limits.request_bytes_max, request_range) {
+    if limits.request_bytes_max < bfuser.protocol.REQUEST_HEADER_SIZE {
         return .Err(.RequestBytesMax)
     }
-    let in_flight_range = LimitRange { min: 1, max: SESSION_IN_FLIGHT_REQUESTS_MAX }
-    if !within_limit_range(limits.in_flight_requests_max, in_flight_range) {
+    if limits.request_bytes_max > bfuser.protocol.READ_BUFFER_SIZE {
+        return .Err(.RequestBytesMax)
+    }
+    if limits.in_flight_requests_max == 0 {
         return .Err(.InFlightRequestsMax)
     }
-    let deferred_range = LimitRange { min: 1, max: SESSION_DEFERRED_REPLIES_MAX }
-    if !within_limit_range(limits.deferred_replies_max, deferred_range) {
+    if limits.in_flight_requests_max > SESSION_IN_FLIGHT_REQUESTS_MAX {
+        return .Err(.InFlightRequestsMax)
+    }
+    if limits.deferred_replies_max == 0 {
         return .Err(.DeferredRepliesMax)
     }
-    let parked_range = LimitRange { min: 1, max: SESSION_PARKED_INTERRUPTS_MAX }
-    if !within_limit_range(limits.parked_interrupts_max, parked_range) {
+    if limits.deferred_replies_max > SESSION_DEFERRED_REPLIES_MAX {
+        return .Err(.DeferredRepliesMax)
+    }
+    if limits.parked_interrupts_max == 0 {
         return .Err(.ParkedInterruptsMax)
     }
-    let worker_range = LimitRange { min: 1, max: SESSION_WORKER_COUNT_MAX }
-    if !within_limit_range(limits.worker_count_max, worker_range) {
+    if limits.parked_interrupts_max > SESSION_PARKED_INTERRUPTS_MAX {
+        return .Err(.ParkedInterruptsMax)
+    }
+    if limits.worker_count_max == 0 {
         return .Err(.WorkerCountMax)
     }
-    let scratch_range = LimitRange { min: 1, max: SESSION_DIRECTORY_SCRATCH_BYTES_MAX }
-    if !within_limit_range(limits.directory_scratch_bytes_max, scratch_range) {
+    if limits.worker_count_max > SESSION_WORKER_COUNT_MAX {
+        return .Err(.WorkerCountMax)
+    }
+    if limits.directory_scratch_bytes_max == 0 {
         return .Err(.DirectoryScratchBytesMax)
     }
-    let notification_range = LimitRange {
-        min: bfuser.protocol.ENCODE_FIXED_PAYLOAD_BYTES_MIN,
-        max: SESSION_NOTIFICATION_BYTES_MAX,
+    if limits.directory_scratch_bytes_max > SESSION_DIRECTORY_SCRATCH_BYTES_MAX {
+        return .Err(.DirectoryScratchBytesMax)
     }
-    if !within_limit_range(limits.notification_bytes_max, notification_range) {
+    if limits.notification_bytes_max < bfuser.protocol.ENCODE_FIXED_PAYLOAD_BYTES_MIN {
+        return .Err(.NotificationBytesMax)
+    }
+    if limits.notification_bytes_max > SESSION_NOTIFICATION_BYTES_MAX {
         return .Err(.NotificationBytesMax)
     }
     .Ok(())

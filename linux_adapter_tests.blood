@@ -903,7 +903,7 @@ test "direct mount failure paths close opened descriptors" {
     provide { Kernel.Fake(Shared.share(stat_state)), std.sys.Stdio.Capture } {
         assert mount_error("/mnt", fake_config([], .Owner)) == .Some(bfuser.errno.Errno.EACCES)
         let diagnostic = std.sys.Stdio.Capture.stderr_text()?
-        assert diagnostic == "bfuser: close of Linux fd 10 failed (errno $close_errno)\n"
+        assert diagnostic == "bfuser: close of fd 10 failed (errno $close_errno)\n"
     }
     let stat_calls = fake_calls(stat_state)
     assert stat_calls.len() == 3
@@ -1314,7 +1314,7 @@ priv fn adapter_hot_path_no_alloc(
     }
     if destination.len() != second_len { return false }
     if second_len < FUSE_IN_HEADER_BYTES { return false }
-    let third = receive_request(connection, .None, true, mut storage)?
+    let third = receive_request(connection, .None, .Keep, mut storage)?
     if third != .Some(.Request(FUSE_IN_HEADER_BYTES + 8)) { return false }
     if storage.len() != 128 { return false }
     if storage[FUSE_IN_HEADER_BYTES] != 8 { return false }

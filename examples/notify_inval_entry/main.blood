@@ -1,6 +1,7 @@
 namespace bfuser_example_notify_inval_entry
 
 priv const SESSION_ID: u64 = 1
+priv const UPDATE_TURNS_MAX: u64 = 1_000_000
 
 priv fn config_from(
     args: view bfuser.examples.notify_inval_entry_cli.EntryNotifyArgs,
@@ -44,7 +45,7 @@ priv fn run_updates(
     };
     let code = 0u64
     let turns = 0u64
-    while turns < std.u64.MAX {
+    while turns < UPDATE_TURNS_MAX {
         turns += 1u64
         if !bfuser.session.SessionControl.is_ready(control) {
             break

@@ -150,11 +150,9 @@ pub fn background_outcome(
     operation: BackgroundOperation,
     status: BackgroundStatus,
 ) -> BackgroundOutcome {
-    let caller_session = caller.caller_session
-    let session_id = caller.session_id
     let unmount_succeeded = status.unmount_succeeded
     let connection_ended = status.connection_ended
-    if caller_session == session_id {
+    if caller.caller_session == caller.session_id {
         if operation is .Drop {
             if mode is .External {
                 return .DetachedExternal
@@ -321,7 +319,10 @@ priv fn Session.take_request_buffer(session: Session) -> Vec<u8> {
 priv fn Session.restore_request_buffer(session: Session, move buffer: Vec<u8>) {
     let limit = session.limits.request_bytes_max
     assert buffer.cap() >= limit
+    // Retain at most the configured read size so a legacy transport cannot carry excess bytes
+    // into the next receive.
     buffer.truncate(limit)
+    assert buffer.len() <= limit
     std.sync.Shared.with_mutex(session.request_buffer, { mut b =>
         let previous = std.mem.replace(mut b, move buffer)
         let _ = previous
@@ -1447,6 +1448,13 @@ priv fn flush_transport_failure(
     FlushDelta { failed: encode_failed + 1u64, send_error: .Some(error) }
 }
 
+priv fn init_reply_acknowledged(delta: FlushDelta) -> bool {
+    if delta.failed != 0 {
+        return false
+    }
+    delta.sent == 1u64
+}
+
 priv fn Session.flush_one_reply(
     session: Session,
     move message: ReplyMessage,
@@ -1501,11 +1509,7 @@ priv fn Session.flush_one_reply(
         }
     })
     if init_final {
-        let acknowledged = delta.failed == 0
-        if acknowledged {
-            acknowledged = delta.sent == 1
-        }
-        Session.finish_init_reply(session, acknowledged)
+        Session.finish_init_reply(session, init_reply_acknowledged(delta))
     }
     if interrupt_enosys {
         if delta.sent == 1u64 {

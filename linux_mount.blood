@@ -181,7 +181,7 @@ priv fn close_owned_fd(fd: i32) needs { Kernel, std.sys.Stdio } {
     Kernel.close(fd) catch {
         // The fd cannot be used again; retrying close can close a reused descriptor.
         std.os.Errno { code } => {
-            std.sys.Stdio.eprintln("bfuser: close of Linux fd $fd failed (errno $code)")
+            std.sys.Stdio.eprintln("bfuser: close of fd $fd failed (errno $code)")
         },
     }
 }
@@ -267,7 +267,10 @@ priv fn direct_mount_fstype(options: [MountOption]) -> str {
     "fuse"
 }
 
-priv fn open_direct_fd() -> i32 needs { Kernel, std.sys.Stdio } fails { bfuser.errno.Errno } {
+priv fn open_direct_device_fd() -> i32 needs {
+    Kernel,
+    std.sys.Stdio,
+} fails { bfuser.errno.Errno } {
     let device_fd = open_fuse_device()?
     if device_fd <= 2 {
         close_owned_fd(device_fd)
@@ -288,7 +291,7 @@ pub fn mount_direct(
         return .Fallback(.AutoUnmount)
     }
     let rootmode = mountpoint_mode(mountpoint)?
-    let device_fd = open_direct_fd()?
+    let device_fd = open_direct_device_fd()?
     errdefer close_owned_fd(device_fd)
     let uid = Kernel.getuid()
     let gid = Kernel.getgid()
