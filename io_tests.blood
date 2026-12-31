@@ -134,7 +134,7 @@ priv fn IoFrame.to_bytes(frame: IoFrame) -> Vec<u8> {
 }
 
 priv fn encode_io_message(move message: bfuser.session.ReplyMessage) -> IoFrame fails { bfuser.protocol.EncodeError } {
-    let ReplyMessage { id, outcome, directory_size, copy_wide } = move message
+    let ReplyMessage { id, outcome, directory_size, copy_wide, .. } = move message
     let scratch = bfuser.protocol.EncodeScratch.with_capacities(.{
         payload_bytes_max: bfuser.protocol.ENCODE_FIXED_PAYLOAD_BYTES_MIN,
         directory_bytes_max: if directory_size == 0 { 1 } else { directory_size.to_u64() },

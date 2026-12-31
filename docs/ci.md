@@ -6,7 +6,7 @@
 every pull request, pushes to `main`, and manual dispatch for `bfuser` on native
 GNU/Linux x86-64 and arm64. Feature branches do not trigger a separate `push`
 run while a pull request is open.
-It installs the official Blood v0.0.27 assets with SHA-256 verification and runs
+It installs the official Blood v0.0.29 assets with SHA-256 verification and runs
 the normal package commands:
 
 - `blood check`
@@ -52,7 +52,7 @@ secrets, and it has only `contents: read` permission. It runs on:
   `native/**`, or the package/workspace manifests).
 
 The workflow uses the same native `ubuntu-24.04` / `ubuntu-24.04-arm` matrix and
-the same checksum-pinned Blood v0.0.27 install step as the mount-free workflow.
+the same checksum-pinned Blood v0.0.29 install step as the mount-free workflow.
 It does not use a container, CPU emulation, or a self-hosted runner.
 
 The workflow first runs a distinct unprivileged helper case as the non-root
@@ -310,15 +310,15 @@ arm64 job.
 ## Pinned Blood assets
 
 Both assets come from the official
-[Blood v0.0.27 release][blood-release]. The workflow downloads the archive and
+[Blood v0.0.29 release][blood-release]. The workflow downloads the archive and
 `SHA256SUMS.txt`, requires the matching entry to equal the pinned digest below,
 verifies it with `sha256sum -c`, extracts `blood` and `std-store/sysroot.k2`,
 and adds `blood` to `GITHUB_PATH`.
 
 | Host | Asset | SHA-256 |
 | --- | --- | --- |
-| `linux-x86_64` | `blood-0.0.27-linux-x86_64.tar.gz` | `cf8ed8424b7a6bf28425c3464ba9f4d4c005bd0a3c424a14df612ece0e28878a` |
-| `linux-arm64` | `blood-0.0.27-linux-arm64.tar.gz` | `ad4bcbe4fe12e65ca046b0d20f3ee0da6071c7149c9a466cf1626da9133971a8` |
+| `linux-x86_64` | `blood-0.0.29-linux-x86_64.tar.gz` | `9b79537d6096747979ea1d63d92a14aacd4a041ab8e1b4c6e8e74329ab421083` |
+| `linux-arm64` | `blood-0.0.29-linux-arm64.tar.gz` | `7d89c373b932ae318c022644e7101fa9a2cd792ff293e76012c19abcc5b51025` |
 
 The live workflow reuses these exact assets and checksums. `actions/checkout`
 is pinned to the `v7.0.1` commit SHA in both workflows, and the live workflow
@@ -400,4 +400,4 @@ is not a parity claim.
 [billing]: https://docs.github.com/en/billing/concepts/product-billing/github-actions#included-compute-usage-and-storage
 [ubuntu-x64]: https://github.com/actions/runner-images/blob/main/images/ubuntu/Ubuntu2404-Readme.md
 [ubuntu-arm64]: https://github.com/actions/runner-images/blob/main/images/ubuntu/Ubuntu2404-Arm64-Readme.md
-[blood-release]: https://github.com/anomalyco/blood/releases/tag/v0.0.27
+[blood-release]: https://github.com/anomalyco/blood/releases/tag/v0.0.29

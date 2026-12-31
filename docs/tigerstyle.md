@@ -1,9 +1,9 @@
-# TigerStyle for bfuser (Blood v0.0.27)
+# TigerStyle for bfuser (Blood v0.0.29)
 
 This is the repo-level TigerStyle reference for the `bfuser` library core and its narrow
 native bridge. It is a faithful translation of TigerBeetle's
 [TIGER_STYLE.md](https://github.com/tigerbeetle/tigerbeetle/blob/main/docs/TIGER_STYLE.md)
-to Blood v0.0.27: the rules come from TigerBeetle's Safety, Performance, and Developer
+to Blood v0.0.29: the rules come from TigerBeetle's Safety, Performance, and Developer
 Experience guidelines, translated to Blood idioms, with no extra project-specific rules
 invented.
 
@@ -434,7 +434,7 @@ times. For foundational infrastructure, the cost of any dependency is amplified 
 the stack.
 
 For bfuser, the Blood toolchain and the narrow `native/linux_writev.c` bridge are the only
-native surface; the bridge exists solely because Blood v0.0.27 cannot pass a `[[u8]]` slice
+native surface; the bridge exists solely because Blood v0.0.29 cannot pass a `[[u8]]` slice
 to an extern service from package code and cannot take the address of a slice without
 `std.Unsafe`. Keep it narrow and dependency-free; do not add third-party Blood packages or
 system libraries.
@@ -486,7 +486,7 @@ violations are found, and `2` for usage or I/O errors.
 | `line-length` | Style By The Numbers: at most 100 columns | Checks all lines in `.blood` and C targets using Python `str.expandtabs(4)` (tab stops at four-column intervals). |
 | `recursion` | Safety: do not use recursion | Flags syntactically named self-calls and call cycles among the selected files (see below). |
 | `loop-bound` | Safety: put a limit on everything | Checks bare Blood `loop`, Blood and C `while`, C `for`, and braced C `do` loops for visible bound evidence (see below). |
-| `block-comment` | Blood v0.0.27 syntax + comments are prose | Flags `/* */` in `.blood`; only `//` and `///` are valid Blood comments. C block comments remain valid C and are not flagged. |
+| `block-comment` | Blood v0.0.29 syntax + comments are prose | Flags `/* */` in `.blood`; only `//` and `///` are valid Blood comments. C block comments remain valid C and are not flagged. |
 | `compound-condition`, `compound-assertion` | Safety: split compound conditions and assertions | `--review` reports a top-level `&&` or `\|\|` in an `if`, `while`, or `assert`. |
 | `positional-u64` | Naming: use an options struct when arguments can be mixed up | `--review` reports Blood function definitions with multiple positional `u64` parameters. |
 | `discarded-catch` | Safety: handle all errors | `--review` reports Blood catch arms with an empty action or a plain return. It also reports literal fallbacks when the statement explicitly discards the result. |

@@ -177,7 +177,7 @@ unmount failures; an external device descriptor is closed after serving. `ServeO
 carries the session outcome and unmount outcome, and `ServeError` identifies the failing
 seam.
 
-Scoped background serving uses Blood 0.0.27 `scope`/`fork` tasks for one real session
+Scoped background serving uses Blood 0.0.29 `scope`/`fork` tasks for one real session
 worker. `Session.with_background` and `Session.with_background_context` run INIT
 synchronously, then execute the serve loop on one scoped worker while the caller body runs
 on the caller's thread. They return `BackgroundResult<T>` with the body value and the
@@ -241,7 +241,7 @@ and reject `n_threads > 1` and `clone_fd` with `ENOTSUP`. The shared-FD backgrou
 serializes receives on one connection read lane and shares its partial-read buffer, while
 replies and notifications write on the separate write lane. The cloned-FD background path
 uses per-worker transport lanes and routes replies back to the reading worker's
-descriptor. Blood 0.0.27 requires shareable state for scoped workers and does not provide
+descriptor. Blood 0.0.29 requires shareable state for scoped workers and does not provide
 detached task handles. An in-body unmount that needs helper fallback defers it to final
 cleanup. Every `Connection` implementation must provide `receive_timeout_into` so a
 background worker can observe a stop request while idle.
