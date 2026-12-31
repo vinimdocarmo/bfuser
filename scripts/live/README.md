@@ -21,8 +21,19 @@ the later reruns are recorded in
 [`L-sync-x64-20261227-f`](../../docs/parity/evidence/L-sync-x64-20261227-f.md),
 and
 [`L-sync-arm64-20261227-h`](../../docs/parity/evidence/L-sync-arm64-20261227-h.md).
-`fuse-xfstests` remains unbound pending x86-64 validation and full binding. A historical
-local arm64 baseline at `06551c1` recorded bounded sync and async failures
+`fuse-xfstests` is bound into hosted live CI as a separate required step for
+both `sync` and `async-session-thread` variants through `run-live-xfstests.sh`
+on both targets, and legacy `fusermount` host-suite cases run in a separate
+hosted step. The runner and new async backing/legacy cases pass local arm64
+container validation at `b883ad7`
+([sync a](../../docs/parity/evidence/XFSTESTS-sync-arm64-20261230-a.md),
+[async a](../../docs/parity/evidence/XFSTESTS-async-arm64-20261230-a.md),
+[L-sync-arm64-20261230-a](../../docs/parity/evidence/L-sync-arm64-20261230-a.md));
+the hosted x86-64/arm64 rerun was dispatched but queued during the GitHub
+Actions incident. Historical local arm64 baselines below are retained as
+fixture-compatibility records; current evidence includes the local arm64
+three-phase records and the earlier hosted live records. A historical local arm64 baseline
+at `06551c1` recorded bounded sync and async failures
 (main-phase timeouts and rejected `--idmap`/`--posix-acl` probes); the current
 fixture now implements those flags and many extended callbacks, with bounded
 subsets passing; see
@@ -212,8 +223,38 @@ writes separate `pjdfstest-metadata.txt`, `pjdfstest-results.tsv`, per-variant
 `results-*` logs, and build/server logs under `--log-dir`. Missing prerequisites
 record both variants `not-verified` and exit non-zero; actual suite, launcher,
 cleanup, or build failures record `fail`; skipped output never passes. The
-hosted live workflow prepares only pjdfstest with
-`prepare-suites.sh --suite pjdfstest`, so `fuse-xfstests` is not built.
+hosted live workflow prepares pjdfstest with
+`prepare-suites.sh --suite pjdfstest` and prepares fuse-xfstests in its own
+separate step, so each suite is built and reported independently.
+
+### `run-live-xfstests.sh`
+
+```sh
+scripts/live/run-live-xfstests.sh \
+  --log-dir /tmp/xfstests-ci \
+  --suite-dir /path/to/prepared/fuse-xfstests \
+  [--helper /path/to/fusermount3] [--timeout SECONDS]
+```
+
+Run as root on GNU/Linux with `/dev/fuse`, a mount helper, Blood, the pinned
+built fuse-xfstests checkout, writable `/code/logs` (or
+`BFUSER_LIVE_CODE_LOGS_DIR`), and `fsgqa`/`fsgqa2` users. It builds
+`examples/simple` once and runs both required variants (`sync` and
+`async-session-thread`), each through the three pinned upstream phases (main
+with upstream exclusions, idmapped `-g idmapped -e generic/645`, and ACL `-g
+acl`). It preserves each phase's result tree, logs, exclusion snapshot, and
+per-case `Not run` reasons, writes `xfstests-metadata.txt`,
+`xfstests-results.tsv`, and `xfstests-not-run.tsv` under `--log-dir`, and
+classifies failures and `Not run` entries separately as `environment-limited`,
+`upstream-unsupported`, `expected-difference`, `unavailable`, or `port-failure`.
+Missing prerequisites, timeouts/signals, and missing phase summaries record
+`not-verified` and exit non-zero; unexpected fixture/toolchain failures record
+`port-failure` and exit non-zero; known environment-limited,
+upstream-unsupported, and expected-difference outcomes are recorded explicitly
+as non-pass outcomes and exit zero with `gate_outcome=pass` so the lane stays
+reproducible without counting unavailable cases as passes. Nothing is recorded
+as `pass` unless the phase reports no failures; `Not run` and expunged
+exclusions are never counted as passes.
 
 ### `run-xfstests.sh`
 

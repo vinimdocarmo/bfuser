@@ -6,8 +6,8 @@
 # Feature-dependent passthrough smokes are gated by an explicit kernel/device
 # probe and reported as not-applicable when a valid kernel lacks passthrough.
 # Missing prerequisites are recorded as not-verified and fail the lane; skips
-# never count as a pass. Pinned pjdfstest and fuse-xfstests remain unbound while
-# examples/simple is fixture-incompatible.
+# never count as a pass. Pinned pjdfstest and fuse-xfstests run in separate
+# required CI steps; this root lane records their status separately.
 set -u
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
@@ -67,7 +67,7 @@ POSIX_STATUS="$LOG_DIR/posix-suites.txt"
 printf 'case\tcommand\toutcome\texit_status\tnotes\n' > "$RESULTS"
 {
     printf 'suite=pjdfstest status=separate-pjdfstest-step reason=see pjdfstest/pjdfstest-metadata.txt and pjdfstest-results.tsv; root-lane outcome excludes it\n'
-    printf 'suite=fuse-xfstests status=not-run reason=pending-separate-binding: a full three-phase xfstests run is not yet bound; see examples/simple/README.md\n'
+    printf 'suite=fuse-xfstests status=separate-xfstests-step reason=see xfstests/xfstests-metadata.txt and xfstests-results.tsv; root-lane outcome excludes it\n'
 } > "$POSIX_STATUS"
 
 CLEANUP_PROBE_DIR=""
@@ -459,10 +459,10 @@ meta workers "1 default plus 2-worker shared and cloned smokes"
 meta descriptor_mode "shared default plus shared 2-worker and cloned 2-worker smokes"
 meta connection_kind "owned foreground and scoped background mounts through bfuser.linux.mount_and_serve and mount_and_serve_background"
 meta backing_mode "FUSE backing for gated passthrough example smokes; simple --data-dir uses persistent snapshots; root live suite includes privileged backing passthrough test"
-meta suite_revisions "bfuser ${repo_revision} root live tests and examples/hello, async_hello, null, simple, ioctl, poll, poll_client, notify_inval_inode, notify_inval_entry, passthrough, passthrough_fork smoke; pinned pjdfstest runs in separate pjdfstest step; fuse-xfstests not run"
-meta filters_and_exclusions "root live tests: --tag live --skip-tag live-unprivileged with --show-output; forty-five verified example smoke and persistence commands; passthrough smokes gated by explicit kernel/device probe and reported not-applicable when absent; pinned pjdfstest in separate step; fuse-xfstests excluded separately"
-meta posix_suites_status "pjdfstest-separate;fuse-xfstests-not-run"
-meta posix_suites_reason "pjdfstest bound in the separate pjdfstest CI step; fuse-xfstests pending --idmap/--posix-acl and extended callbacks"
+meta suite_revisions "bfuser ${repo_revision} root live tests and examples/hello, async_hello, null, simple, ioctl, poll, poll_client, notify_inval_inode, notify_inval_entry, passthrough, passthrough_fork smoke; pinned pjdfstest runs in separate pjdfstest step; pinned fuse-xfstests runs in separate xfstests step"
+meta filters_and_exclusions "root live tests: --tag live --skip-tag live-unprivileged with --show-output; forty-five verified example smoke and persistence commands; passthrough smokes gated by explicit kernel/device probe and reported not-applicable when absent; pinned pjdfstest and fuse-xfstests in separate required steps"
+meta posix_suites_status "pjdfstest-separate;fuse-xfstests-separate"
+meta posix_suites_reason "pjdfstest and fuse-xfstests are bound in separate required CI steps; see their metadata/results artifacts"
 meta command "$0 --log-dir $LOG_DIR"
 
 if [ "$PREREQ_OK" -ne 1 ]; then

@@ -31,7 +31,7 @@ jobs:
   live-fuse:
     name: live-fuse (${{ matrix.target }})
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 60
+    timeout-minutes: 150
     strategy:
       fail-fast: false
       matrix:
@@ -168,6 +168,24 @@ jobs:
             done
             for user in fusertest1 fusertest2 fusertestnoallow; do
               id "$user"
+            done
+          '
+
+      - name: Create ephemeral xfstests users
+        id: xfstests_users
+        if: ${{ !cancelled() }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo -n bash -euo pipefail -c '
+            for user in fsgqa fsgqa2; do
+              if ! id "$user" >/dev/null 2>&1; then
+                useradd -m -U "$user"
+              fi
+            done
+            for user in fsgqa fsgqa2; do
+              id "$user"
+              id -g "$user"
             done
           '
 
@@ -334,6 +352,149 @@ jobs:
               --log-dir "$LIVE_LOG_DIR/pjdfstest" \
               --suite-dir "$PJDFSTEST_CACHE/pjdfstest"
 
+      - name: Ensure xfstests prerequisites
+        id: xfstests_prereqs
+        if: ${{ !cancelled() }}
+        continue-on-error: true
+        shell: bash
+        run: |
+          set -euo pipefail
+          packages="ca-certificates autoconf automake bc build-essential libtool libtool-bin pkg-config acl attr e2fsprogs fio gawk gettext indent libacl1-dev libaio-dev libattr1-dev libcap-dev libgdbm-compat-dev libgdbm-dev liburing-dev libuuid1 lvm2 psmisc python3 quota sed sqlite3 uuid-dev uuid-runtime xfslibs-dev xfsprogs libtirpc-dev dbench keyutils libbtrfsutil-dev libbtrfs-dev libfuse2t64"
+          missing=""
+          for package in $packages; do
+            if ! dpkg -s "$package" >/dev/null 2>&1; then
+              missing="$missing $package"
+            fi
+          done
+          if [ -n "$missing" ]; then
+            echo "installing xfstests and legacy helper prerequisites:$missing"
+            sudo -n apt-get update
+            sudo -n env DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends $missing
+          fi
+          for cmd in git make autoreconf aclocal autoheader autoconf automake libtool libtoolize pkg-config xfs_io fsgqa; do
+            if [ "$cmd" = "fsgqa" ]; then
+              id -u fsgqa >/dev/null 2>&1 || { echo "missing xfstests user: fsgqa" >&2; exit 1; }
+            else
+              command -v "$cmd" >/dev/null 2>&1 || { echo "missing prerequisite: $cmd" >&2; exit 1; }
+            fi
+          done
+          id -u fsgqa2 >/dev/null 2>&1 || { echo "missing xfstests user: fsgqa2" >&2; exit 1; }
+          test -x "$(command -v fusermount3)"
+          sudo -n install -d -m 0777 /code/logs
+          test -d /code/logs
+
+      - name: Install legacy fusermount helper
+        id: legacy_fusermount
+        if: ${{ !cancelled() }}
+        continue-on-error: true
+        shell: bash
+        run: |
+          set -euo pipefail
+          cache="${RUNNER_TEMP}/legacy-fuse-deb"
+          rm -rf "$cache"
+          mkdir -p "$cache/extract"
+          (
+            cd "$cache"
+            apt-get download fuse
+            dpkg-deb -x fuse_*.deb extract
+          )
+          src=""
+          for candidate in "$cache/extract/bin/fusermount" "$cache/extract/usr/bin/fusermount"; do
+            if [ -x "$candidate" ]; then
+              src=$candidate
+              break
+            fi
+          done
+          test -n "$src"
+          sudo -n install -d -m 0755 /usr/local/libexec/bfuser-legacy-fuse
+          sudo -n install -o root -g root -m 4755 "$src" /usr/local/libexec/bfuser-legacy-fuse/fusermount
+          test -x /usr/local/libexec/bfuser-legacy-fuse/fusermount
+          ls -l /usr/local/libexec/bfuser-legacy-fuse/fusermount
+          /usr/local/libexec/bfuser-legacy-fuse/fusermount -V | head -n 1
+
+      - name: Run legacy fusermount host-suite cases
+        id: host_legacy
+        if: ${{ !cancelled() }}
+        continue-on-error: true
+        shell: bash
+        env:
+          LIVE_LOG_DIR: ${{ runner.temp }}/bfuser-live-ci
+        run: |
+          set -euo pipefail
+          sudo -n env \
+            PATH="$PATH" \
+            HOME="$HOME" \
+            GITHUB_RUN_ID="${GITHUB_RUN_ID:-local}" \
+            GITHUB_RUN_ATTEMPT="${GITHUB_RUN_ATTEMPT:-0}" \
+            GITHUB_WORKFLOW="${GITHUB_WORKFLOW:-local}" \
+            GITHUB_JOB="${GITHUB_JOB:-local}" \
+            GITHUB_SHA="${GITHUB_SHA:-}" \
+            RUNNER_NAME="${RUNNER_NAME:-unknown}" \
+            RUNNER_OS="${RUNNER_OS:-unknown}" \
+            RUNNER_ARCH="${RUNNER_ARCH:-unknown}" \
+            RUNNER_ENVIRONMENT="${RUNNER_ENVIRONMENT:-unknown}" \
+            ImageOS="${ImageOS:-unknown}" \
+            ImageVersion="${ImageVersion:-unknown}" \
+            bash -euo pipefail -c '
+              log_dir=$1
+              helper=/usr/local/libexec/bfuser-legacy-fuse/fusermount
+              test -x "$helper"
+              bash scripts/live/run-host-suite.sh --log-dir "$log_dir" \
+                --helper "$helper" \
+                --case legacy-helper-sync \
+                --case legacy-helper-async
+            ' bash "${LIVE_LOG_DIR}/host-legacy"
+
+      - name: Prepare pinned fuse-xfstests suite
+        id: prepare_xfstests
+        if: ${{ !cancelled() }}
+        continue-on-error: true
+        shell: bash
+        env:
+          LIVE_LOG_DIR: ${{ runner.temp }}/bfuser-live-ci
+          XFSTESTS_CACHE: ${{ runner.temp }}/bfuser-live-suites
+        run: |
+          set -euo pipefail
+          log_dir="$LIVE_LOG_DIR/xfstests"
+          mkdir -p "$log_dir"
+          bash scripts/live/prepare-suites.sh --cache "$XFSTESTS_CACHE" --suite xfstests 2>&1 | tee "$log_dir/prepare.log"
+
+      - name: Run pinned xfstests sync and async variants
+        id: xfstests
+        if: ${{ !cancelled() }}
+        continue-on-error: true
+        shell: bash
+        env:
+          EXPECTED_MACHINE: ${{ matrix.machine }}
+          EXPECTED_TARGET: ${{ matrix.target }}
+          EXPECTED_BLOOD_VERSION: ${{ env.BLOOD_VERSION }}
+          RUNNER_LABEL: ${{ matrix.runner }}
+          LIVE_LOG_DIR: ${{ runner.temp }}/bfuser-live-ci
+          XFSTESTS_CACHE: ${{ runner.temp }}/bfuser-live-suites
+        run: |
+          set -euo pipefail
+          sudo -n env \
+            PATH="$PATH" \
+            HOME="$HOME" \
+            EXPECTED_MACHINE="$EXPECTED_MACHINE" \
+            EXPECTED_TARGET="$EXPECTED_TARGET" \
+            EXPECTED_BLOOD_VERSION="$EXPECTED_BLOOD_VERSION" \
+            RUNNER_LABEL="$RUNNER_LABEL" \
+            GITHUB_RUN_ID="${GITHUB_RUN_ID:-local}" \
+            GITHUB_RUN_ATTEMPT="${GITHUB_RUN_ATTEMPT:-0}" \
+            GITHUB_WORKFLOW="${GITHUB_WORKFLOW:-local}" \
+            GITHUB_JOB="${GITHUB_JOB:-local}" \
+            GITHUB_SHA="${GITHUB_SHA:-}" \
+            RUNNER_NAME="${RUNNER_NAME:-unknown}" \
+            RUNNER_OS="${RUNNER_OS:-unknown}" \
+            RUNNER_ARCH="${RUNNER_ARCH:-unknown}" \
+            RUNNER_ENVIRONMENT="${RUNNER_ENVIRONMENT:-unknown}" \
+            ImageOS="${ImageOS:-unknown}" \
+            ImageVersion="${ImageVersion:-unknown}" \
+            bash scripts/live/run-live-xfstests.sh \
+              --log-dir "$LIVE_LOG_DIR/xfstests" \
+              --suite-dir "$XFSTESTS_CACHE/fuse-xfstests"
+
       - name: Publish live CI metadata
         if: always()
         shell: bash
@@ -366,6 +527,24 @@ jobs:
             cat "$LIVE_LOG_DIR/pjdfstest/pjdfstest-metadata.txt" 2>/dev/null || printf 'pjdfstest metadata unavailable\n'
             printf "\`\`\`\\n\\n## Pinned pjdfstest results\\n\\n\`\`\`text\\n"
             cat "$LIVE_LOG_DIR/pjdfstest/pjdfstest-results.tsv" 2>/dev/null || printf 'pjdfstest results unavailable\n'
+            printf "\`\`\`\\n"
+            printf "## Host suite legacy fusermount metadata\\n\\n\`\`\`text\\n"
+            cat "$LIVE_LOG_DIR/host-legacy/host-metadata.txt" 2>/dev/null || printf 'host legacy metadata unavailable\n'
+            printf "\`\`\`\\n\\n## Host suite legacy fusermount results\\n\\n\`\`\`text\\n"
+            cat "$LIVE_LOG_DIR/host-legacy/host-results.tsv" 2>/dev/null || printf 'host legacy results unavailable\n'
+            printf "\`\`\`\\n"
+            printf "## Pinned fuse-xfstests metadata\\n\\n\`\`\`text\\n"
+            cat "$LIVE_LOG_DIR/xfstests/xfstests-metadata.txt" 2>/dev/null || printf 'xfstests metadata unavailable\n'
+            printf "\`\`\`\\n\\n## Pinned fuse-xfstests results\\n\\n\`\`\`text\\n"
+            cat "$LIVE_LOG_DIR/xfstests/xfstests-results.tsv" 2>/dev/null || printf 'xfstests results unavailable\n'
+            printf "\`\`\`\\n\\n## Pinned fuse-xfstests Not run outcome counts\\n\\n\`\`\`text\\n"
+            if [ -f "$LIVE_LOG_DIR/xfstests/xfstests-not-run.tsv" ]; then
+              awk -F '\t' 'NR > 1 { key = $1 " " $2 " " $4; count[key]++ }
+                END { for (k in count) print k "=" count[k] }' \
+                "$LIVE_LOG_DIR/xfstests/xfstests-not-run.tsv" | sort || true
+            else
+              printf 'xfstests Not run rows unavailable\n'
+            fi
             printf "\`\`\`\\n"
             printf "\\n## Pinned POSIX suites (separate status)\\n\\n\`\`\`text\\n"
             cat "$LIVE_LOG_DIR/posix-suites.txt" 2>/dev/null || printf 'status unavailable\n'
@@ -404,6 +583,22 @@ jobs:
           path: ${{ runner.temp }}/bfuser-live-ci/pjdfstest
           if-no-files-found: warn
 
+      - name: Upload host suite legacy fusermount metadata and results
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: host-suite-legacy-${{ matrix.target }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/bfuser-live-ci/host-legacy
+          if-no-files-found: warn
+
+      - name: Upload fuse-xfstests metadata, results, and logs
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: xfstests-${{ matrix.target }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/bfuser-live-ci/xfstests
+          if-no-files-found: warn
+
       - name: Enforce live lane outcomes
         if: always()
         shell: bash
@@ -411,21 +606,34 @@ jobs:
           UNPRIVILEGED_OUTCOME: ${{ steps.unprivileged.outcome }}
           ROOT_OUTCOME: ${{ steps.root.outcome }}
           HOST_USERS_OUTCOME: ${{ steps.host_users.outcome }}
+          XFSTESTS_USERS_OUTCOME: ${{ steps.xfstests_users.outcome }}
           HOST_ABSENT_OUTCOME: ${{ steps.host_absent.outcome }}
           HOST_ACTIVE_OUTCOME: ${{ steps.host_active.outcome }}
+          LEGACY_FUSERMOUNT_OUTCOME: ${{ steps.legacy_fusermount.outcome }}
+          HOST_LEGACY_OUTCOME: ${{ steps.host_legacy.outcome }}
           PJDFSTEST_PREREQS_OUTCOME: ${{ steps.pjdfstest_prereqs.outcome }}
           PREPARE_PJDFSTEST_OUTCOME: ${{ steps.prepare_pjdfstest.outcome }}
           PJDFSTEST_OUTCOME: ${{ steps.pjdfstest.outcome }}
+          XFSTESTS_PREREQS_OUTCOME: ${{ steps.xfstests_prereqs.outcome }}
+          PREPARE_XFSTESTS_OUTCOME: ${{ steps.prepare_xfstests.outcome }}
+          XFSTESTS_OUTCOME: ${{ steps.xfstests.outcome }}
         run: |
           set -euo pipefail
-          printf 'unprivileged=%s root=%s host_users=%s host_absent=%s host_active=%s pjdfs_prereqs=%s pjdfs_prepare=%s pjdfs_run=%s\n' \
-            "$UNPRIVILEGED_OUTCOME" "$ROOT_OUTCOME" "$HOST_USERS_OUTCOME" "$HOST_ABSENT_OUTCOME" "$HOST_ACTIVE_OUTCOME" \
-            "$PJDFSTEST_PREREQS_OUTCOME" "$PREPARE_PJDFSTEST_OUTCOME" "$PJDFSTEST_OUTCOME"
+          printf 'unprivileged=%s root=%s host_users=%s xfstests_users=%s host_absent=%s host_active=%s legacy_fusermount=%s host_legacy=%s pjdfs_prereqs=%s pjdfs_prepare=%s pjdfs_run=%s xfstests_prereqs=%s xfstests_prepare=%s xfstests_run=%s\n' \
+            "$UNPRIVILEGED_OUTCOME" "$ROOT_OUTCOME" "$HOST_USERS_OUTCOME" "$XFSTESTS_USERS_OUTCOME" \
+            "$HOST_ABSENT_OUTCOME" "$HOST_ACTIVE_OUTCOME" "$LEGACY_FUSERMOUNT_OUTCOME" "$HOST_LEGACY_OUTCOME" \
+            "$PJDFSTEST_PREREQS_OUTCOME" "$PREPARE_PJDFSTEST_OUTCOME" "$PJDFSTEST_OUTCOME" \
+            "$XFSTESTS_PREREQS_OUTCOME" "$PREPARE_XFSTESTS_OUTCOME" "$XFSTESTS_OUTCOME"
           if [ "$UNPRIVILEGED_OUTCOME" != "success" ] || [ "$ROOT_OUTCOME" != "success" ] || \
-             [ "$HOST_USERS_OUTCOME" != "success" ] || [ "$HOST_ABSENT_OUTCOME" != "success" ] || \
-             [ "$HOST_ACTIVE_OUTCOME" != "success" ] || \
+             [ "$HOST_USERS_OUTCOME" != "success" ] || [ "$XFSTESTS_USERS_OUTCOME" != "success" ] || \
+             [ "$HOST_ABSENT_OUTCOME" != "success" ] || \
+             [ "$HOST_ACTIVE_OUTCOME" != "success" ] || [ "$LEGACY_FUSERMOUNT_OUTCOME" != "success" ] || \
+             [ "$HOST_LEGACY_OUTCOME" != "success" ] || \
              [ "$PJDFSTEST_PREREQS_OUTCOME" != "success" ] || \
              [ "$PREPARE_PJDFSTEST_OUTCOME" != "success" ] || \
-             [ "$PJDFSTEST_OUTCOME" != "success" ]; then
+             [ "$PJDFSTEST_OUTCOME" != "success" ] || \
+             [ "$XFSTESTS_PREREQS_OUTCOME" != "success" ] || \
+             [ "$PREPARE_XFSTESTS_OUTCOME" != "success" ] || \
+             [ "$XFSTESTS_OUTCOME" != "success" ]; then
             exit 1
           fi
