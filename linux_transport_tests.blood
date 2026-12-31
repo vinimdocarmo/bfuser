@@ -1,5 +1,12 @@
 namespace bfuser.linux
 
+priv fn transport_send_empty(id: bfuser.values.RequestId)
+    needs { bfuser.session.Connection } fails { bfuser.errno.Errno }
+{
+    let scratch = bfuser.protocol.EncodeScratch.new()
+    bfuser.session.Connection.send_encoded(0, bfuser.protocol.encode_empty_scratch(mut scratch, id))?
+}
+
 @derive(Eq, Show)
 enum TransportReadStep {
     Chunk(Vec<u8>),
@@ -360,19 +367,23 @@ test "Linux transport sends vectored reply frames unchanged and maps write error
         let second_payload: Vec<u8> = []
         provide { bfuser.session.Connection.Linux(layer_state) } {
             let segments: Vec<Vec<u8>> = [[0x68, 0x65], [0x6c, 0x6c, 0x6f]]
-            let frame = bfuser.protocol.encode_response(
+            let scratch = bfuser.protocol.EncodeScratch.new()
+            let frame = bfuser.protocol.encode_response_scratch(
+                mut scratch,
                 transport_request_id(7),
                 .Data(.Vectored(segments)),
             )?
-            assert frame.parts.len() == 3
-            header = frame.parts[0].clone()
-            first_payload = frame.parts[1].clone()
-            second_payload = frame.parts[2].clone()
-            bfuser.session.Connection.send(frame)?
+            let parts = frame.parts()
+            assert parts.len() == 3
+            header = parts[0].to_vec()
+            first_payload = parts[1].to_vec()
+            second_payload = parts[2].to_vec()
+            bfuser.session.Connection.send_encoded(0, frame)?
 
             Shared.with_mutex(state, { mut s => s.writev_errno = bfuser.errno.Errno.EPIPE.code() })
-            let broken = try bfuser.session.Connection.send(
-                bfuser.protocol.encode_error(transport_request_id(8), bfuser.errno.Errno.EACCES),
+            let broken = try bfuser.session.Connection.send_encoded(
+                0,
+                bfuser.protocol.encode_error_scratch(mut scratch, transport_request_id(8), bfuser.errno.Errno.EACCES),
             )
             assert broken.err() == .Some(bfuser.errno.Errno.EPIPE)
 
@@ -380,9 +391,7 @@ test "Linux transport sends vectored reply frames unchanged and maps write error
                 s.writev_errno = 0
                 s.writev_limit = 10
             } })
-            let short = try bfuser.session.Connection.send(
-                bfuser.protocol.encode_empty(transport_request_id(9)),
-            )
+            let short = try transport_send_empty(transport_request_id(9))
             assert short.err() == .Some(bfuser.errno.Errno.EIO)
 
             let malformed = try bfuser.session.Connection.send(bfuser.protocol.ReplyFrame {
@@ -808,9 +817,7 @@ test "Linux transport closes once and a closed layer rejects reads and writes wi
         provide { bfuser.session.Connection.Linux(layer_state) } {
             assert bfuser.session.Connection.receive()? is .Disconnected
             assert bfuser.session.Connection.receive_timeout(1_000_000u64)? is .Incoming(.Disconnected)
-            let sent = try bfuser.session.Connection.send(
-                bfuser.protocol.encode_empty(transport_request_id(1)),
-            )
+            let sent = try transport_send_empty(transport_request_id(1))
             assert sent.err() == .Some(bfuser.errno.Errno.EBADF)
         }
     }
@@ -861,23 +868,17 @@ test "Linux transport send failure while receive waits keeps receive usable and 
                 }
                 Shared.with_mutex(state, { mut s => s.writev_errno = bfuser.errno.Errno.EPIPE.code() })
                 let started = std.perf.now_ns()
-                let broken = try bfuser.session.Connection.send(
-                    bfuser.protocol.encode_empty(transport_request_id(71)),
-                )
+                let broken = try transport_send_empty(transport_request_id(71))
                 assert broken.err() == .Some(bfuser.errno.Errno.EPIPE)
                 Shared.with_mutex(state, { mut s => {
                     s.writev_errno = 0
                     s.writev_limit = 10
                 } })
-                let short = try bfuser.session.Connection.send(
-                    bfuser.protocol.encode_empty(transport_request_id(72)),
-                )
+                let short = try transport_send_empty(transport_request_id(72))
                 assert short.err() == .Some(bfuser.errno.Errno.EIO)
                 Shared.with_mutex(state, { mut s => s.writev_limit = 0 })
                 let send_result: Result<(), bfuser.errno.Errno> =
-                    try bfuser.session.Connection.send(
-                        bfuser.protocol.encode_empty(transport_request_id(73)),
-                    )
+                    try transport_send_empty(transport_request_id(73))
                 let sent_ok = match send_result {
                     .Ok(()) => true,
                     .Err(_) => false,
@@ -953,9 +954,7 @@ test "Linux transport take and close keep descriptor alive until a blocked recei
                     .Ok(.Incoming(.Disconnected)) => (),
                     _ => assert false,
                 }
-                let sent = try bfuser.session.Connection.send(
-                    bfuser.protocol.encode_empty(transport_request_id(74)),
-                )
+                let sent = try transport_send_empty(transport_request_id(74))
                 assert sent.err() == .Some(bfuser.errno.Errno.EBADF)
                 let timed = receiver.join_ok()
                 match timed {
