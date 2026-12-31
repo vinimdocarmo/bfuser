@@ -16,17 +16,15 @@ The target is GNU/Linux on x86-64 and arm64. The API can be compiled and tested 
 | `bfuser.linux` | Linux mount configuration, `LinuxConnection`, `LinuxTransport` and `Connection.Linux`, mount ownership, direct-to-helper fallback, backing registration, the effective-UID process identity, and the synchronous mount/serve entrypoint. `mount` returns `Mounted { connection, owner }`. |
 | `bfuser.mount_helper` | Narrow native handoff boundary: Unix socket pair, child-only `_FUSE_COMMFD` inheritance, `SCM_RIGHTS` descriptor receipt, captured helper output, wait, and reap. FUSE framing and filesystem logic stay in Blood. |
 
-The protocol codec does not perform I/O. Its owned notification wrapper accepts the
-`bfuser.session.Notification` input type. `parse_request_view` decodes a complete frame
-into borrowed `OperationView` slices using a pre-allocated `DecodeScratch`;
-`parse_request` remains the legacy owned wrapper. `RequestError.errno()` maps decoding
-outcomes. `encode_response_scratch` writes into pre-allocated `EncodeScratch` and returns a
-borrowed `EncodedFrame` whose parts feed `Connection.send_encoded`; `encode_response` is the
-owned wrapper. The notification encoders share a wire layout: `encode_notification_view_flat`
+The protocol codec does not perform I/O. `parse_request_view` decodes a complete frame
+into borrowed `OperationView` slices using a pre-allocated `DecodeScratch`.
+`RequestError.errno()` maps decoding outcomes. `encode_response_scratch` writes into
+pre-allocated `EncodeScratch` and returns a borrowed `EncodedFrame` whose parts feed
+`Connection.send_encoded`. The notification encoders share a wire layout: `encode_notification_view_flat`
 writes contiguous bytes and `encode_notification_view_parts` borrows names and STORE data
-for vectored sends. `encode_notification` is the legacy owned wrapper. `start_init` classifies
+for vectored sends. `start_init` classifies
 an INIT request into a newer-major retry, an unsupported-version rejection (`EPROTO`),
-or a `KernelConfig`. `encode_init_reply`, `encode_init_version_only`, and `encode_init_unsupported` produce the
+or a `KernelConfig`. `encode_init_reply_scratch`, `encode_init_version_only_scratch`, and `encode_init_unsupported_scratch` produce the
 handshake replies. Directory encoding bounds payload bytes by the request limit, including
 entry headers and 8-byte alignment. Sizing constants such as `READ_BUFFER_SIZE`,
 `MAX_WRITE_SIZE`, and `MAX_IOVECS` live in `bfuser.protocol`. `DirectoryBuilder` and
@@ -42,9 +40,9 @@ worker, directory-scratch, and notification bounds; `Session.new_with_limits` an
 `Session.new_with_owner_limits` return typed `SessionLimitsError` values instead of
 asserting. `Session` dispatches operations borrowed from its request buffer and allocates
 each serving worker's decode workspace before INIT. `DecodeScratch` pairs that workspace
-with request-local borrows. Transports implementing the borrowed receive and send methods
-can reuse the session's buffers. The default `Connection` methods adapt the owned frame API
-and may copy or allocate. Request decoding preserves
+with request-local borrows. `Connection` requires `receive_into`,
+`receive_timeout_into`, and `send_encoded`; each transport receives into the
+session's reusable request buffer and sends borrowed encoded parts. Request decoding preserves
 the setxattr extension flags and non-wide `copy_file_range` length so dispatch can apply
 the upstream `ENOTSUP` and 32-bit-count policies.
 
@@ -66,7 +64,7 @@ connection-bound methods (`inval_entry_connection`, `inval_inode_connection`,
 `prune_connection`, `resend_connection`, and `poll_connection`, plus
 `PollNotifier.notify_connection`) send through `bfuser.session.Connection.send_encoded`
 and preserve native errno values in `NotifierError.Connection`. The Linux implementation
-accepts borrowed parts; the default Connection implementation makes an owned copy.
+accepts borrowed parts without an owned frame copy.
 Inode range arguments use `InodeInvalidateRange { offset, length }`. Invoke these methods
 inside the `provide` block that
 supplies the owning session's `Connection`, such as the block serving `Session.run` or around
@@ -144,13 +142,12 @@ shareable `Connection` seam as `Connection.Linux`. `receive_into` and
 `receive_timeout_into` deliver a complete frame to the Session's reusable request buffer;
 the Linux reader retains partial frames and unread bytes from combined reads. It copies
 each complete frame into the session's preallocated buffer.
-`receive` is the legacy owned `ReadEvent` mapping. `send` hands the complete
-vectored `ReplyFrame` to `LinuxConnection.write_frame`; `send_encoded` hands borrowed
-`EncodedFrame` parts to `LinuxConnection.write_encoded_frame`, which uses the connection's
+`send_encoded` hands borrowed `EncodedFrame` parts to
+`LinuxConnection.write_encoded_frame`, which uses the connection's
 init-time pre-allocated `WritevScratch` via `Kernel.writev_with_scratch` instead of
 allocating descriptors per write. A reply that would exceed the `writev` iovec limit
-coalesces its excess tail into bounded scratch. Both map write errno values unchanged and
-report a short write as `EIO`. The C bridge builds the `iovec` array on the stack. The connection remains
+coalesces its excess tail into bounded scratch. Write errno values pass through unchanged;
+a short write reports `EIO`. The C bridge builds the `iovec` array on the stack. The connection remains
 the descriptor owner: session end never closes it,
 `close` closes it once through `LinuxConnection.close`, and `take_connection` hands the
 same ownership back without closing. Read buffering and write serialization use separate
@@ -181,9 +178,8 @@ on the caller's thread. They return `BackgroundResult<T>` with the body value an
 worker's `Result<SessionOutcome, SessionFailure>`. `SessionControl` is an independent
 handle over the shared session state: `SessionControl.stop` is idempotent, refuses new
 work, and makes the worker exit on its next poll. Background workers use
-`Connection.receive_timeout` with `SESSION_BACKGROUND_POLL_NS`, so transports that
-implement timed receive (Memory and Linux) notice stop while idle; a transport that keeps
-the default blocking `receive` cannot be woken by stop while idle. When the body returns,
+`Connection.receive_timeout_into` with `SESSION_BACKGROUND_POLL_NS`, so the Memory
+and Linux transports notice stop while idle. When the body returns,
 the worker is stopped and joined exactly once, the worker owns and releases the session,
 and `Session.run_destroy`/`finish` run once. `body` is infallible in the `fails` row;
 return a `Result` as its value when the caller needs an error channel. The worker closure
@@ -203,7 +199,7 @@ connection through `Session.prepare_workers`, clones `n - 1` additional descript
 `LinuxConnection.clone_fd`, keeps the original descriptor for the mount control and
 unmount liveness, and selects each worker task's own `LinuxTransport` state by
 `std.tasks.job_id()` through `Connection.LinuxWorkerPool`. Replies carry the route of the
-worker that read the request and `Connection.send_routed` returns them on that worker's
+worker that read the request and `Connection.send_encoded` returns them on that worker's
 descriptor. A partial clone failure closes the already-created clone transports and the
 failed target fd, runs the prepared session's one-shot destroy, unmounts any owned mount,
 and closes the original descriptor once. Normal shutdown stops and joins all workers,

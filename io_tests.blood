@@ -123,7 +123,17 @@ priv fn io_listed_entry(index: u64) -> bfuser.filesystem.EntryReply {
     }
 }
 
-priv fn encode_io_message(move message: bfuser.session.ReplyMessage) -> bfuser.protocol.ReplyFrame fails { bfuser.protocol.EncodeError } {
+priv struct IoFrame {
+    error: i32,
+    total_len: u32,
+    bytes: Vec<u8>,
+}
+
+priv fn IoFrame.to_bytes(frame: IoFrame) -> Vec<u8> {
+    frame.bytes.clone()
+}
+
+priv fn encode_io_message(move message: bfuser.session.ReplyMessage) -> IoFrame fails { bfuser.protocol.EncodeError } {
     let ReplyMessage { id, outcome, directory_size, copy_wide } = move message
     let scratch = bfuser.protocol.EncodeScratch.with_capacities(.{
         payload_bytes_max: bfuser.protocol.ENCODE_FIXED_PAYLOAD_BYTES_MIN,
@@ -155,11 +165,10 @@ priv fn encode_io_message(move message: bfuser.session.ReplyMessage) -> bfuser.p
         .Seek(reply) => bfuser.protocol.encode_response_scratch(mut scratch, id, .Seek(reply))?,
         .Copy(reply) => bfuser.protocol.encode_response_scratch(mut scratch, id, .Copy { reply, wide: copy_wide })?,
     }
-    bfuser.protocol.ReplyFrame {
-        unique: encoded.unique,
+    IoFrame {
         error: encoded.error,
         total_len: encoded.total_len,
-        parts: [encoded.to_bytes()],
+        bytes: encoded.to_bytes(),
     }
 }
 

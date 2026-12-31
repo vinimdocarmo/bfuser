@@ -1824,16 +1824,11 @@ priv struct ZaSinkState {
 priv layer ZaConnection(
     move state: std.sync.Shared<std.sync.Mutex<ZaSinkState>>,
 ): Connection {
-    fn receive() -> Incoming fails { bfuser.errno.Errno } {
+    fn receive_into(mut _buffer: Vec<u8>) -> ReceiveIntoResult fails { bfuser.errno.Errno } {
         .EndOfStream
     }
-    fn receive_timeout(timeout_ns: u64) -> ReceiveResult fails { bfuser.errno.Errno } {
-        let _ = timeout_ns
-        .Incoming(.EndOfStream)
-    }
-    fn send(move frame: bfuser.protocol.ReplyFrame) fails { bfuser.errno.Errno } {
-        let _ = frame
-        fail bfuser.errno.Errno.ENOSYS
+    fn receive_timeout_into(_timeout_ns: u64, mut _buffer: Vec<u8>) -> ReceiveIntoResult fails { bfuser.errno.Errno } {
+        .EndOfStream
     }
     fn send_encoded(
         route: u64,

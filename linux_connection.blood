@@ -22,13 +22,6 @@ priv const IO_RETRIES_MAX: u64 = 32
 /// Linux `POLLNVAL` from `<poll.h>`, the descriptor was not open when polled.
 priv const POLLNVAL: i16 = 0x020
 
-/// Outcome of one complete request read from the FUSE device.
-pub enum ReadEvent {
-    Request(Vec<u8>),
-    EndOfStream,
-    Disconnected,
-}
-
 /// Outcome of one request read into a caller-owned buffer. The `Request`
 /// payload is the length of the frame in that buffer.
 @derive(Copy, Eq)
@@ -166,7 +159,6 @@ priv fn read_request_locked(
     fd: i32,
     timeout: Option<u64>,
     request_bytes_max: u64,
-    allow_growth: bool,
     mut state: LinuxConnectionReadState,
     mut destination: Vec<u8>,
 ) -> Option<ReadIntoEvent> needs { Kernel } fails { bfuser.errno.Errno } {
@@ -177,7 +169,7 @@ priv fn read_request_locked(
     // Allow one final examination of the bytes appended by the preceding read.
     for step in 0..(request_bytes_max + IO_RETRIES_MAX + 1u64) {
         if peek_frame_length(state, request_bytes_max)? is .Some(length) {
-            if !allow_growth && length > destination.cap() {
+            if length > destination.cap() {
                 fail bfuser.errno.Errno.EMSGSIZE
             }
             if state.end - state.start >= length {
@@ -258,7 +250,6 @@ priv fn read_request_step(
 priv fn receive_request(
     connection: LinuxConnection,
     timeout: Option<u64>,
-    allow_growth: bool,
     mut destination: Vec<u8>,
 ) -> Option<ReadIntoEvent> needs { Kernel } fails { bfuser.errno.Errno } {
     let fd = connection.raw_fd()
@@ -269,7 +260,7 @@ priv fn receive_request(
     let outcome: Result<Option<ReadIntoEvent>, bfuser.errno.Errno> =
         std.sync.Shared.with_mutex(connection.reads, { mut state =>
             try read_request_locked(
-                fd, timeout, request_bytes_max, allow_growth, mut state, mut destination,
+                fd, timeout, request_bytes_max, mut state, mut destination,
             )
         })
     outcome?
@@ -280,7 +271,7 @@ pub fn LinuxConnection.read_request_into(
     mut connection: LinuxConnection,
     mut destination: Vec<u8>,
 ) -> ReadIntoEvent needs { Kernel } fails { bfuser.errno.Errno } {
-    let .Some(event) = receive_request(connection, .None, false, mut destination)? else {
+    let .Some(event) = receive_request(connection, .None, mut destination)? else {
         fail bfuser.errno.Errno.EIO
     }
     event
@@ -291,36 +282,7 @@ pub fn LinuxConnection.read_request_timeout_into(
     timeout_ns: u64,
     mut destination: Vec<u8>,
 ) -> Option<ReadIntoEvent> needs { Kernel } fails { bfuser.errno.Errno } {
-    receive_request(connection, .Some(timeout_ns), false, mut destination)?
-}
-
-pub fn LinuxConnection.read_request(
-    mut connection: LinuxConnection,
-) -> ReadEvent needs { Kernel } fails { bfuser.errno.Errno } {
-    let .Some(event) = read_owned(connection, .None)? else {
-        fail bfuser.errno.Errno.EIO
-    }
-    event
-}
-
-pub fn LinuxConnection.read_request_timeout(
-    mut connection: LinuxConnection,
-    timeout_ns: u64,
-) -> Option<ReadEvent> needs { Kernel } fails { bfuser.errno.Errno } {
-    read_owned(connection, .Some(timeout_ns))?
-}
-
-priv fn read_owned(
-    connection: LinuxConnection,
-    timeout: Option<u64>,
-) -> Option<ReadEvent> needs { Kernel } fails { bfuser.errno.Errno } {
-    let destination: Vec<u8> = []
-    match receive_request(connection, timeout, true, mut destination)? {
-        .Some(.Request(_)) => .Some(.Request(move destination)),
-        .Some(.EndOfStream) => .Some(.EndOfStream),
-        .Some(.Disconnected) => .Some(.Disconnected),
-        .None => .None,
-    }
+    receive_request(connection, .Some(timeout_ns), mut destination)?
 }
 
 /// Send borrowed segments with one vectored kernel call. A short write is returned
@@ -358,32 +320,6 @@ pub fn LinuxConnection.write_reply(
         },
         .Err(error) => fail bfuser.errno.Errno.from_i32(error.code),
     }
-}
-
-/// Send a legacy protocol `ReplyFrame` with a bounded stack table of borrowed views.
-pub fn LinuxConnection.write_frame(
-    connection: LinuxConnection,
-    frame: bfuser.protocol.ReplyFrame,
-) -> u64 needs { Kernel } fails { bfuser.errno.Errno } {
-    let part_count = frame.parts.len()
-    if part_count == 0 || part_count > WRITEV_PARTS_MAX
-        || frame.total_len.to_u64() < bfuser.protocol.REPLY_HEADER_SIZE {
-        fail bfuser.errno.Errno.EINVAL
-    }
-    let views: [[u8]; 1024] = [[]; 1024]
-    let total = 0u64
-    for index in 0..part_count {
-        let bytes = frame.parts[index].view_of()
-        if bytes.len() > frame.total_len.to_u64() - total {
-            fail bfuser.errno.Errno.EINVAL
-        }
-        views[index] = bytes
-        total += bytes.len()
-    }
-    if total != frame.total_len.to_u64() {
-        fail bfuser.errno.Errno.EINVAL
-    }
-    connection.write_reply(views[0..part_count])?
 }
 
 pub fn LinuxConnection.write_encoded_frame(

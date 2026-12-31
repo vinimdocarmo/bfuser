@@ -29,23 +29,46 @@ priv fn prune_nodes() -> Vec<bfuser.values.INodeNo> {
 }
 
 priv struct ScriptedConnectionState {
-    sent: Vec<bfuser.protocol.ReplyFrame>,
+    sent: Vec<ScriptedFrame>,
     failure: Option<bfuser.errno.Errno> = .None,
+}
+
+priv struct ScriptedFrame {
+    unique: bfuser.values.RequestId,
+    total_len: u32,
+    parts: Vec<Vec<u8>>,
+}
+
+priv fn ScriptedFrame.to_bytes(frame: ScriptedFrame) -> Vec<u8> {
+    let bytes: Vec<u8> = []
+    for part in frame.parts {
+        bytes.push_bytes(part.view_of())
+    }
+    bytes
 }
 
 priv layer bfuser.session.Connection.Scripted(
     move state: std.sync.Shared<std.sync.Mutex<ScriptedConnectionState>>,
 ): bfuser.session.Connection {
-    fn receive() -> bfuser.session.Incoming fails { bfuser.errno.Errno } {
+    fn receive_into(mut _buffer: Vec<u8>) -> bfuser.session.ReceiveIntoResult fails { bfuser.errno.Errno } {
         .Disconnected
     }
 
-    fn send(move frame: bfuser.protocol.ReplyFrame) fails { bfuser.errno.Errno } {
+    fn receive_timeout_into(_timeout_ns: u64, mut _buffer: Vec<u8>) -> bfuser.session.ReceiveIntoResult fails { bfuser.errno.Errno } {
+        .Disconnected
+    }
+
+    fn send_encoded(_route: u64, frame: bfuser.protocol.EncodedFrame) fails { bfuser.errno.Errno } {
+        let parts: Vec<Vec<u8>> = []
+        for part in frame.parts() {
+            parts.push(part.to_vec())
+        }
+        let sent = ScriptedFrame { unique: frame.unique, total_len: frame.total_len, parts }
         let failure: Option<bfuser.errno.Errno> = std.sync.Shared.with_mutex(state, { mut s =>
             match s.failure {
                 .Some(error) => .Some(error),
                 .None => {
-                    s.sent.push(move frame)
+                    s.sent.push(move sent)
                     .None
                 },
             }
@@ -59,7 +82,7 @@ priv layer bfuser.session.Connection.Scripted(
 
 priv fn connection_frames(
     state: std.sync.Shared<std.sync.Mutex<ScriptedConnectionState>>,
-) -> Vec<bfuser.protocol.ReplyFrame> {
+) -> Vec<ScriptedFrame> {
     std.sync.Shared.with_mutex(state, { mut s => std.mem.take(mut s.sent) })
 }
 
@@ -71,7 +94,7 @@ priv fn set_connection_failure(
 }
 
 priv fn assert_reply_frame(
-    actual: bfuser.protocol.ReplyFrame,
+    actual: ScriptedFrame,
     expected: [u8],
 ) {
     assert actual.unique.value == 0
@@ -676,13 +699,12 @@ priv struct NoAllocSinkState {
 priv layer NoAllocConnection(
     move state: std.sync.Shared<std.sync.Mutex<NoAllocSinkState>>,
 ): bfuser.session.Connection {
-    fn receive() -> bfuser.session.Incoming fails { bfuser.errno.Errno } {
+    fn receive_into(mut _buffer: Vec<u8>) -> bfuser.session.ReceiveIntoResult fails { bfuser.errno.Errno } {
         .Disconnected
     }
 
-    fn send(move frame: bfuser.protocol.ReplyFrame) fails { bfuser.errno.Errno } {
-        let _ = frame
-        fail bfuser.errno.Errno.ENOSYS
+    fn receive_timeout_into(_timeout_ns: u64, mut _buffer: Vec<u8>) -> bfuser.session.ReceiveIntoResult fails { bfuser.errno.Errno } {
+        .Disconnected
     }
 
     fn send_encoded(

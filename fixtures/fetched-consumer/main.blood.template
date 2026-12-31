@@ -212,7 +212,10 @@ priv fn protocol_check() -> u8 needs { std.sys.Stdio } {
             return 1
         },
     }
-    let init_reply = bfuser.protocol.encode_init_reply(bfuser.values.RequestId { value: 1 }, config).to_bytes()
+    let encode_scratch = bfuser.protocol.EncodeScratch.new()
+    let init_reply = bfuser.protocol.encode_init_reply_scratch(
+        mut encode_scratch, bfuser.values.RequestId { value: 1 }, config,
+    ).to_bytes()
     if init_reply.len() != bfuser.protocol.REPLY_HEADER_SIZE + bfuser.protocol.INIT_OUT_SIZE {
         std.sys.Stdio.eprintln("protocol check: INIT reply size mismatch")
         return 1
@@ -222,12 +225,17 @@ priv fn protocol_check() -> u8 needs { std.sys.Stdio } {
         return 1
     }
 
-    let data_reply: Result<bfuser.protocol.ReplyFrame, bfuser.protocol.EncodeError> =
-        try { bfuser.protocol.encode_response(request.header.unique, .Data(.Bytes(std.bytes.of_str(CONTENT))))? }
+    let data_reply: Result<Vec<u8>, bfuser.protocol.EncodeError> =
+        try {
+            bfuser.protocol.encode_response_scratch(
+                mut encode_scratch, request.header.unique,
+                .Data(.Bytes(std.bytes.of_str(CONTENT))),
+            )?.to_bytes()
+        }
     let data_reply = match move data_reply {
-        .Ok(frame) => frame.to_bytes(),
+        .Ok(bytes) => bytes,
         .Err(error) => {
-            std.sys.Stdio.eprintln("protocol check: encode_response failed: ${error}")
+            std.sys.Stdio.eprintln("protocol check: encode_response_scratch failed: ${error}")
             return 1
         },
     }

@@ -1044,12 +1044,12 @@ priv fn sim_link_take_error(
 
 priv fn sim_link_finish_event(
     state: std.sync.Shared<std.sync.Mutex<SimLinkState>>,
-) -> ReceiveResult {
+) -> ReceiveIntoResult {
     let disconnected = std.sync.Shared.with_mutex(state, { s => s.end_kind == 1u8 })
     if disconnected {
-        .Incoming(.Disconnected)
+        .Disconnected
     } else {
-        .Incoming(.EndOfStream)
+        .EndOfStream
     }
 }
 
@@ -1072,10 +1072,10 @@ priv fn sim_link_record_send(
 priv layer SimLink(
     move state: std.sync.Shared<std.sync.Mutex<SimLinkState>>,
 ): Connection {
-    fn receive() -> Incoming fails { bfuser.errno.Errno } {
+    fn receive_into(mut buffer: Vec<u8>) -> ReceiveIntoResult fails { bfuser.errno.Errno } {
         let next = sim_link_take(state)
         match move next {
-            .Some(frame) => .Request(move frame),
+            .Some(frame) => .Request(copy_request_into(mut buffer, frame.view_of())?),
             .None => {
                 let code = sim_link_take_error(state)
                 if code != 0 {
@@ -1089,10 +1089,10 @@ priv layer SimLink(
         }
     }
 
-    fn receive_timeout(timeout_ns: u64) -> ReceiveResult fails { bfuser.errno.Errno } {
+    fn receive_timeout_into(timeout_ns: u64, mut buffer: Vec<u8>) -> ReceiveIntoResult fails { bfuser.errno.Errno } {
         let next = sim_link_take(state)
         match move next {
-            .Some(frame) => return .Incoming(.Request(move frame)),
+            .Some(frame) => return .Request(copy_request_into(mut buffer, frame.view_of())?),
             .None => (),
         }
         let code = sim_link_take_error(state)
@@ -1115,7 +1115,7 @@ priv layer SimLink(
         sim_link_finish_event(state)
     }
 
-    fn send(move frame: bfuser.protocol.ReplyFrame) fails { bfuser.errno.Errno } {
+    fn send_encoded(_route: u64, frame: bfuser.protocol.EncodedFrame) fails { bfuser.errno.Errno } {
         let failed = std.sync.Shared.with_mutex(state, { s => s.fail_send })
         if failed {
             fail bfuser.errno.Errno.EIO
@@ -1125,7 +1125,7 @@ priv layer SimLink(
             frame.unique.value,
             frame.error,
             frame.total_len,
-            frame.parts.len(),
+            frame.part_count(),
         )
     }
 }
@@ -2173,18 +2173,12 @@ priv struct SimSinkState {
 priv layer SimZeroAllocSink(
     move state: std.sync.Shared<std.sync.Mutex<SimSinkState>>,
 ): Connection {
-    fn receive() -> Incoming fails { bfuser.errno.Errno } {
+    fn receive_into(mut _buffer: Vec<u8>) -> ReceiveIntoResult fails { bfuser.errno.Errno } {
         .EndOfStream
     }
 
-    fn receive_timeout(timeout_ns: u64) -> ReceiveResult fails { bfuser.errno.Errno } {
-        let _ = timeout_ns
-        .Incoming(.EndOfStream)
-    }
-
-    fn send(move frame: bfuser.protocol.ReplyFrame) fails { bfuser.errno.Errno } {
-        let _ = frame
-        fail bfuser.errno.Errno.ENOSYS
+    fn receive_timeout_into(_timeout_ns: u64, mut _buffer: Vec<u8>) -> ReceiveIntoResult fails { bfuser.errno.Errno } {
+        .EndOfStream
     }
 
     fn send_encoded(
