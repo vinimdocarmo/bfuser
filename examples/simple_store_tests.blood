@@ -2038,6 +2038,7 @@ test "persistent simple store streams large copy_file_range without losing desti
                 assert std.sys.Fs.stat("/copy-large/contents/3")?.len == payload_size + 1
                 let edge = bfuser.examples.support.read_bytes(bfuser.filesystem.Filesystem.read(req, file_at(dst_ino, dst_handle, 0), 4, ro, .None)?)
                 assert edge == std.bytes.of_str("Z\x5a\x5a\x5a")
+                bfuser.filesystem.Filesystem.setattr(req, src_ino, .Some(src_handle), bfuser.values.SetAttr { size: .Some(0) }, false)?
                 let entries = std.sys.Fs.list("/copy-large/contents")?
                 for entry in entries {
                     assert !entry.name.starts_with(".tmp-")
@@ -2057,6 +2058,11 @@ test "persistent simple store streams large copy_file_range without losing desti
         defer Shared.release_mutex(move state)
         provide { bfuser.examples.simple.Filesystem.PersistentSimple(Shared.share(state), "/copy-large") } {
             let req = owner_request()
+            let src = bfuser.filesystem.Filesystem.lookup(req, bfuser.values.INodeNo.ROOT, std.bytes.of_str("src"))?
+            assert src.attr.size == 0
+            for entry in std.sys.Fs.list("/copy-large/contents")? {
+                assert !entry.name.starts_with(".copy-")
+            }
             let dst = bfuser.filesystem.Filesystem.lookup(req, bfuser.values.INodeNo.ROOT, std.bytes.of_str("dst"))?
             assert dst.attr.size == payload_size + 1
             let opened = bfuser.filesystem.Filesystem.open(req, dst.attr.ino, bfuser.flags.OpenFlags { bits: 0 }, false)?

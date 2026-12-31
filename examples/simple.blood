@@ -13,6 +13,7 @@ priv const CONTENTS_DIR: str = "contents"
 priv const CONTENT_COPY_CHUNK: u64 = 1024 * 1024
 priv const CONTENT_ZERO_CHUNK: u64 = 65536
 priv const CONTENT_TEMP_PREFIX: str = ".tmp-"
+priv const CONTENT_COPY_PAYLOAD_PREFIX: str = ".copy-"
 priv const LINUX_FMODE_EXEC: i32 = 0x20
 priv const LINUX_O_TRUNC: i32 = 0x200
 
@@ -161,6 +162,7 @@ priv enum StoreRecord {
         dst_offset: u64,
         copied: u64,
         dst_size: u64,
+        payload_seq: u64 = 0,
         strip_suid_sgid: bool = false,
         dst_perm_bits: u32 = 0,
         has_dst_perm: bool = false,
@@ -251,6 +253,8 @@ pub struct SimpleState {
     priv store_replaying_log: bool = false,
     /// Backing files needed by the previous snapshot and log until the next checkpoint.
     priv store_pending_content_removals: Vec<u64> = [],
+    priv store_copy_payloads: Vec<u64> = [],
+    priv store_copy_payload_bytes: u64 = 0,
 }
 
 /// Kernel-checked mount access features configured before serving.
@@ -299,6 +303,10 @@ priv fn content_path(state: view SimpleState, ino: u64) -> str {
 
 priv fn content_copy_temp_path(state: view SimpleState, ino: u64) -> str {
     std.path.join(state.content_dir, "${CONTENT_TEMP_PREFIX}copy-${ino}")
+}
+
+priv fn content_copy_payload_path(state: view SimpleState, seq: u64) -> str {
+    std.path.join(state.content_dir, "${CONTENT_COPY_PAYLOAD_PREFIX}${seq}")
 }
 
 priv fn content_ensure_dir(state: view SimpleState) -> () needs { std.sys.Fs } fails { std.sys.IoError } {
@@ -426,16 +434,7 @@ priv fn copy_fd_range(from: std.os.Fd, from_offset: u64, to: std.os.Fd, to_offse
     }
 }
 
-priv fn content_copy_range(state: view SimpleState, src_ino: u64, src_offset: u64, dst_ino: u64, dst_offset: u64, length: u64, final_size: u64) -> bool needs { std.sys.Fs } {
-    if src_ino == 0 || src_ino > state.nodes.len() || dst_ino == 0 || dst_ino > state.nodes.len() {
-        return false
-    }
-    if dst_offset > MAX_FILE_SIZE || length > MAX_FILE_SIZE - dst_offset || final_size > MAX_FILE_SIZE {
-        return false
-    }
-    if length > 0 && (src_offset > MAX_FILE_SIZE || length > MAX_FILE_SIZE - src_offset) {
-        return false
-    }
+priv fn content_copy_range(state: view SimpleState, src_path: str, src_offset: u64, dst_ino: u64, dst_offset: u64, length: u64, final_size: u64) -> bool needs { std.sys.Fs } {
     let temp = content_copy_temp_path(state, dst_ino)
     cleanup_content_temp(temp)
     let old_size = state.nodes[dst_ino - 1].size
@@ -446,10 +445,12 @@ priv fn content_copy_range(state: view SimpleState, src_ino: u64, src_offset: u6
         if old_size > 0 {
             let old_fd = std.sys.Fs.open(content_path(state, dst_ino), .ReadNonBlockNoFollow)?
             defer std.sys.Fs.close_quiet(move old_fd)
-            copy_fd_range(old_fd, 0, staging, 0, old_size, temp)?
+            // Later logged truncations may already have shortened the on-disk file.
+            let available = if state.store_replaying_log { std.sys.Fs.size(old_fd)? } else { old_size }
+            copy_fd_range(old_fd, 0, staging, 0, std.num.min(old_size, available), temp)?
         }
         if length > 0 {
-            let src_fd = std.sys.Fs.open(content_path(state, src_ino), .ReadNonBlockNoFollow)?
+            let src_fd = std.sys.Fs.open(src_path, .ReadNonBlockNoFollow)?
             defer std.sys.Fs.close_quiet(move src_fd)
             copy_fd_range(src_fd, src_offset, staging, dst_offset, length, temp)?
         }
@@ -1148,7 +1149,7 @@ priv fn allocate_handle(mut state: SimpleState, ino: u64, read: bool, write: boo
     handle
 }
 
-priv fn release_handle(mut state: SimpleState, handle: bfuser.values.FileHandle, ino: bfuser.values.INodeNo) needs { std.sys.Fs } {
+priv fn release_handle(mut state: SimpleState, handle: bfuser.values.FileHandle, ino: bfuser.values.INodeNo) {
     if handle.value == 0 || handle.value > state.handles.len() {
         return
     }
@@ -1599,7 +1600,7 @@ priv fn apply_record(mut state: SimpleState, move record: StoreRecord) -> bool n
             state.clock_seconds = clock_seconds
             true
         },
-        .CopyRangeDisk { clock_seconds, src_ino, dst_ino, src_offset, dst_offset, copied, dst_size, strip_suid_sgid, dst_perm_bits, has_dst_perm, clear_capability, dst_mtime, dst_ctime } => {
+        .CopyRangeDisk { clock_seconds, src_ino, dst_ino, src_offset, dst_offset, copied, dst_size, payload_seq, strip_suid_sgid, dst_perm_bits, has_dst_perm, clear_capability, dst_mtime, dst_ctime } => {
             if !state.disk_backed {
                 return false
             }
@@ -1626,9 +1627,15 @@ priv fn apply_record(mut state: SimpleState, move record: StoreRecord) -> bool n
                     return false
                 }
             }
-            let applied = content_copy_range(state, src_ino, src_offset, dst_ino, dst_offset, copied, dst_size)
+            let src_path = if payload_seq == 0 { content_path(state, src_ino) } else { content_copy_payload_path(state, payload_seq) }
+            let read_offset = if payload_seq == 0 { src_offset } else { 0 }
+            let applied = content_copy_range(state, src_path, read_offset, dst_ino, dst_offset, copied, dst_size)
             if !applied {
                 return false
+            }
+            if payload_seq != 0 {
+                state.store_copy_payloads.push(payload_seq)
+                state.store_copy_payload_bytes += copied
             }
             state.nodes[dst_index].size = dst_size
             if has_dst_perm {
@@ -1791,7 +1798,7 @@ priv fn apply_record(mut state: SimpleState, move record: StoreRecord) -> bool n
     }
 }
 
-priv fn gc_node(mut state: SimpleState, index: u64) needs { std.sys.Fs } {
+priv fn gc_node(mut state: SimpleState, index: u64) {
     if state.store_replaying_log {
         return
     }
@@ -1810,7 +1817,7 @@ priv fn gc_node(mut state: SimpleState, index: u64) needs { std.sys.Fs } {
     }
 }
 
-priv fn discard_unlinked(mut state: SimpleState) needs { std.sys.Fs } {
+priv fn discard_unlinked(mut state: SimpleState) {
     for i in 0..state.nodes.len() {
         gc_node(mut state, i)
     }
@@ -2881,6 +2888,7 @@ priv fn prepare_copy_file_range(state: view SimpleState, req: bfuser.filesystem.
             dst_offset: plan.dst_offset,
             copied: plan.copied,
             dst_size: plan.next_size,
+            payload_seq: if plan.copied > 0 { state.store_seq + 1 } else { 0 },
             dst_perm_bits: plan.dst_perm.bits.to_u32(),
             has_dst_perm: true,
             clear_capability: plan.clear_capability,
