@@ -596,6 +596,15 @@ priv fn read_frame(unique: u64, ino_value: u64, size: u32) -> Vec<u8> {
     frame(15, unique, ino_value, payload.into_vec())
 }
 
+priv fn dispatch_test_frame(
+    session: Session,
+    frame_bytes: [u8],
+    now_ns: u64,
+) -> DispatchResult needs { SyncFilesystem } fails { SessionFrameError } {
+    let scratch = bfuser.protocol.DecodeScratch.new()
+    Session.dispatch_frame_zero_alloc(session, mut scratch, frame_bytes, now_ns)?
+}
+
 test "session dispatch completes inline replies and drops no-reply forgets" {
     let state = new_fs_state()
     defer release_defer_state(move state)
@@ -606,26 +615,22 @@ test "session dispatch completes inline replies and drops no-reply forgets" {
     provide { Connection.Memory(link.state()), RecordingFs(state.share()), std.sys.Stdio.Null } {
         let _ = Session.handshake_frame(session, init_frame(200, 7, 47, offered_flags().bits), options())?
         let _ = Session.flush_replies(session)
-        let lookup = bfuser.protocol.parse_request(lookup_frame(201, 1, [102, 111, 111]), negotiated_flags(session))?
-        assert Session.dispatch(session, move lookup, 0) == .Dispatched
+        assert dispatch_test_frame(session, lookup_frame(201, 1, [102, 111, 111]), 0)? == .Dispatched
         assert Session.flush_replies(session).sent == 1
 
-        let forget = bfuser.protocol.parse_request(forget_frame(202, 5, 2), negotiated_flags(session))?
-        assert Session.dispatch(session, move forget, 0) == .NoReply
+        assert dispatch_test_frame(session, forget_frame(202, 5, 2), 0)? == .NoReply
         let nodes: Vec<bfuser.filesystem.Forget> = [
             bfuser.filesystem.Forget { ino: ino(6), lookups: 1 },
             bfuser.filesystem.Forget { ino: ino(7), lookups: 3 },
         ]
-        let batch = bfuser.protocol.parse_request(batch_forget_frame(203, nodes), negotiated_flags(session))?
-        assert Session.dispatch(session, move batch, 0) == .NoReply
+        assert dispatch_test_frame(session, batch_forget_frame(203, nodes), 0)? == .NoReply
         assert Session.flush_replies(session).sent == 0
 
         let getattr_payload = std.bytes.Bytes.new()
         getattr_payload.push_u32_le(0)
         getattr_payload.push_u32_le(0)
         getattr_payload.push_u64_le(0)
-        let getattr = bfuser.protocol.parse_request(frame(3, 204, 1, getattr_payload.into_vec()), negotiated_flags(session))?
-        assert Session.dispatch(session, move getattr, 0) == .Dispatched
+        assert dispatch_test_frame(session, frame(3, 204, 1, getattr_payload.into_vec()), 0)? == .Dispatched
         assert Session.flush_replies(session).sent == 1
     }
     let sent = link.sent_frames()
@@ -647,8 +652,7 @@ test "session preserves vectored data reply parts" {
     provide { Connection.Memory(link.state()), VectoredFs, std.sys.Stdio.Null } {
         let _ = Session.handshake_frame(session, init_frame(210, 7, 47, offered_flags().bits), options())?
         let _ = Session.flush_replies(session)
-        let read = bfuser.protocol.parse_request(read_frame(211, 1, 5), negotiated_flags(session))?
-        assert Session.dispatch(session, move read, 0) == .Dispatched
+        assert dispatch_test_frame(session, read_frame(211, 1, 5), 0)? == .Dispatched
         assert Session.flush_replies(session).sent == 1
     }
     let sent = link.sent_frames()
@@ -673,11 +677,9 @@ test "setxattr unknown extension bits are rejected with ENOTSUP before the callb
         let _ = Session.flush_replies(session)
         let flags = negotiated_flags(session)
         assert flags.contains(bfuser.flags.InitFlags.FUSE_SETXATTR_EXT)
-        let rejected = bfuser.protocol.parse_request(setxattr_frame(221, 1, 3, true), flags)?
-        assert Session.dispatch(session, move rejected, 0) == .Dispatched
+        assert dispatch_test_frame(session, setxattr_frame(221, 1, 3, true), 0)? == .Dispatched
         assert Session.flush_replies(session).sent == 1
-        let accepted = bfuser.protocol.parse_request(setxattr_frame(222, 1, 1, true), flags)?
-        assert Session.dispatch(session, move accepted, 0) == .Dispatched
+        assert dispatch_test_frame(session, setxattr_frame(222, 1, 1, true), 0)? == .Dispatched
         assert Session.flush_replies(session).sent == 1
     }
     let sent = link.sent_frames()
@@ -698,11 +700,9 @@ test "unrestricted ioctl is rejected with ENOSYS before the callback" {
         let _ = Session.handshake_frame(session, init_frame(230, 7, 47, offered_flags().bits), options())?
         let _ = Session.flush_replies(session)
         let flags = negotiated_flags(session)
-        let rejected = bfuser.protocol.parse_request(ioctl_frame(231, 1, 2), flags)?
-        assert Session.dispatch(session, move rejected, 0) == .Dispatched
+        assert dispatch_test_frame(session, ioctl_frame(231, 1, 2), 0)? == .Dispatched
         let _ = Session.flush_replies(session)
-        let accepted = bfuser.protocol.parse_request(ioctl_frame(232, 1, 0), flags)?
-        assert Session.dispatch(session, move accepted, 0) == .Dispatched
+        assert dispatch_test_frame(session, ioctl_frame(232, 1, 0), 0)? == .Dispatched
         let _ = Session.flush_replies(session)
     }
     let sent = link.sent_frames()
@@ -723,13 +723,11 @@ test "non-wide copy_file_range lengths clamp to the page-aligned 32-bit maximum"
         let _ = Session.handshake_frame(session, init_frame(240, 7, 47, offered_flags().bits), options())?
         let _ = Session.flush_replies(session)
         let flags = negotiated_flags(session)
-        let narrow = bfuser.protocol.parse_request(copy_frame(241, 47, 5_000_000_000), flags)?
-        assert Session.dispatch(session, move narrow, 0) == .Dispatched
+        assert dispatch_test_frame(session, copy_frame(241, 47, 5_000_000_000), 0)? == .Dispatched
         let narrow_len = fs_snapshot(state).copy_len
         assert narrow_len == 4_294_963_200u64
         let _ = Session.flush_replies(session)
-        let wide = bfuser.protocol.parse_request(copy_frame(242, 53, 5_000_000_000), flags)?
-        assert Session.dispatch(session, move wide, 0) == .Dispatched
+        assert dispatch_test_frame(session, copy_frame(242, 53, 5_000_000_000), 0)? == .Dispatched
         assert fs_snapshot(state).copy_len == 5_000_000_000u64
         let _ = Session.flush_replies(session)
     }
@@ -753,14 +751,11 @@ test "directory scratch replies send their wire bytes and honor the reply token'
     provide { Connection.Memory(link.state()), RecordingFs(state.share()), std.sys.Stdio.Null } {
         let _ = Session.handshake_frame(session, init_frame(250, 7, 47, offered_flags().bits), options())?
         let _ = Session.flush_replies(session)
-        let readdir = bfuser.protocol.parse_request(readdir_frame(251, 1, 4096), negotiated_flags(session))?
-        assert Session.dispatch(session, move readdir, 0) == .Dispatched
-        let short = bfuser.protocol.parse_request(readdir_frame(252, 1, 31), negotiated_flags(session))?
-        assert Session.dispatch(session, move short, 0) == .Dispatched
+        assert dispatch_test_frame(session, readdir_frame(251, 1, 4096), 0)? == .Dispatched
+        assert dispatch_test_frame(session, readdir_frame(252, 1, 31), 0)? == .Dispatched
         let plus_frame = readdir_frame(253, 1, 160)
         std.bytes.store_u32_le_slice(mut plus_frame[0..8], 4, bfuser.protocol.Opcode.READDIRPLUS.bits)
-        let plus = bfuser.protocol.parse_request(plus_frame, negotiated_flags(session))?
-        assert Session.dispatch(session, move plus, 0) == .Dispatched
+        assert dispatch_test_frame(session, plus_frame, 0)? == .Dispatched
         let _ = Session.flush_replies(session)
     }
     let sent = link.sent_frames()
@@ -790,13 +785,11 @@ test "a deferred sync reply can answer EINTR after an EAGAIN interrupt retry" {
         let _ = Session.flush_replies(session)
         std.sync.Shared.with_mutex(state, { mut s => s.interrupt_eagain = 1u64 })
 
-        let lookup = bfuser.protocol.parse_request(lookup_frame(301, 1, [98, 97, 114]), negotiated_flags(session))?
-        assert Session.dispatch(session, move lookup, 0) == .Dispatched
+        assert dispatch_test_frame(session, lookup_frame(301, 1, [98, 97, 114]), 0)? == .Dispatched
         assert Session.flush_replies(session).sent == 0
         assert held_count(held) == 1
 
-        let interrupt = bfuser.protocol.parse_request(interrupt_frame(302, 301), negotiated_flags(session))?
-        assert Session.dispatch(session, move interrupt, 0) == .InterruptRetryScheduled(10_000_000)
+        assert dispatch_test_frame(session, interrupt_frame(302, 301), 0)? == .InterruptRetryScheduled(10_000_000)
         assert Session.flush_replies(session).sent == 0
         assert fs_snapshot(state).interrupt_calls == 1
         assert Session.poll_interrupts(session, 9_999_999) == 0
@@ -808,8 +801,7 @@ test "a deferred sync reply can answer EINTR after an EAGAIN interrupt retry" {
         assert reply.error(bfuser.errno.Errno.EINTR)
         assert Session.flush_replies(session).sent == 1
 
-        let stale = bfuser.protocol.parse_request(interrupt_frame(303, 301), negotiated_flags(session))?
-        assert Session.dispatch(session, move stale, 5) == .InterruptHeld
+        assert dispatch_test_frame(session, interrupt_frame(303, 301), 5)? == .InterruptHeld
         assert fs_snapshot(state).interrupt_calls == 2
     }
     let sent = link.sent_frames()
@@ -830,12 +822,10 @@ test "an early interrupt is held until dispatch and passed on when the handler d
     provide { Connection.Memory(link.state()), DeferFs(state.share(), held), std.sys.Stdio.Null } {
         let _ = Session.handshake_frame(session, init_frame(310, 7, 47, offered_flags().bits), options())?
         let _ = Session.flush_replies(session)
-        let early = bfuser.protocol.parse_request(interrupt_frame(311, 312), negotiated_flags(session))?
-        assert Session.dispatch(session, move early, 0) == .InterruptHeld
+        assert dispatch_test_frame(session, interrupt_frame(311, 312), 0)? == .InterruptHeld
         assert fs_snapshot(state).interrupt_calls == 0
 
-        let lookup = bfuser.protocol.parse_request(lookup_frame(312, 1, [120]), negotiated_flags(session))?
-        assert Session.dispatch(session, move lookup, 0) == .Dispatched
+        assert dispatch_test_frame(session, lookup_frame(312, 1, [120]), 0)? == .Dispatched
         assert fs_snapshot(state).interrupt_calls == 1
         assert Session.poll_interrupts(session, 10_000_000) == 0
 
@@ -860,19 +850,15 @@ test "ENOSYS disables interrupt callbacks and answers the interrupt request" {
         let _ = Session.handshake_frame(session, init_frame(320, 7, 47, offered_flags().bits), options())?
         let _ = Session.flush_replies(session)
         std.sync.Shared.with_mutex(state, { mut s => s.interrupt_enosys = true })
-        let lookup = bfuser.protocol.parse_request(lookup_frame(321, 1, [120]), negotiated_flags(session))?
-        assert Session.dispatch(session, move lookup, 0) == .Dispatched
+        assert dispatch_test_frame(session, lookup_frame(321, 1, [120]), 0)? == .Dispatched
 
-        let first = bfuser.protocol.parse_request(interrupt_frame(322, 321), negotiated_flags(session))?
-        assert Session.dispatch(session, move first, 0) == .InterruptEnosys
+        assert dispatch_test_frame(session, interrupt_frame(322, 321), 0)? == .InterruptEnosys
         assert Session.flush_replies(session).sent == 1
         assert fs_snapshot(state).interrupt_calls == 1
 
-        let second = bfuser.protocol.parse_request(interrupt_frame(323, 321), negotiated_flags(session))?
-        assert Session.dispatch(session, move second, 1) == .InterruptEnosys
+        assert dispatch_test_frame(session, interrupt_frame(323, 321), 1)? == .InterruptEnosys
         assert Session.flush_replies(session).sent == 1
-        let third = bfuser.protocol.parse_request(interrupt_frame(324, 321), negotiated_flags(session))?
-        assert Session.dispatch(session, move third, 2) == .InterruptEnosys
+        assert dispatch_test_frame(session, interrupt_frame(324, 321), 2)? == .InterruptEnosys
         assert Session.flush_replies(session).sent == 1
         assert fs_snapshot(state).interrupt_calls == 1
 
@@ -901,8 +887,7 @@ test "abandoning a deferred sync reply sends EIO" {
     provide { Connection.Memory(link.state()), DeferFs(state.share(), held), std.sys.Stdio.Null } {
         let _ = Session.handshake_frame(session, init_frame(330, 7, 47, offered_flags().bits), options())?
         let _ = Session.flush_replies(session)
-        let lookup = bfuser.protocol.parse_request(lookup_frame(331, 1, [120]), negotiated_flags(session))?
-        assert Session.dispatch(session, move lookup, 0) == .Dispatched
+        assert dispatch_test_frame(session, lookup_frame(331, 1, [120]), 0)? == .Dispatched
         let deferred = take_held(held)
         let .Some(reply) = deferred else { assert false; return }
         assert reply.abandon()
@@ -993,19 +978,15 @@ test "destroy runs once before its reply and refuses later requests with EIO" {
     provide { Connection.Memory(link.state()), RecordingFs(state.share()), std.sys.Stdio.Null } {
         let _ = Session.handshake_frame(session, init_frame(500, 7, 47, offered_flags().bits), options())?
         let _ = Session.flush_replies(session)
-        let destroy = bfuser.protocol.parse_request(destroy_frame(501), negotiated_flags(session))?
-        assert Session.dispatch(session, move destroy, 0) == .Destroyed
+        assert dispatch_test_frame(session, destroy_frame(501), 0)? == .Destroyed
         assert Session.phase(session) == .Destroyed
         assert fs_snapshot(state).destroy_calls == 1
         assert fs_snapshot(state).events == [1, 9]
         let _ = Session.flush_replies(session)
 
-        let lookup = bfuser.protocol.parse_request(lookup_frame(502, 1, [120]), negotiated_flags(session))?
-        assert Session.dispatch(session, move lookup, 1) == .RefusedEio
-        let forget = bfuser.protocol.parse_request(forget_frame(503, 1, 1), negotiated_flags(session))?
-        assert Session.dispatch(session, move forget, 1) == .Dropped
-        let second_destroy = bfuser.protocol.parse_request(destroy_frame(504), negotiated_flags(session))?
-        assert Session.dispatch(session, move second_destroy, 1) == .RefusedEio
+        assert dispatch_test_frame(session, lookup_frame(502, 1, [120]), 1)? == .RefusedEio
+        assert dispatch_test_frame(session, forget_frame(503, 1, 1), 1)? == .Dropped
+        assert dispatch_test_frame(session, destroy_frame(504), 1)? == .RefusedEio
         let _ = Session.flush_replies(session)
         assert fs_snapshot(state).lookup_calls == 0
         assert fs_snapshot(state).forget_calls == 0
@@ -1030,13 +1011,11 @@ test "destroy waits for active dispatch and interrupts remain allowed while wait
         let _ = Session.handshake_frame(session, init_frame(510, 7, 47, offered_flags().bits), options())?
         let _ = Session.flush_replies(session)
         assert Session.begin_worker(session)
-        let destroy = bfuser.protocol.parse_request(destroy_frame(511), negotiated_flags(session))?
-        assert Session.dispatch(session, move destroy, 0) == .DestroyWaiting
+        assert dispatch_test_frame(session, destroy_frame(511), 0)? == .DestroyWaiting
         assert Session.phase(session) == .Destroying
         assert fs_snapshot(state).destroy_calls == 0
 
-        let interrupt = bfuser.protocol.parse_request(interrupt_frame(512, 99), negotiated_flags(session))?
-        assert Session.dispatch(session, move interrupt, 0) == .InterruptHeld
+        assert dispatch_test_frame(session, interrupt_frame(512, 99), 0)? == .InterruptHeld
         assert fs_snapshot(state).destroy_calls == 0
 
         assert Session.end_worker(session) == .DestroyReady
@@ -1062,10 +1041,7 @@ test "reply send errors are logged and later replies still flush" {
     provide { Connection.Memory(link.state()), RecordingFs(state.share()), std.sys.Stdio.Capture } {
         let _ = Session.handshake_frame(session, init_frame(520, 7, 47, offered_flags().bits), options())?
         assert Session.flush_replies(session).sent == 1
-        let failed_lookup = bfuser.protocol.parse_request(
-            lookup_frame(521, 1, [102]), negotiated_flags(session),
-        )?
-        assert Session.dispatch(session, move failed_lookup, 0) == .Dispatched
+        assert dispatch_test_frame(session, lookup_frame(521, 1, [102]), 0)? == .Dispatched
         link.fail_next_send(true)
         let failed = Session.flush_replies(session)
         assert failed.sent == 0 && failed.failed == 1
@@ -1073,8 +1049,7 @@ test "reply send errors are logged and later replies still flush" {
         let text = std.sys.Stdio.Capture.stderr_text()?
         assert text.contains("failed to send reply for request 521")
         link.fail_next_send(false)
-        let lookup = bfuser.protocol.parse_request(lookup_frame(522, 1, [102]), negotiated_flags(session))?
-        assert Session.dispatch(session, move lookup, 0) == .Dispatched
+        assert dispatch_test_frame(session, lookup_frame(522, 1, [102]), 0)? == .Dispatched
         let ok = Session.flush_replies(session)
         assert ok.sent == 1 && ok.failed == 0
     }

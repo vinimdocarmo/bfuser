@@ -1042,34 +1042,6 @@ priv fn request_opcode_expects_reply(opcode: bfuser.protocol.Opcode) -> bool {
         opcode != bfuser.protocol.Opcode.INTERRUPT
 }
 
-priv fn owned_expects_reply(operation: bfuser.protocol.Operation) -> bool {
-    let expects_reply = match operation {
-        .Interrupt { .. } | .Forget { .. } | .BatchForget { .. } => false,
-        _ => true,
-    }
-    if expects_reply {
-        assert expects_reply
-    } else {
-        assert !expects_reply
-    }
-    expects_reply
-}
-
-priv fn owned_interrupt_target(
-    operation: bfuser.protocol.Operation,
-) -> Option<bfuser.values.RequestId> {
-    let target = match operation {
-        .Interrupt { target } => .Some(target),
-        _ => .None,
-    }
-    if target is .Some(_) {
-        assert target is .Some(_)
-    } else {
-        assert target is .None
-    }
-    target
-}
-
 priv fn view_expects_reply(operation: bfuser.protocol.OperationView) -> bool {
     let expects_reply = match operation {
         .Interrupt { .. } | .Forget { .. } | .BatchForget { .. } => false,
@@ -1167,11 +1139,6 @@ priv struct DispatchDecision {
     backpressure: bool,
 }
 
-priv enum PendingOperation {
-    Owned(bfuser.protocol.Operation),
-    View(bfuser.protocol.OperationView),
-}
-
 priv fn Session.dispatch_managed_finish(
     session: Session,
     id: bfuser.values.RequestId,
@@ -1234,7 +1201,7 @@ priv fn Session.dispatch_managed(
     session: Session,
     header: bfuser.protocol.RequestHeader,
     context: bfuser.filesystem.RequestContext,
-    move operation: PendingOperation,
+    move operation: bfuser.protocol.OperationView,
     grant: DispatchGrant,
     now_ns: u64,
 ) -> DispatchResult needs { SyncFilesystem } {
@@ -1261,22 +1228,13 @@ priv fn Session.dispatch_managed(
         }
     }
     let status = if allowed {
-        match move operation {
-            .Owned(owned) => dispatch_operation_checked(
-                header,
-                context,
-                move owned,
-                session.replies,
-                page_size,
-            ),
-            .View(viewed) => dispatch_operation_view(
-                header,
-                context,
-                move viewed,
-                session.replies,
-                page_size,
-            ),
-        }
+        dispatch_operation_view(
+            header,
+            context,
+            move operation,
+            session.replies,
+            page_size,
+        )
     } else {
         if Session.try_queue_error(session, id, bfuser.errno.Errno.EACCES) {
             DispatchStatus.Dispatched
@@ -1289,47 +1247,6 @@ priv fn Session.dispatch_managed(
         backpressure: status is .Backpressure,
     }
     Session.dispatch_managed_finish(session, id, decision, now_ns)
-}
-
-pub fn Session.dispatch(
-    session: Session,
-    move request: bfuser.protocol.Request,
-    now_ns: u64,
-) -> DispatchResult needs { SyncFilesystem } {
-    let header = request.header
-    let context = request.context
-    let id = header.unique
-    assert id == context.id
-    let phase = Session.phase(session)
-    if request.operation is .Destroy && phase is .Destroying {
-        return Session.dispatch_destroy(session, id)
-    }
-    if !(phase is .Serving) {
-        return Session.dispatch_when_not_serving(
-            session,
-            id,
-            context,
-            owned_expects_reply(request.operation),
-            owned_interrupt_target(request.operation),
-            now_ns,
-        )
-    }
-    let acl = Session.caller_acl(session)
-    let owner_uid = Session.owner_uid(session)
-    let allowed = caller_allowed(request.operation, acl, owner_uid, context.uid)
-    let expects_reply = owned_expects_reply(request.operation)
-    match move request.operation {
-        .Destroy => Session.dispatch_destroy(session, id),
-        .Interrupt { target } => handle_interrupt(session, context, target, now_ns),
-        other => Session.dispatch_managed(
-            session,
-            header,
-            context,
-            PendingOperation.Owned(move other),
-            DispatchGrant { expects_reply, allowed },
-            now_ns,
-        ),
-    }
 }
 
 priv fn Session.dispatch_view_fields(
@@ -1366,7 +1283,7 @@ priv fn Session.dispatch_view_fields(
             session,
             header,
             context,
-            PendingOperation.View(move other),
+            move other,
             DispatchGrant { expects_reply, allowed },
             now_ns,
         ),
