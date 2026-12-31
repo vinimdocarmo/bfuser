@@ -473,6 +473,16 @@ jobs:
           XFSTESTS_CACHE: ${{ runner.temp }}/bfuser-live-suites
         run: |
           set -euo pipefail
+          # A piped core handler ignores the test's `ulimit -c 0` for expected
+          # SIGBUS probes. Use the local filename xfstests checks for unexpected
+          # cores, and restore the hosted runner's original handler afterward.
+          core_pattern=$(sysctl -n kernel.core_pattern)
+          core_uses_pid=$(sysctl -n kernel.core_uses_pid)
+          restore_core() {
+            sudo -n sysctl -qw "kernel.core_pattern=$core_pattern" "kernel.core_uses_pid=$core_uses_pid"
+          }
+          trap restore_core EXIT
+          sudo -n sysctl -qw kernel.core_pattern=core kernel.core_uses_pid=0
           sudo -n env \
             PATH="$PATH" \
             HOME="$HOME" \
@@ -491,7 +501,10 @@ jobs:
             RUNNER_ENVIRONMENT="${RUNNER_ENVIRONMENT:-unknown}" \
             ImageOS="${ImageOS:-unknown}" \
             ImageVersion="${ImageVersion:-unknown}" \
-            bash scripts/live/run-live-xfstests.sh \
+            bash -euo pipefail -c '
+              ulimit -c unlimited
+              exec bash scripts/live/run-live-xfstests.sh "$@"
+            ' bash \
               --log-dir "$LIVE_LOG_DIR/xfstests" \
               --suite-dir "$XFSTESTS_CACHE/fuse-xfstests"
 
