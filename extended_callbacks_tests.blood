@@ -811,22 +811,23 @@ test "xattr names encode as a nul separated list under the size contract" {
 }
 
 test "ioctl reply encodes negative results, empty data, and oversized data verbatim" {
-    let failed = bfuser.protocol.encode_response(ext_id(1), .Ioctl(bfuser.filesystem.IoctlReply {
+    let scratch = bfuser.protocol.EncodeScratch.new()
+    let failed = bfuser.protocol.encode_response_scratch(mut scratch, ext_id(1), .Ioctl(bfuser.filesystem.IoctlReply {
         result: -22,
         data: [],
     }))?
     assert failed.total_len == 32
-    assert failed.parts.len() == 3
-    assert failed.parts[2].len() == 0
+    assert failed.part_count() == 3
+    assert failed.parts()[2].len() == 0
     let failed_bytes = failed.to_bytes()
     assert std.bytes.load_i32_le(failed_bytes, 16) == -22
     let long_data: Vec<u8> = [1, 2, 3, 4, 5, 6, 7, 8, 9]
-    let oversized = bfuser.protocol.encode_response(ext_id(2), .Ioctl(bfuser.filesystem.IoctlReply {
+    let oversized = bfuser.protocol.encode_response_scratch(mut scratch, ext_id(2), .Ioctl(bfuser.filesystem.IoctlReply {
         result: 5,
         data: long_data,
     }))?
     assert oversized.total_len == 41
-    assert oversized.parts[2].len() == 9
+    assert oversized.parts()[2].len() == 9
     let oversized_bytes = oversized.to_bytes()
     assert std.bytes.load_i32_le(oversized_bytes, 16) == 5
     assert oversized_bytes[32..41] == [1, 2, 3, 4, 5, 6, 7, 8, 9]
