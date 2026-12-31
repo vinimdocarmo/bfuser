@@ -516,6 +516,36 @@ classify_failure() {
                     reason="kernel FUSE security.capability/fscaps limitation (vfstest Invalid argument)"
                     ;;
             esac
+            case "$phase:$text" in
+                main:*"protected_symlinks - Success - failure: openat"*"following protected symlinks on regular mounts"*)
+                    outcome=expected-difference
+                    reason="FUSE clears the kernel sticky bit without default_permissions; the simple mount uses userspace permissions"
+                    ;;
+                idmapped:*"setgid_create - Success - failure: is_setgid"*"create operations in directories with setgid bit set"*)
+                    outcome=expected-difference
+                    reason="the simple idmapped mount disables preservation of setid bits on creation"
+                    ;;
+            esac
+            ;;
+        main:generic/591)
+            if grep -Eq "^${case_name}[[:space:]]+- output mismatch" "$log_file" &&
+                [ -f "$results_phase_dir/$case_name.out.bad" ] &&
+                grep -Fxq 'splice-test: splice: Broken pipe' "$results_phase_dir/$case_name.out.bad" &&
+                grep -Fxv 'splice-test: splice: Broken pipe' "$results_phase_dir/$case_name.out.bad" |
+                    cmp -s - "$SUITE_DIR/tests/$case_name.out"; then
+                outcome=upstream-unsupported
+                reason="the pinned splice-test pipe reader counts requested bytes rather than bytes returned by short reads"
+            fi
+            ;;
+        main:generic/615)
+            if grep -Eq "^${case_name}[[:space:]]+- output mismatch" "$log_file" &&
+                [ -f "$results_phase_dir/$case_name.out.bad" ] &&
+                grep -Fxq 'stat: write error: Broken pipe' "$results_phase_dir/$case_name.out.bad" &&
+                grep -Fxv 'stat: write error: Broken pipe' "$results_phase_dir/$case_name.out.bad" |
+                    cmp -s - "$SUITE_DIR/tests/$case_name.out"; then
+                outcome=expected-difference
+                reason="the pinned test can terminate the stat command substitution while stat is still writing; expected block-count output matches"
+            fi
             ;;
         idmapped:generic/644)
             case "$text" in

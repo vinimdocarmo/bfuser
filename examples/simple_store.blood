@@ -106,7 +106,7 @@ priv fn write_utf8(fd: std.os.Fd, text: str) -> () needs { std.sys.Fs } fails { 
 }
 
 priv fn encode_node_record(state: view SimpleState, node: SimpleNode) -> StoredNode {
-    if node.live && node.nlink > 0 {
+    if node.live && (state.disk_backed || node.nlink > 0) {
         StoredNode {
             ino: node.ino,
             parent: node.parent,
@@ -217,10 +217,10 @@ priv fn write_snapshot_stream(state: view SimpleState, data_dir: str) -> () need
 /// Durably replace this state's base snapshot beneath `data_dir` through a streamed sibling
 /// temporary file and atomic rename. Disk-backed states write a version 3 metadata-only snapshot
 /// whose regular-file and symlink content lives in `data_dir/contents/<ino>`; in-memory states
-/// still write the legacy inline version 2 form. Handles are transient and are not written; an
-/// inode with no remaining link is written as a dead slot so restart cannot revive an unlinked
-/// file. The snapshot records the last log sequence already incorporated so leftover log records
-/// are ignored until the log is truncated.
+/// still write the legacy inline version 2 form. Handles are transient and are not written.
+/// Version 3 keeps live, unlinked inodes available for log replay; recovery discards them if
+/// they remain unlinked afterward. The snapshot records the last log sequence already
+/// incorporated so leftover log records are ignored until the log is truncated.
 pub fn SimpleState.save_persistent(state: view SimpleState, data_dir: str) needs { std.sys.Fs } fails { std.sys.IoError } {
     write_snapshot_stream(state, data_dir)?
 }
@@ -250,7 +250,7 @@ priv fn should_compact(state: view SimpleState) -> bool {
     if snapshot_is_small(state) {
         return true
     }
-    state.store_log_end >= STORE_LOG_COMPACT_BYTES
+    state.store_log_end + state.store_copy_payload_bytes >= STORE_LOG_COMPACT_BYTES
 }
 
 priv fn truncate_log(data_dir: str) -> () needs { std.sys.Fs } fails { std.sys.IoError } {
@@ -303,23 +303,30 @@ priv fn append_log_record(mut state: SimpleState, data_dir: str, move record: St
     record
 }
 
-priv fn compact_log(mut state: SimpleState, data_dir: str) -> () needs { std.sys.Fs } {
-    let saved: Result<(), std.sys.IoError> = try {
-        write_snapshot_stream(state, data_dir)?
+priv fn checkpoint_store(mut state: SimpleState, data_dir: str) -> () needs { std.sys.Fs } fails { std.sys.IoError } {
+    write_snapshot_stream(state, data_dir)?
+    state.store_dirty = false
+    // The new snapshot skips all records that could still reference these files.
+    for ino in state.store_pending_content_removals {
+        content_remove(state, ino)
+    }
+    state.store_pending_content_removals.clear()
+    for seq in state.store_copy_payloads {
+        cleanup_content_temp(content_copy_payload_path(state, seq))
+    }
+    state.store_copy_payloads.clear()
+    state.store_copy_payload_bytes = 0
+    let truncated: Result<(), std.sys.IoError> = try {
+        truncate_log(data_dir)?
     };
-    match move saved {
-        .Ok(_) => {
-            state.store_dirty = false
-            let truncated: Result<(), std.sys.IoError> = try {
-                truncate_log(data_dir)?
-            };
-            match move truncated {
-                .Ok(_) => { state.store_log_end = 0 },
-                .Err(_) => (),
-            }
-        },
+    match move truncated {
+        .Ok(_) => { state.store_log_end = 0 },
         .Err(_) => (),
     }
+}
+
+priv fn compact_log(mut state: SimpleState, data_dir: str) -> () needs { std.sys.Fs } {
+    checkpoint_store(mut state, data_dir) ?? ()
 }
 
 priv fn replay_log(mut state: SimpleState, data_dir: str) -> () needs { std.sys.Fs } fails { SimpleStoreError } {
@@ -352,6 +359,7 @@ priv fn replay_log(mut state: SimpleState, data_dir: str) -> () needs { std.sys.
         let text: str = std.bytes.to_str(bytes.view_of()[0..valid_end]) catch {
             std.Malformed { .. } => fail SimpleStoreError.Corrupt("store log is not valid UTF-8"),
         };
+        state.store_replaying_log = true
         for line in text.split("\n") {
             if line.len() == 0 {
                 continue
@@ -370,12 +378,13 @@ priv fn replay_log(mut state: SimpleState, data_dir: str) -> () needs { std.sys.
             }
             state.store_seq = envelope.seq
         }
+        state.store_replaying_log = false
     }
     state.store_log_end = valid_end
     ()
 }
 
-priv fn decode_snapshot(text: str, direct_io: bool, data_dir: str) -> (SimpleState, bool, bool) fails { SimpleStoreError } {
+priv fn decode_snapshot(text: str, direct_io: bool, data_dir: str) -> (SimpleState, bool) fails { SimpleStoreError } {
     let snapshot: StoredSnapshot = std.json.decode<StoredSnapshot>(text) catch {
         bad => fail SimpleStoreError.Corrupt("invalid JSON: ${bad.format()}"),
     };
@@ -393,16 +402,12 @@ priv fn decode_snapshot(text: str, direct_io: bool, data_dir: str) -> (SimpleSta
 
     let nodes: Vec<SimpleNode> = Vec.with_capacity(snapshot.nodes.len())
     let legacy_entries: Vec<LegacyEntry> = []
-    let cleaned = false
     let slot = 1u64
     for stored in snapshot.nodes {
         if stored.ino != slot {
             fail SimpleStoreError.Corrupt("inode ${stored.ino} is stored at slot ${slot}")
         }
-        let live = stored.live && stored.nlink > 0
-        if stored.live && stored.nlink == 0 {
-            cleaned = true
-        }
+        let live = stored.live && (!inline_legacy || stored.nlink > 0)
         if live {
             if stored.kind != .Directory && stored.kind != .RegularFile && stored.kind != .Symlink
                 && stored.kind != .NamedPipe && stored.kind != .Socket
@@ -617,6 +622,10 @@ priv fn decode_snapshot(text: str, direct_io: bool, data_dir: str) -> (SimpleSta
                     if entry_counts[i] != 0 {
                         fail SimpleStoreError.Corrupt("root inode has a directory entry")
                     }
+                } else if state.nodes[i].nlink == 0 {
+                    if entry_counts[i] != 0 || state.nodes[i].children.len() != 0 {
+                        fail SimpleStoreError.Corrupt("unlinked directory inode ${ino} has directory entries")
+                    }
                 } else if entry_counts[i] != 1 {
                     fail SimpleStoreError.Corrupt("directory inode ${ino} has multiple directory entries")
                 }
@@ -648,13 +657,14 @@ priv fn decode_snapshot(text: str, direct_io: bool, data_dir: str) -> (SimpleSta
     }
     let walk_index = 0u64
     while walk_index < state.nodes.len() {
-        if state.nodes[walk_index].live && state.nodes[walk_index].kind == .Directory && visited_dirs[walk_index] == 0 {
+        if state.nodes[walk_index].live && state.nodes[walk_index].nlink > 0
+            && state.nodes[walk_index].kind == .Directory && visited_dirs[walk_index] == 0 {
             fail SimpleStoreError.Corrupt("inode ${walk_index + 1} is unreachable from the root")
         }
         walk_index += 1
     }
 
-    (state, inline_legacy || cleaned, inline_legacy)
+    (state, inline_legacy)
 }
 
 priv fn migrate_legacy_contents(mut state: SimpleState) -> () needs { std.sys.Fs } fails { SimpleStoreError } {
@@ -726,7 +736,7 @@ priv fn cleanup_orphan_contents(state: view SimpleState) -> () needs { std.sys.F
     for entry in entries {
         let parsed = parse_content_name(entry.name)
         let keep = true
-        if entry.name.starts_with(CONTENT_TEMP_PREFIX) {
+        if entry.name.starts_with(CONTENT_TEMP_PREFIX) || entry.name.starts_with(CONTENT_COPY_PAYLOAD_PREFIX) {
             keep = false
         } else {
             if parsed is .Some(ino) {
@@ -830,11 +840,9 @@ priv fn load_locked(data_dir: str, direct_io: bool) -> SimpleState needs { std.s
         std.Malformed { .. } => fail SimpleStoreError.Corrupt("snapshot is not valid UTF-8"),
     };
     let decoded = decode_snapshot(text, direct_io, data_dir)?
-    let (state, needs_rewrite, inline_legacy) = decoded
+    let (state, inline_legacy) = decoded
     if inline_legacy {
         migrate_legacy_contents(mut state)?
-    }
-    if needs_rewrite {
         let saved: Result<(), std.sys.IoError> = try {
             state.save_persistent(data_dir)?
         };
@@ -846,6 +854,11 @@ priv fn load_locked(data_dir: str, direct_io: bool) -> SimpleState needs { std.s
     replay_log(mut state, data_dir)?
     discard_unlinked(mut state)
     verify_content_state(state)?
+    if state.store_dirty || state.store_copy_payloads.len() != 0 {
+        checkpoint_store(mut state, data_dir) catch {
+            error => fail SimpleStoreError.Io(move error),
+        }
+    }
     let created_contents: Result<(), std.sys.IoError> = try { std.sys.Fs.make_dir_all(state.content_dir)? };
     match move created_contents {
         .Ok(_) => (),
@@ -930,6 +943,23 @@ priv fn persist_and_apply(mut state: SimpleState, data_dir: str, move record: St
 
 priv fn persistent_copy_file_range(mut state: SimpleState, data_dir: str, req: bfuser.filesystem.RequestContext, source: bfuser.filesystem.FilePosition, destination: bfuser.filesystem.FilePosition, length: u64, flags: bfuser.flags.CopyFileRangeFlags) -> bfuser.filesystem.CopyReply needs { std.sys.Fs } fails { bfuser.errno.Errno } {
     let (record, copied) = prepare_copy_file_range(state, req, source, destination, length, flags)?
+    if state.disk_backed && copied > 0 {
+        // A later operation may overwrite the source before replay reads this record.
+        // Save the exact copied bytes before appending the record that references them.
+        let path = content_copy_payload_path(state, state.store_seq + 1)
+        let staged: Result<(), std.sys.IoError> = try {
+            let src = std.sys.Fs.open(content_path(state, source.ino.value), .ReadNonBlockNoFollow)?
+            defer std.sys.Fs.close_quiet(move src)
+            let payload = std.sys.Fs.open(path, .ReadWriteCreateNoFollow)?
+            defer std.sys.Fs.close_quiet(move payload)
+            std.sys.Fs.truncate(payload, 0)?
+            copy_fd_range(src, source.offset, payload, 0, copied, path)?
+        };
+        if staged is .Err(_) {
+            cleanup_content_temp(path)
+            fail bfuser.errno.Errno.EIO
+        }
+    }
     persist_and_apply(mut state, data_dir, move record)?
     bfuser.filesystem.CopyReply { count: copied }
 }
