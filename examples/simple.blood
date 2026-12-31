@@ -246,6 +246,9 @@ pub struct SimpleState {
     priv disk_backed: bool = false,
     /// Full path of the content directory for a disk-backed store.
     priv content_dir: str = "",
+    /// Log replay has no persisted open handles, so deferred garbage collection must wait
+    /// until every record has been applied.
+    priv store_replaying_log: bool = false,
 }
 
 /// Kernel-checked mount access features configured before serving.
@@ -1787,6 +1790,9 @@ priv fn apply_record(mut state: SimpleState, move record: StoreRecord) -> bool n
 }
 
 priv fn gc_node(mut state: SimpleState, index: u64) needs { std.sys.Fs } {
+    if state.store_replaying_log {
+        return
+    }
     let node = state.nodes[index]
     if node.live && node.nlink == 0 && node.open_handles == 0 {
         if state.disk_backed && node_has_content(node.kind) {

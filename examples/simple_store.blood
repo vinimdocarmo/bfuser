@@ -352,6 +352,7 @@ priv fn replay_log(mut state: SimpleState, data_dir: str) -> () needs { std.sys.
         let text: str = std.bytes.to_str(bytes.view_of()[0..valid_end]) catch {
             std.Malformed { .. } => fail SimpleStoreError.Corrupt("store log is not valid UTF-8"),
         };
+        state.store_replaying_log = true
         for line in text.split("\n") {
             if line.len() == 0 {
                 continue
@@ -370,6 +371,7 @@ priv fn replay_log(mut state: SimpleState, data_dir: str) -> () needs { std.sys.
             }
             state.store_seq = envelope.seq
         }
+        state.store_replaying_log = false
     }
     state.store_log_end = valid_end
     ()
