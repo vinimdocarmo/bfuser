@@ -84,7 +84,7 @@ verify_xfstests_suite "$SUITE_DIR"
 refuse_results_inside "$RESULTS_DIR" "$FIXTURE_ROOT" "disposable fixture root"
 require_fresh_results_dir "$RESULTS_DIR"
 
-for cmd in findmnt mountpoint umount cp tee awk ps; do
+for cmd in findmnt mountpoint umount cp tee awk ps flock; do
     require_command "$cmd"
 done
 
@@ -312,10 +312,24 @@ if [[ "$(uname -r)" == *linuxkit* ]]; then
 else
     FUSER_DEFAULT_SUID="upstream-default"
 fi
+# Upstream may remount immediately after unmount while the previous server is
+# still exiting and holding the store lock; wait for that lease before starting
+# the next server.
 {
     printf '%s\n' '#!/usr/bin/env bash'
     printf '%s\n' 'omit_suid=0' 'case "$(uname -r)" in' '    *linuxkit*) omit_suid=1 ;;' 'esac'
-    printf '%s\n' 'args=()' 'for arg in "$@"; do' '    if [ "$omit_suid" -eq 1 ] && [ "$arg" = "--suid" ]; then' '        continue' '    fi' '    args+=("$arg")' 'done'
+    printf '%s\n' 'args=()' 'data_dir=""' 'expect_data_dir=0'
+    printf '%s\n' 'for arg in "$@"; do'
+    printf '%s\n' '    if [ "$expect_data_dir" -eq 1 ]; then' '        data_dir=$arg' '        expect_data_dir=0' '    fi'
+    printf '%s\n' '    case "$arg" in' '        --data-dir) expect_data_dir=1 ;;' '        --data-dir=*) data_dir=${arg#--data-dir=} ;;' '    esac'
+    printf '%s\n' '    if [ "$omit_suid" -eq 1 ] && [ "$arg" = "--suid" ]; then' '        continue' '    fi' '    args+=("$arg")' 'done'
+    printf '%s\n' 'if [ -n "$data_dir" ] && [ -d "$data_dir" ]; then'
+    printf '%s\n' '    lock="$data_dir/.simple-state.json.lock"'
+    printf '%s\n' '    if ! flock -w 10 "$lock" true; then'
+    printf '%s\n' '        printf "timed out waiting for persistent simple store lock: %s\n" "$lock" >&2'
+    printf '%s\n' '        exit 1'
+    printf '%s\n' '    fi'
+    printf '%s\n' 'fi'
     printf 'exec %q "${args[@]}"\n' "$FIXTURE_MOUNT_COMMAND"
 } > "$RUN_ROOT/bin/fuser" || die "could not install mount fixture wrapper as fuser"
 chmod 0755 "$RUN_ROOT/bin/fuser" || die "could not make mount fixture wrapper executable"
