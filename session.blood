@@ -135,15 +135,23 @@ pub struct BackgroundResult<T> {
     pub outcome: Result<SessionOutcome, SessionFailure>,
 }
 
+/// Identity of the caller and the background session it is joining or detaching.
+@derive(Copy, Eq)
+pub struct BackgroundCaller {
+    pub caller_session: u64,
+    pub session_id: u64,
+}
+
 /// Classify a background owner operation without conflating waiting, unmounting, self-join,
 /// external detach, and bounded detach after a live connection.
 pub fn background_outcome(
-    caller_session: u64,
-    session_id: u64,
+    caller: BackgroundCaller,
     mode: BackgroundMode,
     operation: BackgroundOperation,
     status: BackgroundStatus,
 ) -> BackgroundOutcome {
+    let caller_session = caller.caller_session
+    let session_id = caller.session_id
     let unmount_succeeded = status.unmount_succeeded
     let connection_ended = status.connection_ended
     if caller_session == session_id {
@@ -287,10 +295,10 @@ priv fn Session.build(
         state,
         replies: ReplyOutbox.new_with_limits(limits),
         control_replies: ReplyOutbox.with_capacity(SESSION_CONTROL_REPLIES_MAX),
-        interrupts: InterruptTracker.new_with_limits(
-            limits.in_flight_requests_max,
-            limits.parked_interrupts_max,
-        ),
+        interrupts: InterruptTracker.new_with_limits(InterruptLimits {
+            in_flight_requests_max: limits.in_flight_requests_max,
+            parked_interrupts_max: limits.parked_interrupts_max,
+        }),
         encode_scratch: session_new_encode_scratch(limits),
         request_buffer: session_new_request_buffer(limits),
     }

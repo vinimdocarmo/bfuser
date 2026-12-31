@@ -64,21 +64,6 @@ priv fn interrupt_state_allocate(
     shared
 }
 
-/// Construct fixed interrupt tables from explicit init-time worker and request limits.
-pub fn SessionInterrupt.new_state_with_capacities(
-    worker_count_max: u64,
-    in_flight_requests_max: u64,
-) -> std.sync.Shared<std.sync.Mutex<SessionThreadState>>
-    fails { bfuser.filesystem.SessionLimitsError }
-{
-    let limits = bfuser.filesystem.SessionLimits {
-        worker_count_max,
-        in_flight_requests_max,
-        ..bfuser.filesystem.SessionLimits.default()
-    }
-    SessionInterrupt.new_state_with_limits(limits)?
-}
-
 pub fn SessionInterrupt.new_state_with_limits(
     limits: bfuser.filesystem.SessionLimits,
 ) -> std.sync.Shared<std.sync.Mutex<SessionThreadState>>

@@ -138,16 +138,24 @@ priv fn dispatch_slot_empty() -> DispatchSlot {
     result
 }
 
+/// Explicit fixed in-flight and parked interrupt capacities.
+@derive(Copy, Eq, Show)
+pub struct InterruptLimits {
+    pub in_flight_requests_max: u64,
+    pub parked_interrupts_max: u64,
+}
+
 /// Construct a tracker with explicit fixed in-flight and parked capacities.
 pub fn InterruptTracker.new_with_limits(
-    in_flight_requests_max: u64,
-    parked_interrupts_max: u64,
+    limits: InterruptLimits,
 ) -> InterruptTracker
-    requires in_flight_requests_max > 0
-    requires in_flight_requests_max <= std.u16.MAX.to_u64()
-    requires parked_interrupts_max > 0
-    requires parked_interrupts_max <= std.u32.MAX.to_u64()
+    requires limits.in_flight_requests_max > 0
+    requires limits.in_flight_requests_max <= std.u16.MAX.to_u64()
+    requires limits.parked_interrupts_max > 0
+    requires limits.parked_interrupts_max <= std.u32.MAX.to_u64()
 {
+    let in_flight_requests_max = limits.in_flight_requests_max
+    let parked_interrupts_max = limits.parked_interrupts_max
     assert in_flight_requests_max > 0
     assert in_flight_requests_max <= std.u16.MAX.to_u64()
     assert parked_interrupts_max > 0
@@ -178,7 +186,10 @@ pub fn InterruptTracker.new() -> InterruptTracker {
     assert INTERRUPT_AGAIN_FIRST_NS <= INTERRUPT_AGAIN_MAX_NS
     assert INTERRUPT_PARKED_MAX > 0
     assert INTERRUPT_IN_FLIGHT_MAX > 0
-    InterruptTracker.new_with_limits(INTERRUPT_IN_FLIGHT_MAX, INTERRUPT_PARKED_MAX)
+    InterruptTracker.new_with_limits(InterruptLimits {
+        in_flight_requests_max: INTERRUPT_IN_FLIGHT_MAX,
+        parked_interrupts_max: INTERRUPT_PARKED_MAX,
+    })
 }
 
 /// Additional tracker handle over the same request/interrupt state for another session worker.
@@ -398,12 +409,19 @@ priv fn take_parked_notice(
     .Some(slot.notice)
 }
 
+@derive(Copy)
+priv struct EarlyInterrupt {
+    index: u64,
+    now_ns: u64,
+}
+
 priv fn install_early_interrupt(
     mut state: InterruptState,
-    index: u64,
+    placement: EarlyInterrupt,
     notice: InterruptNotice,
-    now_ns: u64,
 ) -> InterruptDispatchDecision {
+    let index = placement.index
+    let now_ns = placement.now_ns
     assert index < state.tracked.len()
     assert state.tracked[index].occupied
     if state.unsupported {
@@ -481,7 +499,11 @@ pub fn InterruptTracker.begin_dispatch(
         assert state.tracked[index].id == id.value
         let early = take_parked_notice(mut state, id.value)
         if early is .Some(notice) {
-            return install_early_interrupt(mut state, index, notice, now_ns)
+            return install_early_interrupt(
+                mut state,
+                EarlyInterrupt { index, now_ns },
+                notice,
+            )
         }
         assert early is .None
         assert state.tracked[index].interrupt is .None

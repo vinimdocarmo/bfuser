@@ -980,7 +980,12 @@ test "worker interrupt registration saturation returns false instead of assertin
 }
 
 test "worker interrupt table rejects an out-of-range request limit" {
-    let result = try SessionInterrupt.new_state_with_capacities(2, std.u64.MAX)
+    let limits = bfuser.filesystem.SessionLimits {
+        worker_count_max: 2,
+        in_flight_requests_max: std.u64.MAX,
+        ..bfuser.filesystem.SessionLimits.default()
+    }
+    let result = try SessionInterrupt.new_state_with_limits(limits)
     match move result {
         .Ok(control) => {
             SessionInterrupt.release_state(move control)

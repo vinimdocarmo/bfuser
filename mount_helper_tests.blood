@@ -16,11 +16,11 @@ priv fn send_rights(sock: i32, fds: [i32], split: bool) needs { Native, RightsSe
     defer Native.free(block)
     let _ = Native.memset(block, 0, 1024)
     let control = block + 80
-    put_u64(block + 64, block + 800)
-    put_u64(block + 72, 1)
-    put_u64(block + 16, block + 64)
+    put_u64(U64Write { address: block + 64, value: block + 800 })
+    put_u64(U64Write { address: block + 72, value: 1 })
+    put_u64(U64Write { address: block + 16, value: block + 64 })
     put_u32(block + 24, 1)
-    put_u64(block + 32, control)
+    put_u64(U64Write { address: block + 32, value: control })
     let linux = std.os.linux()
     let header: u64 = if linux { 16 } else { 12 }
     let alignment: u64 = if linux { 8 } else { 4 }
@@ -30,7 +30,7 @@ priv fn send_rights(sock: i32, fds: [i32], split: bool) needs { Native, RightsSe
         let count = if split { 1 } else { fds.len() }
         let length = header + count * 4
         if linux {
-            put_u64(control + offset, length)
+            put_u64(U64Write { address: control + offset, value: length })
             put_u32(control + offset + 8, 1)
             put_u32(control + offset + 12, 1)
         } else {
@@ -44,7 +44,7 @@ priv fn send_rights(sock: i32, fds: [i32], split: bool) needs { Native, RightsSe
         index += count
         offset += ((length + alignment - 1) / alignment) * alignment
     }
-    if linux { put_u64(block + 40, offset) } else { put_u32(block + 40, offset.to_u32()) }
+    if linux { put_u64(U64Write { address: block + 40, value: offset }) } else { put_u32(block + 40, offset.to_u32()) }
     let sent = RightsSender.sendmsg(sock, block, 0)?
     assert sent == 1
 }
@@ -242,7 +242,7 @@ test "multiple control headers and malformed rights close every delivered descri
         for i in 0..2 {
             let at = block + i * step
             if std.os.linux() {
-                put_u64(at, header + 4)
+                put_u64(U64Write { address: at, value: header + 4 })
                 put_u32(at + 8, 1)
                 put_u32(at + 12, 1)
             } else {
@@ -262,7 +262,7 @@ test "multiple control headers and malformed rights close every delivered descri
 
         let malformed = Native.fcntl(pair.child, command, 3)?
         put_u32(block + header, malformed.to_u32())
-        if std.os.linux() { put_u64(block, header + 5) } else { put_u32(block, (header + 5).to_u32()) }
+        if std.os.linux() { put_u64(U64Write { address: block, value: header + 5 }) } else { put_u32(block, (header + 5).to_u32()) }
         let _ = Native.copy(mut bytes.view_of_mut(), block, 64)
         let error = try { parse_rights(bytes.view_of(), step, 0)?; 0 } catch {
             std.os.Errno { code } => code,

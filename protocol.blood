@@ -364,11 +364,18 @@ priv fn rest_at(data: [u8], offset: u64) -> [u8] from { data } {
     rest
 }
 
-priv fn take_at(
-    data: [u8],
+@derive(Copy)
+priv struct ByteRange {
     offset: u64,
     count: u64,
+}
+
+priv fn take_at(
+    data: [u8],
+    range: ByteRange,
 ) -> ([u8], u64) from { data } fails { RequestError } {
+    let offset = range.offset
+    let count = range.count
     assert offset <= data.len()
     if count > data.len() - offset { fail RequestError.InsufficientData }
     assert count <= data.len() - offset
@@ -438,12 +445,11 @@ priv fn malformed_cstr(
 
 priv fn malformed_take(
     data: [u8],
-    offset: u64,
-    count: u64,
+    range: ByteRange,
 ) -> ([u8], u64) from { data } fails { RequestError } {
-    assert offset <= data.len()
-    assert count <= std.u64.MAX
-    let result: Result<([u8], u64), RequestError> = try take_at(data, offset, count)
+    assert range.offset <= data.len()
+    assert range.count <= std.u64.MAX
+    let result: Result<([u8], u64), RequestError> = try take_at(data, range)
     match result {
         .Ok(value) => value,
         .Err(_) => fail RequestError.MalformedExtensions,
@@ -473,7 +479,10 @@ priv fn parse_security_contexts(
         let (name, next_name) = malformed_cstr(body, reader.offset)?
         reader.offset = next_name
         assert reader.offset <= body.len()
-        let (value, next_value) = malformed_take(body, reader.offset, record_size.to_u64())?
+        let (value, next_value) = malformed_take(
+            body,
+            ByteRange { offset: reader.offset, count: record_size.to_u64() },
+        )?
         reader.offset = next_value
         assert reader.offset <= body.len()
         let consumed = 8 + name.len() + 1 + value.len()

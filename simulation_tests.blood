@@ -1992,7 +1992,10 @@ test "capacity saturation returns explicit backpressure instead of crashing" {
         .Err(.MessageTooLarge) => (),
         _ => assert false,
     }
-    let tracker = InterruptTracker.new_with_limits(1u64, 1u64)
+    let tracker = InterruptTracker.new_with_limits(InterruptLimits {
+        in_flight_requests_max: 1u64,
+        parked_interrupts_max: 1u64,
+    })
     defer tracker.release()
     assert tracker.try_dispatching(sim_id(4900))
     assert !tracker.try_dispatching(sim_id(4901))

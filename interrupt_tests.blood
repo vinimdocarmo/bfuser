@@ -43,7 +43,10 @@ test "an early interrupt is held until dispatch and retried once after the first
 }
 
 test "duplicate early interrupts leave one parked notice for the target" {
-    let tracker = InterruptTracker.new_with_limits(2, 2)
+    let tracker = InterruptTracker.new_with_limits(InterruptLimits {
+        in_flight_requests_max: 2,
+        parked_interrupts_max: 2,
+    })
     defer tracker.release()
     let first = notice(110, 17)
     assert tracker.on_interrupt(first, 0) == InterruptDecision.Held
@@ -289,7 +292,10 @@ priv fn interrupt_saturated_path_no_alloc(tracker: InterruptTracker, now_ns: u64
 }
 
 test "the interrupt hot path performs no heap allocations after initialization" {
-    let tracker = InterruptTracker.new_with_limits(4, 4)
+    let tracker = InterruptTracker.new_with_limits(InterruptLimits {
+        in_flight_requests_max: 4,
+        parked_interrupts_max: 4,
+    })
     defer tracker.release()
     let before = std.perf.heap_allocs()
     let ok = interrupt_hot_path_no_alloc(tracker, 1_000)
@@ -299,7 +305,10 @@ test "the interrupt hot path performs no heap allocations after initialization" 
 }
 
 test "the saturated interrupt hot path performs no heap allocations after initialization" {
-    let tracker = InterruptTracker.new_with_limits(1, 1)
+    let tracker = InterruptTracker.new_with_limits(InterruptLimits {
+        in_flight_requests_max: 1,
+        parked_interrupts_max: 1,
+    })
     defer tracker.release()
     let before = std.perf.heap_allocs()
     let ok = interrupt_saturated_path_no_alloc(tracker, 1_000)
@@ -309,7 +318,10 @@ test "the saturated interrupt hot path performs no heap allocations after initia
 }
 
 test "a full in-flight table refuses tracking until an answer frees a slot" {
-    let tracker = InterruptTracker.new_with_limits(1, 2)
+    let tracker = InterruptTracker.new_with_limits(InterruptLimits {
+        in_flight_requests_max: 1,
+        parked_interrupts_max: 2,
+    })
     defer tracker.release()
     assert tracker.try_dispatching(req(40))
     assert tracker.try_dispatching(req(40))
@@ -332,7 +344,10 @@ test "a full in-flight table refuses tracking until an answer frees a slot" {
 }
 
 test "a saturated tracked table keeps a parked early interrupt for the later retry" {
-    let tracker = InterruptTracker.new_with_limits(1, 1)
+    let tracker = InterruptTracker.new_with_limits(InterruptLimits {
+        in_flight_requests_max: 1,
+        parked_interrupts_max: 1,
+    })
     defer tracker.release()
     assert tracker.begin_dispatch(req(42), 0).tracked
     assert tracker.on_interrupt(notice(401, 43), 0) == InterruptDecision.Held
@@ -349,7 +364,10 @@ test "a saturated tracked table keeps a parked early interrupt for the later ret
 }
 
 test "a full parked table keeps the first notice and answers newcomers with EAGAIN" {
-    let tracker = InterruptTracker.new_with_limits(2, 1)
+    let tracker = InterruptTracker.new_with_limits(InterruptLimits {
+        in_flight_requests_max: 2,
+        parked_interrupts_max: 1,
+    })
     defer tracker.release()
     let first = notice(402, 44)
     let route = std.tasks.job_id()
