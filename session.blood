@@ -1322,51 +1322,6 @@ pub fn Session.dispatch_frame_zero_alloc(
     }
 }
 
-priv fn encode_reply_message(
-    id: bfuser.values.RequestId,
-    move outcome: ReplyOutcome,
-    directory_size: u32,
-    copy_wide: bool,
-) -> bfuser.protocol.ReplyFrame fails { bfuser.protocol.EncodeError } {
-    let frame = match move outcome {
-        .Init(config) => bfuser.protocol.encode_init_reply(id, config),
-        .InitVersionOnly(_version) => bfuser.protocol.encode_init_version_only(id),
-        .InitUnsupported => bfuser.protocol.encode_init_unsupported(id),
-        .InterruptEnosys => bfuser.protocol.encode_error(id, bfuser.errno.Errno.ENOSYS),
-        .Error(error) => bfuser.protocol.encode_error(id, error),
-        .Empty => bfuser.protocol.encode_empty(id),
-        .Entry(reply) => bfuser.protocol.encode_response(id, .Entry(reply))?,
-        .Attr(reply) => bfuser.protocol.encode_response(id, .Attr(reply))?,
-        .Statx(reply) => bfuser.protocol.encode_response(id, .Statx(reply))?,
-        .Open(reply) => bfuser.protocol.encode_response(id, .Open(reply))?,
-        .Create(reply) => bfuser.protocol.encode_response(id, .Create(reply))?,
-        .Data(reply) => bfuser.protocol.encode_response(id, .Data(reply))?,
-        .Write(reply) => bfuser.protocol.encode_response(id, .Write(reply))?,
-        .Directory(reply) => bfuser.protocol.encode_response(
-            id,
-            .Directory { reply, size: directory_size },
-        )?,
-        .DirectoryPlus(reply) => bfuser.protocol.encode_response(
-            id,
-            .DirectoryPlus { reply, size: directory_size },
-        )?,
-        .Statfs(reply) => bfuser.protocol.encode_response(id, .Statfs(reply))?,
-        .Xattr(reply) => bfuser.protocol.encode_response(id, .Xattr(reply))?,
-        .Lock(reply) => bfuser.protocol.encode_response(id, .Lock(reply))?,
-        .Block(reply) => bfuser.protocol.encode_response(id, .Block(reply))?,
-        .Ioctl(reply) => bfuser.protocol.encode_response(id, .Ioctl(reply))?,
-        .Poll(events) => bfuser.protocol.encode_response(id, .Poll(events))?,
-        .Seek(reply) => bfuser.protocol.encode_response(id, .Seek(reply))?,
-        .Copy(reply) => bfuser.protocol.encode_response(
-            id,
-            .Copy { reply, wide: copy_wide },
-        )?,
-    }
-    assert frame.unique == id
-    assert frame.parts.len() >= 1u64
-    frame
-}
-
 @derive(Copy, Eq, Show)
 priv enum ReplySendFailure {
     Encode,

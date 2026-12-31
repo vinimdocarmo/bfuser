@@ -125,7 +125,42 @@ priv fn io_listed_entry(index: u64) -> bfuser.filesystem.EntryReply {
 
 priv fn encode_io_message(move message: bfuser.session.ReplyMessage) -> bfuser.protocol.ReplyFrame fails { bfuser.protocol.EncodeError } {
     let ReplyMessage { id, outcome, directory_size, copy_wide } = move message
-    encode_reply_message(id, move outcome, directory_size, copy_wide)?
+    let scratch = bfuser.protocol.EncodeScratch.with_capacities(.{
+        payload_bytes_max: bfuser.protocol.ENCODE_FIXED_PAYLOAD_BYTES_MIN,
+        directory_bytes_max: if directory_size == 0 { 1 } else { directory_size.to_u64() },
+        coalesced_read_bytes_max: bfuser.protocol.READ_BUFFER_SIZE,
+    })
+    let encoded = match move outcome {
+        .Init(config) => bfuser.protocol.encode_init_reply_scratch(mut scratch, id, config),
+        .InitVersionOnly(_) => bfuser.protocol.encode_init_version_only_scratch(mut scratch, id),
+        .InitUnsupported => bfuser.protocol.encode_init_unsupported_scratch(mut scratch, id),
+        .InterruptEnosys => bfuser.protocol.encode_error_scratch(mut scratch, id, bfuser.errno.Errno.ENOSYS),
+        .Error(error) => bfuser.protocol.encode_error_scratch(mut scratch, id, error),
+        .Empty => bfuser.protocol.encode_empty_scratch(mut scratch, id),
+        .Entry(reply) => bfuser.protocol.encode_response_scratch(mut scratch, id, .Entry(reply))?,
+        .Attr(reply) => bfuser.protocol.encode_response_scratch(mut scratch, id, .Attr(reply))?,
+        .Statx(reply) => bfuser.protocol.encode_response_scratch(mut scratch, id, .Statx(reply))?,
+        .Open(reply) => bfuser.protocol.encode_response_scratch(mut scratch, id, .Open(reply))?,
+        .Create(reply) => bfuser.protocol.encode_response_scratch(mut scratch, id, .Create(reply))?,
+        .Data(reply) => bfuser.protocol.encode_response_scratch(mut scratch, id, .Data(reply))?,
+        .Write(reply) => bfuser.protocol.encode_response_scratch(mut scratch, id, .Write(reply))?,
+        .Directory(reply) => bfuser.protocol.encode_response_scratch(mut scratch, id, .Directory { reply, size: directory_size })?,
+        .DirectoryPlus(reply) => bfuser.protocol.encode_response_scratch(mut scratch, id, .DirectoryPlus { reply, size: directory_size })?,
+        .Statfs(reply) => bfuser.protocol.encode_response_scratch(mut scratch, id, .Statfs(reply))?,
+        .Xattr(reply) => bfuser.protocol.encode_response_scratch(mut scratch, id, .Xattr(reply))?,
+        .Lock(reply) => bfuser.protocol.encode_response_scratch(mut scratch, id, .Lock(reply))?,
+        .Block(reply) => bfuser.protocol.encode_response_scratch(mut scratch, id, .Block(reply))?,
+        .Ioctl(reply) => bfuser.protocol.encode_response_scratch(mut scratch, id, .Ioctl(reply))?,
+        .Poll(events) => bfuser.protocol.encode_response_scratch(mut scratch, id, .Poll(events))?,
+        .Seek(reply) => bfuser.protocol.encode_response_scratch(mut scratch, id, .Seek(reply))?,
+        .Copy(reply) => bfuser.protocol.encode_response_scratch(mut scratch, id, .Copy { reply, wide: copy_wide })?,
+    }
+    bfuser.protocol.ReplyFrame {
+        unique: encoded.unique,
+        error: encoded.error,
+        total_len: encoded.total_len,
+        parts: [encoded.to_bytes()],
+    }
 }
 
 priv fn dispatch_io_checked(
@@ -1730,7 +1765,12 @@ test "lseek reply offsets above i64 max become EOVERFLOW" {
         assert frame.total_len == 16
     }
     let max_seek = bfuser.filesystem.SeekReply { offset: std.i64.MAX.to_u64() }
-    let max_frame = bfuser.protocol.encode_response(io_id(2), .Seek(max_seek))?
+    let scratch = bfuser.protocol.EncodeScratch.with_capacities(.{
+        payload_bytes_max: bfuser.protocol.ENCODE_FIXED_PAYLOAD_BYTES_MIN,
+        directory_bytes_max: 1,
+        coalesced_read_bytes_max: 0,
+    })
+    let max_frame = bfuser.protocol.encode_response_scratch(mut scratch, io_id(2), .Seek(max_seek))?
     assert max_frame.error == 0
     assert std.bytes.load_u64_le(max_frame.to_bytes(), 16) == std.i64.MAX.to_u64()
 }
