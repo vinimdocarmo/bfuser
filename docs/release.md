@@ -14,11 +14,11 @@ Repeat these checks before a release.
 | Check | Result |
 | --- | --- |
 | Canonical repository | `vinimdocarmo/bfuser`, SHA-1 object format |
-| Visibility | Private |
-| Release tags and releases | None (`0` tags, `0` releases) |
-| Anonymous GitHub API | HTTP 404 |
-| Anonymous `git ls-remote` | Fails with `Repository not found` and authentication failed |
-| Anonymous fresh consumer | Blocked |
+| Visibility | Public |
+| Release tags and releases | `v0.0.1` through `v0.0.5` (preparing `v0.0.6`) |
+| Anonymous GitHub API | Reachable |
+| Anonymous `git ls-remote` | Succeeds |
+| Anonymous fresh consumer | Passed for `v0.0.1` through `v0.0.5` on x86-64 and arm64 |
 
 Do not count an authenticated run, a local path dependency, or a temporary
 fixture repository as anonymous verification. A release requires a fresh
@@ -150,9 +150,9 @@ services at the root:
   from `linux_entrypoint.blood` and a read-only consumer filesystem layer.
 
 The package path, FFI surface, exported services, public entrypoints, and
-capability list are now fixed by the landed sources and fixture. The remaining
-release gates are the package manifest `version`, an actual canonical tag, and
-canonical anonymous lock/evidence.
+capability list are fixed by the landed sources and fixture. The `0.0.6`
+manifest `version` is set; publishing requires the canonical tag and fresh
+anonymous lock/evidence.
 
 ## Fresh consumer procedure
 
@@ -221,7 +221,7 @@ canonical anonymous lock/evidence.
 - [ ] Update the parity matrix with the shipped version, environments, and
       evidence links. Keep skipped and unavailable cases out of the pass claim.
 
-## Fixture status and remaining gates
+## Fixture and release evidence
 
 The standalone fixture is committed under `fixtures/fetched-consumer/`:
 
@@ -238,16 +238,14 @@ The standalone fixture is committed under `fixtures/fetched-consumer/`:
   fresh-cache lock/commit/hash verification, and the normal-build protocol plus
   real-mount smoke with an isolated fresh package cache.
 
-Still pending before canonical release evidence can be recorded:
+The public canonical repository has published `v0.0.1` through `v0.0.5` with
+anonymous tag and commit consumer checks on x86-64 and arm64. Still pending
+for `v0.0.6` before its release evidence can be recorded:
 
-- Checked-in resolved `package.lock` files for tag and commit pins. The
-  canonical repository is currently private and has no release tag; anonymous
-  fetch fails, so no canonical lock is fabricated.
 - Anonymous canonical `F-x64` and `F-arm64` evidence records and parity matrix
   updates. Skipped and unavailable checks do not count as passes.
-- The release semver `version` in `package.blood` and the actual canonical
-  tag. Creating the tag, changing visibility, and publishing remain outside
-  this fixture change.
+- The canonical `v0.0.6` tag and GitHub release, created only after the
+  pre-tag commit-pin and post-tag tag-pin plus commit-pin checks pass.
 - The live environment metadata required by issue #14 for the real-mount
   cells.
 
