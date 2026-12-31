@@ -561,23 +561,27 @@ test "connection writes protocol reply frames with one vectored call and maps wr
         let connection = LinuxConnection.from_external_fd_with_limit(9, 128)
         defer LinuxConnection.close(move connection)
         let segments: Vec<Vec<u8>> = [[0x68, 0x65], [0x6c, 0x6c, 0x6f]]
-        let frame = bfuser.protocol.encode_response(
+        let scratch = bfuser.protocol.EncodeScratch.new()
+        let frame = bfuser.protocol.encode_response_scratch(
+            mut scratch,
             bfuser.values.RequestId { value: 7 },
             .Data(.Vectored(segments)),
         )?
-        assert frame.parts.len() == 3
-        let header = frame.parts[0].clone()
-        let first_payload = frame.parts[1].clone()
-        let second_payload = frame.parts[2].clone()
-        let written = connection.write_frame(frame)?
+        let parts = frame.parts()
+        assert parts.len() == 3
+        let header = parts[0].to_vec()
+        let first_payload = parts[1].to_vec()
+        let second_payload = parts[2].to_vec()
+        let written = connection.write_encoded_frame(frame)?
         assert written == 21
 
         Shared.with_mutex(state, { mut s => s.writev_errno = bfuser.errno.Errno.EPIPE.code() })
-        let error_frame = bfuser.protocol.encode_error(
+        let error_frame = bfuser.protocol.encode_error_scratch(
+            mut scratch,
             bfuser.values.RequestId { value: 8 },
             bfuser.errno.Errno.EACCES,
         )
-        let broken = try connection.write_frame(error_frame)
+        let broken = try connection.write_encoded_frame(error_frame)
         assert broken.err() == .Some(bfuser.errno.Errno.EPIPE)
         let writes = fake_writes(state)
         assert writes.len() == 2

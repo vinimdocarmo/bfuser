@@ -271,7 +271,9 @@ test "real Linux transport send wakes a peer while another task is blocked recei
         let peer = std.os.from_raw(peer_raw)
         defer std.os.close_quiet(move peer)
         let segments: Vec<Vec<u8>> = [[0x68, 0x65], [0x6c, 0x6c, 0x6f]]
-        let frame = bfuser.protocol.encode_response(
+        let scratch = bfuser.protocol.EncodeScratch.new()
+        let frame = bfuser.protocol.encode_response_scratch(
+            mut scratch,
             bfuser.values.RequestId { value: 7 },
             .Data(.Vectored(segments)),
         )?
@@ -303,7 +305,7 @@ test "real Linux transport send wakes a peer while another task is blocked recei
                 let _ = pause.wait_timeout(50_000_000u64)
                 let send_started = std.perf.now_ns()
                 let send_result: Result<(), bfuser.errno.Errno> =
-                    try bfuser.session.Connection.send(move frame)
+                    try bfuser.session.Connection.send_encoded(0, frame)
                 let send_elapsed = std.perf.now_ns() - send_started
                 let write_result: Result<(), std.os.Errno> =
                     try smoke_write_all(peer_raw, request)
