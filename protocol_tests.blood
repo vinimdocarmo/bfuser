@@ -38,12 +38,17 @@ priv fn sample_entry() -> bfuser.filesystem.EntryReply {
 }
 
 test "empty and error replies use the output header" {
-    let empty = bfuser.protocol.encode_empty(id(0xdeadbeef)).to_bytes()
+    let scratch = bfuser.protocol.EncodeScratch.new()
+    let empty = bfuser.protocol.encode_empty_scratch(mut scratch, id(0xdeadbeef)).to_bytes()
     assert empty == [
         0x10, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
         0xef, 0xbe, 0xad, 0xde, 0x00, 0x00, 0x00, 0x00,
     ]
-    let error = bfuser.protocol.encode_error(id(0xdeadbeef), bfuser.errno.Errno.from_i32(66)).to_bytes()
+    let error = bfuser.protocol.encode_error_scratch(
+        mut scratch,
+        id(0xdeadbeef),
+        bfuser.errno.Errno.from_i32(66),
+    ).to_bytes()
     assert error == [
         0x10, 0x00, 0x00, 0x00, 0xbe, 0xff, 0xff, 0xff,
         0xef, 0xbe, 0xad, 0xde, 0x00, 0x00, 0x00, 0x00,
@@ -51,15 +56,24 @@ test "empty and error replies use the output header" {
 }
 
 test "data reply sends bytes or vectored slices" {
-    let data = bfuser.protocol.encode_response(id(0xdeadbeef), .Data(.Bytes([0xde, 0xad, 0xbe, 0xef])))? .to_bytes()
+    let scratch = bfuser.protocol.EncodeScratch.new()
+    let data = bfuser.protocol.encode_response_scratch(
+        mut scratch,
+        id(0xdeadbeef),
+        .Data(.Bytes([0xde, 0xad, 0xbe, 0xef])),
+    )?.to_bytes()
     assert data == [
         0x14, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
         0xef, 0xbe, 0xad, 0xde, 0x00, 0x00, 0x00, 0x00,
         0xde, 0xad, 0xbe, 0xef,
     ]
     let segments: Vec<Vec<u8>> = [[0x68, 0x65], [0x6c, 0x6c, 0x6f]]
-    let frame = bfuser.protocol.encode_response(id(0xdeadbeef), .Data(.Vectored(move segments)))?
-    assert frame.parts.len() == 3
+    let frame = bfuser.protocol.encode_response_scratch(
+        mut scratch,
+        id(0xdeadbeef),
+        .Data(.Vectored(move segments)),
+    )?
+    assert frame.part_count() == 3
     assert frame.total_len == 21
     assert frame.to_bytes() == [
         0x15, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
@@ -69,21 +83,22 @@ test "data reply sends bytes or vectored slices" {
 }
 
 test "data reply coalesces only the tail needed to meet the writev limit" {
+    let scratch = bfuser.protocol.EncodeScratch.new()
     let kept: Vec<Vec<u8>> = []
     for _ in 0..1023u64 { kept.push([1]) }
-    let frame = bfuser.protocol.encode_response(id(1), .Data(.Vectored(move kept)))?
-    assert frame.parts.len() == 1024
+    let frame = bfuser.protocol.encode_response_scratch(mut scratch, id(1), .Data(.Vectored(move kept)))?
+    assert frame.part_count() == 1024
     assert frame.total_len == 16 + 1023
     let segments: Vec<Vec<u8>> = []
     for i in 0..1024u64 {
         segments.push([])
         segments.push([i.to_u8()])
     }
-    let folded = bfuser.protocol.encode_response(id(1), .Data(.Vectored(move segments)))?
-    assert folded.parts.len() == 1024
+    let folded = bfuser.protocol.encode_response_scratch(mut scratch, id(1), .Data(.Vectored(move segments)))?
+    assert folded.part_count() == 1024
     assert folded.total_len == 16 + 1024
-    for i in 0..1022u64 { assert folded.parts[i + 1] == [i.to_u8()] }
-    assert folded.parts[1023] == [254, 255]
+    for i in 0..1022u64 { assert folded.parts()[i + 1] == [i.to_u8()] }
+    assert folded.parts()[1023] == [254, 255]
 }
 
 priv const LARGE_READ_TAIL_BYTES: u64 = 65_537
@@ -118,11 +133,6 @@ test "read coalescing uses preallocated scratch for tails larger than 64 KiB" {
     let tail = frame.parts()[1023]
     assert tail.len() == LARGE_READ_TAIL_BYTES
     assert tail[32_767..32_769] == [0x11, 0x22]
-
-    let owned = bfuser.protocol.encode_response(id(1), move response)?
-    assert owned.parts.len() == 1024
-    assert owned.total_len.to_u64() == 16 + 1022 + LARGE_READ_TAIL_BYTES
-    assert owned.parts[1023][32_767..32_769] == [0x11, 0x22]
 }
 
 test "read coalescing rejects a tail one byte over the session limit" {
@@ -143,8 +153,9 @@ test "read coalescing rejects a tail one byte over the session limit" {
 }
 
 test "entry and attr replies match the Linux wire layout" {
+    let scratch = bfuser.protocol.EncodeScratch.new()
     let attr = sample_attr()
-    let entry_reply = bfuser.protocol.encode_response(id(0xdeadbeef), .Entry(bfuser.filesystem.EntryReply {
+    let entry_reply = bfuser.protocol.encode_response_scratch(mut scratch, id(0xdeadbeef), .Entry(bfuser.filesystem.EntryReply {
         attr: attr.clone(),
         generation: bfuser.values.Generation { value: 0xaa },
         entry_ttl: ttl(0x8765, 0x4321),
@@ -163,7 +174,7 @@ test "entry and attr replies match the Linux wire layout" {
     ]
     assert entry_reply == expected_entry
 
-    let attr_reply = bfuser.protocol.encode_response(id(0xdeadbeef), .Attr(bfuser.filesystem.AttrReply {
+    let attr_reply = bfuser.protocol.encode_response_scratch(mut scratch, id(0xdeadbeef), .Attr(bfuser.filesystem.AttrReply {
         attr: attr.clone(),
         ttl: ttl(0x8765, 0x4321),
     }))?.to_bytes()
@@ -181,7 +192,8 @@ test "entry and attr replies match the Linux wire layout" {
 }
 
 test "open and create replies carry handles, flags, and backing ids" {
-    let ordinary = bfuser.protocol.encode_response(id(0xdeadbeef), .Open(
+    let scratch = bfuser.protocol.EncodeScratch.new()
+    let ordinary = bfuser.protocol.encode_response_scratch(mut scratch, id(0xdeadbeef), .Open(
         bfuser.filesystem.OpenReply.ordinary(bfuser.values.FileHandle { value: 0x1122 }, bfuser.flags.FopenFlags { bits: 0x33 })?
     ))?.to_bytes()
     assert ordinary == [
@@ -189,7 +201,7 @@ test "open and create replies carry handles, flags, and backing ids" {
         0x22, 0x11, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x33, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
     ]
     let backing = bfuser.filesystem.BackingId { raw: 7 }
-    let passthrough = bfuser.protocol.encode_response(id(2), .Open(
+    let passthrough = bfuser.protocol.encode_response_scratch(mut scratch, id(2), .Open(
         bfuser.filesystem.OpenReply.passthrough(bfuser.values.FileHandle { value: 9 }, bfuser.flags.FopenFlags.empty(), backing)
     ))?.to_bytes()
     assert passthrough.len() == 32
@@ -199,18 +211,19 @@ test "open and create replies carry handles, flags, and backing ids" {
 }
 
 test "write, copy, statfs, lock, block, poll, seek, and xattr replies" {
-    let write = bfuser.protocol.encode_response(id(0xdeadbeef), .Write(bfuser.filesystem.WriteReply { count: 0x1122 }))?.to_bytes()
+    let scratch = bfuser.protocol.EncodeScratch.new()
+    let write = bfuser.protocol.encode_response_scratch(mut scratch, id(0xdeadbeef), .Write(bfuser.filesystem.WriteReply { count: 0x1122 }))?.to_bytes()
     assert write.len() == 24
     assert std.bytes.load_u32_le(write, 16) == 0x1122
 
-    let copy32 = bfuser.protocol.encode_response(id(1), .Copy { reply: bfuser.filesystem.CopyReply { count: 0x1_0000_0001 }, wide: false })?.to_bytes()
+    let copy32 = bfuser.protocol.encode_response_scratch(mut scratch, id(1), .Copy { reply: bfuser.filesystem.CopyReply { count: 0x1_0000_0001 }, wide: false })?.to_bytes()
     assert copy32.len() == 24
     assert std.bytes.load_u32_le(copy32, 16) == std.u32.MAX
-    let copy64 = bfuser.protocol.encode_response(id(1), .Copy { reply: bfuser.filesystem.CopyReply { count: 0x1_0000_0001 }, wide: true })?.to_bytes()
+    let copy64 = bfuser.protocol.encode_response_scratch(mut scratch, id(1), .Copy { reply: bfuser.filesystem.CopyReply { count: 0x1_0000_0001 }, wide: true })?.to_bytes()
     assert copy64.len() == 24
     assert std.bytes.load_u64_le(copy64, 16) == 0x1_0000_0001
 
-    let stats = bfuser.protocol.encode_response(id(0xdeadbeef), .Statfs(bfuser.filesystem.StatfsReply {
+    let stats = bfuser.protocol.encode_response_scratch(mut scratch, id(0xdeadbeef), .Statfs(bfuser.filesystem.StatfsReply {
         blocks: 0x11,
         blocks_free: 0x22,
         blocks_available: 0x33,
@@ -226,7 +239,7 @@ test "write, copy, statfs, lock, block, poll, seek, and xattr replies" {
     assert std.bytes.load_u32_le(stats, 60) == 0x77
     assert std.bytes.load_u32_le(stats, 64) == 0x88
 
-    let lock = bfuser.protocol.encode_response(id(0xdeadbeef), .Lock(bfuser.filesystem.LockReply {
+    let lock = bfuser.protocol.encode_response_scratch(mut scratch, id(0xdeadbeef), .Lock(bfuser.filesystem.LockReply {
         start: 0x11,
         end: 0x22,
         lock_type: .Write,
@@ -238,33 +251,34 @@ test "write, copy, statfs, lock, block, poll, seek, and xattr replies" {
     assert std.bytes.load_u32_le(lock, 32) == 1
     assert std.bytes.load_u32_le(lock, 36) == 0x44
 
-    let block = bfuser.protocol.encode_response(id(1), .Block(bfuser.filesystem.BlockReply { block: 0x1234 }))?.to_bytes()
+    let block = bfuser.protocol.encode_response_scratch(mut scratch, id(1), .Block(bfuser.filesystem.BlockReply { block: 0x1234 }))?.to_bytes()
     assert block.len() == 24
     assert std.bytes.load_u64_le(block, 16) == 0x1234
 
-    let poll = bfuser.protocol.encode_response(id(1), .Poll(bfuser.flags.PollEvents.POLLIN.union(bfuser.flags.PollEvents.POLLHUP)))?.to_bytes()
+    let poll = bfuser.protocol.encode_response_scratch(mut scratch, id(1), .Poll(bfuser.flags.PollEvents.POLLIN.union(bfuser.flags.PollEvents.POLLHUP)))?.to_bytes()
     assert poll.len() == 24
     assert std.bytes.load_u32_le(poll, 16) == 0x11
 
-    let seek = bfuser.protocol.encode_response(id(1), .Seek(bfuser.filesystem.SeekReply { offset: 0x1234 }))?.to_bytes()
+    let seek = bfuser.protocol.encode_response_scratch(mut scratch, id(1), .Seek(bfuser.filesystem.SeekReply { offset: 0x1234 }))?.to_bytes()
     assert seek.len() == 24
     assert std.bytes.load_u64_le(seek, 16) == 0x1234
 
-    let size = bfuser.protocol.encode_response(id(0xdeadbeef), .Xattr(.Size(0x12345678)))?.to_bytes()
+    let size = bfuser.protocol.encode_response_scratch(mut scratch, id(0xdeadbeef), .Xattr(.Size(0x12345678)))?.to_bytes()
     assert size.len() == 24
     assert std.bytes.load_u32_le(size, 16) == 0x12345678
 
-    let data = bfuser.protocol.encode_response(id(1), .Xattr(.Data([0x11, 0x22, 0x33, 0x44])))?.to_bytes()
+    let data = bfuser.protocol.encode_response_scratch(mut scratch, id(1), .Xattr(.Data([0x11, 0x22, 0x33, 0x44])))?.to_bytes()
     assert data.len() == 20
     assert data[16..20] == [0x11, 0x22, 0x33, 0x44]
 }
 
 test "ioctl reply carries the result and output data" {
-    let frame = bfuser.protocol.encode_response(id(0xdeadbeef), .Ioctl(bfuser.filesystem.IoctlReply {
+    let scratch = bfuser.protocol.EncodeScratch.new()
+    let frame = bfuser.protocol.encode_response_scratch(mut scratch, id(0xdeadbeef), .Ioctl(bfuser.filesystem.IoctlReply {
         result: 5,
         data: [0xaa, 0xbb],
     }))?
-    assert frame.parts.len() == 3
+    assert frame.part_count() == 3
     assert frame.total_len == 34
     let bytes = frame.to_bytes()
     assert std.bytes.load_u32_le(bytes, 16) == 5
@@ -275,6 +289,7 @@ test "ioctl reply carries the result and output data" {
 }
 
 test "statx reply derives its mask and splits the device number" {
+    let scratch = bfuser.protocol.EncodeScratch.new()
     let base = sample_attr()
     let statx_attr = bfuser.values.StatxAttr {
         attr: bfuser.values.FileAttr { rdev: 0x1110_fa70, ..base },
@@ -282,7 +297,7 @@ test "statx reply derives its mask and splits the device number" {
         attributes: bfuser.flags.StatxAttributes.IMMUTABLE,
         attributes_mask: bfuser.flags.StatxAttributes.IMMUTABLE,
     }
-    let bytes = bfuser.protocol.encode_response(id(1), .Statx(bfuser.filesystem.StatxReply {
+    let bytes = bfuser.protocol.encode_response_scratch(mut scratch, id(1), .Statx(bfuser.filesystem.StatxReply {
         attr: statx_attr,
         ttl: ttl(3, 4),
     }))?.to_bytes()
@@ -306,6 +321,7 @@ test "statx reply derives its mask and splits the device number" {
 }
 
 test "directory replies respect serialized bounds and alignment" {
+    let scratch = bfuser.protocol.EncodeScratch.new()
     let entries: Vec<bfuser.filesystem.DirectoryEntry> = [
         bfuser.filesystem.DirectoryEntry {
             ino: bfuser.values.INodeNo { value: 0xaabb },
@@ -320,7 +336,7 @@ test "directory replies respect serialized bounds and alignment" {
             next_cookie: bfuser.filesystem.DirectoryCookie { value: 2 },
         },
     ]
-    let full = bfuser.protocol.encode_response(id(0xdeadbeef), .Directory {
+    let full = bfuser.protocol.encode_response_scratch(mut scratch, id(0xdeadbeef), .Directory {
         reply: bfuser.filesystem.DirectoryReply { entries: entries.clone() },
         size: 4096,
     })?.to_bytes()
@@ -332,7 +348,7 @@ test "directory replies respect serialized bounds and alignment" {
         0x08, 0x00, 0x00, 0x00, 0x08, 0x00, 0x00, 0x00, 0x77, 0x6f, 0x72, 0x6c, 0x64, 0x2e, 0x72, 0x73,
     ]
     // Each entry is 32 serialized bytes; a 32-byte limit includes only the first.
-    let one = bfuser.protocol.encode_response(id(1), .Directory {
+    let one = bfuser.protocol.encode_response_scratch(mut scratch, id(1), .Directory {
         reply: bfuser.filesystem.DirectoryReply { entries },
         size: 32,
     })?.to_bytes()
@@ -341,6 +357,7 @@ test "directory replies respect serialized bounds and alignment" {
 }
 
 test "readdirplus distinguishes attributed entries from plain entries" {
+    let scratch = bfuser.protocol.EncodeScratch.new()
     let attr = sample_attr()
     let entries: Vec<bfuser.filesystem.DirectoryPlusEntry> = [
         .WithAttr {
@@ -360,7 +377,7 @@ test "readdirplus distinguishes attributed entries from plain entries" {
             next_cookie: bfuser.filesystem.DirectoryCookie { value: 2 },
         }),
     ]
-    let bytes = bfuser.protocol.encode_response(id(1), .DirectoryPlus {
+    let bytes = bfuser.protocol.encode_response_scratch(mut scratch, id(1), .DirectoryPlus {
         reply: bfuser.filesystem.DirectoryPlusReply { entries },
         size: 4096,
     })?.to_bytes()
@@ -377,61 +394,73 @@ test "readdirplus distinguishes attributed entries from plain entries" {
     assert std.bytes.load_u32_le(bytes, second + 128 + 20) == 4
 }
 
+priv fn notification_wire(view: bfuser.protocol.NotificationView) -> Vec<u8>
+    fails { bfuser.protocol.EncodeError }
+{
+    let size = bfuser.protocol.notification_view_bytes(
+        view,
+        bfuser.protocol.NOTIFICATION_PAYLOAD_BYTES_MAX,
+    )?
+    let out = std.bytes.Bytes.zeroed(size)
+    let _ = bfuser.protocol.encode_notification_view_flat(view, mut out.slice_mut(0, size))?
+    out.into_vec()
+}
+
 test "notifications match captured kernel wire records" {
-    let poll = bfuser.protocol.encode_notification(.Poll(bfuser.filesystem.PollHandle { value: 0x4321 }))?.to_bytes()
+    let poll = notification_wire(.Poll(bfuser.filesystem.PollHandle { value: 0x4321 }))?
     assert poll == [
         0x18, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
         0x21, 0x43, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
     ]
-    let inval = bfuser.protocol.encode_notification(.InvalidateEntry {
+    let inval = notification_wire(.InvalidateEntry {
         parent: bfuser.values.INodeNo { value: 0x42 },
         name: [0x61, 0x62, 0x63],
-    })?.to_bytes()
+    })?
     assert inval == [
         0x24, 0x00, 0x00, 0x00, 0x03, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
         0x42, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x03, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
         0x61, 0x62, 0x63, 0x00,
     ]
-    let expire = bfuser.protocol.encode_notification(.ExpireEntry {
+    let expire = notification_wire(.ExpireEntry {
         parent: bfuser.values.INodeNo { value: 0x42 },
         name: [0x61, 0x62, 0x63],
-    })?.to_bytes()
+    })?
     assert std.bytes.load_u32_le(expire, 28) == 1
-    let inode = bfuser.protocol.encode_notification(.InvalidateInode {
+    let inode = notification_wire(.InvalidateInode {
         ino: bfuser.values.INodeNo { value: 0x42 },
         offset: 100,
         length: 200,
-    })?.to_bytes()
+    })?
     assert inode.len() == 40
     assert inode[0] == 0x28
     assert std.bytes.load_u64_le(inode, 24) == 100
     assert std.bytes.load_u64_le(inode, 32) == 200
-    let store = bfuser.protocol.encode_notification(.Store {
+    let store = notification_wire(.Store {
         ino: bfuser.values.INodeNo { value: 0x42 },
         offset: 50,
         data: [0xde, 0xad, 0xbe, 0xef],
-    })?.to_bytes()
+    })?
     assert store.len() == 44
     assert store[0] == 0x2c
     assert std.bytes.load_u32_le(store, 16 + 16) == 4
     assert store[40..44] == [0xde, 0xad, 0xbe, 0xef]
-    let delete = bfuser.protocol.encode_notification(.Delete {
+    let delete = notification_wire(.Delete {
         parent: bfuser.values.INodeNo { value: 0x42 },
         child: bfuser.values.INodeNo { value: 0x43 },
         name: [0x61, 0x62, 0x63],
-    })?.to_bytes()
+    })?
     assert delete.len() == 44
     assert delete[4] == 6
     assert std.bytes.load_u64_le(delete, 24) == 0x43
-    let epoch = bfuser.protocol.encode_notification(.IncEpoch)?.to_bytes()
+    let epoch = notification_wire(.IncEpoch)?
     assert epoch == [0x10, 0x00, 0x00, 0x00, 0x08, 0x00, 0x00, 0x00, 0, 0, 0, 0, 0, 0, 0, 0]
-    let resend = bfuser.protocol.encode_notification(.Resend)?.to_bytes()
+    let resend = notification_wire(.Resend)?
     assert resend == [0x10, 0x00, 0x00, 0x00, 0x07, 0x00, 0x00, 0x00, 0, 0, 0, 0, 0, 0, 0, 0]
     let inos: Vec<bfuser.values.INodeNo> = [
         bfuser.values.INodeNo { value: 0x42 },
         bfuser.values.INodeNo { value: 0x1234 },
     ]
-    let prune = bfuser.protocol.encode_notification(.Prune(move inos))?.to_bytes()
+    let prune = notification_wire(.Prune(inos.view_of()))?
     assert prune.len() == 48
     assert prune[4] == 9
     assert std.bytes.load_u32_le(prune, 16) == 2
@@ -1411,12 +1440,13 @@ test "idmap hides caller ids while preserving creation owner ids" {
 }
 
 test "create replies combine entry and open fields including backing ids" {
+    let scratch = bfuser.protocol.EncodeScratch.new()
     let opened = bfuser.filesystem.OpenReply.passthrough(
         bfuser.values.FileHandle { value: 0xbb },
         bfuser.flags.FopenFlags.FOPEN_DIRECT_IO,
         bfuser.filesystem.BackingId { raw: 0xcc },
     )
-    let bytes = bfuser.protocol.encode_response(id(0xdeadbeef), .Create(bfuser.filesystem.CreateReply {
+    let bytes = bfuser.protocol.encode_response_scratch(mut scratch, id(0xdeadbeef), .Create(bfuser.filesystem.CreateReply {
         entry: sample_entry(),
         opened,
     }))?.to_bytes()
@@ -1430,7 +1460,7 @@ test "create replies combine entry and open fields including backing ids" {
     assert std.bytes.load_u32_le(bytes, 152) == 0x81
     assert std.bytes.load_u32_le(bytes, 156) == 0xcc
 
-    let via_helper = bfuser.protocol.encode_response(id(0xdeadbeef), .Create(
+    let via_helper = bfuser.protocol.encode_response_scratch(mut scratch, id(0xdeadbeef), .Create(
         bfuser.filesystem.CreateReply.passthrough(
             sample_entry(),
             bfuser.values.FileHandle { value: 0xbb },
@@ -1440,7 +1470,7 @@ test "create replies combine entry and open fields including backing ids" {
     ))?.to_bytes()
     assert via_helper == bytes
 
-    let ordinary = bfuser.protocol.encode_response(id(3), .Create(
+    let ordinary = bfuser.protocol.encode_response_scratch(mut scratch, id(3), .Create(
         bfuser.filesystem.CreateReply.ordinary(
             sample_entry(),
             bfuser.values.FileHandle { value: 0xdd },
