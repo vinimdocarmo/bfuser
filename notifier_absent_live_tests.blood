@@ -1,0 +1,408 @@
+namespace bfuser.linux
+
+priv const NA_ROOT: bfuser.values.INodeNo = bfuser.values.INodeNo.ROOT
+priv const NA_MISSING: bfuser.values.INodeNo = bfuser.values.INodeNo { value: 99 }
+priv const NA_NAME: str = "missing"
+priv const NA_TTL: bfuser.filesystem.CacheTime = bfuser.filesystem.CacheTime { seconds: 3600 }
+
+priv struct NotifierAbsentState {
+    notifier: Option<bfuser.notifier.Notifier> = .None,
+    offered_major: u32 = 0,
+    offered_minor: u32 = 0,
+    offered_flags: u64 = 0,
+    reply_flags: u64 = 0,
+    kernel_capabilities: u64 = 0,
+    destroy_calls: u64 = 0,
+}
+
+@derive(Copy)
+priv struct NotifierAbsentOutcome {
+    raw_entry_errno: i32 = 0,
+    raw_inode_errno: i32 = 0,
+    raw_store_errno: i32 = 0,
+    raw_delete_errno: i32 = 0,
+    entry_ok: bool = false,
+    entry_errno: i32 = 0,
+    inode_ok: bool = false,
+    inode_errno: i32 = 0,
+    store_ok: bool = false,
+    store_errno: i32 = 0,
+    delete_ok: bool = false,
+    delete_errno: i32 = 0,
+}
+
+priv fn na_attr(
+    ino: bfuser.values.INodeNo,
+    kind: bfuser.values.FileType,
+    perm: u32,
+    nlink: u32,
+) -> bfuser.values.FileAttr {
+    bfuser.values.FileAttr {
+        ino,
+        size: 0,
+        blocks: 0,
+        atime: bfuser.values.Timestamp.EPOCH,
+        mtime: bfuser.values.Timestamp.EPOCH,
+        ctime: bfuser.values.Timestamp.EPOCH,
+        crtime: bfuser.values.Timestamp.EPOCH,
+        kind,
+        perm: bfuser.flags.Mode.permissions_of(perm),
+        nlink,
+        uid: 0,
+        gid: 0,
+        rdev: 0,
+        blksize: 4096,
+        flags: 0,
+    }
+}
+
+priv fn na_root_attr() -> bfuser.values.FileAttr {
+    na_attr(NA_ROOT, .Directory, 0o755, 2)
+}
+
+priv layer NotifierAbsentFs(
+    move state: Shared<Mutex<NotifierAbsentState>>,
+): bfuser.filesystem.Filesystem {
+    fn init(
+        _req: bfuser.filesystem.RequestContext,
+        mut config: bfuser.filesystem.KernelConfig,
+    ) -> () fails { bfuser.filesystem.InitError } {
+        let notifier = bfuser.notifier.Notifier.from_config(config)
+        let capabilities = bfuser.filesystem.KernelConfig.capabilities(config)
+        Shared.with_mutex(state, { mut s => {
+            s.notifier = .Some(notifier)
+            s.offered_major = config.version.major
+            s.offered_minor = config.version.minor
+            s.offered_flags = config.offered.bits
+            s.reply_flags = bfuser.filesystem.KernelConfig.reply_flags(config).bits
+            s.kernel_capabilities = capabilities.bits
+        } })
+    }
+
+    fn destroy() -> () {
+        Shared.with_mutex(state, { mut s => s.destroy_calls += 1u64 })
+    }
+
+    fn getattr(
+        _req: bfuser.filesystem.RequestContext,
+        ino: bfuser.values.INodeNo,
+        _handle: Option<bfuser.values.FileHandle>,
+    ) -> bfuser.filesystem.AttrReply fails { bfuser.errno.Errno } {
+        if ino == NA_ROOT {
+            return bfuser.filesystem.AttrReply {
+                attr: na_root_attr(),
+                ttl: NA_TTL,
+            }
+        }
+        fail bfuser.errno.Errno.ENOENT
+    }
+}
+
+priv fn na_raw_probe(
+    view: bfuser.protocol.NotificationView,
+) -> i32 needs { bfuser.session.Connection } {
+    let out: [u8; 296] = [0; 296]
+    let encoded = try bfuser.protocol.encode_notification_view_parts(
+        view,
+        bfuser.notifier.NOTIFICATION_PAYLOAD_BYTES_MAX,
+        mut out,
+    )
+    let frame = match move encoded {
+        .Ok(frame) => frame,
+        .Err(_) => return -1000,
+    }
+    let sent: Result<(), bfuser.errno.Errno> =
+        try bfuser.session.Connection.send_encoded(0u64, frame)
+    match sent {
+        .Ok(()) => 0,
+        .Err(error) => error.code(),
+    }
+}
+
+priv fn na_record_result(
+    result: Result<(), bfuser.notifier.NotifierError>,
+) -> (bool, i32) {
+    match result {
+        .Ok(()) => (true, 0),
+        .Err(error) => (false, error.errno().code()),
+    }
+}
+
+priv fn na_probe_body(
+    state: Shared<Mutex<NotifierAbsentState>>,
+) -> NotifierAbsentOutcome needs { bfuser.session.Connection } {
+    let available = Shared.with_mutex(state, { s => s.notifier })
+    let .Some(notifier) = available else {
+        return NotifierAbsentOutcome {}
+    }
+    let name = std.bytes.of_str(NA_NAME)
+    let data: Vec<u8> = [0xde, 0xad, 0xbe, 0xef]
+
+    let raw_entry_errno = na_raw_probe(.InvalidateEntry {
+        parent: NA_ROOT,
+        name: name.view_of(),
+    })
+    let raw_inode_errno = na_raw_probe(.InvalidateInode {
+        ino: NA_MISSING,
+        offset: 0,
+        length: -1,
+    })
+    let raw_store_errno = na_raw_probe(.Store {
+        ino: NA_MISSING,
+        offset: 0,
+        data: data.view_of(),
+    })
+    let raw_delete_errno = na_raw_probe(.Delete {
+        parent: NA_ROOT,
+        child: NA_MISSING,
+        name: name.view_of(),
+    })
+
+    let entry_result = try bfuser.notifier.Notifier.inval_entry_connection(
+        notifier,
+        NA_ROOT,
+        name.clone(),
+    )
+    let (entry_ok, entry_errno) = na_record_result(entry_result)
+    let inode_result = try bfuser.notifier.Notifier.inval_inode_connection(
+        notifier,
+        NA_MISSING,
+        bfuser.notifier.InodeInvalidateRange { offset: 0, length: -1 },
+    )
+    let (inode_ok, inode_errno) = na_record_result(inode_result)
+    let store_result = try bfuser.notifier.Notifier.store_connection(
+        notifier,
+        NA_MISSING,
+        0,
+        data.view_of(),
+    )
+    let (store_ok, store_errno) = na_record_result(store_result)
+    let delete_result = try bfuser.notifier.Notifier.delete_connection(
+        notifier,
+        NA_ROOT,
+        NA_MISSING,
+        name.clone(),
+    )
+    let (delete_ok, delete_errno) = na_record_result(delete_result)
+
+    NotifierAbsentOutcome {
+        raw_entry_errno,
+        raw_inode_errno,
+        raw_store_errno,
+        raw_delete_errno,
+        entry_ok,
+        entry_errno,
+        inode_ok,
+        inode_errno,
+        store_ok,
+        store_errno,
+        delete_ok,
+        delete_errno,
+    }
+}
+
+priv fn na_finish(
+    mut owner: MountOwner,
+    move transport: LinuxTransport,
+) -> Result<UnmountOutcome, bfuser.errno.Errno> needs { Kernel } {
+    let restored = LinuxTransport.take_connection(move transport)
+    match move restored {
+        .Some(connection) => {
+            let outcome: Result<UnmountOutcome, bfuser.errno.Errno> = try {
+                owner.try_unmount(connection)?
+            }
+            LinuxConnection.close(move connection)
+            outcome
+        },
+        .None => .Err(bfuser.errno.Errno.EIO),
+    }
+}
+
+priv fn na_live_run(async_mode: bool, label: str) needs {
+    Kernel,
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Stdio,
+    std.tasks.Tasks,
+    std.test.Asserts,
+} fails { std.sys.IoError, bfuser.errno.Errno } {
+    let dir = std.test.TempDir.with_prefix("bfuser-live-na")?
+    defer std.test.TempDir.close_quiet(move dir)
+    let mountpoint = std.path.join(dir.path().clone(), "mnt")
+    std.sys.Fs.create_dir(mountpoint)?
+    let options: Vec<MountOption> = []
+    options.push(.FsName("bfuser-live-na"))
+    options.push(.DefaultPermissions)
+    let config = Config {
+        mount_options: options,
+        acl: .Owner,
+        n_threads: .None,
+        clone_fd: false,
+    }
+    let init = init_options(config)?
+    let direct: DirectMountResult = try {
+        mount_direct(mountpoint, config)?
+    } catch {
+        err => {
+            if err == bfuser.errno.Errno.ENOENT
+                || err == bfuser.errno.Errno.EACCES
+                || err == bfuser.errno.Errno.EPERM
+                || err == bfuser.errno.Errno.ENODEV {
+                std.test.skip("requires privileged direct /dev/fuse mount")
+                return
+            }
+            fail err
+        },
+    };
+    let mounted_opt: Option<Mounted> = match move direct {
+        .Fallback(_) => .None,
+        .Mounted { connection, owner } => .Some(Mounted { connection, owner }),
+    };
+    let .Some(mounted) = mounted_opt else {
+        std.test.skip("requires privileged direct /dev/fuse mount")
+        return
+    };
+    let Mounted { connection, owner } = move mounted
+    let transport = LinuxTransport.new(connection)
+    let owner_uid = Kernel.getuid()
+    let state = Shared.new_mutex(NotifierAbsentState {})
+    defer Shared.release_mutex(move state)
+
+    let run_result: Result<
+        bfuser.session.BackgroundResult<NotifierAbsentOutcome>,
+        bfuser.session.SessionFailure,
+    > = if async_mode {
+        let control = bfuser.session.SessionInterrupt.new_state()
+        let session = bfuser.session.Session.new_with_owner(505, owner_uid)
+        let result = provide {
+            bfuser.session.Connection.Linux(transport.state()),
+            NotifierAbsentFs(Shared.share(state)),
+            bfuser.session.SessionInterrupt.Live(control.share()),
+            bfuser.session.SyncFilesystem.SessionThread,
+            std.sys.Stdio.Null,
+        } {
+            let inner: Result<
+                bfuser.session.BackgroundResult<NotifierAbsentOutcome>,
+                bfuser.session.SessionFailure,
+            > = try {
+                bfuser.session.Session.with_background_context(
+                    move session,
+                    init,
+                    (),
+                    |_control, _context| na_probe_body(state),
+                )?
+            }
+            inner
+        }
+        bfuser.session.SessionInterrupt.release_state(move control)
+        result
+    } else {
+        let session = bfuser.session.Session.new_with_owner(505, owner_uid)
+        provide {
+            bfuser.session.Connection.Linux(transport.state()),
+            NotifierAbsentFs(Shared.share(state)),
+            bfuser.session.SyncFilesystem.Adapter,
+            std.sys.Stdio.Null,
+        } {
+            let inner: Result<
+                bfuser.session.BackgroundResult<NotifierAbsentOutcome>,
+                bfuser.session.SessionFailure,
+            > = try {
+                bfuser.session.Session.with_background_context(
+                    move session,
+                    init,
+                    (),
+                    |_control, _context| na_probe_body(state),
+                )?
+            }
+            inner
+        }
+    };
+    let unmount = na_finish(mut owner, move transport);
+    let background = match move run_result {
+        .Ok(value) => value,
+        .Err(_) => {
+            assert false
+            return
+        },
+    };
+    let bfuser.session.BackgroundResult {
+        value: outcome,
+        outcome: session_result,
+    } = move background
+    let session_outcome = match move session_result {
+        .Ok(value) => value,
+        .Err(_) => {
+            assert false
+            return
+        },
+    };
+    let snapshot = Shared.with_mutex(state, { s => (
+        s.offered_major,
+        s.offered_minor,
+        s.offered_flags,
+        s.reply_flags,
+        s.kernel_capabilities,
+        s.destroy_calls,
+    ) })
+    let negotiated_major: u32 = match session_outcome.negotiated {
+        .Some(value) => value.version.major,
+        .None => 0,
+    }
+    let negotiated_minor: u32 = match session_outcome.negotiated {
+        .Some(value) => value.version.minor,
+        .None => 0,
+    }
+    std.sys.Stdio.eprintln(
+        "bfuser-live-notifier-absent ${label}: negotiated=${negotiated_major}.${negotiated_minor} offered_flags=${snapshot.2} reply_flags=${snapshot.3} kernel_capabilities=${snapshot.4} modes=<entry>${outcome.raw_entry_errno}/${outcome.entry_ok}/${outcome.entry_errno} <inode>${outcome.raw_inode_errno}/${outcome.inode_ok}/${outcome.inode_errno} <store>${outcome.raw_store_errno}/${outcome.store_ok}/${outcome.store_errno} <delete>${outcome.raw_delete_errno}/${outcome.delete_ok}/${outcome.delete_errno}",
+    )
+    assert session_outcome.destroyed
+    assert unmount.is_ok()
+    assert snapshot.5 == 1
+    assert negotiated_major == 7
+    assert negotiated_minor >= 6
+    assert outcome.raw_entry_errno == bfuser.errno.Errno.ENOENT.code()
+    assert outcome.raw_inode_errno == bfuser.errno.Errno.ENOENT.code()
+    assert outcome.raw_store_errno == bfuser.errno.Errno.ENOENT.code()
+    assert outcome.raw_delete_errno == bfuser.errno.Errno.ENOENT.code()
+    assert outcome.entry_ok
+    assert outcome.entry_errno == 0
+    assert outcome.inode_ok
+    assert outcome.inode_errno == 0
+    assert outcome.store_ok
+    assert outcome.store_errno == 0
+    assert outcome.delete_ok
+    assert outcome.delete_errno == 0
+}
+
+@tag("live")
+@target(os: "linux")
+@timeout(ms: 15000)
+test "live Linux absent-entry notifications ignore kernel ENOENT" {
+    provide {
+        std.sys.Host,
+        std.os.Libc,
+        MountSyscalls.Native,
+        NativeWritevSys,
+        Kernel.Libc,
+        std.tasks.PoolTasks,
+    } {
+        na_live_run(false, "sync")?
+    }
+}
+
+@tag("live")
+@target(os: "linux")
+@timeout(ms: 15000)
+test "live Linux session-thread async absent-entry notifications ignore kernel ENOENT" {
+    provide {
+        std.sys.Host,
+        std.os.Libc,
+        MountSyscalls.Native,
+        NativeWritevSys,
+        Kernel.Libc,
+        std.tasks.PoolTasks,
+    } {
+        na_live_run(true, "async")?
+    }
+}

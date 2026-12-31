@@ -19,6 +19,18 @@ emulation. Tests that need a real mount or helper carry the `live` tag, so
 counting an unavailable environment as a pass. Live-mount suites remain in
 issue #14 and do not run here.
 
+Each target runs `blood test --skip-tag live --no-color --format=json` with
+`BLOOD_NO_VERDICT_CACHE=1`. `scripts/parity/record_mount_free_evidence.py`
+validates `scripts/parity/mount-free-map.tsv` against the matrix and the selected
+tests, maps every capability row to its test selectors, and writes
+`row-results.tsv`, `row-results.md`, `summary.md`, and `metadata.txt`. The
+summary is appended to the job summary, and the directory is uploaded as the
+`mount-free-parity-<target>` artifact; the row-level results are recorded in the
+committed [D-x64-20261230-a](parity/evidence/D-x64-20261230-a.md) and
+[D-arm64-20261230-a](parity/evidence/D-arm64-20261230-a.md) records. A row is
+marked `pass` only when every mapped test executed and passed on that target;
+skipped, unavailable, cached, missing, or failed tests never count as a pass.
+
 A live-enabled run selects those tests explicitly with `blood test --tag live`
 on a GNU/Linux host with accessible `/dev/fuse` and the required privileges or
 helper (use `--skip-tag live-unprivileged` as root, or `--tag live-unprivileged`
@@ -315,13 +327,22 @@ pins `actions/upload-artifact` to the `v4.6.2` commit SHA.
 ## Scope and pending evidence
 
 `blood test` discovers `*_tests.blood` files, so executable protocol and session
-tests run in the mount-free workflow. Latest hosted mount-free run
-[52157641756](https://github.com/vinimdocarmo/bfuser/actions/runs/52157641756)
-passed on both native targets at revision `775654b`: `blood check` was ok,
-`blood lint` completed with two advice messages (`bool_param_flag` on
-`configure_mount_features` and `unmarked_copy` on `Notifier`, advice only), and
-377 mount-free tests passed per target (`skipped=0`). That run does not map
-individual rows in the parity matrix and is recorded in
+tests run in the mount-free workflow. Latest hosted aggregate mount-free run
+[52728324197](https://github.com/vinimdocarmo/bfuser/actions/runs/52728324197)
+passed on both native targets at revision `75a4401` with Blood 0.0.27:
+`blood check` was ok, `blood lint` ran on both targets, and 466 mount-free tests
+passed per target (`skipped=0`). The workflow now maps all 150 matrix rows from
+`scripts/parity/mount-free-map.tsv` and uploads the `mount-free-parity-<target>`
+artifact; the first hosted dispatch of that row-level artifact on branch
+`task/issue-13-parity-matrix-ci` is
+[52850504680](https://github.com/vinimdocarmo/bfuser/actions/runs/52850504680),
+which was queued during the GitHub Actions run-start incident. Local row-level
+validation is recorded in
+[D-x64-20261230-a](parity/evidence/D-x64-20261230-a.md) (hosted aggregate at
+`75a4401` plus local QEMU x86-64 `blood check` at `937d9df`) and
+[D-arm64-20261230-a](parity/evidence/D-arm64-20261230-a.md) (local native
+linux-arm64 container run at `937d9df`, 466/466 tests). The previous hosted
+records remain in
 [D-x64-20261227-a](parity/evidence/D-x64-20261227-a.md) and
 [D-arm64-20261227-b](parity/evidence/D-arm64-20261227-b.md).
 
@@ -355,16 +376,17 @@ outcome classified as non-pass), the new async backing tests (16/16 root live),
 and legacy helper cases (2/2), recorded in
 [XFSTESTS-sync-arm64-20261230-a](parity/evidence/XFSTESTS-sync-arm64-20261230-a.md),
 [XFSTESTS-async-arm64-20261230-a](parity/evidence/XFSTESTS-async-arm64-20261230-a.md),
-and [L-sync-arm64-20261230-a](parity/evidence/L-sync-arm64-20261230-a.md).
+and [L-sync-arm64-20261230-b](parity/evidence/L-sync-arm64-20261230-b.md).
 Final arm64 fixture evidence remains in
 [XFSTESTS-sync-arm64-20261227-e](parity/evidence/XFSTESTS-sync-arm64-20261227-e.md)
 and [XFSTESTS-async-arm64-20261227-e](parity/evidence/XFSTESTS-async-arm64-20261227-e.md),
 the historical `e589b4d` record marked fixed. The hosted x86-64/arm64 rerun of
 the new steps was dispatched but stayed queued during the GitHub Actions
-incident, so hosted x86-64 xfstests evidence is still pending, as is the
-canonical fetched consumer. Full live async coverage, feature-specific live
-rows, and parity row outcomes remain pending. Neither workflow marks a parity
-row as passing.
+incident, so hosted x86-64 xfstests evidence is still pending. The canonical
+fetched consumer was not exercised. Full live async coverage and feature-specific
+live rows remain pending. The mount-free workflow records Build and API and
+deterministic protocol row evidence and the matrix marks 32 rows pass where all
+applicable cells are complete; live-only cells stay pending.
 
 The live workflow's run metadata and per-case results are attached to each run
 as artifacts. A hosted live run becomes evidence only after its run record is

@@ -59,4 +59,7 @@ long logs outside the repository and link them from the record.
 ```
 
 Skipped and unavailable cases do not count as passes. A run from one environment
-does not stand in for another environment.
+does not stand in for another environment. Mount-free hosted records store the
+per-row mapped results from `scripts/parity/record_mount_free_evidence.py` and
+link the workflow artifact containing `blood-results.json`, `row-results.tsv`,
+`row-results.md`, `summary.md`, and `metadata.txt`.
