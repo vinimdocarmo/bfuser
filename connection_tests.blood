@@ -19,7 +19,8 @@ test "memory connection delivers complete request frames and records reply frame
         assert a == [1, 2, 3]
         assert b == [4, 5]
         assert done is .EndOfStream
-        Connection.send(bfuser.protocol.encode_error(conn_id(11), bfuser.errno.Errno.ENOENT))?
+        let scratch = bfuser.protocol.EncodeScratch.new()
+        Connection.send_encoded(0, bfuser.protocol.encode_error_scratch(mut scratch, conn_id(11), bfuser.errno.Errno.ENOENT))?
     }
     let sent = link.sent_frames()
     assert sent.len() == 1
@@ -33,7 +34,8 @@ test "memory connection reports send failure without recording the frame" {
     link.fail_next_send(true)
     let failed = provide { Connection.Memory(link.state()) } {
         try {
-            Connection.send(bfuser.protocol.encode_empty(conn_id(1)))?
+            let scratch = bfuser.protocol.EncodeScratch.new()
+            Connection.send_encoded(0, bfuser.protocol.encode_empty_scratch(mut scratch, conn_id(1)))?
             false
         } catch {
             e => {
@@ -45,7 +47,8 @@ test "memory connection reports send failure without recording the frame" {
     assert failed
     link.fail_next_send(false)
     provide { Connection.Memory(link.state()) } {
-        Connection.send(bfuser.protocol.encode_empty(conn_id(2)))?
+        let scratch = bfuser.protocol.EncodeScratch.new()
+        Connection.send_encoded(0, bfuser.protocol.encode_empty_scratch(mut scratch, conn_id(2)))?
     }
     let sent = link.sent_frames()
     assert sent.len() == 1
@@ -65,9 +68,10 @@ test "memory connection preserves vectored reply frame parts" {
     let link = MemoryConnection.new()
     defer link.release()
     let segments: Vec<Vec<u8>> = [[0x68, 0x65], [0x6c, 0x6c, 0x6f]]
-    let frame = bfuser.protocol.encode_response(conn_id(7), .Data(.Vectored(move segments)))?
+    let scratch = bfuser.protocol.EncodeScratch.new()
+    let frame = bfuser.protocol.encode_response_scratch(mut scratch, conn_id(7), .Data(.Vectored(move segments)))?
     provide { Connection.Memory(link.state()) } {
-        Connection.send(frame)?
+        Connection.send_encoded(0, frame)?
     }
     let sent = link.sent_frames()
     assert sent.len() == 1
