@@ -1623,6 +1623,166 @@ test "EAGAIN retry backoff and EINTR delayed reply answer without hanging" {
     assert sim_fs_snapshot(state).interrupt_calls >= 3u64
 }
 
+@derive(Copy, Show)
+priv enum SimInterruptOrder {
+    PollAfterFlush,
+    PollWhileQueued,
+    PollWhileHeld,
+}
+
+@derive(Copy, Show)
+priv enum SimInterruptEvent {
+    Complete,
+    Flush,
+    Poll,
+}
+
+@derive(Copy)
+priv struct SimInterruptSchedule {
+    order: SimInterruptOrder,
+    offsets_ns: [i64; 3],
+}
+
+priv fn sim_assert_accepted_reply(
+    link: MemoryConnection,
+    expected: Option<u64>,
+    label: str,
+) needs { std.r#test.Asserts } {
+    let sent = link.sent_frames()
+    if expected is .Some(id) {
+        std.r#test.assert_eq("$label accepted frames", sent.len(), 1u64)
+        for frame in sent {
+            std.r#test.assert_eq("$label wire ID", std.bytes.load_u64_le(frame.bytes, 8), id)
+            std.r#test.assert_eq("$label reply errno", std.bytes.load_i32_le(frame.bytes, 4), 0i32)
+        }
+    } else {
+        std.r#test.assert_eq("$label accepted frames", sent.len(), 0u64)
+    }
+}
+
+priv fn sim_run_interrupt_schedule(schedule: SimInterruptSchedule)
+    needs { std.r#test.Asserts } fails { SessionFailure, SessionFrameError } {
+    let state = sim_new_fs()
+    defer sim_release_fs(move state)
+    let held = sim_held_new()
+    defer sim_held_release(move held)
+    let link = MemoryConnection.new()
+    defer link.release()
+    let init_id = 4350u64
+    let lookup_id = (1u64 << 63) | 4351u64
+    let interrupt_id = 4352u64
+    let session = Session.new_with_owner(init_id, 1000)
+    defer session.release()
+    let interrupt_ns = 100u64
+    let deadline_ns = interrupt_ns + INTERRUPT_AGAIN_FIRST_NS
+    let offsets = schedule.offsets_ns
+    let order = std.text.show(schedule.order)
+    let label = "$order offsets_ns=(${offsets[0]}, ${offsets[1]}, ${offsets[2]})"
+    let events: [SimInterruptEvent; 3] = match schedule.order {
+        .PollAfterFlush => [.Complete, .Flush, .Poll],
+        .PollWhileQueued => [.Complete, .Poll, .Flush],
+        .PollWhileHeld => [.Poll, .Complete, .Flush],
+    }
+    std.sync.Shared.with_mutex(state, { mut s =>
+        s.defer_lookup = true
+        s.interrupt_eagain_left = 1u64
+    })
+    provide {
+        Connection.Memory(link.state()),
+        SimFs(state.share(), held),
+        std.sys.Stdio.Null,
+    } {
+        let init = sim_init_frame(init_id, sim_init_offered(true).bits)
+        let step = Session.handshake_frame(session, init, sim_options())?
+        std.r#test.assert_eq("$label INIT", step, .Ready)
+        let init_flush = Session.flush_replies(session)
+        std.r#test.assert_eq("$label INIT flush", init_flush, FlushReport { sent: 1, failed: 0 })
+        sim_assert_accepted_reply(link, .Some(init_id), "$label INIT")
+
+        let scratch = bfuser.protocol.DecodeScratch.new()
+        let lookup = sim_lookup_frame(lookup_id, 1, [120])
+        let dispatched = Session.dispatch_frame_zero_alloc(session, mut scratch, lookup, 0u64)?
+        std.r#test.assert_eq("$label LOOKUP dispatch", dispatched, .Dispatched)
+        let lookup_snapshot = sim_fs_snapshot(state)
+        std.r#test.assert_eq("$label LOOKUP callbacks", lookup_snapshot.lookup_calls, 1u64)
+        std.r#test.assert_eq("$label LOOKUP interrupt callbacks", lookup_snapshot.interrupt_calls, 0u64)
+        sim_assert_accepted_reply(link, .None, "$label LOOKUP")
+        scratch = bfuser.protocol.DecodeScratch.recycle_after_dispatch(move scratch)
+
+        let interrupt = sim_interrupt_frame(interrupt_id, lookup_id)
+        let scheduled = Session.dispatch_frame_zero_alloc(session, mut scratch, interrupt, interrupt_ns)?
+        std.r#test.assert_eq("$label INTERRUPT dispatch", scheduled, .InterruptRetryScheduled(deadline_ns))
+        let snapshot = sim_fs_snapshot(state)
+        std.r#test.assert_eq("$label INTERRUPT callbacks", snapshot.interrupt_calls, 1u64)
+        std.r#test.assert_eq("$label INTERRUPT target", snapshot.last_interrupt_target, lookup_id)
+        sim_assert_accepted_reply(link, .None, "$label INTERRUPT")
+
+        let interrupt_calls = 1u64
+        for index in 0u64..3u64 {
+            let event = events[index]
+            let offset_ns = offsets[index]
+            let event_label = "$label ${std.text.show(event)} offset_ns=$offset_ns"
+            let accepted: Option<u64> = match event {
+                .Complete => {
+                    let .Some(reply) = sim_take_held(held) else {
+                        std.r#test.fail_msg("$event_label missing held Reply")
+                        return
+                    }
+                    std.r#test.assert_eq("$event_label queued Reply", reply.complete(sim_entry(2)), true)
+                    .None
+                },
+                .Flush => {
+                    let report = Session.flush_replies(session)
+                    std.r#test.assert_eq("$event_label flush", report, FlushReport { sent: 1, failed: 0 })
+                    .Some(lookup_id)
+                },
+                .Poll => {
+                    let now_ns = (deadline_ns.to_i64() + offset_ns).to_u64()
+                    let expected = if schedule.order is .PollAfterFlush || offset_ns < 0 {
+                        0u64
+                    } else {
+                        1u64
+                    }
+                    std.r#test.assert_eq("$event_label retries", Session.poll_interrupts(session, now_ns), expected)
+                    interrupt_calls += expected
+                    .None
+                },
+            }
+            let snapshot = sim_fs_snapshot(state)
+            std.r#test.assert_eq("$event_label LOOKUP callbacks", snapshot.lookup_calls, 1u64)
+            std.r#test.assert_eq("$event_label interrupt callbacks", snapshot.interrupt_calls, interrupt_calls)
+            std.r#test.assert_eq("$event_label interrupt target", snapshot.last_interrupt_target, lookup_id)
+            sim_assert_accepted_reply(link, accepted, event_label)
+        }
+
+        let poll_label = "$label final Poll offset_ns=2"
+        std.r#test.assert_eq("$poll_label retries", Session.poll_interrupts(session, deadline_ns + 2u64), 0u64)
+        std.r#test.assert_eq("$poll_label interrupt callbacks", sim_fs_snapshot(state).interrupt_calls, interrupt_calls)
+        sim_assert_accepted_reply(link, .None, poll_label)
+        let flush_label = "$label final Flush offset_ns=2"
+        let final_flush = Session.flush_replies(session)
+        std.r#test.assert_eq("$flush_label flush", final_flush, FlushReport { sent: 0, failed: 0 })
+        std.r#test.assert_eq("$flush_label interrupt callbacks", sim_fs_snapshot(state).interrupt_calls, interrupt_calls)
+        sim_assert_accepted_reply(link, .None, flush_label)
+    }
+}
+
+test "deferred LOOKUP interrupt retry schedules keep tracking until flush" {
+    let orders: [SimInterruptOrder] = [.PollAfterFlush, .PollWhileQueued, .PollWhileHeld]
+    for order in orders {
+        for first in -1i64..=1i64 {
+            for second in first..=1i64 {
+                for third in second..=1i64 {
+                    sim_run_interrupt_schedule(SimInterruptSchedule {
+                        order,
+                        offsets_ns: [first, second, third],
+                    })?
+                }
+            }
+        }
+    }
+}
+
 test "ENOSYS interrupt handler answers interrupt requests and disables later callbacks" {
     let state = sim_new_fs()
     defer sim_release_fs(move state)
