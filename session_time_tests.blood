@@ -1,5 +1,10 @@
 namespace bfuser.session
 
+// Virtual-clock serving test. Feed INIT, a deferred LOOKUP, and an INTERRUPT through
+// the scheduled Connection. The interrupt handler returns EAGAIN twice, so the test
+// observes both retry deadlines without new Requests, then checks the EINTR Reply,
+// teardown, and a repeated run with the same timing and wire outcome.
+
 priv const TIMED_LOOKUP_ID: u64 = 0x1_0000_0042
 
 @derive(Eq)
@@ -100,7 +105,7 @@ priv fn run_interrupt_schedule() -> TimedSessionObservation fails { SessionFailu
 }
 
 @timeout(ms: 5000)
-test "Session.run retries at the virtual receive deadlines without another Request" {
+test "Session serving retries at virtual receive deadlines without another Request" {
     let observed = run_interrupt_schedule()?
     assert observed.filesystem.lookup_calls == 1
     assert observed.filesystem.interrupts == [30, 10_000_030, 30_000_030]

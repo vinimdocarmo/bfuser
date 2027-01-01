@@ -1,5 +1,9 @@
 namespace bfuser.session
 
+// Scripted Session Connection shared with a monotonic clock. Receives advance time
+// to the next arrival or deadline without host waits. At a tie, the timeout runs
+// first and leaves the arrival available for the next receive.
+
 @derive(Copy)
 priv enum ScheduledDelivery {
     Request,
@@ -22,7 +26,7 @@ priv struct ScheduledSend {
 
 priv struct ScheduledConnectionState {
     now_ns: u64 = 0,
-    next: u64 = 0,
+    next_frame: u64 = 0,
     frames: Vec<ScheduledFrame>,
     close_at_ns: u64,
     timeouts: Vec<u64> = [],
@@ -45,8 +49,19 @@ priv fn scheduled_receive(
     let result: Result<ReceiveIntoResult, bfuser.errno.Errno> =
         std.sync.Shared.with_mutex(state, { mut s =>
             try {
-                let at_end = s.next == s.frames.len()
-                let arrival = if at_end { s.close_at_ns } else { s.frames[s.next].at_ns }
+                let at_end = s.next_frame == s.frames.len()
+                if at_end {
+                    assert s.close_at_ns >= s.now_ns
+                    if s.frames.len() > 0u64 {
+                        assert s.frames[s.frames.len() - 1u64].at_ns <= s.close_at_ns
+                    }
+                } else {
+                    assert s.frames[s.next_frame].at_ns <= s.close_at_ns
+                    if s.next_frame > 0u64 {
+                        assert s.frames[s.next_frame - 1u64].at_ns <= s.frames[s.next_frame].at_ns
+                    }
+                }
+                let arrival = if at_end { s.close_at_ns } else { s.frames[s.next_frame].at_ns }
                 assert arrival >= s.now_ns
                 if timeout_ns is .Some(wait) {
                     if wait <= arrival - s.now_ns {
@@ -59,13 +74,13 @@ priv fn scheduled_receive(
                 if at_end {
                     return .Ok(.EndOfStream)
                 }
-                let index = s.next
+                let index = s.next_frame
                 if s.frames[index].delivery is .Wake {
-                    s.next += 1u64
+                    s.next_frame += 1u64
                     return .Ok(.Timeout)
                 }
                 let length = copy_request_into(mut buffer, s.frames[index].bytes.view_of())?
-                s.next += 1u64
+                s.next_frame += 1u64
                 .Request(length)
             }
         })

@@ -1,5 +1,10 @@
 namespace bfuser.session
 
+// Seeded Session fault campaign over the virtual serving driver. Each plan records
+// its expected callbacks, queued outcomes, transport attempts, and wire sends against
+// full IDs and routes. A token replays the choices; after faults stop, held Replies
+// drain before a fixed simulated deadline.
+
 priv const CAMPAIGN_INIT: u64 = 10
 priv const CAMPAIGN_DRAIN_LOOKUP: u64 = 0x1_0000_0042
 priv const CAMPAIGN_SECOND_DRAIN_LOOKUP: u64 = 0x1_0000_0043
@@ -252,9 +257,9 @@ priv fn campaign_receive(
         campaign_record(observed, scheduled_now(clock), .ReceiveBudgetExhausted)
         fail bfuser.errno.Errno.EIO
     }
-    let before = std.sync.Shared.with_mutex(clock, { s => s.next })
+    let before = std.sync.Shared.with_mutex(clock, { s => s.next_frame })
     let result = scheduled_receive(clock, timeout_ns, mut buffer)?
-    let (at_ns, consumed) = std.sync.Shared.with_mutex(clock, { s => (s.now_ns, s.next != before) })
+    let (at_ns, consumed) = std.sync.Shared.with_mutex(clock, { s => (s.now_ns, s.next_frame != before) })
     match result {
         .Request(_) => campaign_record(observed, at_ns, .Received(std.bytes.load_u64_le(buffer, 8))),
         .Timeout if consumed => {

@@ -1561,13 +1561,29 @@ priv fn exercise_append_cut(
             std.test.fail_msg("${label}: ${path}: ${kind.message()}")
             (0, .Rejected)
         },
-        _ => {
-            std.test.fail_msg("${label}: filesystem operation or initial load failed")
+        bfuser.examples.simple.SimpleStoreError.Io(io_error) => {
+            std.test.fail_msg("${label}: ${io_error.path}: ${io_error.kind.message()}")
+            (0, .Rejected)
+        },
+        bfuser.examples.simple.SimpleStoreError.Corrupt(reason) => {
+            std.test.fail_msg("${label}: corrupt store: ${reason}")
+            (0, .Rejected)
+        },
+        bfuser.examples.simple.SimpleStoreError.Busy(path) => {
+            std.test.fail_msg("${label}: store busy: ${path}")
+            (0, .Rejected)
+        },
+        err => {
+            std.test.fail_msg("${label}: filesystem operation failed: ${std.text.show(err)}")
             (0, .Rejected)
         },
     }
 }
 
+// Cut before and after each edge of a real persistent append, then reopen through
+// load_persistent. Ordinary cuts must retain a complete log prefix; power-loss seeds
+// may drop or tear the tail. A mismatched content length must be rejected without
+// changing the fixture or retaining the store lock.
 test "persistent simple append reopens after simulated I/O cuts" {
     provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed, std.os.Libc } {
         let fixture = append_cut_fixture()?

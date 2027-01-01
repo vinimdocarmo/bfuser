@@ -30,7 +30,9 @@ pub shareable service Kernel {
     /// Returns the full `st_mode` of an open descriptor, including file-type bits.
     fn fstat_mode(fd: i32) -> u32 fails { std.os.Errno };
 
-    /// Monotonic time in nanoseconds, on the same clock as the Session's deadlines.
+    /// Monotonic time in nanoseconds for adapter receive deadlines. Defaults to
+    /// `std.perf.now_ns()`, the clock `Session.run` uses. A test Kernel that
+    /// changes it must pair it with the Session's test time source.
     fn monotonic_ns() -> u64 { std.perf.now_ns() }
 
     /// Polls a descriptor for liveness without requesting data readiness and returns its

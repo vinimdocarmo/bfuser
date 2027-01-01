@@ -1,5 +1,10 @@
 namespace bfuser.session
 
+// Linux adapter and Session share one scripted monotonic clock. Feed a fragmented
+// LOOKUP through the real Connection.Linux across a timeout and EINTR. The test checks
+// streaming byte order, shrinking poll budgets, one dispatch, the full wire Reply,
+// and repeated timing and output without host sleeps.
+
 priv const FRAGMENTED_FD: i32 = 52
 priv const FRAGMENTED_DEFERRED_ID: u64 = 701
 priv const FRAGMENTED_LOOKUP_ID: u64 = 0x1234_5678_ffff_abcd
@@ -27,14 +32,14 @@ priv struct FragmentedLinuxTrace {
 
 priv struct FragmentedLinuxState {
     steps: Vec<FragmentedLinuxStep>,
-    next: u64 = 0,
+    next_step_index: u64 = 0,
     now_ns: u64 = 0,
     trace: FragmentedLinuxTrace = FragmentedLinuxTrace {},
 }
 
 priv fn FragmentedLinuxState.next_step(mut state: FragmentedLinuxState) -> FragmentedLinuxStep {
-    let step = state.steps[state.next].clone()
-    state.next += 1
+    let step = state.steps[state.next_step_index].clone()
+    state.next_step_index += 1
     step
 }
 
@@ -237,7 +242,7 @@ priv fn run_fragmented_linux_lookup() -> FragmentedLinuxTrace fails { SessionFai
         assert Session.phase(session) == .Ended
     }
     Shared.with_mutex(state, { mut s =>
-        assert s.next == s.steps.len()
+        assert s.next_step_index == s.steps.len()
         std.mem.take(mut s.trace)
     })
 }
@@ -257,13 +262,13 @@ test "Session over Connection.Linux dispatches a fragmented Request once after t
     ]
     assert trace.replies.len() == 3
     assert std.bytes.load_u64_le(trace.replies[0], 8) == 700
-    let reply = trace.replies[1]
-    assert reply.len() == 144
-    assert std.bytes.load_u32_le(reply, 0) == 144
-    assert std.bytes.load_u32_le(reply, 4) == 0
-    assert std.bytes.load_u64_le(reply, 8) == FRAGMENTED_LOOKUP_ID
-    assert std.bytes.load_u64_le(reply, 16) == 321
-    assert std.bytes.load_u64_le(reply, 24) == 1
     assert std.bytes.load_u64_le(trace.replies[2], 8) == FRAGMENTED_DEFERRED_ID
+    let scratch = bfuser.protocol.EncodeScratch.new()
+    let expected_lookup = bfuser.protocol.encode_response_scratch(
+        mut scratch,
+        live_id(FRAGMENTED_LOOKUP_ID),
+        .Entry(live_entry(321)),
+    )?.to_bytes()
+    assert trace.replies[1] == expected_lookup
     assert run_fragmented_linux_lookup()? == trace
 }
