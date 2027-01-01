@@ -1876,12 +1876,13 @@ priv fn serve_after_init_finish(
 priv fn serve_after_init(
     session: Session,
     background: bool,
+    now: || -> u64,
 ) -> SessionOutcome needs {
     Connection,
     SyncFilesystem,
     std.sys.Stdio,
 } fails { SessionFailure } {
-    let failure = serve_until_end(session, background, false)
+    let failure = serve_until_end(session, background, false, now)
     serve_after_init_finish(session, move failure)?
 }
 
@@ -1897,11 +1898,24 @@ pub fn Session.run(
     SyncFilesystem,
     std.sys.Stdio,
 } fails { SessionFailure } {
+    run_session_with_clock(session, options) { std.perf.now_ns() }?
+}
+
+// The clock must share the monotonic time base used by the Connection's timed receives.
+priv fn run_session_with_clock(
+    session: Session,
+    options: bfuser.protocol.InitOptions,
+    now: || -> u64,
+) -> SessionOutcome needs {
+    Connection,
+    SyncFilesystem,
+    std.sys.Stdio,
+} fails { SessionFailure } {
     if !(Session.phase(session) is .Handshaking) {
         fail SessionFailure.Protocol
     }
     Session.prepare_workers(session, options, 1)?
-    serve_after_init(session, false)?
+    serve_after_init(session, false, now)?
 }
 
 /// Serve on a scoped background worker after the INIT handshake has completed. This is a
@@ -1914,7 +1928,7 @@ priv fn serve_background(
     SyncFilesystem,
     std.sys.Stdio,
 } fails { SessionFailure } {
-    let outcome = serve_after_init(session, true)?
+    let outcome = serve_after_init(session, true) { std.perf.now_ns() }?
     assert Session.phase(session) is .Ended
     outcome
 }
@@ -2015,7 +2029,7 @@ priv fn serve_background_worker(
     SyncFilesystem,
     std.sys.Stdio,
 } fails { SessionFailure } {
-    let failure = serve_until_end(session, true, true)
+    let failure = serve_until_end(session, true, true) { std.perf.now_ns() }
     if failure.is_some() {
         stop_background_workers(session)
     }
@@ -2026,6 +2040,7 @@ priv fn serve_until_end(
     session: Session,
     background: bool,
     coordinated: bool,
+    now: || -> u64,
 ) -> Option<SessionFailure> needs { Connection, SyncFilesystem, std.sys.Stdio } {
     let request_buffer = Session.take_request_buffer(session)
     let scratch = bfuser.protocol.DecodeScratch.from_workspace(
@@ -2041,7 +2056,7 @@ priv fn serve_until_end(
             break
         }
         let action: Result<FrameAction, SessionFailure> =
-            try serve_turn(session, mut scratch, mut request_buffer, background, coordinated)
+            try serve_turn(session, mut scratch, mut request_buffer, background, coordinated, now)
         scratch = bfuser.protocol.DecodeScratch.recycle_after_dispatch(move scratch)
         match move action {
             .Ok(.Continue) => (),
@@ -2062,6 +2077,7 @@ priv fn serve_turn(
     mut request_buffer: Vec<u8>,
     background: bool,
     coordinated: bool,
+    now: || -> u64,
 ) -> FrameAction needs { Connection, SyncFilesystem, std.sys.Stdio } fails { SessionFailure } {
     if coordinated {
         let (done, stop_ready) = background_worker_decision(session)
@@ -2079,9 +2095,9 @@ priv fn serve_turn(
         }
     }
     Session.flush_serving_turn(session)?
-    let _ = Session.poll_interrupts(session, std.perf.now_ns())
+    let _ = Session.poll_interrupts(session, now())
     Session.flush_serving_turn(session)?
-    let timeout = next_wait_timeout(session, std.perf.now_ns(), background)
+    let timeout = next_wait_timeout(session, now(), background)
     match wait_for_frame_into(timeout, mut request_buffer) {
         .Timeout => .Continue,
         .Failed(error) => .Failed(move error),
@@ -2094,7 +2110,7 @@ priv fn serve_turn(
         .Request(length) => {
             assert length <= request_buffer.len()
             let frame = request_buffer[0..length]
-            let now_ns = std.perf.now_ns()
+            let now_ns = now()
             let dispatched = try Session.dispatch_frame_zero_alloc(
                 session, mut scratch, frame, now_ns,
             )
