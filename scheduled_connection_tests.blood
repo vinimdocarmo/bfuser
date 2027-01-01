@@ -1,8 +1,16 @@
 namespace bfuser.session
 
+@derive(Copy)
+priv enum ScheduledDelivery {
+    Request,
+    // Let the Session take another serve turn without delivering a wire frame.
+    Wake,
+}
+
 priv struct ScheduledFrame {
     at_ns: u64,
-    bytes: Vec<u8>,
+    bytes: Vec<u8> = [],
+    delivery: ScheduledDelivery = .Request,
 }
 
 @derive(Eq)
@@ -27,8 +35,8 @@ priv fn scheduled_now(
     std.sync.Shared.with_mutex(state, { s => s.now_ns })
 }
 
-// Frames are ordered by time, before or at close_at_ns. A tie goes to the timeout;
-// the frame (or EOF) remains available for the next receive.
+// Arrivals are ordered by time, before or at close_at_ns. A tie goes to the
+// timeout; the arrival (or EOF) remains available for the next receive.
 priv fn scheduled_receive(
     state: std.sync.Shared<std.sync.Mutex<ScheduledConnectionState>>,
     timeout_ns: Option<u64>,
@@ -51,7 +59,12 @@ priv fn scheduled_receive(
                 if at_end {
                     return .Ok(.EndOfStream)
                 }
-                let length = copy_request_into(mut buffer, s.frames[s.next].bytes.view_of())?
+                let index = s.next
+                if s.frames[index].delivery is .Wake {
+                    s.next += 1u64
+                    return .Ok(.Timeout)
+                }
+                let length = copy_request_into(mut buffer, s.frames[index].bytes.view_of())?
                 s.next += 1u64
                 .Request(length)
             }
