@@ -1386,18 +1386,20 @@ priv fn sim_random_malformed(mut rng: SimRng, unique: u64) -> Vec<u8> {
 }
 
 test "seeded randomized session run streams requests and malformed frames over a connection" {
-    let seeds: [u64] = [
-        0x1111_2222_3333_4444,
-        0x0bad_f00d_cafe_beef,
-        0xdead_beef_0000_0001,
-        0x1234_5678_9abc_def0,
-    ]
-    for seed in seeds {
-        assert sim_run_stream_seed(seed, 160u64)?
+    provide { std.sys.Clock.Live } {
+        let seeds: [u64] = [
+            0x1111_2222_3333_4444,
+            0x0bad_f00d_cafe_beef,
+            0xdead_beef_0000_0001,
+            0x1234_5678_9abc_def0,
+        ]
+        for seed in seeds {
+            assert sim_run_stream_seed(seed, 160u64)?
+        }
     }
 }
 
-priv fn sim_run_stream_seed(seed: u64, operations: u64) -> bool fails { SessionFailure } {
+priv fn sim_run_stream_seed(seed: u64, operations: u64) -> bool needs { std.sys.Clock } fails { SessionFailure } {
     let state = sim_new_fs()
     defer sim_release_fs(move state)
     let held = sim_held_new()
@@ -1623,6 +1625,166 @@ test "EAGAIN retry backoff and EINTR delayed reply answer without hanging" {
     assert sim_fs_snapshot(state).interrupt_calls >= 3u64
 }
 
+@derive(Copy, Show)
+priv enum SimInterruptOrder {
+    PollAfterFlush,
+    PollWhileQueued,
+    PollWhileHeld,
+}
+
+@derive(Copy, Show)
+priv enum SimInterruptEvent {
+    Complete,
+    Flush,
+    Poll,
+}
+
+@derive(Copy)
+priv struct SimInterruptSchedule {
+    order: SimInterruptOrder,
+    offsets_ns: [i64; 3],
+}
+
+priv fn sim_assert_accepted_reply(
+    link: MemoryConnection,
+    expected: Option<u64>,
+    label: str,
+) needs { std.r#test.Asserts } {
+    let sent = link.sent_frames()
+    if expected is .Some(id) {
+        std.r#test.assert_eq("$label accepted frames", sent.len(), 1u64)
+        for frame in sent {
+            std.r#test.assert_eq("$label wire ID", std.bytes.load_u64_le(frame.bytes, 8), id)
+            std.r#test.assert_eq("$label reply errno", std.bytes.load_i32_le(frame.bytes, 4), 0i32)
+        }
+    } else {
+        std.r#test.assert_eq("$label accepted frames", sent.len(), 0u64)
+    }
+}
+
+priv fn sim_run_interrupt_schedule(schedule: SimInterruptSchedule)
+    needs { std.r#test.Asserts } fails { SessionFailure, SessionFrameError } {
+    let state = sim_new_fs()
+    defer sim_release_fs(move state)
+    let held = sim_held_new()
+    defer sim_held_release(move held)
+    let link = MemoryConnection.new()
+    defer link.release()
+    let init_id = 4350u64
+    let lookup_id = (1u64 << 63) | 4351u64
+    let interrupt_id = 4352u64
+    let session = Session.new_with_owner(init_id, 1000)
+    defer session.release()
+    let interrupt_ns = 100u64
+    let deadline_ns = interrupt_ns + INTERRUPT_AGAIN_FIRST_NS
+    let offsets = schedule.offsets_ns
+    let order = std.text.show(schedule.order)
+    let label = "$order offsets_ns=(${offsets[0]}, ${offsets[1]}, ${offsets[2]})"
+    let events: [SimInterruptEvent; 3] = match schedule.order {
+        .PollAfterFlush => [.Complete, .Flush, .Poll],
+        .PollWhileQueued => [.Complete, .Poll, .Flush],
+        .PollWhileHeld => [.Poll, .Complete, .Flush],
+    }
+    std.sync.Shared.with_mutex(state, { mut s =>
+        s.defer_lookup = true
+        s.interrupt_eagain_left = 1u64
+    })
+    provide {
+        Connection.Memory(link.state()),
+        SimFs(state.share(), held),
+        std.sys.Stdio.Null,
+    } {
+        let init = sim_init_frame(init_id, sim_init_offered(true).bits)
+        let step = Session.handshake_frame(session, init, sim_options())?
+        std.r#test.assert_eq("$label INIT", step, .Ready)
+        let init_flush = Session.flush_replies(session)
+        std.r#test.assert_eq("$label INIT flush", init_flush, FlushReport { sent: 1, failed: 0 })
+        sim_assert_accepted_reply(link, .Some(init_id), "$label INIT")
+
+        let scratch = bfuser.protocol.DecodeScratch.new()
+        let lookup = sim_lookup_frame(lookup_id, 1, [120])
+        let dispatched = Session.dispatch_frame_zero_alloc(session, mut scratch, lookup, 0u64)?
+        std.r#test.assert_eq("$label LOOKUP dispatch", dispatched, .Dispatched)
+        let lookup_snapshot = sim_fs_snapshot(state)
+        std.r#test.assert_eq("$label LOOKUP callbacks", lookup_snapshot.lookup_calls, 1u64)
+        std.r#test.assert_eq("$label LOOKUP interrupt callbacks", lookup_snapshot.interrupt_calls, 0u64)
+        sim_assert_accepted_reply(link, .None, "$label LOOKUP")
+        scratch = bfuser.protocol.DecodeScratch.recycle_after_dispatch(move scratch)
+
+        let interrupt = sim_interrupt_frame(interrupt_id, lookup_id)
+        let scheduled = Session.dispatch_frame_zero_alloc(session, mut scratch, interrupt, interrupt_ns)?
+        std.r#test.assert_eq("$label INTERRUPT dispatch", scheduled, .InterruptRetryScheduled(deadline_ns))
+        let snapshot = sim_fs_snapshot(state)
+        std.r#test.assert_eq("$label INTERRUPT callbacks", snapshot.interrupt_calls, 1u64)
+        std.r#test.assert_eq("$label INTERRUPT target", snapshot.last_interrupt_target, lookup_id)
+        sim_assert_accepted_reply(link, .None, "$label INTERRUPT")
+
+        let interrupt_calls = 1u64
+        for index in 0u64..3u64 {
+            let event = events[index]
+            let offset_ns = offsets[index]
+            let event_label = "$label ${std.text.show(event)} offset_ns=$offset_ns"
+            let accepted: Option<u64> = match event {
+                .Complete => {
+                    let .Some(reply) = sim_take_held(held) else {
+                        std.r#test.fail_msg("$event_label missing held Reply")
+                        return
+                    }
+                    std.r#test.assert_eq("$event_label queued Reply", reply.complete(sim_entry(2)), true)
+                    .None
+                },
+                .Flush => {
+                    let report = Session.flush_replies(session)
+                    std.r#test.assert_eq("$event_label flush", report, FlushReport { sent: 1, failed: 0 })
+                    .Some(lookup_id)
+                },
+                .Poll => {
+                    let now_ns = (deadline_ns.to_i64() + offset_ns).to_u64()
+                    let expected = if schedule.order is .PollAfterFlush || offset_ns < 0 {
+                        0u64
+                    } else {
+                        1u64
+                    }
+                    std.r#test.assert_eq("$event_label retries", Session.poll_interrupts(session, now_ns), expected)
+                    interrupt_calls += expected
+                    .None
+                },
+            }
+            let snapshot = sim_fs_snapshot(state)
+            std.r#test.assert_eq("$event_label LOOKUP callbacks", snapshot.lookup_calls, 1u64)
+            std.r#test.assert_eq("$event_label interrupt callbacks", snapshot.interrupt_calls, interrupt_calls)
+            std.r#test.assert_eq("$event_label interrupt target", snapshot.last_interrupt_target, lookup_id)
+            sim_assert_accepted_reply(link, accepted, event_label)
+        }
+
+        let poll_label = "$label final Poll offset_ns=2"
+        std.r#test.assert_eq("$poll_label retries", Session.poll_interrupts(session, deadline_ns + 2u64), 0u64)
+        std.r#test.assert_eq("$poll_label interrupt callbacks", sim_fs_snapshot(state).interrupt_calls, interrupt_calls)
+        sim_assert_accepted_reply(link, .None, poll_label)
+        let flush_label = "$label final Flush offset_ns=2"
+        let final_flush = Session.flush_replies(session)
+        std.r#test.assert_eq("$flush_label flush", final_flush, FlushReport { sent: 0, failed: 0 })
+        std.r#test.assert_eq("$flush_label interrupt callbacks", sim_fs_snapshot(state).interrupt_calls, interrupt_calls)
+        sim_assert_accepted_reply(link, .None, flush_label)
+    }
+}
+
+test "deferred LOOKUP interrupt retry schedules keep tracking until flush" {
+    let orders: [SimInterruptOrder] = [.PollAfterFlush, .PollWhileQueued, .PollWhileHeld]
+    for order in orders {
+        for first in -1i64..=1i64 {
+            for second in first..=1i64 {
+                for third in second..=1i64 {
+                    sim_run_interrupt_schedule(SimInterruptSchedule {
+                        order,
+                        offsets_ns: [first, second, third],
+                    })?
+                }
+            }
+        }
+    }
+}
+
 test "ENOSYS interrupt handler answers interrupt requests and disables later callbacks" {
     let state = sim_new_fs()
     defer sim_release_fs(move state)
@@ -1685,144 +1847,152 @@ test "ENOSYS interrupt handler answers interrupt requests and disables later cal
 }
 
 test "malformed truncated and invalid header frames are classified and answered" {
-    let state = sim_new_fs()
-    defer sim_release_fs(move state)
-    let held = sim_held_new()
-    defer sim_held_release(move held)
-    let link = MemoryConnection.new()
-    defer link.release()
-    let session = Session.new_with_owner(4500, 1000)
-    defer session.release()
-    link.push(sim_init_frame(4500, sim_init_offered(false).bits))
-    link.push(sim_invalid_header_len_frame(4501))
-    link.push(sim_short_read_frame(4502))
-    link.push(sim_unknown_opcode_frame(4503))
-    link.push(sim_malformed_extensions_frame(4504))
-    link.close()
-    let outcome = provide {
-        Connection.Memory(link.state()),
-        SimFs(state.share(), held),
-        std.sys.Stdio.Null,
-    } {
-        Session.run(session, sim_options())?
+    provide { std.sys.Clock.Live } {
+        let state = sim_new_fs()
+        defer sim_release_fs(move state)
+        let held = sim_held_new()
+        defer sim_held_release(move held)
+        let link = MemoryConnection.new()
+        defer link.release()
+        let session = Session.new_with_owner(4500, 1000)
+        defer session.release()
+        link.push(sim_init_frame(4500, sim_init_offered(false).bits))
+        link.push(sim_invalid_header_len_frame(4501))
+        link.push(sim_short_read_frame(4502))
+        link.push(sim_unknown_opcode_frame(4503))
+        link.push(sim_malformed_extensions_frame(4504))
+        link.close()
+        let outcome = provide {
+            Connection.Memory(link.state()),
+            SimFs(state.share(), held),
+            std.sys.Stdio.Null,
+        } {
+            Session.run(session, sim_options())?
+        }
+        assert outcome.destroyed
+        let sent = link.sent_frames()
+        assert sent.len() == 5u64
+        assert sent[0].error == 0
+        assert sent[1].unique == sim_id(4501) && sent[1].error == -38
+        assert sent[2].unique == sim_id(4502) && sent[2].error == -38
+        assert sent[3].unique == sim_id(4503) && sent[3].error == -38
+        assert sent[4].unique == sim_id(4504) && sent[4].error == -38
+        assert sim_fs_snapshot(state).destroy_calls == 1u64
     }
-    assert outcome.destroyed
-    let sent = link.sent_frames()
-    assert sent.len() == 5u64
-    assert sent[0].error == 0
-    assert sent[1].unique == sim_id(4501) && sent[1].error == -38
-    assert sent[2].unique == sim_id(4502) && sent[2].error == -38
-    assert sent[3].unique == sim_id(4503) && sent[3].error == -38
-    assert sent[4].unique == sim_id(4504) && sent[4].error == -38
-    assert sim_fs_snapshot(state).destroy_calls == 1u64
 }
 
 test "truncated header frame ends serving with protocol failure and cleanup" {
-    let state = sim_new_fs()
-    defer sim_release_fs(move state)
-    let held = sim_held_new()
-    defer sim_held_release(move held)
-    let link = MemoryConnection.new()
-    defer link.release()
-    let session = Session.new_with_owner(4550, 1000)
-    defer session.release()
-    link.push(sim_init_frame(4550, sim_init_offered(false).bits))
-    link.push(sim_short_header_frame())
-    link.close()
-    let failed = provide {
-        Connection.Memory(link.state()),
-        SimFs(state.share(), held),
-        std.sys.Stdio.Null,
-    } {
-        let outcome = try { Session.run(session, sim_options())? }
-        match outcome {
-            .Ok(_) => false,
-            .Err(.Protocol) => true,
-            .Err(_) => false,
+    provide { std.sys.Clock.Live } {
+        let state = sim_new_fs()
+        defer sim_release_fs(move state)
+        let held = sim_held_new()
+        defer sim_held_release(move held)
+        let link = MemoryConnection.new()
+        defer link.release()
+        let session = Session.new_with_owner(4550, 1000)
+        defer session.release()
+        link.push(sim_init_frame(4550, sim_init_offered(false).bits))
+        link.push(sim_short_header_frame())
+        link.close()
+        let failed = provide {
+            Connection.Memory(link.state()),
+            SimFs(state.share(), held),
+            std.sys.Stdio.Null,
+        } {
+            let outcome = try { Session.run(session, sim_options())? }
+            match outcome {
+                .Ok(_) => false,
+                .Err(.Protocol) => true,
+                .Err(_) => false,
+            }
         }
+        assert failed
+        assert Session.phase(session) == .Ended
+        assert sim_fs_snapshot(state).destroy_calls == 1u64
+        assert link.sent_frames().len() == 1u64
     }
-    assert failed
-    assert Session.phase(session) == .Ended
-    assert sim_fs_snapshot(state).destroy_calls == 1u64
-    assert link.sent_frames().len() == 1u64
 }
 
 test "receive timeouts end serving after bounded polling and clean up once" {
-    let state = sim_new_fs()
-    defer sim_release_fs(move state)
-    let held = sim_held_new()
-    defer sim_held_release(move held)
-    let link_state = sim_link_new()
-    defer sim_release_link(move link_state)
-    let session = Session.new_with_owner(4600, 1000)
-    defer session.release()
-    sim_link_push(link_state, sim_init_frame(4600, sim_init_offered(false).bits))
-    std.sync.Shared.with_mutex(state, { mut s => s.defer_lookup = true })
-    sim_link_push(link_state, sim_lookup_frame(4601, 1, [120]))
-    sim_link_set_timeouts(link_state, 3u64)
-    let outcome = provide {
-        SimLink(link_state.share()),
-        SimFs(state.share(), held),
-        std.sys.Stdio.Null,
-    } {
-        Session.run(session, sim_options())?
+    provide { std.sys.Clock.Live } {
+        let state = sim_new_fs()
+        defer sim_release_fs(move state)
+        let held = sim_held_new()
+        defer sim_held_release(move held)
+        let link_state = sim_link_new()
+        defer sim_release_link(move link_state)
+        let session = Session.new_with_owner(4600, 1000)
+        defer session.release()
+        sim_link_push(link_state, sim_init_frame(4600, sim_init_offered(false).bits))
+        std.sync.Shared.with_mutex(state, { mut s => s.defer_lookup = true })
+        sim_link_push(link_state, sim_lookup_frame(4601, 1, [120]))
+        sim_link_set_timeouts(link_state, 3u64)
+        let outcome = provide {
+            SimLink(link_state.share()),
+            SimFs(state.share(), held),
+            std.sys.Stdio.Null,
+        } {
+            Session.run(session, sim_options())?
+        }
+        assert outcome.destroyed
+        let snapshot = sim_link_snapshot(link_state)
+        assert snapshot.timeout_calls == 3u64
+        assert snapshot.last_timeout_ns == SESSION_REPLY_POLL_NS
+        assert snapshot.sent_count == 1u64
+        assert snapshot.last_unique == 4600u64
+        assert snapshot.last_error == 0
+        let deferred = sim_take_held(held)
+        let .Some(reply) = deferred else { assert false; return }
+        assert reply.abandon()
+        assert sim_fs_snapshot(state).destroy_calls == 1u64
     }
-    assert outcome.destroyed
-    let snapshot = sim_link_snapshot(link_state)
-    assert snapshot.timeout_calls == 3u64
-    assert snapshot.last_timeout_ns == SESSION_REPLY_POLL_NS
-    assert snapshot.sent_count == 1u64
-    assert snapshot.last_unique == 4600u64
-    assert snapshot.last_error == 0
-    let deferred = sim_take_held(held)
-    let .Some(reply) = deferred else { assert false; return }
-    assert reply.abandon()
-    assert sim_fs_snapshot(state).destroy_calls == 1u64
 }
 
 test "disconnects and receive errors end serving with explicit failures" {
-    let state = sim_new_fs()
-    defer sim_release_fs(move state)
-    let held = sim_held_new()
-    defer sim_held_release(move held)
-    let link_state = sim_link_new()
-    defer sim_release_link(move link_state)
-    sim_link_push(link_state, sim_init_frame(4700, sim_init_offered(false).bits))
-    sim_link_set_end_kind(link_state, 1u8)
-    let session1 = Session.new_with_owner(4700, 1000)
-    defer session1.release()
-    let outcome1 = provide {
-        SimLink(link_state.share()),
-        SimFs(state.share(), held),
-        std.sys.Stdio.Null,
-    } {
-        Session.run(session1, sim_options())?
-    }
-    assert outcome1.destroyed
-    assert sim_link_snapshot(link_state).sent_count == 1u64
-
-    let second_state = sim_new_fs()
-    defer sim_release_fs(move second_state)
-    let second_link = sim_link_new()
-    defer sim_release_link(move second_link)
-    sim_link_push(second_link, sim_init_frame(4710, sim_init_offered(false).bits))
-    sim_link_fail_receive(second_link, bfuser.errno.Errno.EINTR)
-    let session2 = Session.new_with_owner(4710, 1000)
-    defer session2.release()
-    let failed = provide {
-        SimLink(second_link.share()),
-        SimFs(second_state.share(), held),
-        std.sys.Stdio.Null,
-    } {
-        let result = try { Session.run(session2, sim_options())? }
-        match result {
-            .Err(.Connection(error)) => error == bfuser.errno.Errno.EINTR,
-            _ => false,
+    provide { std.sys.Clock.Live } {
+        let state = sim_new_fs()
+        defer sim_release_fs(move state)
+        let held = sim_held_new()
+        defer sim_held_release(move held)
+        let link_state = sim_link_new()
+        defer sim_release_link(move link_state)
+        sim_link_push(link_state, sim_init_frame(4700, sim_init_offered(false).bits))
+        sim_link_set_end_kind(link_state, 1u8)
+        let session1 = Session.new_with_owner(4700, 1000)
+        defer session1.release()
+        let outcome1 = provide {
+            SimLink(link_state.share()),
+            SimFs(state.share(), held),
+            std.sys.Stdio.Null,
+        } {
+            Session.run(session1, sim_options())?
         }
+        assert outcome1.destroyed
+        assert sim_link_snapshot(link_state).sent_count == 1u64
+
+        let second_state = sim_new_fs()
+        defer sim_release_fs(move second_state)
+        let second_link = sim_link_new()
+        defer sim_release_link(move second_link)
+        sim_link_push(second_link, sim_init_frame(4710, sim_init_offered(false).bits))
+        sim_link_fail_receive(second_link, bfuser.errno.Errno.EINTR)
+        let session2 = Session.new_with_owner(4710, 1000)
+        defer session2.release()
+        let failed = provide {
+            SimLink(second_link.share()),
+            SimFs(second_state.share(), held),
+            std.sys.Stdio.Null,
+        } {
+            let result = try { Session.run(session2, sim_options())? }
+            match result {
+                .Err(.Connection(error)) => error == bfuser.errno.Errno.EINTR,
+                _ => false,
+            }
+        }
+        assert failed
+        assert sim_fs_snapshot(second_state).destroy_calls == 1u64
+        assert Session.phase(session2) == .Ended
     }
-    assert failed
-    assert sim_fs_snapshot(second_state).destroy_calls == 1u64
-    assert Session.phase(session2) == .Ended
 }
 
 test "handshake closed before INIT fails explicitly" {
@@ -2017,45 +2187,47 @@ test "capacity saturation returns explicit backpressure instead of crashing" {
 }
 
 test "serve replies with EAGAIN at capacity and still acknowledges DESTROY" {
-    let limits = bfuser.filesystem.SessionLimits {
-        request_bytes_max: 128,
-        in_flight_requests_max: 1,
-        deferred_replies_max: 1,
-        worker_count_max: 1,
+    provide { std.sys.Clock.Live } {
+        let limits = bfuser.filesystem.SessionLimits {
+            request_bytes_max: 128,
+            in_flight_requests_max: 1,
+            deferred_replies_max: 1,
+            worker_count_max: 1,
+        }
+        let state = sim_new_fs()
+        defer sim_release_fs(move state)
+        let held = sim_held_new()
+        defer sim_held_release(move held)
+        let link = MemoryConnection.new()
+        defer link.release()
+        let session = Session.new_with_owner_limits(4810, 1000, limits)?
+        defer session.release()
+        std.sync.Shared.with_mutex(state, { mut current => current.defer_lookup = true })
+        link.push(sim_init_frame(4810, sim_init_offered(false).bits))
+        link.push(sim_lookup_frame(4811, 1, [97]))
+        link.push(sim_lookup_frame(4812, 1, [98]))
+        link.push(sim_destroy_frame(4813))
+        link.close()
+        let outcome = provide {
+            Connection.Memory(link.state()),
+            SimFs(state.share(), held),
+            std.sys.Stdio.Null,
+        } {
+            Session.run(session, sim_options())?
+        }
+        assert outcome.destroyed
+        let deferred = sim_take_held(held)
+        let .Some(reply) = deferred else { assert false; return }
+        assert reply.error(bfuser.errno.Errno.EIO)
+        let sent = link.sent_frames()
+        assert sent.len() == 3
+        assert sent[0].unique == sim_id(4810) && sent[0].error == 0
+        assert sent[1].unique == sim_id(4812) && sent[1].error == -bfuser.errno.Errno.EAGAIN.code()
+        assert sent[2].unique == sim_id(4813) && sent[2].error == 0
+        let snapshot = sim_fs_snapshot(state)
+        assert snapshot.lookup_calls == 1
+        assert snapshot.destroy_calls == 1
     }
-    let state = sim_new_fs()
-    defer sim_release_fs(move state)
-    let held = sim_held_new()
-    defer sim_held_release(move held)
-    let link = MemoryConnection.new()
-    defer link.release()
-    let session = Session.new_with_owner_limits(4810, 1000, limits)?
-    defer session.release()
-    std.sync.Shared.with_mutex(state, { mut current => current.defer_lookup = true })
-    link.push(sim_init_frame(4810, sim_init_offered(false).bits))
-    link.push(sim_lookup_frame(4811, 1, [97]))
-    link.push(sim_lookup_frame(4812, 1, [98]))
-    link.push(sim_destroy_frame(4813))
-    link.close()
-    let outcome = provide {
-        Connection.Memory(link.state()),
-        SimFs(state.share(), held),
-        std.sys.Stdio.Null,
-    } {
-        Session.run(session, sim_options())?
-    }
-    assert outcome.destroyed
-    let deferred = sim_take_held(held)
-    let .Some(reply) = deferred else { assert false; return }
-    assert reply.error(bfuser.errno.Errno.EIO)
-    let sent = link.sent_frames()
-    assert sent.len() == 3
-    assert sent[0].unique == sim_id(4810) && sent[0].error == 0
-    assert sent[1].unique == sim_id(4812) && sent[1].error == -bfuser.errno.Errno.EAGAIN.code()
-    assert sent[2].unique == sim_id(4813) && sent[2].error == 0
-    let snapshot = sim_fs_snapshot(state)
-    assert snapshot.lookup_calls == 1
-    assert snapshot.destroy_calls == 1
 }
 
 test "resend notification and high-bit resent requests preserve identity" {
@@ -2350,73 +2522,75 @@ priv fn sim_budget_send(bytes: [u8]) -> Result<(), std.sys.IoError> {
 }
 
 test "session hot path decode dispatch reply interrupt and notification allocate nothing" {
-    let held = sim_held_new()
-    defer sim_held_release(move held)
-    let zero_state = std.sync.Shared.new_mutex(SimZeroAllocState {})
-    defer std.sync.Shared.release_mutex(move zero_state)
-    let sink_state = std.sync.Shared.new_mutex(SimSinkState {})
-    defer std.sync.Shared.release_mutex(move sink_state)
-    let link = MemoryConnection.new()
-    defer link.release()
-    let session = Session.new_with_owner(5100, 1000)
-    defer session.release()
-    let scratch = bfuser.protocol.DecodeScratch.new()
-    let sync_bytes = sim_getattr_frame(5101, 1)
-    let deferred_bytes = sim_lookup_frame(5102, 1, [100])
-    let interrupt_bytes = sim_interrupt_frame(5103, 5102)
-    let name: Vec<u8> = [97, 98, 99]
-    let notification = bfuser.protocol.NotificationView.InvalidateEntry {
-        parent: sim_ino(1),
-        name: name.view_of(),
-    }
-    provide {
-        Connection.Memory(link.state()),
-        SimZeroAllocFs(held, zero_state.share()),
-        std.sys.Stdio.Null,
-    } {
-        let step = Session.handshake_frame(
+    provide { std.sys.Clock.Live } {
+        let held = sim_held_new()
+        defer sim_held_release(move held)
+        let zero_state = std.sync.Shared.new_mutex(SimZeroAllocState {})
+        defer std.sync.Shared.release_mutex(move zero_state)
+        let sink_state = std.sync.Shared.new_mutex(SimSinkState {})
+        defer std.sync.Shared.release_mutex(move sink_state)
+        let link = MemoryConnection.new()
+        defer link.release()
+        let session = Session.new_with_owner(5100, 1000)
+        defer session.release()
+        let scratch = bfuser.protocol.DecodeScratch.new()
+        let sync_bytes = sim_getattr_frame(5101, 1)
+        let deferred_bytes = sim_lookup_frame(5102, 1, [100])
+        let interrupt_bytes = sim_interrupt_frame(5103, 5102)
+        let name: Vec<u8> = [97, 98, 99]
+        let notification = bfuser.protocol.NotificationView.InvalidateEntry {
+            parent: sim_ino(1),
+            name: name.view_of(),
+        }
+        provide {
+            Connection.Memory(link.state()),
+            SimZeroAllocFs(held, zero_state.share()),
+            std.sys.Stdio.Null,
+        } {
+            let step = Session.handshake_frame(
+                session,
+                sim_init_frame(5100, sim_init_offered(false).bits),
+                sim_options(),
+            )?
+            assert step == .Ready
+            assert Session.flush_replies(session).sent == 1u64
+        }
+        let before = std.perf.heap_allocs()
+        let ok = sim_scoped_hot_path_no_alloc(
             session,
-            sim_init_frame(5100, sim_init_offered(false).bits),
-            sim_options(),
+            mut scratch,
+            sync_bytes.view_of(),
+            deferred_bytes.view_of(),
+            interrupt_bytes.view_of(),
+            notification,
+            held,
+            zero_state,
+            sink_state,
+            1_000u64,
+        )
+        let after = std.perf.heap_allocs()
+        assert ok
+        assert after == before
+        let sink = std.sync.Shared.with_mutex(sink_state, { s => s })
+        assert sink.sent == 2u64
+        let zero = std.sync.Shared.with_mutex(zero_state, { s => s })
+        assert zero.interrupt_calls == 2u64
+        let notifier = bfuser.notifier.Notifier.new(
+            sim_init_offered(true),
+            .Some(bfuser.protocol.ABI_VERSION),
+        )
+        let before_notify = std.perf.heap_allocs()
+        bfuser.notifier.Notifier.resend(notifier, sim_budget_send)?
+        bfuser.notifier.Notifier.poll(
+            notifier,
+            bfuser.filesystem.PollHandle { value: 7 },
+            sim_budget_send,
         )?
-        assert step == .Ready
-        assert Session.flush_replies(session).sent == 1u64
+        let notify_ok = true
+        let after_notify = std.perf.heap_allocs()
+        assert notify_ok
+        assert after_notify == before_notify
     }
-    let before = std.perf.heap_allocs()
-    let ok = sim_scoped_hot_path_no_alloc(
-        session,
-        mut scratch,
-        sync_bytes.view_of(),
-        deferred_bytes.view_of(),
-        interrupt_bytes.view_of(),
-        notification,
-        held,
-        zero_state,
-        sink_state,
-        1_000u64,
-    )
-    let after = std.perf.heap_allocs()
-    assert ok
-    assert after == before
-    let sink = std.sync.Shared.with_mutex(sink_state, { s => s })
-    assert sink.sent == 2u64
-    let zero = std.sync.Shared.with_mutex(zero_state, { s => s })
-    assert zero.interrupt_calls == 2u64
-    let notifier = bfuser.notifier.Notifier.new(
-        sim_init_offered(true),
-        .Some(bfuser.protocol.ABI_VERSION),
-    )
-    let before_notify = std.perf.heap_allocs()
-    bfuser.notifier.Notifier.resend(notifier, sim_budget_send)?
-    bfuser.notifier.Notifier.poll(
-        notifier,
-        bfuser.filesystem.PollHandle { value: 7 },
-        sim_budget_send,
-    )?
-    let notify_ok = true
-    let after_notify = std.perf.heap_allocs()
-    assert notify_ok
-    assert after_notify == before_notify
 }
 
 struct SimPartialKernelState {
@@ -2549,7 +2723,7 @@ priv layer SimPartialKernel(
     }
 }
 
-priv fn sim_partial_seed(seed: u64, count: u64) -> bool fails { bfuser.errno.Errno } {
+priv fn sim_partial_seed(seed: u64, count: u64) -> bool needs { std.sys.Clock } fails { bfuser.errno.Errno } {
     let rng = sim_rng_new(seed)
     let frames: Vec<Vec<u8>> = []
     let input: Vec<u8> = []
@@ -2624,8 +2798,10 @@ test "seeded randomized partial reads frame complete requests without dropping b
         0xfeed_face_cafe_0001,
         0x1357_9bdf_2468_ace0,
     ]
-    for seed in seeds {
-        assert sim_partial_seed(seed, 20u64)?
+    provide { std.sys.Clock.Live } {
+        for seed in seeds {
+            assert sim_partial_seed(seed, 20u64)?
+        }
     }
 }
 

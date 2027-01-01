@@ -455,37 +455,39 @@ test "connection accumulates a header split across reads" {
 }
 
 test "connection preserves caller capacity and buffered bytes across EMSGSIZE" {
-    let state = Shared.new_mutex(FakeState {})
-    defer Shared.release_mutex(move state)
-    let first = fake_request_frame([1])
-    let second = fake_request_frame([2, 3])
-    let chunk = first.clone()
-    chunk.push_bytes(second.view_range(0, 8))
-    push_read(state, .Chunk(chunk))
-    push_read(state, .Chunk(copied_bytes(second.view_range(8, second.len()))))
-    provide { Kernel.Fake(Shared.share(state)) } {
-        let connection = LinuxConnection.from_external_fd_with_limit(6, 128)
-        defer LinuxConnection.close(move connection)
-        let small: Vec<u8> = []
-        let oversized = try connection.read_request_into(mut small)
-        assert oversized.err() == .Some(bfuser.errno.Errno.EMSGSIZE)
-        assert small.is_empty()
+    provide { std.sys.Clock.Live } {
+        let state = Shared.new_mutex(FakeState {})
+        defer Shared.release_mutex(move state)
+        let first = fake_request_frame([1])
+        let second = fake_request_frame([2, 3])
+        let chunk = first.clone()
+        chunk.push_bytes(second.view_range(0, 8))
+        push_read(state, .Chunk(chunk))
+        push_read(state, .Chunk(copied_bytes(second.view_range(8, second.len()))))
+        provide { Kernel.Fake(Shared.share(state)) } {
+            let connection = LinuxConnection.from_external_fd_with_limit(6, 128)
+            defer LinuxConnection.close(move connection)
+            let small: Vec<u8> = []
+            let oversized = try connection.read_request_into(mut small)
+            assert oversized.err() == .Some(bfuser.errno.Errno.EMSGSIZE)
+            assert small.is_empty()
 
-        let destination: Vec<u8> = Vec.with_capacity(1024)
-        assert connection.read_request_timeout_into(0, mut destination)?
-            == .Some(.Request(first.len()))
-        assert destination == first
-        assert destination.cap() >= 1024
-        assert connection.read_request_into(mut destination)? == .Request(second.len())
-        assert destination == second
-        assert destination.cap() >= 1024
+            let destination: Vec<u8> = Vec.with_capacity(1024)
+            assert connection.read_request_timeout_into(0, mut destination)?
+                == .Some(.Request(first.len()))
+            assert destination == first
+            assert destination.cap() >= 1024
+            assert connection.read_request_into(mut destination)? == .Request(second.len())
+            assert destination == second
+            assert destination.cap() >= 1024
+        }
+        let calls = fake_calls(state)
+        assert calls == [
+            FakeCall.Read { fd: 6, max: 128 },
+            FakeCall.Read { fd: 6, max: 120 },
+            FakeCall.Close { fd: 6 },
+        ]
     }
-    let calls = fake_calls(state)
-    assert calls == [
-        FakeCall.Read { fd: 6, max: 128 },
-        FakeCall.Read { fd: 6, max: 120 },
-        FakeCall.Close { fd: 6 },
-    ]
 }
 
 test "connection preserves reader capacity and delivered bytes across shared receives" {
@@ -1296,7 +1298,7 @@ priv fn adapter_hot_path_no_alloc(
     mut destination: Vec<u8>,
     mut storage: Vec<u8>,
     frame: bfuser.protocol.EncodedFrame,
-) -> bool needs { Kernel } fails { bfuser.errno.Errno } {
+) -> bool needs { Kernel, std.sys.Clock } fails { bfuser.errno.Errno } {
     let first = connection.read_request_into(mut destination)?
     let first_len = match first {
         .Request(length) => length,
@@ -1314,8 +1316,8 @@ priv fn adapter_hot_path_no_alloc(
     }
     if destination.len() != second_len { return false }
     if second_len < FUSE_IN_HEADER_BYTES { return false }
-    let third = receive_request(connection, .None, .Keep, mut storage)?
-    if third != .Some(.Request(FUSE_IN_HEADER_BYTES + 8)) { return false }
+    let third = receive_request_untimed(connection, .Keep, mut storage)?
+    if third != .Request(FUSE_IN_HEADER_BYTES + 8) { return false }
     if storage.len() != 128 { return false }
     if storage[FUSE_IN_HEADER_BYTES] != 8 { return false }
     let written = connection.write_encoded_frame(frame)?
@@ -1339,7 +1341,7 @@ test "Linux adapter read framing and encoded write allocate nothing after init" 
         closes: 0u64,
     })
     defer Shared.release_mutex(move state)
-    provide { Kernel.AdapterBudget(Shared.share(state)) } {
+    provide { Kernel.AdapterBudget(Shared.share(state)), std.sys.Clock.Live } {
         let connection = LinuxConnection.from_external_fd_with_limit(21, 128)
         defer LinuxConnection.close(move connection)
         let destination = Vec.with_capacity(128)

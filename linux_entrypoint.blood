@@ -58,6 +58,7 @@ priv fn serve_session(
     Kernel,
     bfuser.session.SyncFilesystem,
     std.sys.Stdio,
+    std.sys.Clock,
 } fails { bfuser.session.SessionFailure } {
     assert bfuser.session.Session.phase(session) is .Handshaking
     assert options.page_size > 0u32
@@ -75,6 +76,7 @@ priv fn serve_foreground_session(
     Kernel,
     bfuser.session.SyncFilesystem,
     std.sys.Stdio,
+    std.sys.Clock,
 } {
     let session_id = bfuser.session.Session.id(session)
     let result: Result<bfuser.session.SessionOutcome, bfuser.session.SessionFailure> = try {
@@ -98,6 +100,7 @@ priv fn prepare_background_session(
     Kernel,
     bfuser.session.SyncFilesystem,
     std.sys.Stdio,
+    std.sys.Clock,
 } {
     let prepared: Result<(), bfuser.session.SessionFailure> = try {
         provide { bfuser.session.Connection.Linux(transport.state()) } {
@@ -231,6 +234,7 @@ pub fn serve_mounted(
     ProcessIdentity,
     bfuser.session.SyncFilesystem,
     std.sys.Stdio,
+    std.sys.Clock,
 } fails { ServeError } {
     let Mounted { connection, owner } = move mounted
     let options: Result<bfuser.protocol.InitOptions, ServeError> = try {
@@ -262,6 +266,7 @@ pub fn serve_device_fd(
     ProcessIdentity,
     bfuser.session.SyncFilesystem,
     std.sys.Stdio,
+    std.sys.Clock,
 } fails { ServeError } {
     if fd < 0 {
         fail ServeError.Session(bfuser.session.SessionFailure.Connection(bfuser.errno.Errno.EBADF))
@@ -297,6 +302,7 @@ pub fn mount_and_serve(
     ProcessIdentity,
     bfuser.session.SyncFilesystem,
     std.sys.Stdio,
+    std.sys.Clock,
 } fails { ServeError } {
     if mountpoint.is_empty() {
         fail ServeError.Mount(bfuser.errno.Errno.EINVAL)
@@ -393,6 +399,7 @@ priv fn run_background_cloned_external<T: ?Discard>(
     Kernel,
     bfuser.session.SyncFilesystem,
     std.sys.Stdio,
+    std.sys.Clock,
     std.tasks.Tasks,
 } {
     let prepared = prepare_background_session(session, transport, options, workers)
@@ -460,6 +467,7 @@ priv fn run_background_shared_external<T: ?Discard>(
     Kernel,
     bfuser.session.SyncFilesystem,
     std.sys.Stdio,
+    std.sys.Clock,
     std.tasks.Tasks,
 } {
     assert workers > 0u64
@@ -495,6 +503,7 @@ priv fn run_background_cloned_mounted<T: ?Discard>(
     Kernel,
     bfuser.session.SyncFilesystem,
     std.sys.Stdio,
+    std.sys.Clock,
     std.tasks.Tasks,
 } {
     let prepared = prepare_background_session(session, transport, options, workers)
@@ -564,6 +573,7 @@ priv fn run_background_shared_mounted<T: ?Discard>(
     Kernel,
     bfuser.session.SyncFilesystem,
     std.sys.Stdio,
+    std.sys.Clock,
     std.tasks.Tasks,
 } {
     assert workers > 0u64
@@ -671,6 +681,7 @@ pub fn serve_device_fd_background<T: ?Discard>(
     ProcessIdentity,
     bfuser.session.SyncFilesystem,
     std.sys.Stdio,
+    std.sys.Clock,
     std.tasks.Tasks,
 } fails { ServeError } {
     if fd < 0 {
@@ -721,6 +732,7 @@ pub fn serve_mounted_background<T: ?Discard>(
     ProcessIdentity,
     bfuser.session.SyncFilesystem,
     std.sys.Stdio,
+    std.sys.Clock,
     std.tasks.Tasks,
 } fails { ServeError } {
     let Mounted { connection, owner } = move mounted
@@ -816,6 +828,7 @@ pub fn mount_and_serve_background<T: ?Discard>(
     ProcessIdentity,
     bfuser.session.SyncFilesystem,
     std.sys.Stdio,
+    std.sys.Clock,
     std.tasks.Tasks,
 } fails { ServeError } {
     if mountpoint.is_empty() {

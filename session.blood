@@ -1880,6 +1880,7 @@ priv fn serve_after_init(
     Connection,
     SyncFilesystem,
     std.sys.Stdio,
+    std.sys.Clock,
 } fails { SessionFailure } {
     let failure = serve_until_end(session, background, false)
     serve_after_init_finish(session, move failure)?
@@ -1896,6 +1897,7 @@ pub fn Session.run(
     Connection,
     SyncFilesystem,
     std.sys.Stdio,
+    std.sys.Clock,
 } fails { SessionFailure } {
     if !(Session.phase(session) is .Handshaking) {
         fail SessionFailure.Protocol
@@ -1913,6 +1915,7 @@ priv fn serve_background(
     Connection,
     SyncFilesystem,
     std.sys.Stdio,
+    std.sys.Clock,
 } fails { SessionFailure } {
     let outcome = serve_after_init(session, true)?
     assert Session.phase(session) is .Ended
@@ -2014,6 +2017,7 @@ priv fn serve_background_worker(
     Connection,
     SyncFilesystem,
     std.sys.Stdio,
+    std.sys.Clock,
 } fails { SessionFailure } {
     let failure = serve_until_end(session, true, true)
     if failure.is_some() {
@@ -2026,7 +2030,12 @@ priv fn serve_until_end(
     session: Session,
     background: bool,
     coordinated: bool,
-) -> Option<SessionFailure> needs { Connection, SyncFilesystem, std.sys.Stdio } {
+) -> Option<SessionFailure> needs {
+    Connection,
+    SyncFilesystem,
+    std.sys.Stdio,
+    std.sys.Clock,
+} {
     let request_buffer = Session.take_request_buffer(session)
     let scratch = bfuser.protocol.DecodeScratch.from_workspace(
         Session.take_decode_workspace(session),
@@ -2062,7 +2071,12 @@ priv fn serve_turn(
     mut request_buffer: Vec<u8>,
     background: bool,
     coordinated: bool,
-) -> FrameAction needs { Connection, SyncFilesystem, std.sys.Stdio } fails { SessionFailure } {
+) -> FrameAction needs {
+    Connection,
+    SyncFilesystem,
+    std.sys.Stdio,
+    std.sys.Clock,
+} fails { SessionFailure } {
     if coordinated {
         let (done, stop_ready) = background_worker_decision(session)
         if stop_ready {
@@ -2079,9 +2093,9 @@ priv fn serve_turn(
         }
     }
     Session.flush_serving_turn(session)?
-    let _ = Session.poll_interrupts(session, std.perf.now_ns())
+    let _ = Session.poll_interrupts(session, std.sys.Clock.now())
     Session.flush_serving_turn(session)?
-    let timeout = next_wait_timeout(session, std.perf.now_ns(), background)
+    let timeout = next_wait_timeout(session, std.sys.Clock.now(), background)
     match wait_for_frame_into(timeout, mut request_buffer) {
         .Timeout => .Continue,
         .Failed(error) => .Failed(move error),
@@ -2094,7 +2108,7 @@ priv fn serve_turn(
         .Request(length) => {
             assert length <= request_buffer.len()
             let frame = request_buffer[0..length]
-            let now_ns = std.perf.now_ns()
+            let now_ns = std.sys.Clock.now()
             let dispatched = try Session.dispatch_frame_zero_alloc(
                 session, mut scratch, frame, now_ns,
             )
@@ -2165,6 +2179,7 @@ priv fn background_single_worker(
     Connection,
     SyncFilesystem,
     std.sys.Stdio,
+    std.sys.Clock,
 } {
     let received: Option<Session> = try {
         .Some(channel.recv()?)
@@ -2201,6 +2216,7 @@ pub fn Session.with_background_context<T: ?Discard, C: ?Discard>(
     Connection,
     SyncFilesystem,
     std.sys.Stdio,
+    std.sys.Clock,
     std.tasks.Tasks,
 } fails { SessionFailure } {
     let ready_session = handshake_or_release(move session, options, 1u64)?
@@ -2240,6 +2256,7 @@ pub fn Session.with_background<T: ?Discard>(
     Connection,
     SyncFilesystem,
     std.sys.Stdio,
+    std.sys.Clock,
     std.tasks.Tasks,
 } fails { SessionFailure } {
     let ready_session = handshake_or_release(move session, options, 1u64)?
@@ -2276,6 +2293,7 @@ priv fn background_worker_task(
     Connection,
     SyncFilesystem,
     std.sys.Stdio,
+    std.sys.Clock,
 } {
     let received: Option<Session> = try {
         .Some(channel.recv()?)
@@ -2299,6 +2317,7 @@ priv fn background_worker_task(
 
 /// Runs the scoped worker tasks without taking a caller callback, so the outer scoped
 /// background API can keep its callback parameter intact across Blood's fork lowering.
+/// Keeps the first task failure; later failures are teardown noise.
 priv fn run_background_worker_tasks(
     workers: u64,
     channel: std.sync.Channel<Session>,
@@ -2306,6 +2325,7 @@ priv fn run_background_worker_tasks(
     Connection,
     SyncFilesystem,
     std.sys.Stdio,
+    std.sys.Clock,
     std.tasks.Tasks,
 } {
     scope {
@@ -2344,7 +2364,6 @@ priv fn run_background_worker_tasks(
                             if failure.is_none() {
                                 failure = .Some(move error)
                             } else {
-                                // Keep first failure; later failures are teardown noise.
                                 let _ = error
                             }
                         },
@@ -2441,6 +2460,7 @@ priv fn launch_background_workers<T: ?Discard>(
     Connection,
     SyncFilesystem,
     std.sys.Stdio,
+    std.sys.Clock,
     std.tasks.Tasks,
 } fails { SessionFailure } {
     assert workers > 0u64
@@ -2472,6 +2492,7 @@ priv fn launch_background_workers_context<T: ?Discard, C: ?Discard>(
     Connection,
     SyncFilesystem,
     std.sys.Stdio,
+    std.sys.Clock,
     std.tasks.Tasks,
 } fails { SessionFailure } {
     assert workers > 0u64
@@ -2508,6 +2529,7 @@ pub fn Session.with_background_workers<T: ?Discard>(
     Connection,
     SyncFilesystem,
     std.sys.Stdio,
+    std.sys.Clock,
     std.tasks.Tasks,
 } fails { SessionFailure } {
     let ready_session = handshake_or_release(move session, options, workers)?
@@ -2527,6 +2549,7 @@ pub fn Session.with_background_workers_context<T: ?Discard, C: ?Discard>(
     Connection,
     SyncFilesystem,
     std.sys.Stdio,
+    std.sys.Clock,
     std.tasks.Tasks,
 } fails { SessionFailure } {
     let ready_session = handshake_or_release(move session, options, workers)?
@@ -2575,6 +2598,7 @@ pub fn Session.with_prepared_background_workers<T: ?Discard>(
     Connection,
     SyncFilesystem,
     std.sys.Stdio,
+    std.sys.Clock,
     std.tasks.Tasks,
 } fails { SessionFailure } {
     let _ = options
@@ -2593,6 +2617,7 @@ pub fn Session.with_prepared_background_workers_context<T: ?Discard, C: ?Discard
     Connection,
     SyncFilesystem,
     std.sys.Stdio,
+    std.sys.Clock,
     std.tasks.Tasks,
 } fails { SessionFailure } {
     let _ = options

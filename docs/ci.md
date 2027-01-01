@@ -39,6 +39,30 @@ or expected mount-table effect cannot be achieved; they do not silently return a
 pass. Privileged direct mounts need root or `CAP_SYS_ADMIN`, and non-root
 `AutoUnmount` with the `Owner` ACL needs `fusermount3` 3.15 or later.
 
+### Replay a Session fault campaign
+
+The mount-free suite runs the campaign with Blood's default seeds `0` through
+`7`. To run a particular seed and print its choice token:
+
+```sh
+BLOOD_NO_VERDICT_CACHE=1 blood test --engine native session_campaign_tests.blood \
+  -k 'strictly replays' --seed 40257 --show-output
+```
+
+Copy the `bt1_...` value from `replay=` in the output. On the same revision and
+configuration, pass it to the native test through `BFUSER_SESSION_REPLAY`:
+
+```sh
+BFUSER_SESSION_REPLAY='<bt1_... token>' BLOOD_NO_VERDICT_CACHE=1 \
+  blood test --engine native session_campaign_tests.blood \
+  -k 'strictly replays' --seed 0 --show-output
+```
+
+The token supplies the seed and choices. `--seed 0` selects one test case so the
+runner uses the token once. The test rejects out-of-range, missing, or unread
+choices. A failed campaign prints the seed, limits, and bounded trace of virtual
+time, wire IDs, routes, queued completions, and send outcomes.
+
 ## Live Linux workflow
 
 [`.github/workflows/live-linux.yml`](../.github/workflows/live-linux.yml) is the

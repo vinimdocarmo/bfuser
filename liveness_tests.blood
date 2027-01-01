@@ -155,160 +155,168 @@ priv layer LivenessFs(
 }
 
 test "Session.run wakes on a due EAGAIN interrupt retry without another request" {
-    let state = live_new_state(1)
-    defer std.sync.Shared.release_mutex(move state)
-    let held = std.sync.Shared.new_mutex(Vec.new_linear<Reply<bfuser.filesystem.EntryReply>>())
-    defer live_release_held(move held)
-    let link = MemoryConnection.new()
-    defer link.release()
-    link.hold_open(true)
-    link.end_after_timeouts(2)
-    link.push(live_init_frame(900))
-    link.push(live_lookup_frame(901, 1, 1000, [97]))
-    link.push(live_interrupt_frame(902, 1000, 901))
-    let session = Session.new_with_owner(70, 1000)
-    defer session.release()
-    let outcome = provide {
-        Connection.Memory(link.state()),
-        LivenessFs(state.share(), held),
-        std.sys.Stdio.Null,
-    } {
-        Session.run(session, live_options())?
+    provide { std.sys.Clock.Live } {
+        let state = live_new_state(1)
+        defer std.sync.Shared.release_mutex(move state)
+        let held = std.sync.Shared.new_mutex(Vec.new_linear<Reply<bfuser.filesystem.EntryReply>>())
+        defer live_release_held(move held)
+        let link = MemoryConnection.new()
+        defer link.release()
+        link.hold_open(true)
+        link.end_after_timeouts(2)
+        link.push(live_init_frame(900))
+        link.push(live_lookup_frame(901, 1, 1000, [97]))
+        link.push(live_interrupt_frame(902, 1000, 901))
+        let session = Session.new_with_owner(70, 1000)
+        defer session.release()
+        let outcome = provide {
+            Connection.Memory(link.state()),
+            LivenessFs(state.share(), held),
+            std.sys.Stdio.Null,
+        } {
+            Session.run(session, live_options())?
+        }
+        assert outcome.destroyed
+        assert Session.phase(session) == .Ended
+        let snapshot = live_snapshot(state)
+        assert snapshot.lookup_calls == 1
+        assert snapshot.interrupt_calls == 2
+        assert snapshot.destroy_calls == 1
+        let history = link.timeout_history()
+        assert history.len() == 2
+        assert history[0] > 0u64 && history[0] <= SESSION_REPLY_POLL_NS
+        assert history[1] == SESSION_REPLY_POLL_NS
+        assert link.sent_frames().len() == 1
     }
-    assert outcome.destroyed
-    assert Session.phase(session) == .Ended
-    let snapshot = live_snapshot(state)
-    assert snapshot.lookup_calls == 1
-    assert snapshot.interrupt_calls == 2
-    assert snapshot.destroy_calls == 1
-    let history = link.timeout_history()
-    assert history.len() == 2
-    assert history[0] > 0u64 && history[0] <= SESSION_REPLY_POLL_NS
-    assert history[1] == SESSION_REPLY_POLL_NS
-    assert link.sent_frames().len() == 1
 }
 @timeout(ms: 5000)
 test "Session.run flushes a deferred reply completed while waiting with no new request" {
-    let state = live_new_state(0)
-    defer std.sync.Shared.release_mutex(move state)
-    let held = std.sync.Shared.new_mutex(Vec.new_linear<Reply<bfuser.filesystem.EntryReply>>())
-    defer live_release_held(move held)
-    let link = MemoryConnection.new()
-    defer link.release()
-    link.hold_open(true)
-    link.push(live_init_frame(910))
-    link.push(live_lookup_frame(911, 1, 1000, [97]))
-    let shared_state = link.state()
-    defer std.sync.Shared.release_mutex(move shared_state)
-    let pause = std.sync.WaitFlag.new()
-    defer pause.close()
-    let session = Session.new_with_owner(71, 1000)
-    defer session.release()
-    let outcome = provide {
-        Connection.Memory(link.state()),
-        LivenessFs(state.share(), held),
-        std.sys.Stdio.Null,
-        std.tasks.PoolTasks,
-    } {
-        scope {
-            let worker = fork {
-                let worker_link = MemoryConnection.from_state(move shared_state.share())
-                while worker_link.timeout_calls() == 0u64 {
-                    let _ = pause.wait_timeout(200_000u64)
-                }
-                let deferred = loop {
-                    match live_take_held(held) {
-                        .Some(reply) => break reply,
-                        .None => {
-                            let _ = pause.wait_timeout(200_000u64)
-                        },
+    provide { std.sys.Clock.Live } {
+        let state = live_new_state(0)
+        defer std.sync.Shared.release_mutex(move state)
+        let held = std.sync.Shared.new_mutex(Vec.new_linear<Reply<bfuser.filesystem.EntryReply>>())
+        defer live_release_held(move held)
+        let link = MemoryConnection.new()
+        defer link.release()
+        link.hold_open(true)
+        link.push(live_init_frame(910))
+        link.push(live_lookup_frame(911, 1, 1000, [97]))
+        let shared_state = link.state()
+        defer std.sync.Shared.release_mutex(move shared_state)
+        let pause = std.sync.WaitFlag.new()
+        defer pause.close()
+        let session = Session.new_with_owner(71, 1000)
+        defer session.release()
+        let outcome = provide {
+            Connection.Memory(link.state()),
+            LivenessFs(state.share(), held),
+            std.sys.Stdio.Null,
+            std.tasks.PoolTasks,
+        } {
+            scope {
+                let worker = fork {
+                    let worker_link = MemoryConnection.from_state(move shared_state.share())
+                    while worker_link.timeout_calls() == 0u64 {
+                        let _ = pause.wait_timeout(200_000u64)
                     }
+                    let deferred = loop {
+                        match live_take_held(held) {
+                            .Some(reply) => break reply,
+                            .None => {
+                                let _ = pause.wait_timeout(200_000u64)
+                            },
+                        }
+                    }
+                    assert deferred.complete(live_entry(4))
+                    while worker_link.sent_count() < 2u64 {
+                        let _ = pause.wait_timeout(200_000u64)
+                    }
+                    worker_link.close()
+                    worker_link.release()
                 }
-                assert deferred.complete(live_entry(4))
-                while worker_link.sent_count() < 2u64 {
-                    let _ = pause.wait_timeout(200_000u64)
+                let run_result = try Session.run(session, live_options())
+                worker.join_ok()
+                match move run_result {
+                    .Ok(outcome) => outcome,
+                    .Err(error) => fail error.clone(),
                 }
-                worker_link.close()
-                worker_link.release()
-            }
-            let run_result = try Session.run(session, live_options())
-            worker.join_ok()
-            match move run_result {
-                .Ok(outcome) => outcome,
-                .Err(error) => fail error.clone(),
             }
         }
+        assert outcome.destroyed
+        assert Session.phase(session) == .Ended
+        assert link.timeout_calls() >= 1u64
+        let sent = link.sent_frames()
+        assert sent.len() == 2
+        assert sent[0].unique == live_id(910) && sent[0].error == 0
+        assert sent[1].unique == live_id(911) && sent[1].error == 0
+        let bytes = sent[1].to_bytes()
+        assert std.bytes.load_u64_le(bytes, 16) == 4u64
+        let snapshot = live_snapshot(state)
+        assert snapshot.interrupt_calls == 0
+        assert snapshot.destroy_calls == 1
     }
-    assert outcome.destroyed
-    assert Session.phase(session) == .Ended
-    assert link.timeout_calls() >= 1u64
-    let sent = link.sent_frames()
-    assert sent.len() == 2
-    assert sent[0].unique == live_id(910) && sent[0].error == 0
-    assert sent[1].unique == live_id(911) && sent[1].error == 0
-    let bytes = sent[1].to_bytes()
-    assert std.bytes.load_u64_le(bytes, 16) == 4u64
-    let snapshot = live_snapshot(state)
-    assert snapshot.interrupt_calls == 0
-    assert snapshot.destroy_calls == 1
 }
 
 test "post-INIT receive error still runs destroy and finish before returning" {
-    let state = live_new_state(0)
-    defer std.sync.Shared.release_mutex(move state)
-    let held = std.sync.Shared.new_mutex(Vec.new_linear<Reply<bfuser.filesystem.EntryReply>>())
-    defer live_release_held(move held)
-    let link = MemoryConnection.new()
-    defer link.release()
-    link.hold_open(true)
-    link.push(live_init_frame(920))
-    link.push(live_lookup_frame(921, 1, 1000, [97]))
-    link.fail_receive(bfuser.errno.Errno.ENXIO)
-    let session = Session.new_with_owner(72, 1000)
-    defer session.release()
-    let result: Result<SessionOutcome, SessionFailure> = provide {
-        Connection.Memory(link.state()),
-        LivenessFs(state.share(), held),
-        std.sys.Stdio.Null,
-    } {
-        try Session.run(session, live_options())
+    provide { std.sys.Clock.Live } {
+        let state = live_new_state(0)
+        defer std.sync.Shared.release_mutex(move state)
+        let held = std.sync.Shared.new_mutex(Vec.new_linear<Reply<bfuser.filesystem.EntryReply>>())
+        defer live_release_held(move held)
+        let link = MemoryConnection.new()
+        defer link.release()
+        link.hold_open(true)
+        link.push(live_init_frame(920))
+        link.push(live_lookup_frame(921, 1, 1000, [97]))
+        link.fail_receive(bfuser.errno.Errno.ENXIO)
+        let session = Session.new_with_owner(72, 1000)
+        defer session.release()
+        let result: Result<SessionOutcome, SessionFailure> = provide {
+            Connection.Memory(link.state()),
+            LivenessFs(state.share(), held),
+            std.sys.Stdio.Null,
+        } {
+            try Session.run(session, live_options())
+        }
+        let .Err(failure) = result else { assert false; return }
+        match failure {
+            .Connection(error) => assert error == bfuser.errno.Errno.ENXIO,
+            _ => assert false,
+        }
+        assert Session.phase(session) == .Ended
+        let snapshot = live_snapshot(state)
+        assert snapshot.lookup_calls == 1
+        assert snapshot.destroy_calls == 1
+        assert link.sent_frames().len() == 1
     }
-    let .Err(failure) = result else { assert false; return }
-    match failure {
-        .Connection(error) => assert error == bfuser.errno.Errno.ENXIO,
-        _ => assert false,
-    }
-    assert Session.phase(session) == .Ended
-    let snapshot = live_snapshot(state)
-    assert snapshot.lookup_calls == 1
-    assert snapshot.destroy_calls == 1
-    assert link.sent_frames().len() == 1
 }
 
 test "post-INIT malformed protocol frame still runs destroy and finish before returning" {
-    let state = live_new_state(0)
-    defer std.sync.Shared.release_mutex(move state)
-    let held = std.sync.Shared.new_mutex(Vec.new_linear<Reply<bfuser.filesystem.EntryReply>>())
-    defer live_release_held(move held)
-    let link = MemoryConnection.new()
-    defer link.release()
-    link.push(live_init_frame(930))
-    link.push([1, 2, 3])
-    let session = Session.new_with_owner(73, 1000)
-    defer session.release()
-    let result: Result<SessionOutcome, SessionFailure> = provide {
-        Connection.Memory(link.state()),
-        LivenessFs(state.share(), held),
-        std.sys.Stdio.Null,
-    } {
-        try Session.run(session, live_options())
+    provide { std.sys.Clock.Live } {
+        let state = live_new_state(0)
+        defer std.sync.Shared.release_mutex(move state)
+        let held = std.sync.Shared.new_mutex(Vec.new_linear<Reply<bfuser.filesystem.EntryReply>>())
+        defer live_release_held(move held)
+        let link = MemoryConnection.new()
+        defer link.release()
+        link.push(live_init_frame(930))
+        link.push([1, 2, 3])
+        let session = Session.new_with_owner(73, 1000)
+        defer session.release()
+        let result: Result<SessionOutcome, SessionFailure> = provide {
+            Connection.Memory(link.state()),
+            LivenessFs(state.share(), held),
+            std.sys.Stdio.Null,
+        } {
+            try Session.run(session, live_options())
+        }
+        let .Err(failure) = result else { assert false; return }
+        match failure {
+            .Protocol => (),
+            _ => assert false,
+        }
+        assert Session.phase(session) == .Ended
+        assert live_snapshot(state).destroy_calls == 1
+        assert link.sent_frames().len() == 1
     }
-    let .Err(failure) = result else { assert false; return }
-    match failure {
-        .Protocol => (),
-        _ => assert false,
-    }
-    assert Session.phase(session) == .Ended
-    assert live_snapshot(state).destroy_calls == 1
-    assert link.sent_frames().len() == 1
 }

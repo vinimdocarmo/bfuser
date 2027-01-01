@@ -1,0 +1,127 @@
+namespace bfuser.session
+
+// Virtual-clock serving test. Feed INIT, a deferred LOOKUP, and an INTERRUPT through
+// the scheduled Connection. The interrupt handler returns EAGAIN twice, so the test
+// observes both retry deadlines without new Requests, then checks the EINTR Reply,
+// teardown, and a repeated run with the same timing and wire outcome.
+
+priv const TIMED_LOOKUP_ID: u64 = 0x1_0000_0042
+
+@derive(Eq)
+priv struct TimedFilesystemState {
+    lookup_calls: u64 = 0,
+    interrupts: Vec<u64> = [],
+    destroy_calls: u64 = 0,
+}
+
+priv layer TimedFilesystem(
+    move observed: std.sync.Shared<std.sync.Mutex<TimedFilesystemState>>,
+    held: std.sync.Shared<std.sync.Mutex<Vec<Reply<bfuser.filesystem.EntryReply>>>>,
+): SyncFilesystem needs { std.sys.Clock } {
+    fn lookup(
+        req: bfuser.filesystem.RequestContext,
+        _parent: bfuser.values.INodeNo,
+        _name: [u8],
+        move reply: Reply<bfuser.filesystem.EntryReply>,
+    ) {
+        assert req.id.value == TIMED_LOOKUP_ID
+        std.sync.Shared.with_mutex(observed, { mut s => s.lookup_calls += 1u64 })
+        std.sync.Shared.with_mutex(held, { mut items => items.push_linear(move reply) })
+    }
+
+    fn interrupt(
+        _req: bfuser.filesystem.RequestContext,
+        target: bfuser.values.RequestId,
+    ) -> () fails { bfuser.errno.Errno } {
+        assert target.value == TIMED_LOOKUP_ID
+        let at_ns = std.sys.Clock.now()
+        let calls = std.sync.Shared.with_mutex(observed, { mut s =>
+            s.interrupts.push(at_ns)
+            s.interrupts.len()
+        })
+        if calls < 3u64 {
+            fail bfuser.errno.Errno.EAGAIN
+        }
+        let .Some(reply) = live_take_held(held) else { assert false; return }
+        assert reply.error(bfuser.errno.Errno.EINTR)
+    }
+
+    fn destroy() {
+        std.sync.Shared.with_mutex(observed, { mut s => s.destroy_calls += 1u64 })
+    }
+}
+
+@derive(Eq)
+priv struct TimedSessionObservation {
+    filesystem: TimedFilesystemState,
+    timeouts: Vec<u64>,
+    sent: Vec<ScheduledSend>,
+}
+
+priv fn run_interrupt_schedule() -> TimedSessionObservation needs {
+    std.sys.Clock,
+    std.sys.Clock.TestControl,
+} fails { SessionFailure } {
+    std.sys.Clock.TestControl.reset()
+    let clock = std.sync.Shared.new_mutex(ScheduledConnectionState {
+        frames: [
+            ScheduledFrame { at_ns: 10, bytes: live_init_frame(900) },
+            ScheduledFrame {
+                at_ns: 20,
+                bytes: live_lookup_frame(TIMED_LOOKUP_ID, 1, 1000, [97]),
+            },
+            ScheduledFrame {
+                at_ns: 30,
+                bytes: live_interrupt_frame(902, 1000, TIMED_LOOKUP_ID),
+            },
+        ],
+        close_at_ns: 30_000_030,
+    })
+    defer std.sync.Shared.release_mutex(move clock)
+    let observed = std.sync.Shared.new_mutex(TimedFilesystemState {})
+    defer std.sync.Shared.release_mutex(move observed)
+    let held = std.sync.Shared.new_mutex(Vec.new_linear<Reply<bfuser.filesystem.EntryReply>>())
+    defer live_release_held(move held)
+    let session = Session.new_with_owner(70, 1000)
+    defer session.release()
+    let outcome = provide {
+        ScheduledConnection(clock.share()),
+        TimedFilesystem(observed.share(), held),
+        std.sys.Stdio.Null,
+    } {
+        Session.run(session, live_options())?
+    }
+    assert outcome.negotiated.is_some()
+    assert outcome.destroyed
+    assert Session.phase(session) == .Ended
+    let filesystem = std.sync.Shared.with_mutex(observed, { mut s =>
+        TimedFilesystemState {
+            lookup_calls: s.lookup_calls,
+            interrupts: std.mem.take(mut s.interrupts),
+            destroy_calls: s.destroy_calls,
+        }
+    })
+    let (timeouts, sent) = std.sync.Shared.with_mutex(clock, { mut s =>
+        (std.mem.take(mut s.timeouts), std.mem.take(mut s.sent))
+    })
+    TimedSessionObservation { filesystem, timeouts, sent }
+}
+
+@timeout(ms: 5000)
+test "Session serving retries at virtual receive deadlines without another Request" {
+    provide { std.sys.Clock.Test } {
+        let observed = run_interrupt_schedule()?
+        assert observed.filesystem.lookup_calls == 1
+        assert observed.filesystem.interrupts == [30, 10_000_030, 30_000_030]
+        assert observed.timeouts == [10_000_030, 20_000_030, 30_000_030]
+        assert observed.filesystem.destroy_calls == 1
+        assert observed.sent.len() == 2
+        assert observed.sent[0].at_ns == 10
+        assert std.bytes.load_u64_le(observed.sent[0].bytes, 8) == 900
+        assert std.bytes.load_u32_le(observed.sent[0].bytes, 4) == 0
+        let reply = observed.sent[1]
+        assert reply.at_ns == 30_000_030
+        assert reply.bytes == [16, 0, 0, 0, 252, 255, 255, 255, 0x42, 0, 0, 0, 1, 0, 0, 0]
+        assert run_interrupt_schedule()? == observed
+    }
+}

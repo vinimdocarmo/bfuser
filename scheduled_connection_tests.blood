@@ -1,0 +1,130 @@
+namespace bfuser.session
+
+// Scripted Session Connection shared with the provided Clock. Receives advance the
+// virtual clock to the next arrival or deadline without host waits. At a tie, the
+// timeout runs first and leaves the arrival available for the next receive.
+
+@derive(Copy)
+priv enum ScheduledDelivery {
+    Request,
+    // Let the Session take another serve turn without delivering a wire frame.
+    Wake,
+}
+
+priv struct ScheduledFrame {
+    at_ns: u64,
+    bytes: Vec<u8> = [],
+    delivery: ScheduledDelivery = .Request,
+}
+
+@derive(Eq)
+priv struct ScheduledSend {
+    at_ns: u64,
+    route: u64,
+    bytes: Vec<u8>,
+}
+
+priv struct ScheduledConnectionState {
+    next_frame: u64 = 0,
+    frames: Vec<ScheduledFrame>,
+    close_at_ns: u64,
+    timeouts: Vec<u64> = [],
+    sent: Vec<ScheduledSend> = [],
+}
+
+// Arrivals are ordered by time, before or at close_at_ns. A tie goes to the
+// timeout; the arrival (or EOF) remains available for the next receive.
+priv fn scheduled_receive(
+    state: std.sync.Shared<std.sync.Mutex<ScheduledConnectionState>>,
+    timeout_ns: Option<u64>,
+    mut buffer: Vec<u8>,
+) -> ReceiveIntoResult needs { std.sys.Clock, std.sys.Clock.TestControl } fails { bfuser.errno.Errno } {
+    let result: Result<ReceiveIntoResult, bfuser.errno.Errno> =
+        std.sync.Shared.with_mutex(state, { mut s =>
+            try {
+                let now_ns = std.sys.Clock.now()
+                let at_end = s.next_frame == s.frames.len()
+                if at_end {
+                    assert s.close_at_ns >= now_ns
+                    if s.frames.len() > 0u64 {
+                        assert s.frames[s.frames.len() - 1u64].at_ns <= s.close_at_ns
+                    }
+                } else {
+                    assert s.frames[s.next_frame].at_ns <= s.close_at_ns
+                    if s.next_frame > 0u64 {
+                        assert s.frames[s.next_frame - 1u64].at_ns <= s.frames[s.next_frame].at_ns
+                    }
+                }
+                let arrival = if at_end { s.close_at_ns } else { s.frames[s.next_frame].at_ns }
+                assert arrival >= now_ns
+                if timeout_ns is .Some(wait) {
+                    if wait <= arrival - now_ns {
+                        std.sys.Clock.TestControl.advance(std.time.Duration { ns: wait.to_i64() })
+                        s.timeouts.push(std.sys.Clock.now())
+                        return .Ok(.Timeout)
+                    }
+                }
+                let delta = arrival - now_ns
+                std.sys.Clock.TestControl.advance(std.time.Duration { ns: delta.to_i64() })
+                if at_end {
+                    return .Ok(.EndOfStream)
+                }
+                let index = s.next_frame
+                if s.frames[index].delivery is .Wake {
+                    s.next_frame += 1u64
+                    return .Ok(.Timeout)
+                }
+                let length = copy_request_into(mut buffer, s.frames[index].bytes.view_of())?
+                s.next_frame += 1u64
+                .Request(length)
+            }
+        })
+    result?
+}
+
+priv layer ScheduledConnection(
+    move state: std.sync.Shared<std.sync.Mutex<ScheduledConnectionState>>,
+): Connection needs { std.sys.Clock, std.sys.Clock.TestControl } {
+    fn receive_into(mut buffer: Vec<u8>) -> ReceiveIntoResult fails { bfuser.errno.Errno } {
+        scheduled_receive(state, .None, mut buffer)?
+    }
+
+    fn receive_timeout_into(
+        timeout_ns: u64,
+        mut buffer: Vec<u8>,
+    ) -> ReceiveIntoResult fails { bfuser.errno.Errno } {
+        scheduled_receive(state, .Some(timeout_ns), mut buffer)?
+    }
+
+    fn send_encoded(route: u64, frame: bfuser.protocol.EncodedFrame) {
+        std.sync.Shared.with_mutex(state, { mut s =>
+            s.sent.push(ScheduledSend {
+                at_ns: std.sys.Clock.now(),
+                route,
+                bytes: frame.to_bytes(),
+            })
+        })
+    }
+}
+
+test "scheduled Connection delivers an early frame and times out before a tied frame" {
+    let clock = std.sync.Shared.new_mutex(ScheduledConnectionState {
+        frames: [
+            ScheduledFrame { at_ns: 10, bytes: [1, 2] },
+            ScheduledFrame { at_ns: 20, bytes: [3] },
+        ],
+        close_at_ns: 30,
+    })
+    defer std.sync.Shared.release_mutex(move clock)
+    let buffer = Vec.with_capacity<u8>(2)
+    provide { std.sys.Clock.Test, ScheduledConnection(clock.share()) } {
+        assert Connection.receive_timeout_into(15, mut buffer)? == .Request(2)
+        assert buffer == [1, 2]
+        assert std.sys.Clock.now() == 10
+        assert Connection.receive_timeout_into(10, mut buffer)? == .Timeout
+        assert std.sys.Clock.now() == 20
+        assert Connection.receive_into(mut buffer)? == .Request(1)
+        assert buffer == [3]
+        assert std.sys.Clock.now() == 20
+    }
+}

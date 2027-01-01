@@ -52,6 +52,14 @@ session's reusable request buffer and sends borrowed encoded parts. Request deco
 the setxattr extension flags and non-wide `copy_file_range` length so dispatch can apply
 the upstream `ENOTSUP` and 32-bit-count policies.
 
+`Session` serving reads monotonic time through the `std.sys.Clock` capability; `Session.run`
+and the background serving APIs require `std.sys.Clock` in `needs`. Callers provide
+`std.sys.Clock.Live` for host time or `std.sys.Clock.Test` for virtual time, using
+`std.sys.Clock.TestControl` to advance or reset it. Timed Linux reads in `LinuxConnection`,
+`Connection.Linux`, and `Connection.LinuxWorkerPool`, plus the Linux mount and serve
+entrypoints, require `std.sys.Clock` as well; `Kernel` no longer carries a monotonic clock
+method.
+
 For manually driven sessions, `Session.handshake_frame` returns `.Ready` when the final
 INIT reply is queued. `Session.flush_replies` sends it and transitions the session to
 Serving. The built-in serve loops send `EAGAIN` when a request that needs a reply cannot
@@ -343,10 +351,10 @@ helper. A failed unmount keeps the owner attached for retry.
 
 A separate GNU/Linux consumer fetches `bfuser` with `allow_ffi: true` and grants
 the capabilities its call path reaches: `.Fs`, `.Env`, and `.Process` for
-`MountHelperHost.Live` (plus `.Stdio` or other capabilities its own entry
-uses). If the consumer root-provides `std.os.Libc` as below, it also declares
-an empty `ffi: Ffi {}` in its own package manifest. The production root wiring
-is:
+`MountHelperHost.Live`, plus `.Stdio` and `.Clock` for session serving (and any
+other capabilities its own entry uses). If the consumer root-provides
+`std.os.Libc` as below, it also declares an empty `ffi: Ffi {}` in its own
+package manifest. The production root wiring is:
 
 ```blood
 provide {

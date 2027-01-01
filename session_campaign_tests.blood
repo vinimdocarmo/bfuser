@@ -1,0 +1,536 @@
+namespace bfuser.session
+
+// Seeded Session fault campaign over the virtual serving driver. Each plan records
+// its expected callbacks, queued outcomes, transport attempts, and wire sends against
+// full IDs and routes. A token replays the choices; after faults stop, held Replies
+// drain before a fixed simulated deadline.
+
+priv const CAMPAIGN_INIT: u64 = 10
+priv const CAMPAIGN_DRAIN_LOOKUP: u64 = 0x1_0000_0042
+priv const CAMPAIGN_SECOND_DRAIN_LOOKUP: u64 = 0x1_0000_0043
+priv const CAMPAIGN_FAULT_LOOKUP: u64 = 0x8000_0001_0000_0042
+priv const CAMPAIGN_FORGET: u64 = 11
+priv const CAMPAIGN_INTERRUPT: u64 = 12
+priv const CAMPAIGN_DRAIN_NS: u64 = 100
+priv const CAMPAIGN_RECEIVES_MAX: u64 = 32
+priv const CAMPAIGN_TRACE_MAX: u64 = 64
+priv const CAMPAIGN_TAPE_NAME: str = "session-fault-campaign-v1"
+
+@derive(Copy, Show)
+priv enum CampaignCompletion {
+    BeforeRetry,
+    AtRetry,
+    AfterRetry,
+    InRetry,
+}
+
+@derive(Copy, Eq, Show)
+priv enum CampaignWake {
+    CompleteFaultReply,
+    BeginDrain,
+    CompleteDrainReply,
+}
+
+@derive(Copy)
+priv enum CampaignDelivery {
+    Init,
+    Lookup(u64),
+    Forget,
+    Interrupt,
+    Wake(CampaignWake),
+}
+
+@derive(Copy)
+priv struct CampaignInput {
+    at_ns: u64,
+    delivery: CampaignDelivery,
+}
+
+priv fn campaign_frame(input: CampaignInput) -> ScheduledFrame {
+    let bytes = match input.delivery {
+        .Init => sim_init_frame(CAMPAIGN_INIT, sim_init_offered(true).bits),
+        .Lookup(id) => sim_lookup_frame(id, 1, [120]),
+        .Forget => sim_forget_frame(CAMPAIGN_FORGET, 2, 1),
+        .Interrupt => sim_interrupt_frame(CAMPAIGN_INTERRUPT, CAMPAIGN_FAULT_LOOKUP),
+        .Wake(_) => return ScheduledFrame { at_ns: input.at_ns, delivery: .Wake },
+    }
+    ScheduledFrame { at_ns: input.at_ns, bytes }
+}
+
+@derive(Copy, Eq, Show)
+priv enum CampaignSendOutcome {
+    Interrupted,
+    Cancelled,
+    Accepted,
+}
+
+@derive(Copy, Eq, Show)
+priv enum CampaignEvent {
+    Received(u64),
+    Wake(CampaignWake),
+    Held(u64),
+    Forgot(u64),
+    Interrupt { id: u64, target: u64, again: bool },
+    Queued { id: u64, reply_error: i32, queued: bool },
+    Send { id: u64, route: u64, reply_error: i32, outcome: CampaignSendOutcome },
+    BadFrame,
+    Closed,
+    Destroyed,
+    ReceiveBudgetExhausted,
+}
+
+@derive(Copy, Eq, Show)
+priv struct CampaignObservation {
+    at_ns: u64,
+    event: CampaignEvent,
+}
+
+priv struct CampaignPlan {
+    inputs: Vec<CampaignInput> = [],
+    expected: Vec<CampaignObservation> = [],
+    complete_in_retry: bool,
+    cancel_send: bool,
+    send_faults_from_ns: u64,
+    drain_at_ns: u64,
+}
+
+priv fn CampaignPlan.expect(mut plan: CampaignPlan, at_ns: u64, event: CampaignEvent) {
+    plan.expected.push(CampaignObservation { at_ns, event })
+}
+
+priv fn CampaignPlan.receive(
+    mut plan: CampaignPlan,
+    at_ns: u64,
+    delivery: CampaignDelivery,
+    effects: [CampaignEvent],
+) {
+    plan.inputs.push(CampaignInput { at_ns, delivery })
+    let arrival: CampaignEvent = match delivery {
+        .Init => .Received(CAMPAIGN_INIT),
+        .Lookup(id) => .Received(id),
+        .Forget => .Received(CAMPAIGN_FORGET),
+        .Interrupt => .Received(CAMPAIGN_INTERRUPT),
+        .Wake(wake) => .Wake(wake),
+    }
+    plan.expect(at_ns, arrival)
+    for event in effects {
+        plan.expect(at_ns, event)
+    }
+}
+
+priv fn campaign_limits() -> bfuser.filesystem.SessionLimits {
+    bfuser.filesystem.SessionLimits {
+        request_bytes_max: 4096,
+        in_flight_requests_max: 3,
+        deferred_replies_max: 3,
+        parked_interrupts_max: 2,
+        worker_count_max: 1,
+        ..bfuser.filesystem.SessionLimits.default()
+    }
+}
+
+priv fn campaign_plan(completion: CampaignCompletion, offset_ns: u64, cancel: bool) -> CampaignPlan {
+    let interrupt_at = 100u64 + offset_ns
+    let retry_at = interrupt_at + INTERRUPT_AGAIN_FIRST_NS
+    let fault_reply_at = match completion {
+        .BeforeRetry => retry_at - 1u64,
+        .AfterRetry => retry_at + 1u64,
+        .AtRetry | .InRetry => retry_at,
+    }
+    let drain_at = interrupt_at + 4u64 * INTERRUPT_AGAIN_FIRST_NS
+    let close_at = drain_at + CAMPAIGN_DRAIN_NS
+    let route = std.tasks.job_id()
+    let fault_error = -bfuser.errno.Errno.EINTR.code()
+    let plan = CampaignPlan {
+        complete_in_retry: completion is .InRetry,
+        cancel_send: cancel, send_faults_from_ns: fault_reply_at, drain_at_ns: drain_at,
+    }
+
+    // Each input has an independent ledger of the effects allowed before the next input.
+    plan.receive(10, .Init, [.Send { id: CAMPAIGN_INIT, route, reply_error: 0, outcome: .Accepted }])
+    plan.receive(20, .Lookup(CAMPAIGN_DRAIN_LOOKUP), [.Held(CAMPAIGN_DRAIN_LOOKUP)])
+    plan.receive(21, .Lookup(CAMPAIGN_SECOND_DRAIN_LOOKUP), [.Held(CAMPAIGN_SECOND_DRAIN_LOOKUP)])
+    plan.receive(30, .Lookup(CAMPAIGN_FAULT_LOOKUP), [.Held(CAMPAIGN_FAULT_LOOKUP)])
+    plan.receive(40, .Forget, [.Forgot(CAMPAIGN_FORGET)])
+    plan.receive(interrupt_at, .Interrupt, [.Interrupt {
+        id: CAMPAIGN_INTERRUPT, target: CAMPAIGN_FAULT_LOOKUP, again: true,
+    }])
+    if !(completion is .BeforeRetry) {
+        plan.expect(retry_at, .Interrupt {
+            id: CAMPAIGN_INTERRUPT, target: CAMPAIGN_FAULT_LOOKUP, again: completion is .InRetry,
+        })
+    }
+    let fault_effects: [CampaignEvent; 3] = [
+        .Queued { id: CAMPAIGN_FAULT_LOOKUP, reply_error: fault_error, queued: true },
+        .Send { id: CAMPAIGN_FAULT_LOOKUP, route, reply_error: fault_error, outcome: .Interrupted },
+        .Send {
+            id: CAMPAIGN_FAULT_LOOKUP, route, reply_error: fault_error,
+            outcome: if cancel { .Cancelled } else { .Accepted },
+        },
+    ]
+    if completion is .InRetry {
+        for event in fault_effects {
+            plan.expect(fault_reply_at, event)
+        }
+    } else {
+        plan.receive(fault_reply_at, .Wake(.CompleteFaultReply), fault_effects)
+    }
+    plan.receive(drain_at, .Wake(.BeginDrain), [])
+    let releases: [(u64, u64); 2] = [
+        (drain_at + 1u64, CAMPAIGN_SECOND_DRAIN_LOOKUP),
+        (drain_at + CAMPAIGN_DRAIN_NS / 2u64, CAMPAIGN_DRAIN_LOOKUP),
+    ]
+    for (at_ns, id) in releases {
+        plan.receive(at_ns, .Wake(.CompleteDrainReply), [
+            .Queued { id, reply_error: 0, queued: true },
+            .Send { id, route, reply_error: 0, outcome: .Accepted },
+        ])
+    }
+    plan.expect(close_at, .Closed)
+    plan.expect(close_at, .Destroyed)
+    plan
+}
+
+priv struct CampaignState {
+    expected: Vec<CampaignObservation>,
+    trace: Vec<CampaignObservation> = [],
+    mismatch: Option<str> = .None,
+    receive_calls: u64 = 0,
+    interrupt_calls: u64 = 0,
+    fault_send_attempts: u64 = 0,
+    draining: bool = false,
+    finished_at_ns: u64 = 0,
+}
+
+priv fn campaign_record(
+    observed: std.sync.Shared<std.sync.Mutex<CampaignState>>,
+    at_ns: u64,
+    event: CampaignEvent,
+) {
+    let actual = CampaignObservation { at_ns, event }
+    std.sync.Shared.with_mutex(observed, { mut s =>
+        let index = s.trace.len()
+        if s.mismatch.is_none() {
+            if s.expected.get_view(index) is .Some(want) {
+                if actual != want {
+                    s.mismatch = .Some("event $index expected ${std.text.show(want)}; saw ${std.text.show(actual)}")
+                }
+            } else {
+                s.mismatch = .Some("unexpected event $index: ${std.text.show(actual)}")
+            }
+        }
+        if index < CAMPAIGN_TRACE_MAX {
+            s.trace.push(actual)
+        }
+    })
+}
+
+priv fn campaign_complete(
+    observed: std.sync.Shared<std.sync.Mutex<CampaignState>>,
+    held: std.sync.Shared<std.sync.Mutex<Vec<Reply<bfuser.filesystem.EntryReply>>>>,
+    at_ns: u64,
+    interrupted: bool,
+) {
+    let .Some(reply) = sim_take_held(held) else {
+        return
+    }
+    let id = reply.id().value
+    let errno = bfuser.errno.Errno.EINTR
+    let queued = if interrupted { reply.error(errno) } else { reply.complete(sim_entry(2)) }
+    campaign_record(observed, at_ns, .Queued {
+        id, reply_error: if interrupted { -errno.code() } else { 0 }, queued,
+    })
+}
+
+priv fn campaign_receive(
+    clock: std.sync.Shared<std.sync.Mutex<ScheduledConnectionState>>,
+    observed: std.sync.Shared<std.sync.Mutex<CampaignState>>,
+    held: std.sync.Shared<std.sync.Mutex<Vec<Reply<bfuser.filesystem.EntryReply>>>>,
+    inputs: Vec<CampaignInput>,
+    timeout_ns: Option<u64>,
+    mut buffer: Vec<u8>,
+) -> ReceiveIntoResult needs { std.sys.Clock, std.sys.Clock.TestControl }
+    fails { bfuser.errno.Errno } {
+    let within_budget = std.sync.Shared.with_mutex(observed, { mut s =>
+        s.receive_calls += 1u64
+        s.receive_calls <= CAMPAIGN_RECEIVES_MAX
+    })
+    if !within_budget {
+        campaign_record(observed, std.sys.Clock.now(), .ReceiveBudgetExhausted)
+        fail bfuser.errno.Errno.EIO
+    }
+    let before = std.sync.Shared.with_mutex(clock, { s => s.next_frame })
+    let result = scheduled_receive(clock, timeout_ns, mut buffer)?
+    let at_ns = std.sys.Clock.now()
+    let consumed = std.sync.Shared.with_mutex(clock, { s => s.next_frame != before })
+    match result {
+        .Request(_) => campaign_record(observed, at_ns, .Received(std.bytes.load_u64_le(buffer, 8))),
+        .Timeout if consumed => {
+            let .Wake(wake) = inputs[before].delivery else { fail bfuser.errno.Errno.EIO }
+            campaign_record(observed, at_ns, .Wake(wake))
+            match wake {
+                .BeginDrain => std.sync.Shared.with_mutex(observed, { mut s => s.draining = true }),
+                .CompleteFaultReply => campaign_complete(observed, held, at_ns, true),
+                .CompleteDrainReply => campaign_complete(observed, held, at_ns, false),
+            }
+        },
+        .EndOfStream => campaign_record(observed, at_ns, .Closed),
+        _ => (),
+    }
+    result
+}
+
+priv layer CampaignConnection(
+    clock: std.sync.Shared<std.sync.Mutex<ScheduledConnectionState>>,
+    observed: std.sync.Shared<std.sync.Mutex<CampaignState>>,
+    held: std.sync.Shared<std.sync.Mutex<Vec<Reply<bfuser.filesystem.EntryReply>>>>,
+    plan: CampaignPlan,
+): Connection needs { std.sys.Clock, std.sys.Clock.TestControl } {
+    fn receive_into(mut buffer: Vec<u8>) -> ReceiveIntoResult fails { bfuser.errno.Errno } {
+        campaign_receive(clock, observed, held, plan.inputs, .None, mut buffer)?
+    }
+
+    fn receive_timeout_into(timeout_ns: u64, mut buffer: Vec<u8>) -> ReceiveIntoResult fails { bfuser.errno.Errno } {
+        campaign_receive(clock, observed, held, plan.inputs, .Some(timeout_ns), mut buffer)?
+    }
+
+    fn send_encoded(route: u64, frame: bfuser.protocol.EncodedFrame) fails { bfuser.errno.Errno } {
+        let at_ns = std.sys.Clock.now()
+        let outcome: CampaignSendOutcome = std.sync.Shared.with_mutex(observed, { mut s =>
+            if s.draining || at_ns < plan.send_faults_from_ns {
+                return .Accepted
+            }
+            s.fault_send_attempts += 1u64
+            if s.fault_send_attempts == 1u64 {
+                .Interrupted
+            } else if plan.cancel_send {
+                .Cancelled
+            } else {
+                .Accepted
+            }
+        })
+        let bytes = frame.to_bytes()
+        if bytes.len() < 16u64 {
+            campaign_record(observed, at_ns, .BadFrame)
+            fail bfuser.errno.Errno.EIO
+        }
+        campaign_record(observed, at_ns, .Send {
+            id: std.bytes.load_u64_le(bytes, 8), route,
+            reply_error: std.bytes.load_i32_le(bytes, 4), outcome,
+        })
+        match outcome {
+            .Interrupted => fail bfuser.errno.Errno.EINTR,
+            .Cancelled => fail bfuser.errno.Errno.ENOENT,
+            .Accepted => (),
+        }
+    }
+}
+
+priv layer CampaignFilesystem(
+    observed: std.sync.Shared<std.sync.Mutex<CampaignState>>,
+    held: std.sync.Shared<std.sync.Mutex<Vec<Reply<bfuser.filesystem.EntryReply>>>>,
+    complete_in_retry: bool,
+): SyncFilesystem needs { std.sys.Clock } {
+    fn lookup(
+        req: bfuser.filesystem.RequestContext,
+        _parent: bfuser.values.INodeNo,
+        _name: [u8],
+        move reply: Reply<bfuser.filesystem.EntryReply>,
+    ) {
+        campaign_record(observed, std.sys.Clock.now(), .Held(req.id.value))
+        std.sync.Shared.with_mutex(held, { mut items => items.push_linear(move reply) })
+    }
+
+    fn interrupt(
+        req: bfuser.filesystem.RequestContext,
+        target: bfuser.values.RequestId,
+    ) -> () fails { bfuser.errno.Errno } {
+        let (call, draining) = std.sync.Shared.with_mutex(observed, { mut s =>
+            s.interrupt_calls += 1u64
+            (s.interrupt_calls, s.draining)
+        })
+        let at_ns = std.sys.Clock.now()
+        let complete = !draining && call == 2u64 && complete_in_retry
+        let again = !draining && (call == 1u64 || complete)
+        campaign_record(observed, at_ns, .Interrupt { id: req.id.value, target: target.value, again })
+        if complete {
+            // Return EAGAIN with a Reply already queued. The post-poll flush
+            // must send it and retire the new retry before its deadline.
+            campaign_complete(observed, held, at_ns, true)
+        }
+        if again {
+            fail bfuser.errno.Errno.EAGAIN
+        }
+    }
+
+    fn forget(req: bfuser.filesystem.RequestContext, _node: bfuser.filesystem.Forget) {
+        campaign_record(observed, std.sys.Clock.now(), .Forgot(req.id.value))
+    }
+
+    fn destroy() {
+        campaign_record(observed, std.sys.Clock.now(), .Destroyed)
+    }
+}
+
+@derive(Eq)
+priv struct CampaignRun {
+    trace: Vec<CampaignObservation>,
+    timeouts: Vec<u64>,
+    mismatch: Option<str>,
+    outcome: Option<SessionOutcome>,
+    ended: bool,
+    held: u64,
+    at_ns: u64,
+    deadline_ns: u64,
+}
+
+priv fn campaign_run(plan: CampaignPlan) -> CampaignRun needs {
+    std.sys.Clock,
+    std.sys.Clock.TestControl,
+} fails { bfuser.filesystem.SessionLimitsError } {
+    std.sys.Clock.TestControl.reset()
+    let close_at_ns = plan.drain_at_ns + CAMPAIGN_DRAIN_NS
+    let frames = Vec.with_capacity(plan.inputs.len())
+    for input in plan.inputs {
+        frames.push(campaign_frame(input))
+    }
+    let clock = std.sync.Shared.new_mutex(ScheduledConnectionState { frames, close_at_ns })
+    defer std.sync.Shared.release_mutex(move clock)
+    let observed = std.sync.Shared.new_mutex(CampaignState { expected: plan.expected.clone() })
+    defer std.sync.Shared.release_mutex(move observed)
+    let held = sim_held_new()
+    defer sim_held_release(move held)
+    let session = Session.new_with_owner_limits(CAMPAIGN_INIT, 1000, campaign_limits())?
+    defer session.release()
+    let result: Result<SessionOutcome, SessionFailure> = try {
+        provide {
+            CampaignConnection(clock, observed, held, plan),
+            CampaignFilesystem(observed, held, plan.complete_in_retry),
+            std.sys.Stdio.Null,
+        } {
+            let outcome = Session.run(session, sim_options())?
+            std.sync.Shared.with_mutex(observed, { mut s =>
+                s.finished_at_ns = std.sys.Clock.now()
+            })
+            outcome
+        }
+    }
+    let (trace, mismatch, at_ns) = std.sync.Shared.with_mutex(observed, { mut s =>
+        let mismatch: Option<str> = if s.mismatch.is_none() && s.trace.len() < s.expected.len() {
+            let missing = s.expected[s.trace.len()]
+            .Some("first missing event: ${std.text.show(missing)}")
+        } else {
+            std.mem.take(mut s.mismatch)
+        }
+        (std.mem.take(mut s.trace), mismatch, s.finished_at_ns)
+    })
+    let timeouts = std.sync.Shared.with_mutex(clock, { mut s => std.mem.take(mut s.timeouts) })
+    CampaignRun {
+        trace, timeouts, mismatch, outcome: result.ok(), ended: Session.phase(session) is .Ended,
+        held: sim_held_count(held), at_ns, deadline_ns: close_at_ns,
+    }
+}
+
+priv fn campaign_diagnostics(run: CampaignRun, label: str) -> str {
+    let mismatch = run.mismatch ?? "none"
+    let message = "$label\nlimits=${std.text.show(campaign_limits())}\n"
+    message.push("receive_limit=$CAMPAIGN_RECEIVES_MAX trace_limit=$CAMPAIGN_TRACE_MAX drain_budget_ns=$CAMPAIGN_DRAIN_NS\n")
+    let returned = run.outcome.is_some()
+    message.push("at_ns=${run.at_ns} deadline_ns=${run.deadline_ns} held=${run.held} ended=${run.ended} returned=$returned\n")
+    if run.at_ns >= run.deadline_ns && run.held > 0u64 {
+        message.push("drain budget exhausted with held Replies\n")
+    }
+    message.push("mismatch=$mismatch\ntimeouts_ns=${std.text.show(run.timeouts)}\n")
+    for event in run.trace {
+        message.push("${std.text.show(event)}\n")
+    }
+    message
+}
+
+priv fn campaign_assert(run: CampaignRun, label: str) needs { std.r#test.Asserts } {
+    let completed = if run.outcome is .Some(outcome) {
+        outcome.destroyed && outcome.negotiated.is_some() && outcome.session_id == CAMPAIGN_INIT
+    } else {
+        false
+    }
+    if run.mismatch.is_some() || !completed || !run.ended || run.held != 0u64 || run.at_ns > run.deadline_ns {
+        std.r#test.fail_msg(campaign_diagnostics(run, label))
+    }
+}
+
+priv fn campaign_draw(mut tape: std.Tape) -> CampaignPlan {
+    let completions: [CampaignCompletion; 4] = [.BeforeRetry, .AtRetry, .AfterRetry, .InRetry]
+    let completion = completions[tape.pick(completions.len())]
+    let offset_ns = tape.pick(32)
+    let cancel = tape.bool()
+    campaign_plan(completion, offset_ns, cancel)
+}
+
+priv fn campaign_replay(token: str) -> CampaignRun needs {
+    std.r#test.Asserts,
+    std.sys.Clock,
+    std.sys.Clock.TestControl,
+} fails {
+    std.Malformed,
+    std.Overflow,
+    bfuser.filesystem.SessionLimitsError,
+} {
+    let saved = std.tape.decode_token(token)?
+    if saved.suite != CAMPAIGN_TAPE_NAME {
+        std.r#test.fail_msg("Expected a $CAMPAIGN_TAPE_NAME token; got ${saved.suite}")
+    }
+    let tape = std.Tape.replaying_strict(saved.draws)
+    let plan = campaign_draw(mut tape)
+    if std.tape.check_exact(tape) is .Some(drift) {
+        std.r#test.fail_msg("seed=${saved.seed} replay=$token\n$drift")
+    }
+    let run = campaign_run(plan)?
+    campaign_assert(run, "seed=${saved.seed} replay=$token")
+    run
+}
+
+@timeout(ms: 5000)
+test "Session fault campaign drains held Replies after faults stop" {
+    provide { std.sys.Clock.Test } {
+        let plan = campaign_plan(.InRetry, 0, true)
+        let run = campaign_run(plan)?
+        campaign_assert(run, "focused drain")
+        let drained = 0u64
+        for row in run.trace {
+            if row.at_ns > plan.drain_at_ns && row.at_ns < run.deadline_ns {
+                if row.event is .Send { outcome: .Accepted, .. } {
+                    drained += 1u64
+                }
+            }
+        }
+        if drained != 2u64 {
+            std.r#test.fail_msg(campaign_diagnostics(run, "expected two held Replies before the drain deadline"))
+        }
+    }
+}
+
+@timeout(ms: 5000)
+test "Session fault campaign strictly replays its native choices" (seed: u64) {
+    let saved = provide { std.sys.SystemEnv } {
+        std.sys.Env.var("BFUSER_SESSION_REPLAY")
+    }
+    provide { std.sys.Clock.Test } {
+        if saved is .Some(token) {
+            let _ = campaign_replay(token)?
+        } else {
+            let tape = std.tape.fresh(seed)
+            let plan = campaign_draw(mut tape)
+            let token = std.tape.replay_token(CAMPAIGN_TAPE_NAME, seed, tape.used_draws())
+            let label = "seed=$seed replay=$token"
+            let recorded = campaign_run(plan)?
+            campaign_assert(recorded, label)
+            let replayed = campaign_replay(token)?
+            if recorded != replayed {
+                std.r#test.fail_msg("replay changed the trace or terminal outcome\n${campaign_diagnostics(recorded, label)}\n${campaign_diagnostics(replayed, label)}")
+            }
+            provide { std.sys.SystemStdio } {
+                std.sys.Stdio.eprintln(label)
+            }
+        }
+    }
+}

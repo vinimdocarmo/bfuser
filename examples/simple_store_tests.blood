@@ -1379,6 +1379,247 @@ test "persistent simple store replays bounded log records across remounts" {
     }
 }
 
+priv const APPEND_CUT_DIR: str = "/append-cut"
+priv const APPEND_CUT_SNAPSHOT: str = "/append-cut/simple-state.json"
+priv const APPEND_CUT_LOG: str = "/append-cut/simple-state.log"
+priv const APPEND_CUT_CONTENT: str = "/append-cut/contents/2"
+
+priv struct AppendFixture {
+    snapshot: Vec<u8>,
+    log: Vec<u8>,
+    content: Vec<u8>,
+}
+
+priv fn append_cut_fixture() -> AppendFixture needs { std.sys.Fs, std.sys.Clock, std.os.Libc } fails {
+    bfuser.examples.simple.SimpleStoreError,
+    bfuser.errno.Errno,
+    std.sys.IoError,
+} {
+    let (initial, lock) = move bfuser.examples.simple.SimpleState.load_persistent(APPEND_CUT_DIR, false)?
+    defer std.sys.Fs.Lock.release(move lock)
+    let state = Shared.new_mutex(initial)
+    defer Shared.release_mutex(move state)
+    provide { bfuser.examples.simple.Filesystem.PersistentSimple(Shared.share(state), APPEND_CUT_DIR.clone()) } {
+        let req = owner_request()
+        let root = bfuser.values.INodeNo.ROOT
+        let flags = bfuser.flags.OpenFlags { bits: 2 }
+        let create = creation(root, 0o644, 0, [])
+        let file = bfuser.filesystem.Filesystem.create(req, create, std.bytes.of_str("before"), flags, false)?
+        let ino = file.entry.attr.ino
+        let handle = file.opened.handle
+        bfuser.filesystem.Filesystem.write(
+            req, file_at(ino, handle, 0), std.bytes.of_str("old"), bfuser.flags.WriteFlags.empty(), flags, .None,
+        )?
+        bfuser.filesystem.Filesystem.release(req, ino, handle, flags, .None, false)?
+        // Cross the small-store compaction threshold without adding more content files.
+        for i in 0..31 {
+            let name = std.bytes.of_str("pad-${i}")
+            bfuser.filesystem.Filesystem.mkdir(req, creation(root, 0o755, 0, []), name)?
+        }
+        bfuser.filesystem.Filesystem.destroy()
+        let rename = bfuser.flags.RenameFlags.empty()
+        bfuser.filesystem.Filesystem.rename(req, root, std.bytes.of_str("before"), root, std.bytes.of_str("middle"), rename, .None)?
+        bfuser.filesystem.Filesystem.rename(req, root, std.bytes.of_str("middle"), root, std.bytes.of_str("ready"), rename, .None)?
+    }
+    AppendFixture {
+        snapshot: std.sys.Fs.read(APPEND_CUT_SNAPSHOT)?,
+        log: std.sys.Fs.read(APPEND_CUT_LOG)?,
+        content: std.sys.Fs.read(APPEND_CUT_CONTENT)?,
+    }
+}
+
+priv fn cut_store_append(at: u64, before: bool) -> (std.sim.SimOut, Result<bfuser.filesystem.WriteReply, bfuser.errno.Errno>) needs {
+    std.sim.Disk, std.sys.Fs, std.sys.Clock, std.os.Libc,
+} fails {
+    bfuser.examples.simple.SimpleStoreError,
+    bfuser.errno.Errno,
+    std.sys.IoError,
+} {
+    let (initial, lock) = move bfuser.examples.simple.SimpleState.load_persistent(APPEND_CUT_DIR, false)?
+    defer std.sys.Fs.Lock.release(move lock)
+    let state = Shared.new_mutex(initial)
+    defer Shared.release_mutex(move state)
+    provide { bfuser.examples.simple.Filesystem.PersistentSimple(Shared.share(state), APPEND_CUT_DIR.clone()) } {
+        let req = owner_request()
+        let file = bfuser.filesystem.Filesystem.lookup(req, bfuser.values.INodeNo.ROOT, std.bytes.of_str("ready"))?
+        let ino = file.attr.ino
+        let flags = bfuser.flags.OpenFlags { bits: 2 }
+        let opened = bfuser.filesystem.Filesystem.open(req, ino, flags, false)?
+        let _ = std.sim.Disk.run(std.sim.SimOp.Cut { at, before })?
+        let written = try bfuser.filesystem.Filesystem.write(
+            req, file_at(ino, opened.handle, 3), std.bytes.of_str(" tail"), bfuser.flags.WriteFlags.empty(), flags, .None,
+        )
+        (std.sim.Disk.run(std.sim.SimOp.CutState)?, written)
+    }
+}
+
+@derive(Copy)
+priv enum AppendRecovery {
+    Prior,
+    Replayed,
+    Incomplete,
+    Rejected,
+}
+
+priv fn check_append_recovery(fixture: AppendFixture, label: str) -> AppendRecovery needs {
+    std.sys.Fs, std.sys.Clock, std.os.Libc, std.test.Asserts,
+} fails { bfuser.errno.Errno, std.sys.IoError } {
+    let log = std.sys.Fs.read(APPEND_CUT_LOG)?
+    std.test.assert_eq("${label}: log retains complete records", log.len() >= fixture.log.len(), true)
+    std.test.assert_eq("${label}: log prefix", log.view_of()[0..fixture.log.len()].to_vec(), fixture.log)
+    let has_suffix = log.len() > fixture.log.len()
+    let complete = has_suffix && log[log.len() - 1] == 10
+    let content = std.sys.Fs.read(APPEND_CUT_CONTENT)?
+    let mismatch = !complete && content.len() != 3
+    let snapshot_id = std.sys.Fs.stat(APPEND_CUT_SNAPSHOT)?.file_id()
+
+    let store = try bfuser.examples.simple.SimpleState.load_persistent(APPEND_CUT_DIR, false)
+    match move store {
+        .Ok((initial, lock)) => {
+            defer std.sys.Fs.Lock.release(move lock)
+            let state = Shared.new_mutex(initial)
+            defer Shared.release_mutex(move state)
+            std.test.assert_eq("${label}: reopened with mismatched content", mismatch, false)
+            provide { bfuser.examples.simple.Filesystem.PersistentSimple(Shared.share(state), APPEND_CUT_DIR.clone()) } {
+                let req = owner_request()
+                let root = bfuser.values.INodeNo.ROOT
+                let file = bfuser.filesystem.Filesystem.lookup(req, root, std.bytes.of_str("ready"))?
+                for name in ["before", "middle"] {
+                    let lookup = try bfuser.filesystem.Filesystem.lookup(req, root, std.bytes.of_str(name))
+                    std.test.assert_eq("${label}: stale name ${name}", lookup.err(), .Some(bfuser.errno.Errno.ENOENT))
+                }
+                let flags = bfuser.flags.OpenFlags { bits: 0 }
+                let ino = file.attr.ino
+                let opened = bfuser.filesystem.Filesystem.open(req, ino, flags, false)?
+                let bytes = bfuser.examples.support.read_bytes(
+                    bfuser.filesystem.Filesystem.read(req, file_at(ino, opened.handle, 0), 32, flags, .None)?,
+                )
+                let expected = if complete { "old tail" } else { "old" }
+                std.test.assert_eq("${label}: recovered size", file.attr.size, expected.len())
+                std.test.assert_eq("${label}: recovered bytes", bytes, std.bytes.of_str(expected))
+                bfuser.filesystem.Filesystem.release(req, ino, opened.handle, flags, .None, false)?
+            }
+            if complete { .Replayed } else if has_suffix { .Incomplete } else { .Prior }
+        },
+        .Err(bfuser.examples.simple.SimpleStoreError.Corrupt(reason)) => {
+            std.test.assert_eq("${label}: unexpected corruption: ${reason}", mismatch, true)
+            std.test.assert_eq("${label}: reported ${reason}", reason, "inode 2 content length ${content.len()} does not match its size 3")
+            std.test.assert_eq("${label}: rejection replaced the snapshot", std.sys.Fs.stat(APPEND_CUT_SNAPSHOT)?.file_id(), snapshot_id)
+            std.test.assert_eq("${label}: rejection changed the snapshot", std.sys.Fs.read(APPEND_CUT_SNAPSHOT)?, fixture.snapshot)
+            std.test.assert_eq("${label}: rejection changed the log", std.sys.Fs.read(APPEND_CUT_LOG)?, log)
+            std.test.assert_eq("${label}: rejection changed the content", std.sys.Fs.read(APPEND_CUT_CONTENT)?, content)
+            let reacquired = std.sys.Fs.try_lock_path(APPEND_CUT_SNAPSHOT, .Exclusive)?
+            match move reacquired {
+                .Some(lock) => std.sys.Fs.Lock.release(move lock),
+                .None => std.test.fail_msg("${label}: rejected reopen left the store locked"),
+            }
+            .Rejected
+        },
+        .Err(error) => {
+            std.test.fail_msg("${label}: ${error.message()}")
+            .Rejected
+        },
+    }
+}
+
+priv fn exercise_append_cut(
+    fixture: AppendFixture, at: u64, before: bool, power_loss: Option<u64>,
+) -> (u64, AppendRecovery) needs {
+    std.sim.Disk, std.sys.Fs, std.sys.Clock, std.os.Libc, std.test.Asserts,
+} {
+    let side = if before { "before" } else { "after" }
+    let cut = if at == 0 { "completed append" } else { "${side} append edge ${at}" }
+    let label = if power_loss is .Some(seed) { "${cut}, power-loss seed ${seed}" } else { "${cut}, ordinary reopen" }
+    try {
+        let _ = std.sim.Disk.run(std.sim.SimOp.Reset)?
+        std.sys.Fs.make_dir_all("/append-cut/contents")?
+        // SimFs makes these whole-file fixture writes durable before the cut is armed.
+        std.sys.Fs.write(APPEND_CUT_SNAPSHOT, fixture.snapshot)?
+        std.sys.Fs.write(APPEND_CUT_LOG, fixture.log)?
+        std.sys.Fs.write(APPEND_CUT_CONTENT, fixture.content)?
+        std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 0, subsector_tear: true })
+        let (cut_state, written) = cut_store_append(at, before)?
+        let std.sim.SimOut.Cut { edges, hit } = cut_state else {
+            std.test.fail_msg("${label}: SimFs did not report cut state")
+            return (0, .Rejected)
+        };
+        std.test.assert_eq("${label}: cut fired", hit, at != 0)
+        let expected_error: Option<bfuser.errno.Errno> = if at == 0 { .None } else { .Some(bfuser.errno.Errno.EIO) }
+        std.test.assert_eq("${label}: write result", written.err(), expected_error)
+        if power_loss is .Some(seed) {
+            let _ = std.sim.Disk.run(std.sim.SimOp.CutCrash { seed })?
+        } else {
+            let _ = std.sim.Disk.run(std.sim.SimOp.Cut { at: 0, before: false })?
+        }
+        let recovery = check_append_recovery(fixture, label)?
+        if power_loss.is_none() {
+            std.test.assert_eq("${label}: cut preserved a complete log prefix", recovery is .Prior || recovery is .Replayed, true)
+        }
+        (edges, recovery)
+    } catch {
+        std.sys.IoError { path, kind } => {
+            std.test.fail_msg("${label}: ${path}: ${kind.message()}")
+            (0, .Rejected)
+        },
+        bfuser.examples.simple.SimpleStoreError.Io(io_error) => {
+            std.test.fail_msg("${label}: ${io_error.path}: ${io_error.kind.message()}")
+            (0, .Rejected)
+        },
+        bfuser.examples.simple.SimpleStoreError.Corrupt(reason) => {
+            std.test.fail_msg("${label}: corrupt store: ${reason}")
+            (0, .Rejected)
+        },
+        bfuser.examples.simple.SimpleStoreError.Busy(path) => {
+            std.test.fail_msg("${label}: store busy: ${path}")
+            (0, .Rejected)
+        },
+        err => {
+            std.test.fail_msg("${label}: filesystem operation failed: ${std.text.show(err)}")
+            (0, .Rejected)
+        },
+    }
+}
+
+// Cut before and after each edge of a real persistent append, then reopen through
+// load_persistent. Ordinary cuts must retain a complete log prefix; power-loss seeds
+// may drop or tear the tail. A mismatched content length must be rejected without
+// changing the fixture or retaining the store lock.
+test "persistent simple append reopens after simulated I/O cuts" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed, std.os.Libc } {
+        let fixture = append_cut_fixture()?
+        assert std.sys.Fs.read_text(APPEND_CUT_LOG)?.trim().lines().len() == 2
+        assert fixture.content == std.bytes.of_str("old")
+        let (edges, baseline) = exercise_append_cut(fixture, 0, false, .None)
+        assert edges > 0
+        assert baseline is .Replayed
+        let ordinary_kept_tail = false
+        let power_lost_tail = false
+        let power_tore_tail = false
+        let power_mismatched_content = false
+        for at in 0..=edges {
+            for before in [true, false] {
+                if at == 0 && before {
+                    continue
+                }
+                if at > 0 {
+                    let (_, reopened) = exercise_append_cut(fixture, at, before, .None)
+                    ordinary_kept_tail = ordinary_kept_tail || reopened is .Replayed
+                }
+                for seed in 0..16 {
+                    let (_, reopened) = exercise_append_cut(fixture, at, before, .Some(seed))
+                    power_lost_tail = power_lost_tail || (at == 0 && (reopened is .Prior || reopened is .Incomplete))
+                    power_tore_tail = power_tore_tail || reopened is .Incomplete
+                    power_mismatched_content = power_mismatched_content || reopened is .Rejected
+                }
+            }
+        }
+        assert ordinary_kept_tail
+        assert power_lost_tail
+        assert power_tore_tail
+        assert power_mismatched_content
+    }
+}
+
 test "persistent simple store replays writes to unlinked and overwritten open files" {
     provide { std.sys.MemFs, std.sys.Clock.Fixed, std.os.Libc } {
         {

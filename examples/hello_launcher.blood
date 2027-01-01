@@ -36,6 +36,7 @@ pub fn serve_run(
     bfuser.linux.ProcessIdentity,
     bfuser.session.SyncFilesystem,
     std.sys.Stdio,
+    std.sys.Clock,
     std.tasks.Tasks,
 } {
     defer std.sync.Shared.release(move stop)
@@ -75,6 +76,7 @@ pub fn serve_sync(move args: bfuser.examples.hello_cli.HelloArgs) -> u8 needs {
     bfuser.linux.MountHelperHost,
     bfuser.linux.ProcessIdentity,
     std.sys.Stdio,
+    std.sys.Clock,
     std.tasks.Tasks,
 } {
     let state = std.sync.Shared.new_mutex(bfuser.examples.hello.HelloState.new(args.n_threads))
@@ -98,6 +100,7 @@ pub fn serve_session_thread(
     bfuser.linux.MountHelperHost,
     bfuser.linux.ProcessIdentity,
     std.sys.Stdio,
+    std.sys.Clock,
     std.tasks.Tasks,
 } {
     let state = std.sync.Shared.new_mutex(bfuser.examples.hello.HelloState.new(args.n_threads))
