@@ -1,0 +1,269 @@
+namespace bfuser.session
+
+priv const FRAGMENTED_FD: i32 = 52
+priv const FRAGMENTED_DEFERRED_ID: u64 = 701
+priv const FRAGMENTED_LOOKUP_ID: u64 = 0x1234_5678_ffff_abcd
+
+priv enum FragmentedLinuxStep {
+    Read(Vec<u8>),
+    ReadInterrupted(u64),
+    PollReady(u64),
+    PollTimeout,
+    Eof,
+}
+
+@derive(Copy, Eq)
+priv enum FragmentedLinuxEvent {
+    Poll(u64, i32),
+    Interrupt(u64),
+    Lookup(u64),
+}
+
+@derive(Eq, std.Default)
+priv struct FragmentedLinuxTrace {
+    events: Vec<FragmentedLinuxEvent> = [],
+    replies: Vec<Vec<u8>> = [],
+}
+
+priv struct FragmentedLinuxState {
+    steps: Vec<FragmentedLinuxStep>,
+    next: u64 = 0,
+    now_ns: u64 = 0,
+    trace: FragmentedLinuxTrace = FragmentedLinuxTrace {},
+}
+
+priv fn FragmentedLinuxState.next_step(mut state: FragmentedLinuxState) -> FragmentedLinuxStep {
+    let step = state.steps[state.next].clone()
+    state.next += 1
+    step
+}
+
+priv fn fragmented_linux_now(state: Shared<Mutex<FragmentedLinuxState>>) -> u64 {
+    Shared.with_mutex(state, { s => s.now_ns })
+}
+
+priv layer bfuser.linux.Kernel.Fragmented(move state: Shared<Mutex<FragmentedLinuxState>>)
+    : bfuser.linux.Kernel
+{
+    fn open(_path: str, _flags: i32, _mode: u32) -> i32 fails { std.os.Errno } {
+        fail std.os.Errno { code: std.os.ENOSYS }
+    }
+
+    fn close(fd: i32) -> () fails { std.os.Errno } {
+        assert fd == FRAGMENTED_FD
+    }
+
+    fn read(fd: i32, mut buffer: [u8]) -> u64 fails { std.os.Errno } {
+        assert fd == FRAGMENTED_FD
+        let step = Shared.with_mutex(state, { mut s => s.next_step() })
+        match step {
+            .Read(bytes) => {
+                assert bytes.len() <= buffer.len()
+                for i in 0..bytes.len() {
+                    buffer[i] = bytes[i]
+                }
+                bytes.len()
+            },
+            .ReadInterrupted(elapsed_ns) => {
+                Shared.with_mutex(state, { mut s => s.now_ns += elapsed_ns })
+                fail std.os.Errno { code: std.os.EINTR }
+            },
+            .Eof => 0,
+            _ => {
+                assert false
+                fail std.os.Errno { code: std.os.EIO }
+            },
+        }
+    }
+
+    fn writev(fd: i32, parts: [[u8]]) -> u64 fails { std.os.Errno } {
+        assert fd == FRAGMENTED_FD
+        let bytes: Vec<u8> = []
+        for part in parts {
+            bytes.push_bytes(part)
+        }
+        let length = bytes.len()
+        Shared.with_mutex(state, { mut s => s.trace.replies.push(move bytes) })
+        length
+    }
+
+    fn fstat_mode(_fd: i32) -> u32 fails { std.os.Errno } {
+        fail std.os.Errno { code: std.os.ENOSYS }
+    }
+
+    fn monotonic_ns() -> u64 {
+        fragmented_linux_now(state)
+    }
+
+    fn poll_events(_fd: i32, _timeout_ms: i32) -> i16 fails { std.os.Errno } {
+        fail std.os.Errno { code: std.os.ENOSYS }
+    }
+
+    fn poll_read(fd: i32, timeout_ms: i32) -> i16 fails { std.os.Errno } {
+        assert fd == FRAGMENTED_FD
+        assert timeout_ms >= 0
+        Shared.with_mutex(state, { mut s =>
+            s.trace.events.push(.Poll(s.now_ns, timeout_ms))
+            match s.next_step() {
+                .PollReady(elapsed_ns) => {
+                    assert elapsed_ns <= timeout_ms.to_u64() * 1_000_000u64
+                    s.now_ns += elapsed_ns
+                    std.os.POLLIN
+                },
+                .PollTimeout => {
+                    s.now_ns += timeout_ms.to_u64() * 1_000_000u64
+                    0
+                },
+                _ => {
+                    assert false
+                    0
+                },
+            }
+        })
+    }
+
+    fn ioctl_clone(_target_fd: i32, _source_fd: i32) -> () fails { std.os.Errno } {
+        fail std.os.Errno { code: std.os.ENOSYS }
+    }
+
+    fn ioctl_backing_open(
+        _device_fd: i32,
+        _backing_fd: i32,
+        _flags: u32,
+        _padding: u64,
+    ) -> u32 fails { std.os.Errno } {
+        fail std.os.Errno { code: std.os.ENOSYS }
+    }
+
+    fn ioctl_backing_close(_device_fd: i32, _backing_id: u32) -> () fails { std.os.Errno } {
+        fail std.os.Errno { code: std.os.ENOSYS }
+    }
+
+    fn getuid() -> u32 { 1000 }
+
+    fn getgid() -> u32 { 1000 }
+
+    fn page_size() -> u32 fails { std.os.Errno } { 4096 }
+
+    fn mount(
+        _source: Option<str>,
+        _target: str,
+        _fstype: str,
+        _flags: u64,
+        _data: Option<str>,
+    ) -> () fails { std.os.Errno } {
+        fail std.os.Errno { code: std.os.ENOSYS }
+    }
+
+    fn umount2(_target: str, _flags: i32) -> () fails { std.os.Errno } {
+        fail std.os.Errno { code: std.os.ENOSYS }
+    }
+}
+
+priv layer FragmentedLinuxFilesystem(
+    move state: Shared<Mutex<FragmentedLinuxState>>,
+    held: Shared<Mutex<Vec<Reply<bfuser.filesystem.EntryReply>>>>,
+): SyncFilesystem {
+    fn lookup(
+        req: bfuser.filesystem.RequestContext,
+        parent: bfuser.values.INodeNo,
+        name: [u8],
+        move reply: Reply<bfuser.filesystem.EntryReply>,
+    ) {
+        if req.id.value == FRAGMENTED_DEFERRED_ID {
+            Shared.with_mutex(held, { mut items => items.push_linear(move reply) })
+            return
+        }
+        assert req.id.value == FRAGMENTED_LOOKUP_ID
+        assert parent.value == 1
+        assert name == std.bytes.of_str("fragment")
+        Shared.with_mutex(state, { mut s => s.trace.events.push(.Lookup(s.now_ns)) })
+        assert reply.complete(live_entry(321))
+        let .Some(deferred) = live_take_held(held) else { assert false; return }
+        assert deferred.error(bfuser.errno.Errno.EINTR)
+    }
+
+    fn interrupt(
+        _req: bfuser.filesystem.RequestContext,
+        target: bfuser.values.RequestId,
+    ) -> () fails { bfuser.errno.Errno } {
+        assert target.value == FRAGMENTED_DEFERRED_ID
+        let at_ns = fragmented_linux_now(state)
+        Shared.with_mutex(state, { mut s => s.trace.events.push(.Interrupt(at_ns)) })
+        if at_ns == 0 {
+            fail bfuser.errno.Errno.EAGAIN
+        }
+    }
+}
+
+priv fn run_fragmented_linux_lookup() -> FragmentedLinuxTrace fails { SessionFailure } {
+    let lookup = live_lookup_frame(FRAGMENTED_LOOKUP_ID, 1, 1000, std.bytes.of_str("fragment"))
+    let split = bfuser.protocol.REQUEST_HEADER_SIZE + 3u64
+    let state = Shared.new_mutex(FragmentedLinuxState {
+        steps: [
+            .Read(live_init_frame(700)),
+            .Read(live_lookup_frame(FRAGMENTED_DEFERRED_ID, 1, 1000, [97])),
+            .PollReady(0),
+            .Read(live_interrupt_frame(702, 1000, FRAGMENTED_DEFERRED_ID)),
+            .PollReady(2_000_000),
+            .Read(lookup.slice(0, split)),
+            .PollTimeout,
+            .PollReady(1_000_000),
+            .ReadInterrupted(1_000_000),
+            .PollReady(2_000_000),
+            .Read(lookup.slice(split, lookup.len())),
+            .Eof,
+        ],
+    })
+    defer Shared.release_mutex(move state)
+    let held = Shared.new_mutex(Vec.new_linear<Reply<bfuser.filesystem.EntryReply>>())
+    defer live_release_held(move held)
+    let transport = bfuser.linux.LinuxTransport.new(
+        bfuser.linux.LinuxConnection.from_external_fd_with_limit(FRAGMENTED_FD, 4096),
+    )
+    let session = Session.new_with_owner(70, 1000)
+    defer session.release()
+    provide {
+        bfuser.linux.Kernel.Fragmented(state.share()),
+        FragmentedLinuxFilesystem(state.share(), held),
+        std.sys.Stdio.Null,
+    } {
+        defer transport.close()
+        let outcome = provide { Connection.Linux(transport.state()) } {
+            run_session_with_clock(session, live_options()) { fragmented_linux_now(state) }?
+        }
+        assert outcome.negotiated.is_some()
+        assert outcome.destroyed
+        assert Session.phase(session) == .Ended
+    }
+    Shared.with_mutex(state, { mut s =>
+        assert s.next == s.steps.len()
+        std.mem.take(mut s.trace)
+    })
+}
+
+@timeout(ms: 5000)
+test "Session over Connection.Linux dispatches a fragmented Request once after timeout and EINTR" {
+    let trace = run_fragmented_linux_lookup()?
+    assert trace.events == [
+        .Poll(0, 10),
+        .Interrupt(0),
+        .Poll(0, 10),
+        .Poll(2_000_000, 8),
+        .Interrupt(10_000_000),
+        .Poll(10_000_000, 10),
+        .Poll(12_000_000, 8),
+        .Lookup(14_000_000),
+    ]
+    assert trace.replies.len() == 3
+    assert std.bytes.load_u64_le(trace.replies[0], 8) == 700
+    let reply = trace.replies[1]
+    assert reply.len() == 144
+    assert std.bytes.load_u32_le(reply, 0) == 144
+    assert std.bytes.load_u32_le(reply, 4) == 0
+    assert std.bytes.load_u64_le(reply, 8) == FRAGMENTED_LOOKUP_ID
+    assert std.bytes.load_u64_le(reply, 16) == 321
+    assert std.bytes.load_u64_le(reply, 24) == 1
+    assert std.bytes.load_u64_le(trace.replies[2], 8) == FRAGMENTED_DEFERRED_ID
+    assert run_fragmented_linux_lookup()? == trace
+}
