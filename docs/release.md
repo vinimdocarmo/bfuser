@@ -15,10 +15,10 @@ Repeat these checks before a release.
 | --- | --- |
 | Canonical repository | `vinimdocarmo/bfuser`, SHA-1 object format |
 | Visibility | Public |
-| Release tags and releases | `v0.0.1` through `v0.0.7` (preparing `v0.0.8`) |
+| Release tags and releases | `v0.0.1` through `v0.0.8` |
 | Anonymous GitHub API | Reachable |
 | Anonymous `git ls-remote` | Succeeds |
-| Anonymous fresh consumer | Passed for `v0.0.1` through `v0.0.7` on x86-64 and arm64 |
+| Anonymous fresh consumer | Passed for `v0.0.1` through `v0.0.8` on x86-64 and arm64 |
 
 Do not count an authenticated run, a local path dependency, or a temporary
 fixture repository as anonymous verification. A release requires a fresh
@@ -152,8 +152,7 @@ services at the root:
 
 The package path, FFI surface, exported services, public entrypoints, and
 capability list are fixed by the landed sources and fixture. The `0.0.8`
-manifest `version` is set; publishing requires the canonical tag and fresh
-anonymous lock/evidence.
+manifest `version` is set and the release evidence is recorded below.
 
 ## Fresh consumer procedure
 
@@ -239,16 +238,18 @@ The standalone fixture is committed under `fixtures/fetched-consumer/`:
   fresh-cache lock/commit/hash verification, and the normal-build protocol plus
   real-mount smoke with an isolated fresh package cache.
 
-The public canonical repository has published `v0.0.1` through `v0.0.7` with
-anonymous tag and commit consumer checks on x86-64 and arm64. Still pending
-for `v0.0.8` before its release evidence can be recorded:
-
-- Anonymous canonical `F-x64` and `F-arm64` evidence records and parity matrix
-  updates. Skipped and unavailable checks do not count as passes.
-- The canonical `v0.0.8` tag and GitHub release, created only after the
-  pre-tag commit-pin and post-tag tag-pin plus commit-pin checks pass.
-- The live environment metadata required by issue #14 for the real-mount
-  cells.
+The [v0.0.8 release](https://github.com/vinimdocarmo/bfuser/releases/tag/v0.0.8)
+tags `41e1f1e84ff37ca812657eb28c788f221fe14992`. Independent anonymous tag
+and commit pins matched on package hash
+`blake3:c7a251529e74382796cfb612a338b2c2ee0b9cb3b187382ba730b7d00b65a431`
+and passed lock, build, protocol, and real-mount checks on
+[native x86-64](parity/evidence/F-x64-20270101-b.md) and
+[native arm64](parity/evidence/F-arm64-20270101-b.md). The release draws from
+main `85972bf16ebd2465fa4bc298df1702c0ac103939`, whose
+[Mount-free CI](https://github.com/vinimdocarmo/bfuser/actions/runs/53192711182)
+and [Live Linux CI](https://github.com/vinimdocarmo/bfuser/actions/runs/53192711110)
+passed on both targets. The live run records known xfstests limitations
+separately from executed passes.
 
 A disposable local `file://` Git fixture containing the `cde5a47` tree and a
 local annotated tag validated the equivalent mechanics on Linux arm64 without

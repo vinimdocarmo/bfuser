@@ -69,10 +69,10 @@ pass.
 
 ## Current status
 
-- Canonical `v0.0.1` through `v0.0.7` passed independent anonymous lock, build,
+- Canonical `v0.0.1` through `v0.0.8` passed independent anonymous lock, build,
   protocol, and real-mount checks on x86-64 and arm64.
-- Canonical `v0.0.8` evidence: pending until the release verification run
-  completes. Do not claim an anonymous pass before the run exists.
+- `v0.0.8` evidence: [x86-64](../../docs/parity/evidence/F-x64-20270101-b.md)
+  and [arm64](../../docs/parity/evidence/F-arm64-20270101-b.md).
 - Local non-release mechanics validation (2026-12-27): a disposable `file://`
   Git fixture containing the `cde5a47` tree and a local annotated tag passed
   equivalent lock verification and `smoke.sh` for both selectors on Linux arm64
