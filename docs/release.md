@@ -25,9 +25,9 @@ fixture repository as anonymous verification. A release requires a fresh
 consumer that fetches the canonical repository and a release tag without
 private credentials.
 
-## Blood v0.0.29 pin selector
+## Blood v0.0.30 pin selector
 
-Blood v0.0.29 accepts Git tags or 40-character lowercase hex Git commit IDs for
+Blood v0.0.30 accepts Git tags or 40-character lowercase hex Git commit IDs for
 Git dependencies. The canonical repository uses SHA-1. The persistent
 standalone consumer fixture lives in
 [`fixtures/fetched-consumer/`](../fixtures/fetched-consumer/README.md). Its
@@ -183,7 +183,7 @@ canonical anonymous lock/evidence.
    and outcome.
 6. Store each run under the parity evidence directory using the evidence
    template from issue #13. Update the parity matrix with the shipped bfuser
-   revision and version, Blood `0.0.29`, target, environment, and evidence
+   revision and version, Blood `0.0.30`, target, environment, and evidence
    links. Skipped and unavailable cases never count as passes.
 
 ## Canonical release checklist
@@ -226,7 +226,7 @@ canonical anonymous lock/evidence.
 The standalone fixture is committed under `fixtures/fetched-consumer/`:
 
 - `package.blood.template` and `materialize.sh` create a separate Blood
-  v0.0.29 project outside every bfuser checkout for either an exact `vX.Y.Z`
+  v0.0.30 project outside every bfuser checkout for either an exact `vX.Y.Z`
   tag or a full 40-character lowercase SHA-1 revision. No tag is hardcoded and
   no private credential or local fixture repository is used by the normal
   workflow.

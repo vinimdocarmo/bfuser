@@ -294,7 +294,7 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     parser.add_argument("--out-dir", required=True)
     parser.add_argument("--target", required=True, choices=("linux-x64", "linux-arm64"))
     parser.add_argument("--revision", required=True)
-    parser.add_argument("--blood-version", default="0.0.29")
+    parser.add_argument("--blood-version", default="0.0.30")
     parser.add_argument("--runner", default="unknown")
     parser.add_argument("--kernel", default="unknown")
     parser.add_argument("--libc", default="unknown")
