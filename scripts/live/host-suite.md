@@ -59,7 +59,7 @@ outcomes.
 ## Prerequisites and disposable container
 
 The runner requires Linux, root, openable `/dev/fuse`, `fuse` in
-`/proc/filesystems`, Blood v0.0.29, `setpriv`, `timeout`, and the three test
+`/proc/filesystems`, Blood v0.0.30, `setpriv`, `timeout`, and the three test
 users `fusertest1`, `fusertest2`, and `fusertestnoallow` (overridable with
 `--owner-user`, `--other-user`, and `--noallow-user`). It never edits
 `/etc/fuse.conf`:
@@ -80,5 +80,5 @@ users `fusertest1`, `fusertest2`, and `fusertestnoallow` (overridable with
 
 Container setup used for local arm64 verification mirrors the pinned upstream
 Dockerfiles: privileged Ubuntu 24.04 arm64 with `/dev/fuse`, `fuse3` (and
-legacy `fuse` for the legacy-helper cases), Blood v0.0.29, and users created
+legacy `fuse` for the legacy-helper cases), Blood v0.0.30, and users created
 with `useradd -m fusertest1 fusertest2 fusertestnoallow`.

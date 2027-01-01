@@ -270,7 +270,7 @@ cat > "$MOCKBIN/blood" <<'EOF'
 printf '%s\n' "$*" >> "${MOCK_BLOOD_LOG:-/dev/null}"
 case "${1:-}" in
     --version)
-        printf 'blood 0.0.29 (test)\n'
+        printf 'blood 0.0.30 (test)\n'
         ;;
     test)
         output="${MOCK_BLOOD_TEST_OUTPUT:-}"
@@ -1199,7 +1199,7 @@ run_live_ci() {
         GITHUB_SHA=testsha \
         EXPECTED_MACHINE="${CI_EXPECTED_MACHINE:-x86_64}" \
         EXPECTED_TARGET="${CI_EXPECTED_TARGET:-linux-x64}" \
-        EXPECTED_BLOOD_VERSION=0.0.29 \
+        EXPECTED_BLOOD_VERSION=0.0.30 \
         RUNNER_LABEL=ubuntu-24.04 \
         RUNNER_NAME=test-runner \
         RUNNER_OS=Linux \
@@ -1235,7 +1235,7 @@ run_live_ci_unprivileged() {
         GITHUB_SHA=testsha \
         EXPECTED_MACHINE="${CI_EXPECTED_MACHINE:-x86_64}" \
         EXPECTED_TARGET="${CI_EXPECTED_TARGET:-linux-x64}" \
-        EXPECTED_BLOOD_VERSION=0.0.29 \
+        EXPECTED_BLOOD_VERSION=0.0.30 \
         RUNNER_LABEL=ubuntu-24.04 \
         RUNNER_NAME=test-runner \
         RUNNER_OS=Linux \
@@ -1832,7 +1832,7 @@ run_live_pjdfs() {
         GITHUB_SHA=testsha \
         EXPECTED_MACHINE="${CI_EXPECTED_MACHINE:-x86_64}" \
         EXPECTED_TARGET="${CI_EXPECTED_TARGET:-linux-x64}" \
-        EXPECTED_BLOOD_VERSION=0.0.29 \
+        EXPECTED_BLOOD_VERSION=0.0.30 \
         RUNNER_LABEL=ubuntu-24.04 \
         RUNNER_NAME=test-runner \
         RUNNER_OS=Linux \
@@ -2093,7 +2093,7 @@ run_live_xfs() {
         GITHUB_SHA=testsha \
         EXPECTED_MACHINE="${CI_EXPECTED_MACHINE:-x86_64}" \
         EXPECTED_TARGET="${CI_EXPECTED_TARGET:-linux-x64}" \
-        EXPECTED_BLOOD_VERSION=0.0.29 \
+        EXPECTED_BLOOD_VERSION=0.0.30 \
         RUNNER_LABEL=ubuntu-24.04 \
         RUNNER_NAME=test-runner \
         RUNNER_OS=Linux \
@@ -2223,8 +2223,8 @@ fi
 assert_contains "$(cat "$WORKFLOW")" "workflow_dispatch:" "live workflow dispatch trigger"
 assert_contains "$(cat "$WORKFLOW")" "- task/parity-integration" "live workflow integration-branch trigger"
 assert_contains "$(cat "$WORKFLOW")" "ubuntu-24.04-arm" "live workflow arm64 runner"
-assert_contains "$(cat "$WORKFLOW")" "9b79537d6096747979ea1d63d92a14aacd4a041ab8e1b4c6e8e74329ab421083" "live workflow x64 Blood checksum"
-assert_contains "$(cat "$WORKFLOW")" "7d89c373b932ae318c022644e7101fa9a2cd792ff293e76012c19abcc5b51025" "live workflow arm64 Blood checksum"
+assert_contains "$(cat "$WORKFLOW")" "634709a5df3dcea0b6922ad6d48c426cfe92987f1457c4a13e678ab4915cf1ab" "live workflow x64 Blood checksum"
+assert_contains "$(cat "$WORKFLOW")" "db755c912a1de54152ba1cb7bebcc0cf7266356416df4f29e650df3bae96a387" "live workflow arm64 Blood checksum"
 assert_contains "$(cat "$WORKFLOW")" "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1" "live workflow checkout pin"
 assert_contains "$(cat "$WORKFLOW")" "sudo -n env" "live workflow privileged root lane"
 assert_contains "$(cat "$WORKFLOW")" "run-live-ci-unprivileged.sh" "live workflow unprivileged case"

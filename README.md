@@ -7,7 +7,7 @@
 </picture>
 
 `bfuser` is a Blood userspace filesystem library for GNU/Linux.
-The package targets Blood v0.0.29. The foundation defines the filesystem callbacks, their
+The package targets Blood v0.0.30. The foundation defines the filesystem callbacks, their
 default outcomes, and the values shared by the FUSE protocol, session, and Linux adapter.
 The pure protocol codec adds Linux FUSE ABI 7.47 request, reply, notification, and INIT
 negotiation records without OS calls. Mounting and serving requests are tracked in

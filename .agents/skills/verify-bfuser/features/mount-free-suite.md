@@ -26,11 +26,11 @@ A filesystem author can typecheck, lint, run the deterministic mount-free suite 
 
 Preconditions:
 
-- `control-bfuser doctor` exits `0`, prints `toolchain=0.0.29`, and reports `mode=mount-free`, `mode=live-linux`, or `mode=live-docker`.
+- `control-bfuser doctor` exits `0`, prints `toolchain=0.0.30`, and reports `mode=mount-free`, `mode=live-linux`, or `mode=live-docker`.
 - `BFUSER_VERIFY_RUN_ID` and `BFUSER_VERIFY_EVIDENCE` are exported for this run.
 - No `/dev/fuse`, Linux host, mount helper, or root privilege is required for this feature.
 
-- **Doctor.** Run `.agents/skills/verify-bfuser/scripts/control-bfuser doctor`. Exit code `0`; output contains `blood_version=blood 0.0.29 ...`, `mode=mount-free`, `mode=live-linux`, or `mode=live-docker`, and `doctor: ok`.
+- **Doctor.** Run `.agents/skills/verify-bfuser/scripts/control-bfuser doctor`. Exit code `0`; output contains `blood_version=blood 0.0.30 ...`, `mode=mount-free`, `mode=live-linux`, or `mode=live-docker`, and `doctor: ok`.
 - **Typecheck launch.** Run `.agents/skills/verify-bfuser/scripts/control-bfuser capture --feature mount-free-suite --label check -- blood check`. Exit code `0`; stdout is `ok: check`.
 - **Lint.** Run `.agents/skills/verify-bfuser/scripts/control-bfuser capture --feature mount-free-suite --label lint -- blood lint`. Exit code `0`; stdout is `ok: 0 lint findings`. Any diagnostic in output is reviewed, not ignored.
 - **Full mount-free suite.** Run `.agents/skills/verify-bfuser/scripts/control-bfuser capture --feature mount-free-suite --label suite -- env BLOOD_NO_VERDICT_CACHE=1 blood test --skip-tag live`. Exit code `0`; the final summary line begins `ok ` and contains `failed=0` and `refused=0`; on GNU/Linux it also contains `skipped=0`. On macOS the Linux-only `bfuser.linux.real` transport tests may appear as `skipped ... target os mismatch (requires linux)`; record them as skipped, not passed.
