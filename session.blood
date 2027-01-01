@@ -2317,6 +2317,7 @@ priv fn background_worker_task(
 
 /// Runs the scoped worker tasks without taking a caller callback, so the outer scoped
 /// background API can keep its callback parameter intact across Blood's fork lowering.
+/// Keeps the first task failure; later failures are teardown noise.
 priv fn run_background_worker_tasks(
     workers: u64,
     channel: std.sync.Channel<Session>,
@@ -2363,7 +2364,6 @@ priv fn run_background_worker_tasks(
                             if failure.is_none() {
                                 failure = .Some(move error)
                             } else {
-                                // Keep first failure; later failures are teardown noise.
                                 let _ = error
                             }
                         },
