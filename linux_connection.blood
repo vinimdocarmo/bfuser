@@ -208,61 +208,106 @@ priv fn poll_request(fd: i32, remaining_ns: u64)
     .Ready
 }
 
+priv fn complete_buffered_frame(
+    request_bytes_max: u64,
+    policy: ReadBufferPolicy,
+    mut state: LinuxConnectionReadState,
+    mut destination: Vec<u8>,
+) -> Option<ReadIntoEvent> fails { bfuser.errno.Errno } {
+    if peek_frame_length(state, request_bytes_max)? is .Some(length) {
+        if length > destination.cap() {
+            fail bfuser.errno.Errno.EMSGSIZE
+        }
+        if state.end - state.start >= length {
+            consume_frame(mut state, length, policy, mut destination)
+            if policy is .Keep {
+                assert destination.len() >= length
+            } else {
+                assert destination.len() == length
+            }
+            return .Some(.Request(length))
+        }
+    }
+    .None
+}
+
 /// Read under the connection's read lock, preserving fragmented and batched reads even
 /// when a timed poll expires between fragments.
-priv fn read_request_locked(
+priv fn read_request_locked_untimed(
     fd: i32,
-    timeout: Option<u64>,
+    request_bytes_max: u64,
+    policy: ReadBufferPolicy,
+    mut state: LinuxConnectionReadState,
+    mut destination: Vec<u8>,
+) -> ReadIntoEvent needs { Kernel } fails { bfuser.errno.Errno } {
+    assert state.buffer.len() == request_bytes_max
+    let retries = 0u64
+    // Every iteration either adds at least one frame byte, spends a retry, or returns.
+    // Allow one final examination of the bytes appended by the preceding read.
+    for _step in 0..(request_bytes_max + IO_RETRIES_MAX + 1u64) {
+        let complete = complete_buffered_frame(
+            request_bytes_max, policy, mut state, mut destination,
+        )?
+        if complete is .Some(event) {
+            return event
+        }
+        match read_request_step(fd, false, mut state)? {
+            .Progress => (),
+            .Timeout => fail bfuser.errno.Errno.EIO,
+            .EndOfStream => return .EndOfStream,
+            .Disconnected => return .Disconnected,
+            .Retry => {
+                retries += 1
+                if retries == IO_RETRIES_MAX {
+                    fail bfuser.errno.Errno.EAGAIN
+                }
+            },
+        }
+    }
+    fail bfuser.errno.Errno.EIO
+}
+
+priv fn read_request_locked_timed(
+    fd: i32,
+    timeout_ns: u64,
     request_bytes_max: u64,
     policy: ReadBufferPolicy,
     mut state: LinuxConnectionReadState,
     mut destination: Vec<u8>,
 ) -> Option<ReadIntoEvent> needs { Kernel, std.sys.Clock } fails { bfuser.errno.Errno } {
     assert state.buffer.len() == request_bytes_max
-    let started = if timeout.is_some() { std.sys.Clock.now() } else { 0u64 }
+    let started = std.sys.Clock.now()
     let retries = 0u64
     // Every iteration either adds at least one frame byte, spends a retry, or returns.
     // Allow one final examination of the bytes appended by the preceding read.
     for step in 0..(request_bytes_max + IO_RETRIES_MAX + 1u64) {
-        if peek_frame_length(state, request_bytes_max)? is .Some(length) {
-            if length > destination.cap() {
-                fail bfuser.errno.Errno.EMSGSIZE
-            }
-            if state.end - state.start >= length {
-                consume_frame(mut state, length, policy, mut destination)
-                if policy is .Keep {
-                    assert destination.len() >= length
-                } else {
-                    assert destination.len() == length
-                }
-                return .Some(.Request(length))
-            }
+        let complete = complete_buffered_frame(
+            request_bytes_max, policy, mut state, mut destination,
+        )?
+        if complete is .Some(event) {
+            return .Some(event)
         }
-
-        if timeout is .Some(timeout_ns) {
-            let elapsed = if step == 0 { 0u64 } else { std.sys.Clock.now() - started }
-            if elapsed > 0 {
-                if timeout_ns > 0 {
-                    if elapsed >= timeout_ns {
-                        return .None
-                    }
+        let elapsed = if step == 0 { 0u64 } else { std.sys.Clock.now() - started }
+        if elapsed > 0 {
+            if timeout_ns > 0 {
+                if elapsed >= timeout_ns {
+                    return .None
                 }
             }
-            let remaining = timeout_ns - std.num.min(timeout_ns, elapsed)
-            match poll_request(fd, remaining)? {
-                .Ready => (),
-                .Timeout => return .None,
-                .Retry => {
-                    retries += 1
-                    if retries == IO_RETRIES_MAX {
-                        fail bfuser.errno.Errno.EAGAIN
-                    }
-                    continue
-                },
-            }
         }
-
-        match read_request_step(fd, timeout == .Some(0u64), mut state)? {
+        let remaining = timeout_ns - std.num.min(timeout_ns, elapsed)
+        match poll_request(fd, remaining)? {
+            .Ready => (),
+            .Timeout => return .None,
+            .Retry => {
+                retries += 1
+                if retries == IO_RETRIES_MAX {
+                    fail bfuser.errno.Errno.EAGAIN
+                }
+                continue
+            },
+        }
+        match read_request_step(fd, timeout_ns == 0u64, mut state)? {
             .Progress => (),
             .Timeout => return .None,
             .EndOfStream => return .Some(.EndOfStream),
@@ -314,9 +359,28 @@ priv fn read_request_step(
     }
 }
 
-priv fn receive_request(
+priv fn receive_request_untimed(
     connection: LinuxConnection,
-    timeout: Option<u64>,
+    policy: ReadBufferPolicy,
+    mut destination: Vec<u8>,
+) -> ReadIntoEvent needs { Kernel } fails { bfuser.errno.Errno } {
+    let fd = connection.raw_fd()
+    if fd < 0 {
+        fail bfuser.errno.Errno.EBADF
+    }
+    let request_bytes_max = connection.request_bytes_max
+    let outcome: Result<ReadIntoEvent, bfuser.errno.Errno> =
+        std.sync.Shared.with_mutex(connection.reads, { mut state =>
+            try read_request_locked_untimed(
+                fd, request_bytes_max, policy, mut state, mut destination,
+            )
+        })
+    outcome?
+}
+
+priv fn receive_request_timeout(
+    connection: LinuxConnection,
+    timeout_ns: u64,
     policy: ReadBufferPolicy,
     mut destination: Vec<u8>,
 ) -> Option<ReadIntoEvent> needs { Kernel, std.sys.Clock } fails { bfuser.errno.Errno } {
@@ -327,8 +391,8 @@ priv fn receive_request(
     let request_bytes_max = connection.request_bytes_max
     let outcome: Result<Option<ReadIntoEvent>, bfuser.errno.Errno> =
         std.sync.Shared.with_mutex(connection.reads, { mut state =>
-            try read_request_locked(
-                fd, timeout, request_bytes_max, policy, mut state, mut destination,
+            try read_request_locked_timed(
+                fd, timeout_ns, request_bytes_max, policy, mut state, mut destination,
             )
         })
     outcome?
@@ -338,11 +402,8 @@ priv fn receive_request(
 pub fn LinuxConnection.read_request_into(
     mut connection: LinuxConnection,
     mut destination: Vec<u8>,
-) -> ReadIntoEvent needs { Kernel, std.sys.Clock } fails { bfuser.errno.Errno } {
-    let .Some(event) = receive_request(connection, .None, .Replace, mut destination)? else {
-        fail bfuser.errno.Errno.EIO
-    }
-    event
+) -> ReadIntoEvent needs { Kernel } fails { bfuser.errno.Errno } {
+    receive_request_untimed(connection, .Replace, mut destination)?
 }
 
 pub fn LinuxConnection.read_request_timeout_into(
@@ -350,7 +411,7 @@ pub fn LinuxConnection.read_request_timeout_into(
     timeout_ns: u64,
     mut destination: Vec<u8>,
 ) -> Option<ReadIntoEvent> needs { Kernel, std.sys.Clock } fails { bfuser.errno.Errno } {
-    receive_request(connection, .Some(timeout_ns), .Replace, mut destination)?
+    receive_request_timeout(connection, timeout_ns, .Replace, mut destination)?
 }
 
 /// Send borrowed segments with one vectored kernel call. A short write is returned

@@ -140,7 +140,12 @@ priv fn receive_event_into(
     assert connection.request_bytes_max >= FUSE_IN_HEADER_BYTES
     assert connection.request_bytes_max <= MAX_REQUEST_BYTES
     defer LinuxConnection.close(move connection)
-    let outcome = receive_request(connection, timeout_ns, policy, mut destination)?
+    let outcome: Option<ReadIntoEvent> = match timeout_ns {
+        .Some(deadline_ns) => receive_request_timeout(
+            connection, deadline_ns, policy, mut destination,
+        )?,
+        .None => .Some(receive_request_untimed(connection, policy, mut destination)?),
+    }
     match outcome {
         .Some(.Request(length)) => .Request(length),
         .Some(.EndOfStream) => .EndOfStream,

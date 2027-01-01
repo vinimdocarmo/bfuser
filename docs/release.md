@@ -131,9 +131,10 @@ services at the root:
   (including indirect ones) and `allow_callbacks` for exported `@c_fn` entry
   points such as the detached mount-helper reaper. With `allow_ffi`, a `main` or
   test can `provide` a direct dependency's service without holding `ffi`.
-- Grant `.Env`, `.Fs`, `.Process`, and `.Stdio` for the fixture's mount-helper
-  and session path. Blood also checks fetched bfuser definitions outside that
-  call path: background serving needs `.Scheduler`, and examples need `.Clock`.
+- Grant `.Clock`, `.Env`, `.Fs`, `.Process`, and `.Stdio` for the fixture's
+  mount-helper and session path. Blood also checks fetched bfuser definitions
+  outside that call path, such as background serving needing `.Scheduler` and
+  examples needing `.Clock`.
 - Root-provide the exported `extern service` tokens and production layers:
   `std.sys.Host`, `std.os.Libc`, `bfuser.linux.NativeMountSyscalls`,
   `bfuser.linux.NativeWritevSys`, `bfuser.linux.NativeProcessIdentity`,

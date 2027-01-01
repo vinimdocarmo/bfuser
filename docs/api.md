@@ -351,10 +351,10 @@ helper. A failed unmount keeps the owner attached for retry.
 
 A separate GNU/Linux consumer fetches `bfuser` with `allow_ffi: true` and grants
 the capabilities its call path reaches: `.Fs`, `.Env`, and `.Process` for
-`MountHelperHost.Live` (plus `.Stdio` or other capabilities its own entry
-uses). If the consumer root-provides `std.os.Libc` as below, it also declares
-an empty `ffi: Ffi {}` in its own package manifest. The production root wiring
-is:
+`MountHelperHost.Live`, plus `.Stdio` and `.Clock` for session serving (and any
+other capabilities its own entry uses). If the consumer root-provides
+`std.os.Libc` as below, it also declares an empty `ffi: Ffi {}` in its own
+package manifest. The production root wiring is:
 
 ```blood
 provide {
