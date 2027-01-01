@@ -131,7 +131,7 @@ priv fn receive_event_into(
     timeout_ns: Option<u64>,
     policy: ReadBufferPolicy,
     mut destination: Vec<u8>,
-) -> bfuser.session.ReceiveIntoResult needs { Kernel } fails { bfuser.errno.Errno } {
+) -> bfuser.session.ReceiveIntoResult needs { Kernel, std.sys.Clock } fails { bfuser.errno.Errno } {
     assert std.sync.Shared.strong_count(state) >= 1
     let shared = shared_connection(state)
     let .Some(connection) = shared else {
@@ -175,7 +175,7 @@ priv fn send_encoded_verified(
 /// Requests, end-of-stream, disconnect, and transport errors pass through unchanged.
 pub layer bfuser.session.Connection.Linux(
     move state: std.sync.Shared<std.sync.Mutex<LinuxTransportState>>,
-): bfuser.session.Connection needs { Kernel } {
+): bfuser.session.Connection needs { Kernel, std.sys.Clock } {
     defer release_state(move state)
 
     fn receive_into(
@@ -409,7 +409,7 @@ priv fn receive_worker_event_into(
     timeout_ns: Option<u64>,
     policy: ReadBufferPolicy,
     mut buffer: Vec<u8>,
-) -> bfuser.session.ReceiveIntoResult needs { Kernel } fails { bfuser.errno.Errno } {
+) -> bfuser.session.ReceiveIntoResult needs { Kernel, std.sys.Clock } fails { bfuser.errno.Errno } {
     let resolved = resolve_worker_transport(pool)
     let .Some(state) = resolved else {
         return .Disconnected
@@ -423,7 +423,7 @@ priv fn receive_worker_event_into(
 /// transport-state references when the `provide` block ends.
 pub layer bfuser.session.Connection.LinuxWorkerPool(
     move pool: std.sync.Shared<std.sync.Mutex<LinuxWorkerConnectionsState>>,
-): bfuser.session.Connection needs { Kernel } {
+): bfuser.session.Connection needs { Kernel, std.sys.Clock } {
     defer release_worker_pool(move pool)
 
     fn receive_into(

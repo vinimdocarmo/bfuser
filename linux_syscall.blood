@@ -1,8 +1,8 @@
 namespace bfuser.linux
 
 /// The Linux kernel and libc interactions the adapter needs. Adapter tests provide a
-/// scripted layer. The stateless production layer `Kernel.Libc` can be shared by
-/// `bfuser.session.Connection.Linux`.
+/// scripted layer; production code uses `Kernel.Libc`. These calls are stateless syscalls,
+/// so the service is shareable for `bfuser.session.Connection.Linux`.
 pub shareable service Kernel {
     /// Opens a path with Linux `open(2)` flags and returns a raw descriptor.
     fn open(path: str, flags: i32, mode: u32) -> i32 fails { std.os.Errno };
@@ -29,11 +29,6 @@ pub shareable service Kernel {
 
     /// Returns the full `st_mode` of an open descriptor, including file-type bits.
     fn fstat_mode(fd: i32) -> u32 fails { std.os.Errno };
-
-    /// Monotonic time in nanoseconds for adapter receive deadlines. Defaults to
-    /// `std.perf.now_ns()`, the clock `Session.run` uses. A test Kernel that
-    /// changes it must pair it with the Session's test time source.
-    fn monotonic_ns() -> u64 { std.perf.now_ns() }
 
     /// Polls a descriptor for liveness without requesting data readiness and returns its
     /// returned events. A descriptor with no ready events returns zero.

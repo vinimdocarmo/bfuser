@@ -387,228 +387,242 @@ fn clone_fd_error(
 }
 
 test "connection reads complete frames across partial stream reads and buffered leftovers" {
-    let state = Shared.new_mutex(FakeState {})
-    defer Shared.release_mutex(move state)
-    let first = fake_request_frame([1, 2, 3])
-    let second = fake_request_frame([9])
-    let combined = first.clone()
-    combined.push_bytes(second.view_of())
-    push_read(state, .Chunk(combined))
-    provide { Kernel.Fake(Shared.share(state)) } {
-        let connection = LinuxConnection.from_external_fd_with_limit(5, 128)
-        defer LinuxConnection.close(move connection)
-        let destination: Vec<u8> = Vec.with_capacity(128)
-        let first_event = connection.read_request_into(mut destination)?
-        match first_event {
-            .Request(length) => {
-                assert length == first.len()
-                assert destination == first
+    provide { std.sys.Clock.Live } {
+        let state = Shared.new_mutex(FakeState {})
+        defer Shared.release_mutex(move state)
+        let first = fake_request_frame([1, 2, 3])
+        let second = fake_request_frame([9])
+        let combined = first.clone()
+        combined.push_bytes(second.view_of())
+        push_read(state, .Chunk(combined))
+        provide { Kernel.Fake(Shared.share(state)) } {
+            let connection = LinuxConnection.from_external_fd_with_limit(5, 128)
+            defer LinuxConnection.close(move connection)
+            let destination: Vec<u8> = Vec.with_capacity(128)
+            let first_event = connection.read_request_into(mut destination)?
+            match first_event {
+                .Request(length) => {
+                    assert length == first.len()
+                    assert destination == first
+                },
+                _ => assert false,
+            }
+            let second_event = connection.read_request_into(mut destination)?
+            match second_event {
+                .Request(length) => {
+                    assert length == second.len()
+                    assert destination == second
+                },
+                _ => assert false,
+            }
+            let third_event = connection.read_request_into(mut destination)?
+            match third_event {
+                .EndOfStream => (),
+                _ => assert false,
+            }
+        }
+        let calls = fake_calls(state)
+        assert calls.len() == 3
+        match calls[0] {
+            .Read { fd, max } => {
+                assert fd == 5
+                assert max == 128
             },
             _ => assert false,
         }
-        let second_event = connection.read_request_into(mut destination)?
-        match second_event {
-            .Request(length) => {
-                assert length == second.len()
-                assert destination == second
-            },
-            _ => assert false,
-        }
-        let third_event = connection.read_request_into(mut destination)?
-        match third_event {
-            .EndOfStream => (),
-            _ => assert false,
-        }
-    }
-    let calls = fake_calls(state)
-    assert calls.len() == 3
-    match calls[0] {
-        .Read { fd, max } => {
-            assert fd == 5
-            assert max == 128
-        },
-        _ => assert false,
     }
 }
 
 test "connection accumulates a header split across reads" {
-    let state = Shared.new_mutex(FakeState {})
-    defer Shared.release_mutex(move state)
-    let frame = fake_request_frame([4, 5])
-    push_read(state, .Chunk(copied_bytes(frame.view_range(0, 8))))
-    push_read(state, .Chunk(copied_bytes(frame.view_range(8, 40))))
-    push_read(state, .Chunk(copied_bytes(frame.view_range(40, frame.len()))))
-    provide { Kernel.Fake(Shared.share(state)) } {
-        let connection = LinuxConnection.from_external_fd_with_limit(6, 128)
-        defer LinuxConnection.close(move connection)
-        let destination: Vec<u8> = Vec.with_capacity(128)
-        let event = connection.read_request_into(mut destination)?
-        match event {
-            .Request(length) => {
-                assert length == frame.len()
-                assert destination == frame
-            },
-            _ => assert false,
+    provide { std.sys.Clock.Live } {
+        let state = Shared.new_mutex(FakeState {})
+        defer Shared.release_mutex(move state)
+        let frame = fake_request_frame([4, 5])
+        push_read(state, .Chunk(copied_bytes(frame.view_range(0, 8))))
+        push_read(state, .Chunk(copied_bytes(frame.view_range(8, 40))))
+        push_read(state, .Chunk(copied_bytes(frame.view_range(40, frame.len()))))
+        provide { Kernel.Fake(Shared.share(state)) } {
+            let connection = LinuxConnection.from_external_fd_with_limit(6, 128)
+            defer LinuxConnection.close(move connection)
+            let destination: Vec<u8> = Vec.with_capacity(128)
+            let event = connection.read_request_into(mut destination)?
+            match event {
+                .Request(length) => {
+                    assert length == frame.len()
+                    assert destination == frame
+                },
+                _ => assert false,
+            }
         }
+        assert fake_calls(state).len() == 4
     }
-    assert fake_calls(state).len() == 4
 }
 
 test "connection preserves caller capacity and buffered bytes across EMSGSIZE" {
-    let state = Shared.new_mutex(FakeState {})
-    defer Shared.release_mutex(move state)
-    let first = fake_request_frame([1])
-    let second = fake_request_frame([2, 3])
-    let chunk = first.clone()
-    chunk.push_bytes(second.view_range(0, 8))
-    push_read(state, .Chunk(chunk))
-    push_read(state, .Chunk(copied_bytes(second.view_range(8, second.len()))))
-    provide { Kernel.Fake(Shared.share(state)) } {
-        let connection = LinuxConnection.from_external_fd_with_limit(6, 128)
-        defer LinuxConnection.close(move connection)
-        let small: Vec<u8> = []
-        let oversized = try connection.read_request_into(mut small)
-        assert oversized.err() == .Some(bfuser.errno.Errno.EMSGSIZE)
-        assert small.is_empty()
+    provide { std.sys.Clock.Live } {
+        let state = Shared.new_mutex(FakeState {})
+        defer Shared.release_mutex(move state)
+        let first = fake_request_frame([1])
+        let second = fake_request_frame([2, 3])
+        let chunk = first.clone()
+        chunk.push_bytes(second.view_range(0, 8))
+        push_read(state, .Chunk(chunk))
+        push_read(state, .Chunk(copied_bytes(second.view_range(8, second.len()))))
+        provide { Kernel.Fake(Shared.share(state)) } {
+            let connection = LinuxConnection.from_external_fd_with_limit(6, 128)
+            defer LinuxConnection.close(move connection)
+            let small: Vec<u8> = []
+            let oversized = try connection.read_request_into(mut small)
+            assert oversized.err() == .Some(bfuser.errno.Errno.EMSGSIZE)
+            assert small.is_empty()
 
-        let destination: Vec<u8> = Vec.with_capacity(1024)
-        assert connection.read_request_timeout_into(0, mut destination)?
-            == .Some(.Request(first.len()))
-        assert destination == first
-        assert destination.cap() >= 1024
-        assert connection.read_request_into(mut destination)? == .Request(second.len())
-        assert destination == second
-        assert destination.cap() >= 1024
+            let destination: Vec<u8> = Vec.with_capacity(1024)
+            assert connection.read_request_timeout_into(0, mut destination)?
+                == .Some(.Request(first.len()))
+            assert destination == first
+            assert destination.cap() >= 1024
+            assert connection.read_request_into(mut destination)? == .Request(second.len())
+            assert destination == second
+            assert destination.cap() >= 1024
+        }
+        let calls = fake_calls(state)
+        assert calls == [
+            FakeCall.Read { fd: 6, max: 128 },
+            FakeCall.Read { fd: 6, max: 120 },
+            FakeCall.Close { fd: 6 },
+        ]
     }
-    let calls = fake_calls(state)
-    assert calls == [
-        FakeCall.Read { fd: 6, max: 128 },
-        FakeCall.Read { fd: 6, max: 120 },
-        FakeCall.Close { fd: 6 },
-    ]
 }
 
 test "connection preserves reader capacity and delivered bytes across shared receives" {
-    let state = Shared.new_mutex(FakeState {})
-    defer Shared.release_mutex(move state)
-    let first = fake_request_frame([1])
-    let second = fake_request_frame([2, 3])
-    let last = fake_request_frame(Vec.zeroed_u8(128 - FUSE_IN_HEADER_BYTES))
-    push_read(state, .Chunk(first.clone()))
-    push_read(state, .Chunk(second.clone()))
-    push_read(state, .Chunk(last.clone()))
-    provide { Kernel.Fake(Shared.share(state)) } {
-        let connection = LinuxConnection.from_external_fd_with_limit(6, 128)
-        defer LinuxConnection.close(move connection)
-        let shared = connection.share()
-        defer LinuxConnection.close(move shared)
-        let small: Vec<u8> = Vec.with_capacity(64)
-        let small_capacity = small.cap()
-        assert connection.read_request_into(mut small)? == .Request(first.len())
-        assert small == first
-        assert small.cap() == small_capacity
+    provide { std.sys.Clock.Live } {
+        let state = Shared.new_mutex(FakeState {})
+        defer Shared.release_mutex(move state)
+        let first = fake_request_frame([1])
+        let second = fake_request_frame([2, 3])
+        let last = fake_request_frame(Vec.zeroed_u8(128 - FUSE_IN_HEADER_BYTES))
+        push_read(state, .Chunk(first.clone()))
+        push_read(state, .Chunk(second.clone()))
+        push_read(state, .Chunk(last.clone()))
+        provide { Kernel.Fake(Shared.share(state)) } {
+            let connection = LinuxConnection.from_external_fd_with_limit(6, 128)
+            defer LinuxConnection.close(move connection)
+            let shared = connection.share()
+            defer LinuxConnection.close(move shared)
+            let small: Vec<u8> = Vec.with_capacity(64)
+            let small_capacity = small.cap()
+            assert connection.read_request_into(mut small)? == .Request(first.len())
+            assert small == first
+            assert small.cap() == small_capacity
 
-        let destination = Vec.zeroed_u8(128)
-        let destination_capacity = destination.cap()
-        assert shared.read_request_into(mut destination)? == .Request(second.len())
-        assert destination == second
-        assert destination.cap() == destination_capacity
+            let destination = Vec.zeroed_u8(128)
+            let destination_capacity = destination.cap()
+            assert shared.read_request_into(mut destination)? == .Request(second.len())
+            assert destination == second
+            assert destination.cap() == destination_capacity
 
-        let next: Vec<u8> = Vec.with_capacity(128)
-        assert connection.read_request_into(mut next)? == .Request(last.len())
-        assert next == last
-        assert destination == second
+            let next: Vec<u8> = Vec.with_capacity(128)
+            assert connection.read_request_into(mut next)? == .Request(last.len())
+            assert next == last
+            assert destination == second
+        }
     }
 }
 
 test "connection retries transient read errors and reports EOF and disconnect" {
-    let state = Shared.new_mutex(FakeState {})
-    defer Shared.release_mutex(move state)
-    let frame = fake_request_frame([7])
-    push_read(state, .Err(std.os.EINTR))
-    push_read(state, .Err(std.os.ENOENT))
-    push_read(state, .Err(std.os.EAGAIN))
-    push_read(state, .Chunk(frame.clone()))
-    push_read(state, .Eof)
-    push_read(state, .Err(bfuser.errno.Errno.ENODEV.code()))
-    push_read(state, .Err(bfuser.errno.Errno.ECONNABORTED.code()))
-    provide { Kernel.Fake(Shared.share(state)) } {
-        let connection = LinuxConnection.from_external_fd_with_limit(7, 128)
-        defer LinuxConnection.close(move connection)
-        let destination: Vec<u8> = Vec.with_capacity(128)
-        let event = connection.read_request_into(mut destination)?
-        match event {
-            .Request(length) => {
-                assert length == frame.len()
-                assert destination == frame
-            },
-            _ => assert false,
+    provide { std.sys.Clock.Live } {
+        let state = Shared.new_mutex(FakeState {})
+        defer Shared.release_mutex(move state)
+        let frame = fake_request_frame([7])
+        push_read(state, .Err(std.os.EINTR))
+        push_read(state, .Err(std.os.ENOENT))
+        push_read(state, .Err(std.os.EAGAIN))
+        push_read(state, .Chunk(frame.clone()))
+        push_read(state, .Eof)
+        push_read(state, .Err(bfuser.errno.Errno.ENODEV.code()))
+        push_read(state, .Err(bfuser.errno.Errno.ECONNABORTED.code()))
+        provide { Kernel.Fake(Shared.share(state)) } {
+            let connection = LinuxConnection.from_external_fd_with_limit(7, 128)
+            defer LinuxConnection.close(move connection)
+            let destination: Vec<u8> = Vec.with_capacity(128)
+            let event = connection.read_request_into(mut destination)?
+            match event {
+                .Request(length) => {
+                    assert length == frame.len()
+                    assert destination == frame
+                },
+                _ => assert false,
+            }
+            let eof = connection.read_request_into(mut destination)?
+            match eof {
+                .EndOfStream => (),
+                _ => assert false,
+            }
+            let disconnected = connection.read_request_into(mut destination)?
+            match disconnected {
+                .Disconnected => (),
+                _ => assert false,
+            }
+            let aborted = connection.read_request_into(mut destination)?
+            match aborted {
+                .Disconnected => (),
+                _ => assert false,
+            }
         }
-        let eof = connection.read_request_into(mut destination)?
-        match eof {
-            .EndOfStream => (),
-            _ => assert false,
-        }
-        let disconnected = connection.read_request_into(mut destination)?
-        match disconnected {
-            .Disconnected => (),
-            _ => assert false,
-        }
-        let aborted = connection.read_request_into(mut destination)?
-        match aborted {
-            .Disconnected => (),
-            _ => assert false,
-        }
+        assert fake_calls(state).len() == 8
     }
-    assert fake_calls(state).len() == 8
 }
 
 test "connection bounds repeated EINTR and retains partial frames for the next receive" {
-    let state = Shared.new_mutex(FakeState {})
-    defer Shared.release_mutex(move state)
-    let frame = fake_request_frame([7])
-    push_read(state, .Chunk(copied_bytes(frame.view_range(0, 8))))
-    for _attempt in 0..IO_RETRIES_MAX {
-        push_read(state, .Err(std.os.EINTR))
-    }
-    push_read(state, .Chunk(copied_bytes(frame.view_range(8, frame.len()))))
-    provide { Kernel.Fake(Shared.share(state)) } {
-        let connection = LinuxConnection.from_external_fd_with_limit(7, 128)
-        defer LinuxConnection.close(move connection)
-        let destination: Vec<u8> = Vec.with_capacity(128)
-        let exhausted = try connection.read_request_into(mut destination)
-        assert exhausted.err() == .Some(bfuser.errno.Errno.EAGAIN)
-        match connection.read_request_into(mut destination)? {
-            .Request(length) => {
-                assert length == frame.len()
-                assert destination == frame
-            },
-            _ => assert false,
+    provide { std.sys.Clock.Live } {
+        let state = Shared.new_mutex(FakeState {})
+        defer Shared.release_mutex(move state)
+        let frame = fake_request_frame([7])
+        push_read(state, .Chunk(copied_bytes(frame.view_range(0, 8))))
+        for _attempt in 0..IO_RETRIES_MAX {
+            push_read(state, .Err(std.os.EINTR))
         }
+        push_read(state, .Chunk(copied_bytes(frame.view_range(8, frame.len()))))
+        provide { Kernel.Fake(Shared.share(state)) } {
+            let connection = LinuxConnection.from_external_fd_with_limit(7, 128)
+            defer LinuxConnection.close(move connection)
+            let destination: Vec<u8> = Vec.with_capacity(128)
+            let exhausted = try connection.read_request_into(mut destination)
+            assert exhausted.err() == .Some(bfuser.errno.Errno.EAGAIN)
+            match connection.read_request_into(mut destination)? {
+                .Request(length) => {
+                    assert length == frame.len()
+                    assert destination == frame
+                },
+                _ => assert false,
+            }
+        }
+        assert fake_calls(state).len() == IO_RETRIES_MAX + 3u64
     }
-    assert fake_calls(state).len() == IO_RETRIES_MAX + 3u64
 }
 
 test "connection maps fatal read errors and rejects malformed or oversized frames" {
-    let state = Shared.new_mutex(FakeState {})
-    defer Shared.release_mutex(move state)
-    push_read(state, .Err(bfuser.errno.Errno.EACCES.code()))
-    push_read(state, .Chunk([10u8, 0, 0, 0]))
-    push_read(state, .Chunk([65u8, 0, 0, 0]))
-    push_read(state, .Chunk([40u8, 0, 0, 0, 1, 2]))
-    push_read(state, .Eof)
-    provide { Kernel.Fake(Shared.share(state)) } {
-        let connection = LinuxConnection.from_external_fd_with_limit(8, 64)
-        defer LinuxConnection.close(move connection)
-        let destination: Vec<u8> = Vec.with_capacity(64)
-        let denied = try connection.read_request_into(mut destination)
-        assert denied.err() == .Some(bfuser.errno.Errno.EACCES)
-        let short = try connection.read_request_into(mut destination)
-        assert short.err() == .Some(bfuser.errno.Errno.EIO)
-        let large = try connection.read_request_into(mut destination)
-        assert large.err() == .Some(bfuser.errno.Errno.EIO)
-        let truncated = try connection.read_request_into(mut destination)
-        assert truncated.err() == .Some(bfuser.errno.Errno.EIO)
+    provide { std.sys.Clock.Live } {
+        let state = Shared.new_mutex(FakeState {})
+        defer Shared.release_mutex(move state)
+        push_read(state, .Err(bfuser.errno.Errno.EACCES.code()))
+        push_read(state, .Chunk([10u8, 0, 0, 0]))
+        push_read(state, .Chunk([65u8, 0, 0, 0]))
+        push_read(state, .Chunk([40u8, 0, 0, 0, 1, 2]))
+        push_read(state, .Eof)
+        provide { Kernel.Fake(Shared.share(state)) } {
+            let connection = LinuxConnection.from_external_fd_with_limit(8, 64)
+            defer LinuxConnection.close(move connection)
+            let destination: Vec<u8> = Vec.with_capacity(64)
+            let denied = try connection.read_request_into(mut destination)
+            assert denied.err() == .Some(bfuser.errno.Errno.EACCES)
+            let short = try connection.read_request_into(mut destination)
+            assert short.err() == .Some(bfuser.errno.Errno.EIO)
+            let large = try connection.read_request_into(mut destination)
+            assert large.err() == .Some(bfuser.errno.Errno.EIO)
+            let truncated = try connection.read_request_into(mut destination)
+            assert truncated.err() == .Some(bfuser.errno.Errno.EIO)
+        }
     }
 }
 
@@ -716,33 +730,35 @@ test "connection clone uses FUSE_DEV_IOC_CLONE and closes a failed clone" {
 }
 
 test "external fd connection owns its descriptor and never unmounts" {
-    let state = Shared.new_mutex(FakeState {})
-    defer Shared.release_mutex(move state)
-    push_read(state, .Eof)
-    provide { Kernel.Fake(Shared.share(state)) } {
-        let connection = LinuxConnection.from_external_fd_with_limit(42, 128)
-        defer LinuxConnection.close(move connection)
-        let destination: Vec<u8> = Vec.with_capacity(128)
-        let event = connection.read_request_into(mut destination)?
-        match event {
-            .EndOfStream => (),
+    provide { std.sys.Clock.Live } {
+        let state = Shared.new_mutex(FakeState {})
+        defer Shared.release_mutex(move state)
+        push_read(state, .Eof)
+        provide { Kernel.Fake(Shared.share(state)) } {
+            let connection = LinuxConnection.from_external_fd_with_limit(42, 128)
+            defer LinuxConnection.close(move connection)
+            let destination: Vec<u8> = Vec.with_capacity(128)
+            let event = connection.read_request_into(mut destination)?
+            match event {
+                .EndOfStream => (),
+                _ => assert false,
+            }
+            let header: [u8] = [1]
+            let _ = connection.write_reply([header])?
+            assert connection.is_alive()?
+        }
+        let calls = fake_calls(state)
+        assert calls.len() == 3
+        for call in calls {
+            match call {
+                .Mount { .. } | .Umount2 { .. } => assert false,
+                _ => (),
+            }
+        }
+        match calls[2] {
+            .Close { fd } => assert fd == 42,
             _ => assert false,
         }
-        let header: [u8] = [1]
-        let _ = connection.write_reply([header])?
-        assert connection.is_alive()?
-    }
-    let calls = fake_calls(state)
-    assert calls.len() == 3
-    for call in calls {
-        match call {
-            .Mount { .. } | .Umount2 { .. } => assert false,
-            _ => (),
-        }
-    }
-    match calls[2] {
-        .Close { fd } => assert fd == 42,
-        _ => assert false,
     }
 }
 
@@ -1077,31 +1093,33 @@ test "helper unmount can mark the direct mount owner detached" {
 
 
 test "connection request frames decode through the protocol codec" {
-    let state = Shared.new_mutex(FakeState {})
-    defer Shared.release_mutex(move state)
-    let request = fake_request_frame([0x66, 0x6f, 0x6f, 0x00])
-    push_read(state, .Chunk(request))
-    provide { Kernel.Fake(Shared.share(state)) } {
-        let connection = LinuxConnection.from_external_fd_with_limit(13, 128)
-        defer LinuxConnection.close(move connection)
-        let bytes: Vec<u8> = Vec.with_capacity(128)
-        let event = connection.read_request_into(mut bytes)?
-        let .Request(length) = event else {
-            assert false
-            return
-        };
-        assert length == bytes.len()
-        let scratch = bfuser.protocol.DecodeScratch.new()
-        let parsed = bfuser.protocol.parse_request_view(
-            bytes, bfuser.flags.InitFlags.empty(), mut scratch,
-        )?
-        assert parsed.id().value == 7
-        assert parsed.nodeid().value == 1
-        let .Lookup { name } = parsed.operation else {
-            assert false
-            return
-        };
-        assert name == [0x66, 0x6f, 0x6f]
+    provide { std.sys.Clock.Live } {
+        let state = Shared.new_mutex(FakeState {})
+        defer Shared.release_mutex(move state)
+        let request = fake_request_frame([0x66, 0x6f, 0x6f, 0x00])
+        push_read(state, .Chunk(request))
+        provide { Kernel.Fake(Shared.share(state)) } {
+            let connection = LinuxConnection.from_external_fd_with_limit(13, 128)
+            defer LinuxConnection.close(move connection)
+            let bytes: Vec<u8> = Vec.with_capacity(128)
+            let event = connection.read_request_into(mut bytes)?
+            let .Request(length) = event else {
+                assert false
+                return
+            };
+            assert length == bytes.len()
+            let scratch = bfuser.protocol.DecodeScratch.new()
+            let parsed = bfuser.protocol.parse_request_view(
+                bytes, bfuser.flags.InitFlags.empty(), mut scratch,
+            )?
+            assert parsed.id().value == 7
+            assert parsed.nodeid().value == 1
+            let .Lookup { name } = parsed.operation else {
+                assert false
+                return
+            };
+            assert name == [0x66, 0x6f, 0x6f]
+        }
     }
 }
 
@@ -1136,34 +1154,36 @@ test "init options use the real kernel page size and mount configuration" {
 
 
 test "unmount keeps the mount attached when liveness poll fails" {
-    let state = Shared.new_mutex(FakeState {})
-    defer Shared.release_mutex(move state)
-    push_poll(state, .Err(bfuser.errno.Errno.EBADF.code()))
-    push_poll(state, .Events(0))
-    provide { Kernel.Fake(Shared.share(state)), std.sys.Stdio.Null } {
-        let result = mount_direct("/mnt/poll-retry", fake_config([], .Owner))?
-        match result {
-            .Mounted { connection, owner } => {
-                defer LinuxConnection.close(move connection)
-                let first = try owner.try_unmount(connection)
-                let .Some(os_error) = first.err() else {
-                    assert false
-                    return
-                };
-                assert os_error == bfuser.errno.Errno.EBADF
-                assert owner.is_attached()
-                let second = owner.try_unmount(connection)?
-                assert second == .Detached
-            },
-            .Fallback(_) => assert false,
+    provide { std.sys.Clock.Live } {
+        let state = Shared.new_mutex(FakeState {})
+        defer Shared.release_mutex(move state)
+        push_poll(state, .Err(bfuser.errno.Errno.EBADF.code()))
+        push_poll(state, .Events(0))
+        provide { Kernel.Fake(Shared.share(state)), std.sys.Stdio.Null } {
+            let result = mount_direct("/mnt/poll-retry", fake_config([], .Owner))?
+            match result {
+                .Mounted { connection, owner } => {
+                    defer LinuxConnection.close(move connection)
+                    let first = try owner.try_unmount(connection)
+                    let .Some(os_error) = first.err() else {
+                        assert false
+                        return
+                    };
+                    assert os_error == bfuser.errno.Errno.EBADF
+                    assert owner.is_attached()
+                    let second = owner.try_unmount(connection)?
+                    assert second == .Detached
+                },
+                .Fallback(_) => assert false,
+            }
         }
+        let calls = fake_calls(state)
+        assert calls.len() == 9
+        assert calls[5] == FakeCall.Poll { fd: 11, timeout_ms: 0 }
+        assert calls[6] == FakeCall.Poll { fd: 11, timeout_ms: 0 }
+        assert calls[7] == FakeCall.Umount2 { target: "/mnt/poll-retry", flags: MNT_DETACH }
+        assert calls[8] == FakeCall.Close { fd: 11 }
     }
-    let calls = fake_calls(state)
-    assert calls.len() == 9
-    assert calls[5] == FakeCall.Poll { fd: 11, timeout_ms: 0 }
-    assert calls[6] == FakeCall.Poll { fd: 11, timeout_ms: 0 }
-    assert calls[7] == FakeCall.Umount2 { target: "/mnt/poll-retry", flags: MNT_DETACH }
-    assert calls[8] == FakeCall.Close { fd: 11 }
 }
 
 struct AdapterBudgetKernelState {
@@ -1296,7 +1316,7 @@ priv fn adapter_hot_path_no_alloc(
     mut destination: Vec<u8>,
     mut storage: Vec<u8>,
     frame: bfuser.protocol.EncodedFrame,
-) -> bool needs { Kernel } fails { bfuser.errno.Errno } {
+) -> bool needs { Kernel, std.sys.Clock } fails { bfuser.errno.Errno } {
     let first = connection.read_request_into(mut destination)?
     let first_len = match first {
         .Request(length) => length,
@@ -1339,7 +1359,7 @@ test "Linux adapter read framing and encoded write allocate nothing after init" 
         closes: 0u64,
     })
     defer Shared.release_mutex(move state)
-    provide { Kernel.AdapterBudget(Shared.share(state)) } {
+    provide { Kernel.AdapterBudget(Shared.share(state)), std.sys.Clock.Live } {
         let connection = LinuxConnection.from_external_fd_with_limit(21, 128)
         defer LinuxConnection.close(move connection)
         let destination = Vec.with_capacity(128)

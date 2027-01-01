@@ -179,11 +179,11 @@ priv enum RequestPoll {
 }
 
 priv fn poll_request(fd: i32, remaining_ns: u64)
-    -> RequestPoll needs { Kernel } fails { bfuser.errno.Errno }
+    -> RequestPoll needs { Kernel, std.sys.Clock } fails { bfuser.errno.Errno }
 {
     let poll_ms = poll_timeout_ms(remaining_ns)
     assert poll_ms >= 0
-    let started = Kernel.monotonic_ns()
+    let started = std.sys.Clock.now()
     let events = match try Kernel.poll_read(fd, poll_ms) {
         .Ok(events) => events,
         .Err(error) if error.code == std.os.EINTR => return .Retry,
@@ -193,7 +193,7 @@ priv fn poll_request(fd: i32, remaining_ns: u64)
         // poll(2)'s signed millisecond timeout may cover only part of the wait.
         let requested_ns = poll_ms.to_u64() * 1_000_000u64
         if remaining_ns > requested_ns {
-            if Kernel.monotonic_ns() - started >= requested_ns {
+            if std.sys.Clock.now() - started >= requested_ns {
                 return .Retry
             }
         }
@@ -217,9 +217,9 @@ priv fn read_request_locked(
     policy: ReadBufferPolicy,
     mut state: LinuxConnectionReadState,
     mut destination: Vec<u8>,
-) -> Option<ReadIntoEvent> needs { Kernel } fails { bfuser.errno.Errno } {
+) -> Option<ReadIntoEvent> needs { Kernel, std.sys.Clock } fails { bfuser.errno.Errno } {
     assert state.buffer.len() == request_bytes_max
-    let started = if timeout.is_some() { Kernel.monotonic_ns() } else { 0u64 }
+    let started = if timeout.is_some() { std.sys.Clock.now() } else { 0u64 }
     let retries = 0u64
     // Every iteration either adds at least one frame byte, spends a retry, or returns.
     // Allow one final examination of the bytes appended by the preceding read.
@@ -240,7 +240,7 @@ priv fn read_request_locked(
         }
 
         if timeout is .Some(timeout_ns) {
-            let elapsed = if step == 0 { 0u64 } else { Kernel.monotonic_ns() - started }
+            let elapsed = if step == 0 { 0u64 } else { std.sys.Clock.now() - started }
             if elapsed > 0 {
                 if timeout_ns > 0 {
                     if elapsed >= timeout_ns {
@@ -319,7 +319,7 @@ priv fn receive_request(
     timeout: Option<u64>,
     policy: ReadBufferPolicy,
     mut destination: Vec<u8>,
-) -> Option<ReadIntoEvent> needs { Kernel } fails { bfuser.errno.Errno } {
+) -> Option<ReadIntoEvent> needs { Kernel, std.sys.Clock } fails { bfuser.errno.Errno } {
     let fd = connection.raw_fd()
     if fd < 0 {
         fail bfuser.errno.Errno.EBADF
@@ -338,7 +338,7 @@ priv fn receive_request(
 pub fn LinuxConnection.read_request_into(
     mut connection: LinuxConnection,
     mut destination: Vec<u8>,
-) -> ReadIntoEvent needs { Kernel } fails { bfuser.errno.Errno } {
+) -> ReadIntoEvent needs { Kernel, std.sys.Clock } fails { bfuser.errno.Errno } {
     let .Some(event) = receive_request(connection, .None, .Replace, mut destination)? else {
         fail bfuser.errno.Errno.EIO
     }
@@ -349,7 +349,7 @@ pub fn LinuxConnection.read_request_timeout_into(
     mut connection: LinuxConnection,
     timeout_ns: u64,
     mut destination: Vec<u8>,
-) -> Option<ReadIntoEvent> needs { Kernel } fails { bfuser.errno.Errno } {
+) -> Option<ReadIntoEvent> needs { Kernel, std.sys.Clock } fails { bfuser.errno.Errno } {
     receive_request(connection, .Some(timeout_ns), .Replace, mut destination)?
 }
 

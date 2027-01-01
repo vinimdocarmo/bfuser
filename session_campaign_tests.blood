@@ -199,6 +199,7 @@ priv struct CampaignState {
     interrupt_calls: u64 = 0,
     fault_send_attempts: u64 = 0,
     draining: bool = false,
+    finished_at_ns: u64 = 0,
 }
 
 priv fn campaign_record(
@@ -248,18 +249,20 @@ priv fn campaign_receive(
     inputs: Vec<CampaignInput>,
     timeout_ns: Option<u64>,
     mut buffer: Vec<u8>,
-) -> ReceiveIntoResult fails { bfuser.errno.Errno } {
+) -> ReceiveIntoResult needs { std.sys.Clock, std.sys.Clock.TestControl }
+    fails { bfuser.errno.Errno } {
     let within_budget = std.sync.Shared.with_mutex(observed, { mut s =>
         s.receive_calls += 1u64
         s.receive_calls <= CAMPAIGN_RECEIVES_MAX
     })
     if !within_budget {
-        campaign_record(observed, scheduled_now(clock), .ReceiveBudgetExhausted)
+        campaign_record(observed, std.sys.Clock.now(), .ReceiveBudgetExhausted)
         fail bfuser.errno.Errno.EIO
     }
     let before = std.sync.Shared.with_mutex(clock, { s => s.next_frame })
     let result = scheduled_receive(clock, timeout_ns, mut buffer)?
-    let (at_ns, consumed) = std.sync.Shared.with_mutex(clock, { s => (s.now_ns, s.next_frame != before) })
+    let at_ns = std.sys.Clock.now()
+    let consumed = std.sync.Shared.with_mutex(clock, { s => s.next_frame != before })
     match result {
         .Request(_) => campaign_record(observed, at_ns, .Received(std.bytes.load_u64_le(buffer, 8))),
         .Timeout if consumed => {
@@ -282,7 +285,7 @@ priv layer CampaignConnection(
     observed: std.sync.Shared<std.sync.Mutex<CampaignState>>,
     held: std.sync.Shared<std.sync.Mutex<Vec<Reply<bfuser.filesystem.EntryReply>>>>,
     plan: CampaignPlan,
-): Connection {
+): Connection needs { std.sys.Clock, std.sys.Clock.TestControl } {
     fn receive_into(mut buffer: Vec<u8>) -> ReceiveIntoResult fails { bfuser.errno.Errno } {
         campaign_receive(clock, observed, held, plan.inputs, .None, mut buffer)?
     }
@@ -292,7 +295,7 @@ priv layer CampaignConnection(
     }
 
     fn send_encoded(route: u64, frame: bfuser.protocol.EncodedFrame) fails { bfuser.errno.Errno } {
-        let at_ns = scheduled_now(clock)
+        let at_ns = std.sys.Clock.now()
         let outcome: CampaignSendOutcome = std.sync.Shared.with_mutex(observed, { mut s =>
             if s.draining || at_ns < plan.send_faults_from_ns {
                 return .Accepted
@@ -324,18 +327,17 @@ priv layer CampaignConnection(
 }
 
 priv layer CampaignFilesystem(
-    clock: std.sync.Shared<std.sync.Mutex<ScheduledConnectionState>>,
     observed: std.sync.Shared<std.sync.Mutex<CampaignState>>,
     held: std.sync.Shared<std.sync.Mutex<Vec<Reply<bfuser.filesystem.EntryReply>>>>,
     complete_in_retry: bool,
-): SyncFilesystem {
+): SyncFilesystem needs { std.sys.Clock } {
     fn lookup(
         req: bfuser.filesystem.RequestContext,
         _parent: bfuser.values.INodeNo,
         _name: [u8],
         move reply: Reply<bfuser.filesystem.EntryReply>,
     ) {
-        campaign_record(observed, scheduled_now(clock), .Held(req.id.value))
+        campaign_record(observed, std.sys.Clock.now(), .Held(req.id.value))
         std.sync.Shared.with_mutex(held, { mut items => items.push_linear(move reply) })
     }
 
@@ -347,7 +349,7 @@ priv layer CampaignFilesystem(
             s.interrupt_calls += 1u64
             (s.interrupt_calls, s.draining)
         })
-        let at_ns = scheduled_now(clock)
+        let at_ns = std.sys.Clock.now()
         let complete = !draining && call == 2u64 && complete_in_retry
         let again = !draining && (call == 1u64 || complete)
         campaign_record(observed, at_ns, .Interrupt { id: req.id.value, target: target.value, again })
@@ -362,11 +364,11 @@ priv layer CampaignFilesystem(
     }
 
     fn forget(req: bfuser.filesystem.RequestContext, _node: bfuser.filesystem.Forget) {
-        campaign_record(observed, scheduled_now(clock), .Forgot(req.id.value))
+        campaign_record(observed, std.sys.Clock.now(), .Forgot(req.id.value))
     }
 
     fn destroy() {
-        campaign_record(observed, scheduled_now(clock), .Destroyed)
+        campaign_record(observed, std.sys.Clock.now(), .Destroyed)
     }
 }
 
@@ -382,7 +384,11 @@ priv struct CampaignRun {
     deadline_ns: u64,
 }
 
-priv fn campaign_run(plan: CampaignPlan) -> CampaignRun fails { bfuser.filesystem.SessionLimitsError } {
+priv fn campaign_run(plan: CampaignPlan) -> CampaignRun needs {
+    std.sys.Clock,
+    std.sys.Clock.TestControl,
+} fails { bfuser.filesystem.SessionLimitsError } {
+    std.sys.Clock.TestControl.reset()
     let close_at_ns = plan.drain_at_ns + CAMPAIGN_DRAIN_NS
     let frames = Vec.with_capacity(plan.inputs.len())
     for input in plan.inputs {
@@ -399,25 +405,29 @@ priv fn campaign_run(plan: CampaignPlan) -> CampaignRun fails { bfuser.filesyste
     let result: Result<SessionOutcome, SessionFailure> = try {
         provide {
             CampaignConnection(clock, observed, held, plan),
-            CampaignFilesystem(clock, observed, held, plan.complete_in_retry),
+            CampaignFilesystem(observed, held, plan.complete_in_retry),
             std.sys.Stdio.Null,
         } {
-            run_session_with_clock(session, sim_options()) { scheduled_now(clock) }?
+            let outcome = Session.run(session, sim_options())?
+            std.sync.Shared.with_mutex(observed, { mut s =>
+                s.finished_at_ns = std.sys.Clock.now()
+            })
+            outcome
         }
     }
-    let (trace, mismatch) = std.sync.Shared.with_mutex(observed, { mut s =>
+    let (trace, mismatch, at_ns) = std.sync.Shared.with_mutex(observed, { mut s =>
         let mismatch: Option<str> = if s.mismatch.is_none() && s.trace.len() < s.expected.len() {
             let missing = s.expected[s.trace.len()]
             .Some("first missing event: ${std.text.show(missing)}")
         } else {
             std.mem.take(mut s.mismatch)
         }
-        (std.mem.take(mut s.trace), mismatch)
+        (std.mem.take(mut s.trace), mismatch, s.finished_at_ns)
     })
     let timeouts = std.sync.Shared.with_mutex(clock, { mut s => std.mem.take(mut s.timeouts) })
     CampaignRun {
         trace, timeouts, mismatch, outcome: result.ok(), ended: Session.phase(session) is .Ended,
-        held: sim_held_count(held), at_ns: scheduled_now(clock), deadline_ns: close_at_ns,
+        held: sim_held_count(held), at_ns, deadline_ns: close_at_ns,
     }
 }
 
@@ -456,7 +466,11 @@ priv fn campaign_draw(mut tape: std.Tape) -> CampaignPlan {
     campaign_plan(completion, offset_ns, cancel)
 }
 
-priv fn campaign_replay(token: str) -> CampaignRun needs { std.r#test.Asserts } fails {
+priv fn campaign_replay(token: str) -> CampaignRun needs {
+    std.r#test.Asserts,
+    std.sys.Clock,
+    std.sys.Clock.TestControl,
+} fails {
     std.Malformed,
     std.Overflow,
     bfuser.filesystem.SessionLimitsError,
@@ -477,19 +491,21 @@ priv fn campaign_replay(token: str) -> CampaignRun needs { std.r#test.Asserts } 
 
 @timeout(ms: 5000)
 test "Session fault campaign drains held Replies after faults stop" {
-    let plan = campaign_plan(.InRetry, 0, true)
-    let run = campaign_run(plan)?
-    campaign_assert(run, "focused drain")
-    let drained = 0u64
-    for row in run.trace {
-        if row.at_ns > plan.drain_at_ns && row.at_ns < run.deadline_ns {
-            if row.event is .Send { outcome: .Accepted, .. } {
-                drained += 1u64
+    provide { std.sys.Clock.Test } {
+        let plan = campaign_plan(.InRetry, 0, true)
+        let run = campaign_run(plan)?
+        campaign_assert(run, "focused drain")
+        let drained = 0u64
+        for row in run.trace {
+            if row.at_ns > plan.drain_at_ns && row.at_ns < run.deadline_ns {
+                if row.event is .Send { outcome: .Accepted, .. } {
+                    drained += 1u64
+                }
             }
         }
-    }
-    if drained != 2u64 {
-        std.r#test.fail_msg(campaign_diagnostics(run, "expected two held Replies before the drain deadline"))
+        if drained != 2u64 {
+            std.r#test.fail_msg(campaign_diagnostics(run, "expected two held Replies before the drain deadline"))
+        }
     }
 }
 
@@ -498,21 +514,23 @@ test "Session fault campaign strictly replays its native choices" (seed: u64) {
     let saved = provide { std.sys.SystemEnv } {
         std.sys.Env.var("BFUSER_SESSION_REPLAY")
     }
-    if saved is .Some(token) {
-        let _ = campaign_replay(token)?
-    } else {
-        let tape = std.tape.fresh(seed)
-        let plan = campaign_draw(mut tape)
-        let token = std.tape.replay_token(CAMPAIGN_TAPE_NAME, seed, tape.used_draws())
-        let label = "seed=$seed replay=$token"
-        let recorded = campaign_run(plan)?
-        campaign_assert(recorded, label)
-        let replayed = campaign_replay(token)?
-        if recorded != replayed {
-            std.r#test.fail_msg("replay changed the trace or terminal outcome\n${campaign_diagnostics(recorded, label)}\n${campaign_diagnostics(replayed, label)}")
-        }
-        provide { std.sys.SystemStdio } {
-            std.sys.Stdio.eprintln(label)
+    provide { std.sys.Clock.Test } {
+        if saved is .Some(token) {
+            let _ = campaign_replay(token)?
+        } else {
+            let tape = std.tape.fresh(seed)
+            let plan = campaign_draw(mut tape)
+            let token = std.tape.replay_token(CAMPAIGN_TAPE_NAME, seed, tape.used_draws())
+            let label = "seed=$seed replay=$token"
+            let recorded = campaign_run(plan)?
+            campaign_assert(recorded, label)
+            let replayed = campaign_replay(token)?
+            if recorded != replayed {
+                std.r#test.fail_msg("replay changed the trace or terminal outcome\n${campaign_diagnostics(recorded, label)}\n${campaign_diagnostics(replayed, label)}")
+            }
+            provide { std.sys.SystemStdio } {
+                std.sys.Stdio.eprintln(label)
+            }
         }
     }
 }

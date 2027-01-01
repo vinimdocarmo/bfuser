@@ -16,9 +16,8 @@ priv struct TimedFilesystemState {
 
 priv layer TimedFilesystem(
     move observed: std.sync.Shared<std.sync.Mutex<TimedFilesystemState>>,
-    clock: std.sync.Shared<std.sync.Mutex<ScheduledConnectionState>>,
     held: std.sync.Shared<std.sync.Mutex<Vec<Reply<bfuser.filesystem.EntryReply>>>>,
-): SyncFilesystem {
+): SyncFilesystem needs { std.sys.Clock } {
     fn lookup(
         req: bfuser.filesystem.RequestContext,
         _parent: bfuser.values.INodeNo,
@@ -35,7 +34,7 @@ priv layer TimedFilesystem(
         target: bfuser.values.RequestId,
     ) -> () fails { bfuser.errno.Errno } {
         assert target.value == TIMED_LOOKUP_ID
-        let at_ns = scheduled_now(clock)
+        let at_ns = std.sys.Clock.now()
         let calls = std.sync.Shared.with_mutex(observed, { mut s =>
             s.interrupts.push(at_ns)
             s.interrupts.len()
@@ -59,7 +58,11 @@ priv struct TimedSessionObservation {
     sent: Vec<ScheduledSend>,
 }
 
-priv fn run_interrupt_schedule() -> TimedSessionObservation fails { SessionFailure } {
+priv fn run_interrupt_schedule() -> TimedSessionObservation needs {
+    std.sys.Clock,
+    std.sys.Clock.TestControl,
+} fails { SessionFailure } {
+    std.sys.Clock.TestControl.reset()
     let clock = std.sync.Shared.new_mutex(ScheduledConnectionState {
         frames: [
             ScheduledFrame { at_ns: 10, bytes: live_init_frame(900) },
@@ -83,10 +86,10 @@ priv fn run_interrupt_schedule() -> TimedSessionObservation fails { SessionFailu
     defer session.release()
     let outcome = provide {
         ScheduledConnection(clock.share()),
-        TimedFilesystem(observed.share(), clock, held),
+        TimedFilesystem(observed.share(), held),
         std.sys.Stdio.Null,
     } {
-        run_session_with_clock(session, live_options()) { scheduled_now(clock) }?
+        Session.run(session, live_options())?
     }
     assert outcome.negotiated.is_some()
     assert outcome.destroyed
@@ -106,17 +109,19 @@ priv fn run_interrupt_schedule() -> TimedSessionObservation fails { SessionFailu
 
 @timeout(ms: 5000)
 test "Session serving retries at virtual receive deadlines without another Request" {
-    let observed = run_interrupt_schedule()?
-    assert observed.filesystem.lookup_calls == 1
-    assert observed.filesystem.interrupts == [30, 10_000_030, 30_000_030]
-    assert observed.timeouts == [10_000_030, 20_000_030, 30_000_030]
-    assert observed.filesystem.destroy_calls == 1
-    assert observed.sent.len() == 2
-    assert observed.sent[0].at_ns == 10
-    assert std.bytes.load_u64_le(observed.sent[0].bytes, 8) == 900
-    assert std.bytes.load_u32_le(observed.sent[0].bytes, 4) == 0
-    let reply = observed.sent[1]
-    assert reply.at_ns == 30_000_030
-    assert reply.bytes == [16, 0, 0, 0, 252, 255, 255, 255, 0x42, 0, 0, 0, 1, 0, 0, 0]
-    assert run_interrupt_schedule()? == observed
+    provide { std.sys.Clock.Test } {
+        let observed = run_interrupt_schedule()?
+        assert observed.filesystem.lookup_calls == 1
+        assert observed.filesystem.interrupts == [30, 10_000_030, 30_000_030]
+        assert observed.timeouts == [10_000_030, 20_000_030, 30_000_030]
+        assert observed.filesystem.destroy_calls == 1
+        assert observed.sent.len() == 2
+        assert observed.sent[0].at_ns == 10
+        assert std.bytes.load_u64_le(observed.sent[0].bytes, 8) == 900
+        assert std.bytes.load_u32_le(observed.sent[0].bytes, 4) == 0
+        let reply = observed.sent[1]
+        assert reply.at_ns == 30_000_030
+        assert reply.bytes == [16, 0, 0, 0, 252, 255, 255, 255, 0x42, 0, 0, 0, 1, 0, 0, 0]
+        assert run_interrupt_schedule()? == observed
+    }
 }

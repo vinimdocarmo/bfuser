@@ -1,8 +1,8 @@
 namespace bfuser.session
 
-// Scripted Session Connection shared with a monotonic clock. Receives advance time
-// to the next arrival or deadline without host waits. At a tie, the timeout runs
-// first and leaves the arrival available for the next receive.
+// Scripted Session Connection shared with the provided Clock. Receives advance the
+// virtual clock to the next arrival or deadline without host waits. At a tie, the
+// timeout runs first and leaves the arrival available for the next receive.
 
 @derive(Copy)
 priv enum ScheduledDelivery {
@@ -25,18 +25,11 @@ priv struct ScheduledSend {
 }
 
 priv struct ScheduledConnectionState {
-    now_ns: u64 = 0,
     next_frame: u64 = 0,
     frames: Vec<ScheduledFrame>,
     close_at_ns: u64,
     timeouts: Vec<u64> = [],
     sent: Vec<ScheduledSend> = [],
-}
-
-priv fn scheduled_now(
-    state: std.sync.Shared<std.sync.Mutex<ScheduledConnectionState>>,
-) -> u64 {
-    std.sync.Shared.with_mutex(state, { s => s.now_ns })
 }
 
 // Arrivals are ordered by time, before or at close_at_ns. A tie goes to the
@@ -45,13 +38,14 @@ priv fn scheduled_receive(
     state: std.sync.Shared<std.sync.Mutex<ScheduledConnectionState>>,
     timeout_ns: Option<u64>,
     mut buffer: Vec<u8>,
-) -> ReceiveIntoResult fails { bfuser.errno.Errno } {
+) -> ReceiveIntoResult needs { std.sys.Clock, std.sys.Clock.TestControl } fails { bfuser.errno.Errno } {
     let result: Result<ReceiveIntoResult, bfuser.errno.Errno> =
         std.sync.Shared.with_mutex(state, { mut s =>
             try {
+                let now_ns = std.sys.Clock.now()
                 let at_end = s.next_frame == s.frames.len()
                 if at_end {
-                    assert s.close_at_ns >= s.now_ns
+                    assert s.close_at_ns >= now_ns
                     if s.frames.len() > 0u64 {
                         assert s.frames[s.frames.len() - 1u64].at_ns <= s.close_at_ns
                     }
@@ -62,15 +56,16 @@ priv fn scheduled_receive(
                     }
                 }
                 let arrival = if at_end { s.close_at_ns } else { s.frames[s.next_frame].at_ns }
-                assert arrival >= s.now_ns
+                assert arrival >= now_ns
                 if timeout_ns is .Some(wait) {
-                    if wait <= arrival - s.now_ns {
-                        s.now_ns += wait
-                        s.timeouts.push(s.now_ns)
+                    if wait <= arrival - now_ns {
+                        std.sys.Clock.TestControl.advance(std.time.Duration { ns: wait.to_i64() })
+                        s.timeouts.push(std.sys.Clock.now())
                         return .Ok(.Timeout)
                     }
                 }
-                s.now_ns = arrival
+                let delta = arrival - now_ns
+                std.sys.Clock.TestControl.advance(std.time.Duration { ns: delta.to_i64() })
                 if at_end {
                     return .Ok(.EndOfStream)
                 }
@@ -89,7 +84,7 @@ priv fn scheduled_receive(
 
 priv layer ScheduledConnection(
     move state: std.sync.Shared<std.sync.Mutex<ScheduledConnectionState>>,
-): Connection {
+): Connection needs { std.sys.Clock, std.sys.Clock.TestControl } {
     fn receive_into(mut buffer: Vec<u8>) -> ReceiveIntoResult fails { bfuser.errno.Errno } {
         scheduled_receive(state, .None, mut buffer)?
     }
@@ -103,7 +98,11 @@ priv layer ScheduledConnection(
 
     fn send_encoded(route: u64, frame: bfuser.protocol.EncodedFrame) {
         std.sync.Shared.with_mutex(state, { mut s =>
-            s.sent.push(ScheduledSend { at_ns: s.now_ns, route, bytes: frame.to_bytes() })
+            s.sent.push(ScheduledSend {
+                at_ns: std.sys.Clock.now(),
+                route,
+                bytes: frame.to_bytes(),
+            })
         })
     }
 }
@@ -118,14 +117,14 @@ test "scheduled Connection delivers an early frame and times out before a tied f
     })
     defer std.sync.Shared.release_mutex(move clock)
     let buffer = Vec.with_capacity<u8>(2)
-    provide { ScheduledConnection(clock.share()) } {
+    provide { std.sys.Clock.Test, ScheduledConnection(clock.share()) } {
         assert Connection.receive_timeout_into(15, mut buffer)? == .Request(2)
         assert buffer == [1, 2]
-        assert scheduled_now(clock) == 10
+        assert std.sys.Clock.now() == 10
         assert Connection.receive_timeout_into(10, mut buffer)? == .Timeout
-        assert scheduled_now(clock) == 20
+        assert std.sys.Clock.now() == 20
         assert Connection.receive_into(mut buffer)? == .Request(1)
         assert buffer == [3]
-        assert scheduled_now(clock) == 20
+        assert std.sys.Clock.now() == 20
     }
 }
